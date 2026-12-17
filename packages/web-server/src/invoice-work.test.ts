@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Registry } from '@aico/tasks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import policy from '../data/invoice-work.json' with { type: 'json' }
 import { type TimeEntryRow, WebStore } from './db'
 import {
   checkSessionWork,
@@ -17,6 +18,7 @@ import {
   saveWork,
   suggestBatch,
   summarizeGroups,
+  type WorkDrafter,
 } from './invoice-work'
 
 const projectId = 'cedar'
@@ -33,6 +35,7 @@ afterEach(() => {
 function sample() {
   const store = new WebStore(':memory:', { hostName: 'example' })
   stores.push(store)
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
   store.upsertProjectSettings('birch', { billingClient: 'Other Lodge' })
   const rules = publicTextPolicy({ list: () => [] }, store, projectId)
   const prefs = preferences(store, projectId)
@@ -201,6 +204,31 @@ describe('private invoice work review', () => {
     await run(false)
     expect(draft).toHaveBeenCalledTimes(3)
   })
+  it.each(['excluded', 'billing disabled'])(
+    'rechecks queued suggestions after an earlier batch when the change is %s',
+    async (change) => {
+      const { entry, store, rules, prefs, read } = sample()
+      const batch = Array.from({ length: policy.batchSize }, (_, i) =>
+        entry(i + 1, 'Show available dates'),
+      )
+      const last = entry(policy.batchSize + 1, 'Allow cancellations')
+      const next = entry(policy.batchSize + 2, 'Review guest messages')
+      const draft = vi
+        .fn<WorkDrafter>(async () => ({ items: [] }))
+        .mockImplementationOnce(async () => {
+          if (change === 'excluded')
+            saveWork(store, last, rules, { state: 'excluded', revision: read(last).revision })
+          else store.upsertProjectSettings(projectId, { billingEnabled: false })
+          return { items: [] }
+        })
+      await suggestBatch(store, [...batch, last, next], rules, prefs, '/tmp', draft, true)
+      expect(draft.mock.calls.map(([evidence]) => evidence)).toEqual([
+        batch.map(() => ['Show available dates']),
+        ...(change === 'excluded' ? [[['Review guest messages']]] : []),
+      ])
+      expect(store.ownerBilling('attempt:' + projectId + ':' + last.id)).toBeNull()
+    },
+  )
   it('only sends scoped outcomes, keeps launch support general, and never changes time or replaces edits', async () => {
     const { store, entry, rules, prefs, read, confirm } = sample()
     const items = [

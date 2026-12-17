@@ -395,20 +395,34 @@ type Check = {
 export async function reviewMonthlyWork(
   store: WebStore,
   project: { id: string; rootPath: string | null },
-  entries: TimeEntryRow[],
-  reviews: Reviews,
+  readWork: () => { rows: TimeEntryRow[]; reviews: Reviews },
   rules: Rules,
   period: string,
   reviewer: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, 'review', undefined, rules),
   grouper: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, true, undefined, rules),
 ) {
-  const { items } = inputs(store, entries, reviews, rules)
+  const readItems = () => {
+    const { rows, reviews } = readWork()
+    return inputs(store, rows, reviews, rules).items
+  }
+  const unchecked = (items: Item[]) => items.filter((item) => !item.decision && !item.conflict)
+  const ungrouped = (items: Item[]) =>
+    groupsFor(store, items, rules, period).filter(({ decision }) => !decision)
   let updated = 0
-  async function run(checks: Check[], agent: WorkDrafter) {
+  async function run(
+    checks: Check[],
+    agent: WorkDrafter,
+    pending: (items: Item[]) => { key: string; signature: string }[],
+  ) {
     for (let offset = 0; offset < checks.length; offset += policy.journal.batchSize) {
+      if (!store.billingEnabled(project.id)) return
+      // Exclusions, edits and allocations can change while a prior batch is running.
+      const current = new Map(pending(readItems()).map(({ key, signature }) => [key, signature]))
       await runBillingBatch(
         store,
-        checks.slice(offset, offset + policy.journal.batchSize),
+        checks
+          .slice(offset, offset + policy.journal.batchSize)
+          .filter(({ key, signature }) => current.get(key) === signature),
         (check) => check,
         inAutomaticBilling(),
         async (batch) => {
@@ -473,7 +487,9 @@ export async function reviewMonthlyWork(
       )
     }
   }
-  const missing = items.filter((i) => !i.decision && !i.conflict)
+  if (!store.billingEnabled(project.id)) return { updated }
+  const items = readItems()
+  const missing = unchecked(items)
   const step = store.getProjectSettings(project.id)?.billing_round_min ?? DEFAULT_BILLING_ROUND_MIN
   if (missing.length) {
     const roadmap = project.rootPath ? readRoadmap(project.rootPath) : null
@@ -540,24 +556,19 @@ export async function reviewMonthlyWork(
         },
       ),
       reviewer,
+      unchecked,
     )
-    for (const item of missing) item.decision = saved(store, item.key, item.signature, rules)
   }
+  if (!store.billingEnabled(project.id)) return { updated }
   await run(
-    groupsFor(store, items, rules, period).flatMap(
-      ({ decision, key, signature, title, descriptions }) =>
-        decision
-          ? []
-          : [
-              {
-                key,
-                signature,
-                heading: title,
-                lines: [title, ...descriptions],
-              },
-            ],
-    ),
+    ungrouped(readItems()).map(({ key, signature, title, descriptions }) => ({
+      key,
+      signature,
+      heading: title,
+      lines: [title, ...descriptions],
+    })),
     grouper,
+    ungrouped,
   )
   return { updated }
 }

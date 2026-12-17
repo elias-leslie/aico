@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ask } from '@aico/agent'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import policy from '../data/invoice-work.json' with { type: 'json' }
 import { AutomaticBillingPaused, withAutomaticBilling } from './automatic-ai'
 import { resolveTime } from './billing-reconciliation'
 import { type TimeEntryRow, WebStore } from './db'
@@ -41,7 +42,13 @@ function sample() {
     grouper: WorkDrafter = async () => {
       throw new Error('Unexpected request for a grouped summary')
     },
-  ) => reviewMonthlyWork(store, project, rows, drafts(rows), rules, period, reviewer, grouper)
+  ) => {
+    const readWork = () => {
+      const live = rows.flatMap(({ id }) => store.getTimeEntry(id) ?? [])
+      return { rows: live, reviews: drafts(live) }
+    }
+    return reviewMonthlyWork(store, project, readWork, rules, period, reviewer, grouper)
+  }
   function block(hour: number, detail: string, billableMinutes = 15) {
     const at = Date.UTC(2026, 11, 13, hour)
     const activity = store.recordTimeActivity({
@@ -134,6 +141,35 @@ it('retries deferred work and batches only changed evidence after an automatic a
   await run(rows, reviewer)
   expect(reviewer.mock.calls.map(([batch]) => batch.length)).toEqual([2, 2, 1, 2])
 })
+
+it.each(['excluded', 'billing disabled'])(
+  'rechecks queued monthly evidence after an earlier batch when the change is %s',
+  async (change) => {
+    const { block, run, store, rules, drafts } = sample()
+    const rows = Array.from(
+      { length: policy.journal.batchSize },
+      (_, i) => block(i + 1, search).row,
+    )
+    const { row: last } = block(rows.length + 1, map)
+    const { row: next } = block(rows.length + 2, brief)
+    const reviewer = vi
+      .fn<WorkDrafter>(async () => ({ items: [] }))
+      .mockImplementationOnce(async () => {
+        if (change === 'excluded') {
+          const review = drafts([last]).get(last.id)!
+          saveWork(store, last, rules, { state: 'excluded', revision: review.view.revision })
+        } else store.upsertProjectSettings(last.project_id, { billingEnabled: false })
+        return { items: [] }
+      })
+    await run([...rows, last, next], reviewer)
+    expect(reviewer.mock.calls.map(([evidence]) => evidence.length)).toEqual(
+      change === 'excluded' ? [rows.length, 1] : [rows.length],
+    )
+    if (change === 'excluded')
+      expect(reviewer.mock.calls[1][0]).toEqual([expect.arrayContaining([brief])])
+    expect(store.ownerBilling('attempt:work-check:' + last.project_id + ':' + last.id)).toBeNull()
+  },
+)
 
 it('reviews evidence from a later block covered by the same quarter without adding time', async () => {
   const { block, run, read, store } = sample()

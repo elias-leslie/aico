@@ -1492,35 +1492,37 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         .catch(() => undefined)
         .then(() => checkCycle(project, owner, range, plan, materializedAfter))
     }
-    const locked = invoiceEntryIds(project.id, project.name)
-    const rows = deps.store
-      .listTimeEntries({
-        projectId: project.id,
-        from: range.fromIso,
-        to: range.toIso,
-        billableOnly: true,
-      })
-      .filter(
-        (e) =>
-          e.started_at >= range.fromIso &&
-          !locked.has(e.id) &&
-          cycleEntry(e, owner, plan) &&
-          (!e.source_ref?.startsWith('clock:') || Date.parse(e.ended_at) < materializedAfter - 1),
-      )
     const rules = publicTextPolicy(deps.registry, deps.store, project.id)
-    const reviews = draftReviews(
-      deps.store,
-      project,
-      rows,
-      rules,
-      preferences(deps.store, project.id),
-      !deps.standby,
-    )
+    const readWork = () => {
+      const locked = invoiceEntryIds(project.id, project.name)
+      const rows = deps.store
+        .listTimeEntries({
+          projectId: project.id,
+          from: range.fromIso,
+          to: range.toIso,
+          billableOnly: true,
+        })
+        .filter(
+          (e) =>
+            e.started_at >= range.fromIso &&
+            !locked.has(e.id) &&
+            cycleEntry(e, owner, plan) &&
+            (!e.source_ref?.startsWith('clock:') || Date.parse(e.ended_at) < materializedAfter - 1),
+        )
+      const reviews = draftReviews(
+        deps.store,
+        project,
+        rows,
+        rules,
+        preferences(deps.store, project.id),
+        !deps.standby,
+      )
+      return { rows, reviews }
+    }
     const run = reviewMonthlyWork(
       deps.store,
       project,
-      rows,
-      reviews,
+      readWork,
       rules,
       range.from,
       deps.draftWork,
@@ -1528,6 +1530,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     )
       .then(async (result) => {
         if (!deps.draftWork && deps.store.billingEnabled(project.id)) {
+          const { rows, reviews } = readWork()
           const { work } = monthlyReview(deps.store, rows, reviews, rules, range.from)
           await reviewNarrative(deps.store, project, range.from, work, reviews)
         }

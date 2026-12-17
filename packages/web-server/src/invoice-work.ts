@@ -1008,6 +1008,16 @@ export async function suggestBatch(
       return []
     return [{ entry, review }]
   })
+  function current({ entry, review }: (typeof candidates)[number]) {
+    const live = store.getTimeEntry(entry.id)
+    if (
+      live?.project_id === entry.project_id &&
+      store.billingEnabled(entry.project_id) &&
+      reviewFor(store, live, rules, preferences(store, live.project_id)).view.revision ===
+        review.view.revision
+    )
+      return live
+  }
   const updated: TimeEntryRow[] = []
   const size = candidates.some((c) => c.review.attempt !== c.review.key)
     ? policy.journal.batchSize
@@ -1015,7 +1025,7 @@ export async function suggestBatch(
   for (let offset = 0; offset < candidates.length; offset += size) {
     await runBillingBatch(
       store,
-      candidates.slice(offset, offset + size),
+      candidates.slice(offset, offset + size).filter(current),
       ({ entry, review }) => ({
         key: entry.project_id + ':' + entry.id,
         signature: review.attempt,
@@ -1030,7 +1040,8 @@ export async function suggestBatch(
           response && typeof response === 'object' && 'items' in response ? response.items : null
         if (!Array.isArray(items))
           throw new HttpError(502, 'Couldn’t read the suggested descriptions.')
-        for (const [index, { entry, review }] of batch.entries()) {
+        for (const [index, candidate] of batch.entries()) {
+          const { entry, review } = candidate
           const matches = items.filter((v) => v?.index === index)
           if (matches.length !== 1) continue
           const result = matches[0]
@@ -1054,15 +1065,8 @@ export async function suggestBatch(
             !rules.safe(description)
           )
             continue
-          const live = store.getTimeEntry(entry.id)
-          if (
-            !live ||
-            live.project_id !== entry.project_id ||
-            store.getProjectSettings(entry.project_id)?.billing_enabled === false ||
-            reviewFor(store, live, rules, preferences(store, live.project_id)).view.revision !==
-              review.view.revision
-          )
-            continue
+          const live = current(candidate)
+          if (!live) continue
           const record: Review = {
             ...(review.sessionWork ? { sessionWork: review.sessionWork } : {}),
             state: 'suggested',
@@ -1081,7 +1085,7 @@ export async function suggestBatch(
     )
   }
   if ((drafter === draft || grouper) && (updated.length || !automatic))
-    await groupSuggestions(store, automatic ? updated : entries, rules, prefs, cwd, grouper)
+    await groupSuggestions(store, automatic ? updated : entries, rules, cwd, grouper)
   return { updated: updated.length }
 }
 
@@ -1132,14 +1136,21 @@ async function groupSuggestions(
   store: WebStore,
   entries: TimeEntryRow[],
   rules: TextPolicy,
-  prefs: Preferences,
   cwd: string,
   group: Grouper = proposeGroups,
 ) {
-  const candidates = entries.flatMap((entry) => {
-    if (entry.status !== 'draft' || entry.invoice_id || !entry.billable || entry.source !== 'auto')
+  const candidates = entries.flatMap(({ id, project_id }) => {
+    const entry = store.getTimeEntry(id)
+    if (
+      entry?.project_id !== project_id ||
+      !store.billingEnabled(project_id) ||
+      entry.status !== 'draft' ||
+      entry.invoice_id ||
+      !entry.billable ||
+      entry.source !== 'auto'
+    )
       return []
-    const review = reviewFor(store, entry, rules, prefs)
+    const review = reviewFor(store, entry, rules, preferences(store, project_id))
     if (
       review.topic ||
       review.manual ||
@@ -1203,6 +1214,7 @@ export async function summarizeGroups(
   cwd: string,
   summarize: WorkDrafter = (items, root) => writeOutcomes(items, root, true),
 ) {
+  if (!store.billingEnabled(project)) return
   const prefs = preferences(store, project)
   const evidence = new Map<string, string[]>()
   const rows: DraftRow[] = []
