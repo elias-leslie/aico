@@ -850,6 +850,8 @@ it.each([
       return
     }
     const link = await screen.findByRole('link', { name })
+    const profiles = screen.getByRole('link', { name: 'Login profiles' })
+    expect(new URL(profiles.getAttribute('href') ?? '').hash).toBe('#profiles')
     expect(link).toHaveAttribute('href', url)
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute('rel', 'noopener noreferrer')

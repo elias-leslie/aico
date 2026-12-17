@@ -73,7 +73,7 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   hunters-ok NAME on|off              owner only: opens or closes a real account to hunters; logged
   assignments                        list assignments
   remove NAME                         owner only; type the name to confirm
-  lab refs [--target TARGET]           assigned target references, no values
+  lab refs [--target TARGET] [--kind KIND]  assigned target references, no values
   lab enroll|refresh|patch --target TARGET --actor ACTOR [--kind synthetic|temporary|account]
       [--expires-at ISO] [--input FILE|-]   private fields JSON; stdin by default
   lab run --target TARGET --request FILE -- /absolute/child [ARGS]
@@ -855,9 +855,13 @@ async function runLab(run: LoginRun): Promise<number> {
   const target = one(f, '--target'),
     actor = one(f, '--actor') || 'default'
   if (action === 'refs') {
+    const kind = one(f, '--kind')
     output({
+      ...(kind && { kind }),
       references: (await store.list(io.caller))
-        .filter((e) => e.lab && (!target || e.lab.target === target))
+        .filter(
+          (e) => e.lab && (!target || e.lab.target === target) && (!kind || e.lab.kind === kind),
+        )
         .flatMap((e) => (e.lab ? [labIdentity(e.lab.target, e.lab.actor).reference] : [])),
     })
     return 0

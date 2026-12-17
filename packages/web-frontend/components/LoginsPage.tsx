@@ -67,13 +67,24 @@ function BrowserSessions() {
     return () => controller.abort()
   }, [])
   if (!destination) return null
+  const profiles = new URL(destination)
+  profiles.hash = 'profiles'
   return (
     <Block title="Agent browsers">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Quiet>
-          Choose a session to watch or take control. For a saved website, use
-          Add login and choose Account login.
+          Save a website under Add login → Account login. Use a separate profile
+          for each account. A signed-in page can still show personal
+          information.
         </Quiet>
+        <a
+          href={profiles.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="lantern-btn small"
+        >
+          Login profiles
+        </a>
         <a
           href={destination}
           target="_blank"

@@ -467,6 +467,10 @@ it('sends each command to the store, and says so for one it does not know', asyn
   expect(JSON.parse(reply())).toEqual({ reference })
   expect(await run('lab', 'refs', '--target', 'site')).toBe(0)
   expect(JSON.parse(reply())).toEqual({ references: [reference] })
+  expect(await run('lab', 'refs', '--kind', 'account')).toBe(0)
+  expect(JSON.parse(reply())).toEqual({ kind: 'account', references: [] })
+  expect(await run('lab', 'refs', '--kind', 'synthetic')).toBe(0)
+  expect(JSON.parse(reply())).toEqual({ kind: 'synthetic', references: [reference] })
   input = JSON.stringify({ username: 'u', password: 'fixture-private-other' })
   expect(await run('lab', 'refresh', '--target', 'site')).toBe(0)
   expect(JSON.parse(store.value(name, owner).toString()).values.password).toBe(
