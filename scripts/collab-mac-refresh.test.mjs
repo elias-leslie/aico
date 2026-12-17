@@ -93,6 +93,9 @@ it('signs only the committed Mac companion files against the original kit key', 
     expect(archive['setup-assist-route.mjs']).toBe(hash('committed route\n'))
     expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain('--guest collab-test --stop')
     expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain('--guest collab-test --resume')
+    const instructions = readFileSync(join(out, 'READ-ME.md'), 'utf8')
+    expect(instructions).toContain('exact `--approve` command printed by the inspection')
+    expect(instructions).not.toContain('--approve FINGERPRINT')
     expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain(
       'Reload the signed-in Setup Assist tab',
     )

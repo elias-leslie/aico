@@ -6,12 +6,14 @@ import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { listen, makeOffer, readIssuer } from './setup-assist-offer.mjs'
 import {
   browserSettings,
   claim,
   digest,
+  guestAccess,
+  guestOverview,
   guestReview,
   installedProfile,
   installedUnit,
@@ -187,9 +189,6 @@ it('refuses personal hosts, mismatched credentials, extra private fields, change
 
 it('binds the inspected offer to each account and its complete permissions until activation', () => {
   const { p, offer } = fixture()
-  const dir = mkdtempSync(join(tmpdir(), 'guest-review-'))
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'review')
   const settings = { runtime: { backend_port: p.port }, hosts: { browser_frontend: 'localhost' } }
   const overview = {
     multiUserEnabled: true,
@@ -211,17 +210,17 @@ it('binds the inspected offer to each account and its complete permissions until
   }
   const review = (o = overview) => browserSettings(p, settings, o)
   const initial = review()
-  expect(() => guestReview(path, offer, initial.grants, true)).toThrow()
-  guestReview(path, offer, initial.grants, false)
-  expect(lstatSync(path).mode & 0o777).toBe(0o600)
-  expect(readFileSync(path, 'utf8')).toMatch(/^[a-f0-9]{64}$/)
-  expect(() => guestReview(path, offer + 'different', initial.grants, true)).toThrow()
+  const approval = guestReview(offer, initial.grants)
+  expect(approval).toMatch(/^[a-f0-9]{64}$/)
+  expect(approval).not.toBe(digest(offer))
+  expect(() => guestReview(offer, initial.grants, digest(offer))).toThrow()
+  expect(() => guestReview(offer + 'different', initial.grants, approval)).toThrow()
   const reordered = structuredClone(overview)
   reordered.users[1].permissions.projects.reverse()
   reordered.users[1].permissions.yourSessionsByProject = { site: 'hidden', other: 'watch' }
   reordered.users.reverse()
   expect(review(reordered)).toEqual(initial)
-  guestReview(path, offer, review(reordered).grants, true)
+  guestReview(offer, review(reordered).grants, approval)
   for (const patch of [
     { projects: 'all' },
     { projects: ['site', 'another'] },
@@ -236,12 +235,100 @@ it('binds the inspected offer to each account and its complete permissions until
     const next = review(changed)
     expect(next.identity).toEqual(initial.identity)
     expect(next.grants).not.toBe(initial.grants)
-    expect(() => guestReview(path, offer, next.grants, true)).toThrow()
+    const second = guestReview(offer, next.grants)
+    expect(second).not.toBe(approval)
+    expect(() => guestReview(offer, next.grants, approval)).toThrow()
+    guestReview(offer, next.grants, second)
   }
   const swapped = structuredClone(overview)
   swapped.users[1].permissions.interactiveTerminals = true
   swapped.users[2].permissions.interactiveTerminals = false
   expect(review(swapped).grants).not.toBe(initial.grants)
+})
+
+it('includes standing Work and timed Join in local review and rejects a stale approval after another inspection', async () => {
+  const { p, offer } = fixture()
+  const settings = { runtime: { backend_port: p.port }, hosts: { browser_frontend: 'localhost' } }
+  const overview = {
+    multiUserEnabled: true,
+    hub: { name: p.guest, personalHost: false, interactiveCollabAllowed: true },
+    users: [
+      { role: 'owner', email: 'owner@example.com' },
+      ...['friend', 'other'].map((n) => ({
+        role: 'collaborator',
+        email: n + '@example.com',
+        permissions: {
+          projects: 'all',
+          hosts: [p.guest],
+          interactiveTerminals: false,
+          yourSessions: 'hidden',
+        },
+      })),
+    ],
+  }
+  const work = {
+    id: randomUUID(),
+    host: p.guest,
+    hostname: 'lima-' + p.guest,
+    project: p.project,
+    grantor: 'owner@example.com',
+    email: 'friend@example.com',
+    scope: 'work',
+    grantedAt: Date.now(),
+    expiresAt: null,
+  }
+  const timed = {
+    ...work,
+    id: randomUUID(),
+    email: 'other@example.com',
+    scope: 'join',
+    expiresAt: Date.now() + 60_000,
+  }
+  let grants = []
+  vi.stubGlobal('fetch', async (url) => {
+    const path = new URL(url).pathname
+    if (path === '/api/collab') return Response.json(overview)
+    if (path === '/api/collab/machine-sharing')
+      return Response.json({ grants, choices: [{ choiceId: randomUUID() }] })
+    return new Response(null, { status: 404 })
+  })
+  onTestFinished(() => vi.unstubAllGlobals())
+  const inspect = async () => browserSettings(p, settings, await guestOverview(p)).grants
+  const initial = guestReview(offer, await inspect())
+  grants = [work, timed]
+  const access = guestAccess(p, await guestOverview(p))
+  expect(access[0]).toMatchObject({
+    launch: true,
+    sessions: 'join',
+    machine: [{ scope: 'work', project: 'site', expiresAt: null }],
+  })
+  expect(access[1]).toMatchObject({
+    launch: false,
+    sessions: 'join',
+    machine: [{ scope: 'join', project: 'site', expiresAt: timed.expiresAt }],
+  })
+  expect(JSON.stringify(access)).not.toContain('@')
+  const next = guestReview(offer, await inspect())
+  const current = await inspect()
+  expect(() => guestReview(offer, current, initial)).toThrow()
+  guestReview(offer, current, next)
+  grants = [timed, work, { ...work, id: randomUUID(), host: 'collab-unrelated' }]
+  expect(await inspect()).toBe(current)
+  for (const patch of [
+    { scope: 'join' },
+    { id: randomUUID() },
+    { email: 'other@example.com' },
+    { expiresAt: timed.expiresAt },
+    { project: 'other' },
+    { hostname: p.guest },
+  ]) {
+    grants = [{ ...work, ...patch }, timed]
+    expect(await inspect()).not.toBe(current)
+  }
+  grants = [work]
+  expect(await inspect()).not.toBe(current)
+  grants = null
+  await expect(inspect()).rejects.toThrow()
 })
 
 it('exits on guest rejection even with the parent waiting to send the sealed reply', async () => {

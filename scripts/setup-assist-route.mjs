@@ -146,16 +146,20 @@ export function browserSettings(p, existing, overview) {
   const accounts = Object.fromEntries(
     overview.users.map((u) => [subject(u), { role: u.role, permissions: u.permissions }]),
   )
+  const machines = Object.fromEntries((overview.machineGrants ?? []).map((g) => [g.id, g]))
   const grants = digest(
-    JSON.stringify({ accounts, dedicated: overview.dedicatedHosts?.[p.guest] }, (_, value) => {
-      if (Array.isArray(value)) return [...value].sort()
-      if (!value || typeof value !== 'object') return value
-      return Object.fromEntries(
-        Object.keys(value)
-          .sort()
-          .map((key) => [key, value[key]]),
-      )
-    }),
+    JSON.stringify(
+      { accounts, machines, dedicated: overview.dedicatedHosts?.[p.guest] },
+      (_, value) => {
+        if (Array.isArray(value)) return [...value].sort()
+        if (!value || typeof value !== 'object') return value
+        return Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      },
+    ),
   )
   const hosts = existing.hosts
   const a = existing.access ?? {}
@@ -220,13 +224,12 @@ function replace(path, before, after) {
   }
 }
 
-// Inspection and approval are separate commands. Keep their binding private
-// to this VM, without changing the issuer's offer or wire fingerprint.
-export function guestReview(path, offer, grants, approving) {
+// A second inspection must not turn an old approval into consent to new rights.
+// Only the original offer fingerprint travels back to the issuer.
+export function guestReview(offer, grants, approval) {
   const review = digest(JSON.stringify([digest(offer), grants]))
-  if (approving) check(owned(path).toString() === review)
-  else if (lstatSync(path, { throwIfNoEntry: false })) replace(path, owned(path), review)
-  else writeFileSync(path, review, { mode: 0o600, flag: 'wx' })
+  if (approval !== undefined) check(approval === review)
+  return review
 }
 
 async function local(p, path) {
@@ -234,6 +237,46 @@ async function local(p, path) {
   check(res.ok)
   return res.json()
 }
+
+export async function guestOverview(p) {
+  const [overview, sharing] = await Promise.all([
+    local(p, '/api/collab'),
+    local(p, '/api/collab/machine-sharing'),
+  ])
+  check(!sharing.standby && Array.isArray(sharing.grants))
+  // The owner's live grants survive a restart. Picker choices are ephemeral.
+  const machineGrants = sharing.grants.filter((g) => g.host === p.guest)
+  for (const g of machineGrants)
+    check(
+      uuid.test(g.id) &&
+        digest(g.grantor) === p.owner &&
+        p.collaborators.includes(digest(g.email)) &&
+        (g.scope === 'work' || g.scope === 'join') &&
+        /^[a-z0-9][a-z0-9._-]*$/.test(g.project) &&
+        (g.expiresAt === null || (Number.isSafeInteger(g.expiresAt) && g.expiresAt > Date.now())),
+    )
+  return { ...overview, machineGrants }
+}
+
+export function guestAccess(p, overview) {
+  return overview.users
+    .filter((u) => u.role === 'collaborator')
+    .map(({ email, permissions: r }) => {
+      const machine = overview.machineGrants
+        .filter((g) => g.email === email.toLowerCase())
+        .map(({ project, scope, expiresAt }) => ({ project, scope, expiresAt }))
+      const projectGrants = machine.filter((g) => g.project === p.project)
+      return {
+        projects: r.projects === 'all' ? 'all' : r.projects.length,
+        launch: r.interactiveTerminals || projectGrants.some((g) => g.scope === 'work'),
+        sessions: projectGrants.length
+          ? 'join'
+          : (r.yourSessionsByProject?.[p.project] ?? r.yourSessions),
+        machine,
+      }
+    })
+}
+
 function idle() {
   const list = run(join(homedir(), '.local/bin/tether'), ['--json', 'sessions', 'list'])
   check(JSON.parse(list).items.every((row) => row.host || row.status === 'ended'))
@@ -266,7 +309,7 @@ async function verifyWeb(p, reviewed) {
       'http://127.0.0.1:' + p.port + '/health',
     ]),
   )
-  const overview = await local(p, '/api/collab')
+  const overview = await guestOverview(p)
   check(isDeepStrictEqual(reviewed, browserSettings(p, reviewed.identity, overview)))
   const hub = overview.hub
   check(
@@ -402,13 +445,13 @@ async function guestRequest(receive) {
       )
     : JSON.parse(Buffer.from(offer, 'base64url').toString()).profile
   validProfile(p)
-  check(p.guest === guest && (!approval || digest(offer) === approval))
+  check(p.guest === guest)
   const path = join(homedir(), '.config/aico/identity.json')
   const original = owned(path)
   const device = (await local(p, '/api/projects/' + p.project + '/records/pairing')).device
   check(device.name === guest && device.publicKey === p.signer)
   if (!resume) prerequisites()
-  const overview = await local(p, '/api/collab')
+  const overview = await guestOverview(p)
   const next = browserSettings(p, JSON.parse(original), overview)
   if (resume) {
     check(isDeepStrictEqual(next.identity, JSON.parse(original)))
@@ -432,31 +475,16 @@ async function guestRequest(receive) {
     }
     return
   }
-  guestReview(join(homedir(), '.local/state/aico/connector-review'), offer, next.grants, !!approval)
+  const review = guestReview(offer, next.grants, approval)
   if (!approval) {
-    console.log(
-      JSON.stringify({
-        access: overview.users
-          .filter((u) => u.role === 'collaborator')
-          .map(({ permissions: r }) => ({
-            projects: r.projects === 'all' ? 'all' : r.projects.length,
-            launch: r.interactiveTerminals,
-            sessions: r.yourSessionsByProject?.[p.project] ?? r.yourSessions,
-          })),
-      }),
-    )
+    console.log(JSON.stringify({ access: guestAccess(p, overview), review }))
     return
   }
   const signingKey = createPrivateKey(owned(join(homedir(), '.local/state/aico/fleet-key.pem')))
-  const response = claim(offer, approval, signingKey)
+  const response = claim(offer, digest(offer), signingKey)
   console.log(JSON.stringify(response.request))
   const { sealed } = await receive()
-  check(
-    isDeepStrictEqual(
-      next,
-      browserSettings(p, JSON.parse(original), await local(p, '/api/collab')),
-    ),
-  )
+  check(isDeepStrictEqual(next, browserSettings(p, JSON.parse(original), await guestOverview(p))))
   await install(p, path, original, next, response.open(sealed))
 }
 
@@ -498,11 +526,8 @@ async function main() {
       'Existing named users keep their project, launch and Join permissions. Review them in local Aico → Collaborators.',
     )
     if (!approve) {
-      console.log(
-        'Compare this offer fingerprint with the owner before using --approve:',
-        digest(offer),
-      )
-    } else check(approve === digest(offer))
+      console.log('Compare this offer fingerprint with the hub owner’s offer', digest(offer))
+    } else check(hash.test(approve))
   }
   const source =
     readFileSync(new URL(import.meta.url), 'utf8') +
@@ -534,19 +559,37 @@ async function main() {
       const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
       const request = JSON.parse((await lines.next()).value)
       if (!approve) {
-        for (const [index, item] of request.access.entries())
+        check(hash.test(request.review))
+        for (const [index, item] of request.access.entries()) {
           console.log(
             'Collaborator ' +
               (index + 1) +
               ' · projects ' +
               item.projects +
-              ' · new sessions ' +
+              ' · new sessions on this project ' +
               (item.launch ? 'on' : 'off') +
               ' · your sessions ' +
               item.sessions,
           )
+          for (const grant of item.machine)
+            console.log(
+              '  ' +
+                (grant.scope === 'work' ? 'Work and Join' : 'Join') +
+                ' on ' +
+                grant.project +
+                (grant.expiresAt === null
+                  ? ' until revoked'
+                  : ' until ' + new Date(grant.expiresAt).toISOString()),
+            )
+        }
+        console.log('To approve this offer and these permissions, run')
+        console.log('node setup-assist-route.mjs --guest ' + guest + ' --approve ' + request.review)
       } else {
-        check(request.stage === 'claim' && request.approval === approve && request.guest === guest)
+        check(
+          request.stage === 'claim' &&
+            request.approval === digest(offer) &&
+            request.guest === guest,
+        )
         const { sealed } = await relay(request)
         check(typeof sealed === 'string')
         child.stdin.write(JSON.stringify({ sealed }) + '\n')
@@ -561,7 +604,7 @@ async function main() {
       ? 'Protected connector stopped and disabled.'
       : approve || resume
         ? 'Connector active. Verify the named browser sign-in.'
-        : 'Guest checks passed. Access stays unchanged. The VM saved a fingerprint of the reviewed permissions.',
+        : 'Guest checks passed. Access stays unchanged.',
   )
 }
 
