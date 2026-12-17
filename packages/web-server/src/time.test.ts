@@ -142,6 +142,279 @@ async function readyWork(router: Router, ids?: string[]) {
 }
 
 describe('TimeActivityRecorder & time routes', () => {
+  it('audits visible time and local evidence without writes or model calls, and only edits a current ordinary note', async () => {
+    const at = Date.parse('2026-12-08T10:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'example', now: () => at })
+    try {
+      const projectId = 'seeyousunday'
+      store.upsertProjectSettings(projectId, { billingEnabled: true, billingIdleMin: 8 })
+      store.upsertProjectSettings('secret-client', { billingEnabled: true })
+      const add = (id: string, user = OWNER, offset = 0) =>
+        store.createTimeEntry({
+          id,
+          projectId,
+          userEmail: user.email!,
+          userName: user.name,
+          source: 'manual',
+          startedAt: new Date(at + offset).toISOString(),
+          endedAt: new Date(at + offset + 600000).toISOString(),
+          rawMinutes: 10,
+          billableMinutes: 15,
+          status: 'draft',
+          billable: true,
+          note: id + ' work',
+        })
+      const first = add('first')
+      const second = add('second', NATE)
+      const locked = add('locked', OWNER, 3600000)
+      const enrolled = add('enrolled', OWNER, 60000)
+      const passive = store.createTimeEntry({
+        id: 'passive',
+        projectId,
+        userEmail: OWNER.email!,
+        source: 'auto',
+        sourceRef: 'clock:passive',
+        startedAt: new Date(at + 7200000).toISOString(),
+        endedAt: new Date(at + 7800000).toISOString(),
+        rawMinutes: 10,
+        billableMinutes: 15,
+      })
+      store.recordTimeActivity({
+        projectId,
+        userEmail: OWNER.email!,
+        kind: 'ws_visible',
+        at: at + 7200000,
+      })
+      store.saveOwnerBilling('manual-work:' + projectId + ':' + enrolled.id, 'submission')
+      store.saveOwnerBilling('agreement:' + projectId, {
+        first: '2026-12-01',
+        owner: OWNER.email,
+        trackingFrom: at,
+        priorAuthor: 'former@example.com',
+        openingPaid: 0,
+        dueDays: 1,
+        expenseLimit: 0,
+      })
+      for (const u of [OWNER, NATE]) {
+        store.recordTimeActivity({
+          projectId,
+          userEmail: u.email!,
+          kind: 'ws_input',
+          at,
+          sessionId: u.name + '-session',
+          ref: 'internal',
+          metaJson: '{"text":"private raw event"}',
+        })
+      }
+      const router = new Router()
+      const draftWork = vi.fn()
+      const git = vi.fn()
+      const tether = { history: vi.fn(), historyEvents: vi.fn() }
+      const sync = {
+        status: () => ({ configured: true }),
+        readInvoices: () => [
+          {
+            id: 'private-invoice',
+            project_id: projectId,
+            issued_at: first.ended_at,
+            lines: [{ entry_id: locked.id }],
+          },
+        ],
+        appendTimeEntry: vi.fn().mockResolvedValue(undefined),
+      } as unknown as CollabStateSync
+      registerTimeApi(router, {
+        store,
+        hostName: 'example',
+        registry: makeRegistry(),
+        users: makeUsers,
+        now: () => at,
+        collabStateSync: sync,
+        tether,
+        draftWork,
+        git,
+      })
+      const audit = (query: string, user = OWNER) =>
+        invoke(router, 'GET', base + '/audit?' + query, { user })
+      const patch = (id: string, body: unknown, user = OWNER, path = base) =>
+        invoke(router, 'PATCH', path + '/entries/' + id + '/note', { body, user })
+      const changes = () =>
+        store.syncHandle().db.prepare('select total_changes() as count').get()?.count
+      const initial = changes()
+      const result = await audit('from=2026-12-08&to=2026-12-08')
+      expect(result.status).toBe(200)
+      expect(result.body).toMatchObject({
+        project_id: projectId,
+        idle_min: 8,
+        activity: expect.arrayContaining([
+          { at, user_email: OWNER.email, kind: 'ws_input', session_id: OWNER.name + '-session' },
+        ]),
+      })
+      expect(JSON.stringify(result.body)).not.toMatch(
+        /cents|invoice_id|private-invoice|private raw event|internal|meta_json/,
+      )
+      type Row = { id: string; revision: string; note: string }
+      const get = async (id: string, user = OWNER) =>
+        ((await audit('entry=' + id, user)).body.entries as Row[])[0]
+      const row = await get(first.id)
+      expect(row).toMatchObject({ locked: false, pending: true, flagged: false })
+      expect(await get(enrolled.id)).toMatchObject({
+        flagged: true,
+        pending: false,
+        use_note_for_review: true,
+      })
+      expect(await get(locked.id)).toMatchObject({ locked: true })
+      expect(await get(passive.id)).toMatchObject({
+        inactive: true,
+        pending: false,
+        flagged: false,
+      })
+      expect((await audit('entry=first&from=2026-12-08')).status).toBe(422)
+      expect((await audit('entry=first', NATE)).status).toBe(404)
+      expect((await audit('entry=first', { ...NATE, email: '' })).status).toBe(403)
+      expect((await audit('refresh=1')).status).toBe(422)
+      const own = await audit('from=2026-12-08&to=2026-12-08', NATE)
+      expect(own.body).toMatchObject({
+        entries: [{ id: second.id }],
+        activity: [{ user_email: NATE.email, session_id: null }],
+      })
+      expect(JSON.stringify(own.body)).not.toMatch(/review|kasadis|first work/)
+      expect(changes()).toBe(initial)
+      for (const call of [
+        draftWork,
+        git,
+        tether.history,
+        tether.historyEvents,
+        sync.appendTimeEntry,
+      ])
+        expect(call).not.toHaveBeenCalled()
+      const edit = { note: 'Revised work note', revision: row.revision }
+      expect((await patch(first.id, edit, OWNER, '/api/time/projects/secret-client')).status).toBe(
+        404,
+      )
+      expect((await patch(first.id, edit, NATE)).status).toBe(404)
+      expect((await patch(first.id, { note: edit.note })).status).toBe(422)
+      expect((await patch(first.id, { ...edit, status: 'approved' })).status).toBe(422)
+      expect((await patch(first.id, { ...edit, billable: false })).status).toBe(422)
+      for (const id of [locked.id, enrolled.id, passive.id])
+        expect((await patch(id, { ...edit, revision: (await get(id)).revision })).status).toBe(409)
+      expect(changes()).toBe(initial)
+      const saved = await patch(first.id, edit)
+      expect(saved.status).toBe(200)
+      expect(saved.body).toMatchObject({ note: edit.note, locked: false, pending: true })
+      expect(saved.body.revision).not.toBe(edit.revision)
+      expect((await patch(first.id, { ...edit, note: 'Stale' })).status).toBe(409)
+      expect(store.getTimeEntry(first.id)).toEqual(first)
+      expect((await get(first.id)).note).toBe(edit.note)
+      expect(store.getTimeEntry(locked.id)).toEqual(locked)
+      expect(sync.appendTimeEntry).not.toHaveBeenCalled()
+      const overlay = { note: 'Private assessment', revision: (await get(second.id)).revision }
+      expect((await patch(second.id, overlay)).body.note).toBe(overlay.note)
+      expect((await get(second.id, NATE)).note).toBe(second.note)
+      expect(store.getTimeEntry(second.id)).toEqual(second)
+      expect(
+        (await patch(second.id, { ...edit, revision: (await get(second.id, NATE)).revision }, NATE))
+          .status,
+      ).toBe(200)
+      expect((await get(second.id)).note).toBe(overlay.note)
+      expect((await get(second.id, NATE)).note).toBe(edit.note)
+      store.saveInvoiceReview(
+        projectId,
+        JSON.stringify({
+          period: 'month',
+          appendix: false,
+          aliases: { [NATE.email!]: OWNER.email, 'unrelated@example.com': OWNER.email },
+        }),
+      )
+      const day = 'from=2026-12-08&to=2026-12-08'
+      expect((await audit(day)).body.aliases).toEqual({ [NATE.email!]: OWNER.email })
+      expect((await audit(day, NATE)).body).not.toHaveProperty('aliases')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps a later note from a stale hub separate from a concurrent approval and exclusion', async () => {
+    const at = Date.parse('2026-12-08T10:00:00.000Z')
+    let now = at
+    const primary = new WebStore(':memory:', { hostName: 'primary', now: () => now })
+    const stale = new WebStore(':memory:', { hostName: 'stale', now: () => now })
+    try {
+      const projectId = 'seeyousunday'
+      primary.upsertProjectSettings(projectId, { billingEnabled: true })
+      const entry = primary.createTimeEntry({
+        projectId,
+        userEmail: OWNER.email!,
+        source: 'manual',
+        startedAt: new Date(at - 600000).toISOString(),
+        endedAt: new Date(at).toISOString(),
+        rawMinutes: 10,
+        billableMinutes: 15,
+        note: 'Original note',
+      })
+      const sync = (source: WebStore, target: WebStore) =>
+        applyPage(target.syncHandle(), changesSince(source.syncHandle(), 0, 200).rows)
+      sync(primary, stale)
+      const appendTimeEntry = vi.fn().mockResolvedValue(undefined)
+      const router = (store: WebStore) => {
+        const api = new Router()
+        registerTimeApi(api, {
+          store,
+          registry: makeRegistry(),
+          users: makeUsers,
+          hostName: store.hostName,
+          now: () => now,
+          collabStateSync: {
+            status: () => ({ configured: true }),
+            readInvoices: () => [],
+            appendTimeEntry,
+          } as unknown as CollabStateSync,
+        })
+        return api
+      }
+      const a = router(primary)
+      const b = router(stale)
+      const show = async (api: Router) =>
+        (
+          (await invoke(api, 'GET', base + '/audit?entry=' + entry.id, { user: OWNER })).body
+            .entries as { revision: string }[]
+        )[0]
+      const { revision } = await show(b)
+      now += 60000
+      const approved = primary.updateTimeEntry(entry.id, {
+        status: 'approved',
+        billable: false,
+        adjustmentMin: 5,
+      })
+      now += 60000
+      const note = 'Checked this work offline'
+      const edited = await invoke(b, 'PATCH', base + '/entries/' + entry.id + '/note', {
+        user: OWNER,
+        body: { note, revision },
+      })
+      expect(edited.status).toBe(200)
+      expect(edited.body.revision).not.toBe(revision)
+      expect(stale.getTimeEntry(entry.id)).toEqual(entry)
+      expect(appendTimeEntry).not.toHaveBeenCalled()
+      sync(stale, primary)
+      sync(primary, stale)
+      expect(primary.getTimeEntry(entry.id)).toEqual(approved)
+      expect(stale.getTimeEntry(entry.id)).toEqual(approved)
+      for (const api of [a, b])
+        expect(await show(api)).toMatchObject({ note, status: 'approved', billable: false })
+      // Subsequent edits from Time use the same note and no billing clock.
+      const changed = await invoke(a, 'PATCH', '/api/time/entries/' + entry.id, {
+        user: OWNER,
+        body: { note: 'Revised from Time' },
+      })
+      expect(changed.body.note).toBe('Revised from Time')
+      expect(primary.getTimeEntry(entry.id)).toEqual(approved)
+      expect(appendTimeEntry).not.toHaveBeenCalled()
+    } finally {
+      primary.close()
+      stale.close()
+    }
+  })
+
   it('records raw local activity ONLY when billing_enabled is true and sessionizes with project config', async () => {
     let wall = Date.parse('2026-12-08T10:00:00.000Z')
     const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })

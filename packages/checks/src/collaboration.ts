@@ -10,9 +10,11 @@ import { commonDir, repoRoot } from './git'
 import { planningHelp, planningRequest } from './project-planning'
 import { webUrl } from './status'
 import { teamWork, workHelp } from './team-work'
+import { timeHelp, timeRequest } from './time'
 
 const help = {
   ...planningHelp,
+  time: timeHelp,
   'setup-assist': `st -P PROJECT setup-assist list | show ID | close ID
 st -P PROJECT setup-assist reply ID [--for-report EVENT_ID] < message.txt
 Use --for-report to reply only if that report is still current.
@@ -230,6 +232,7 @@ export async function collaborationCli(
   }
   if (verb === 'milestones' || verb === 'roadmap' || verb === 'timeline')
     return planningRequest(verb, selected.id, args, env)
+  if (verb === 'time') return timeRequest(selected.id, args, env)
   if (verb === 'setup-assist') {
     try {
       if (args[0] === 'reply' && process.stdin.isTTY) {

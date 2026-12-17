@@ -157,6 +157,7 @@ import {
 } from './retainer-refresh'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
+import { auditAliases, auditTime, noteRevision } from './time-audit'
 import {
   canAccessProject,
   canViewSession,
@@ -1712,13 +1713,16 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   // A contributor can read and edit their own row. An owner's notes on
   // someone else's work belong only to the private owner hubs.
   const noteKey = (entry: TimeEntryRow) => 'note:' + entry.project_id + ':' + entry.id
+  // Whole time rows have a single sync clock. A note on a stale hub must not
+  // republish older approvals or adjustments, even on the private owner link.
+  const authorNoteKey = (entry: TimeEntryRow) =>
+    'entry-note:' + entry.project_id + ':' + entry.user_email + ':' + entry.id
   const visibleEntry = (entry: TimeEntryRow, collab: boolean, email: string) => {
-    if (collab) return entry
-    if (entry.user_email.toLowerCase() === email)
-      return usesWorkNote(deps.store, entry)
-        ? { ...entry, use_note_for_review: true as const }
-        : entry
-    const saved = deps.store.ownerBilling(noteKey(entry))
+    const own = entry.user_email.toLowerCase() === email
+    if (!collab && own && usesWorkNote(deps.store, entry))
+      return { ...entry, use_note_for_review: true as const }
+    const ownerNote = !collab && !own ? deps.store.ownerBilling(noteKey(entry)) : null
+    const saved = ownerNote ?? deps.store.ownerBilling(authorNoteKey(entry))
     return saved === null ? entry : { ...entry, note: JSON.parse(saved) as string }
   }
 
@@ -3418,14 +3422,24 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         patch.status = body.status
       }
 
-      const ownerNote =
-        !collab && existing.user_email.toLowerCase() !== me.email ? patch.note : undefined
-      if (ownerNote !== undefined) delete patch.note
+      let privateKey: string | undefined
+      const note = patch.note
+      if (note !== undefined) {
+        if (!collab && existing.user_email.toLowerCase() !== me.email)
+          privateKey = noteKey(existing)
+        else if (
+          !usesWorkNote(deps.store, existing) &&
+          (Object.keys(patch).length === 1 ||
+            deps.store.ownerBilling(authorNoteKey(existing)) !== null)
+        )
+          privateKey = authorNoteKey(existing)
+        if (privateKey) delete patch.note
+      }
       const updated = Object.keys(patch).length
         ? deps.store.updateTimeEntry(existing.id, patch)
         : existing
       if (!updated) throw new HttpError(404, 'Time entry not found')
-      if (ownerNote !== undefined) deps.store.saveOwnerBilling(noteKey(updated), ownerNote.trim())
+      if (privateKey && note !== undefined) deps.store.saveOwnerBilling(privateKey, note.trim())
       if (updated !== existing) await mirrorEntryToStateRepo(updated)
       return formatEntry(
         visibleEntry(updated, collab, me.email),
@@ -3512,12 +3526,146 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   )
 
   // Reading the invoice locks for copy edits must leave time entries untouched.
-  const invoiceEntryIds = (projectId: string, name: string) =>
+  const invoicedIds = (invoices: InvoiceSnapshot[]) =>
     new Set(
-      listAllProjectInvoices(projectId, name).flatMap((invoice) =>
+      invoices.flatMap((invoice) =>
         (invoice.line_items ?? []).map((line) => line.entry_id?.trim()),
       ),
     )
+  const invoiceEntryIds = (projectId: string, name: string) =>
+    invoicedIds(listAllProjectInvoices(projectId, name))
+
+  function auditScope(user: RequestUser | undefined, id: string) {
+    const project = requireBillingProject(user, id)
+    const collab = isCollaborator(user)
+    if (collab && !user?.email?.trim()) throw new HttpError(403, 'Missing contributor identity.')
+    const { email } = currentUserIdentity(user, deps.users?.())
+    const entry = (key: string) => {
+      const row = ENTRY_ID_RE.test(key) ? deps.store.getTimeEntry(key) : null
+      if (
+        !row ||
+        row.project_id !== project.id ||
+        (collab && row.user_email.toLowerCase() !== email)
+      )
+        throw new HttpError(404, 'Time entry not found')
+      return row
+    }
+    const visible = (row: TimeEntryRow) => visibleEntry(row, collab, email)
+    const invoices = listAllProjectInvoices(project.id, project.name)
+    const locks = invoicedIds(invoices)
+    // Rows omitted from an issued cycle are not waiting for review again.
+    const closed = invoices.filter((invoice) => invoice.presentation?.cycle)
+    const frozen = (row: TimeEntryRow) =>
+      closed.some(
+        (invoice) => row.started_at >= invoice.range_start && row.started_at <= invoice.range_end,
+      )
+    const format = (rows: TimeEntryRow[]) =>
+      auditTime(
+        deps.store,
+        deps.registry,
+        project,
+        collab ? null : email,
+        rows.map(visible),
+        locks,
+        frozen,
+      )
+    return { project, collab, email, entry, visible, locks, format }
+  }
+
+  // Deliberately independent of sync, capture, lock reconciliation and billing runs.
+  router.on(
+    'GET',
+    '/api/time/projects/:projectId/audit',
+    (ctx) => {
+      const { project, collab, email, entry, format } = auditScope(ctx.user, ctx.params.projectId)
+      const { query } = ctx
+      const key = query.get('entry')
+      for (const field of query.keys())
+        if (
+          query.getAll(field).length !== 1 ||
+          !(key !== null ? field === 'entry' : ['from', 'to'].includes(field))
+        )
+          throw new HttpError(422, 'Provide a date range or one entry ID.')
+      const one = key !== null ? entry(key) : null
+      const { fromIso, toIso, fromMs, toMs } = normalizeDateRange(
+        one?.started_at ?? query.get('from'),
+        one?.ended_at ?? query.get('to'),
+        now(),
+      )
+      const filter = { projectId: project.id, ...(collab && { userEmail: email }) }
+      const rows = one ? [one] : deps.store.listTimeEntries({ ...filter, from: fromIso, to: toIso })
+      const activity =
+        one && workRange(one)
+          ? []
+          : deps.store
+              .listTimeActivity({
+                ...filter,
+                ...(one && { userEmail: one.user_email }),
+                fromMs,
+                toMs,
+              })
+              .map(({ at, user_email, kind, session_id }) => ({
+                at,
+                user_email,
+                kind,
+                session_id: collab ? null : session_id,
+              }))
+      return {
+        project_id: project.id,
+        from: fromIso,
+        to: toIso,
+        idle_min: project.settings.billing_idle_min || DEFAULT_BILLING_IDLE_MIN,
+        entries: format(rows),
+        ...(!collab && { aliases: auditAliases(deps.store, project.id, rows, activity) }),
+        activity,
+      }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'PATCH',
+    '/api/time/projects/:projectId/entries/:entryId/note',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const note = requiredString(body, 'note', { max: 1000 }).trim()
+      const revision = requiredString(body, 'revision')
+      if (!note || !revision || Object.keys(body).some((k) => k !== 'note' && k !== 'revision'))
+        throw new HttpError(422, 'Provide just the work note and its current revision.')
+      const { collab, email, entry, visible, locks, format } = auditScope(
+        ctx.user,
+        ctx.params.projectId,
+      )
+      return deps.store.syncHandle().transaction(() => {
+        const row = entry(ctx.params.entryId)
+        if (row.status === 'invoiced' || row.invoice_id !== null || locks.has(row.id))
+          throw new HttpError(409, 'Invoiced time entries cannot be modified')
+        const current = visible(row)
+        if (revision !== noteRevision(current))
+          throw new HttpError(409, 'This note changed. Read the entry again before editing.')
+        if (current.note !== note) {
+          if (!collab && row.user_email.toLowerCase() !== email) {
+            deps.store.saveOwnerBilling(noteKey(row), note)
+          } else {
+            if (usesWorkNote(deps.store, row))
+              throw new HttpError(
+                409,
+                'This note supplies monthly review evidence. Edit it in Time.',
+              )
+            // A first note can reclassify a passive reconnect as active work.
+            if (row.source === 'auto' && !row.note.trim() && format([row])[0].inactive)
+              throw new HttpError(
+                409,
+                'This passive session is excluded from work. Review it in Time.',
+              )
+            deps.store.saveOwnerBilling(authorNoteKey(row), note)
+          }
+        }
+        return format([row])[0]
+      })
+    },
+    { collaborator: true },
+  )
 
   router.on(
     'POST',

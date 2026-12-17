@@ -41,6 +41,7 @@ export async function main(argv: string[], env = process.env): Promise<number> {
     verb === 'milestones' ||
     verb === 'roadmap' ||
     verb === 'timeline' ||
+    verb === 'time' ||
     verb === 'delivery' ||
     verb === 'setup-assist' ||
     verb === 'team'

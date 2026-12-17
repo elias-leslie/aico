@@ -156,6 +156,16 @@
     "examples": ["st -P PROJECT timeline list --limit 10"]
   },
   {
+    "surface": "st.time",
+    "tier": "reference",
+    "cmd": "st time list | audit | show ID | note ID | log",
+    "when": "check recorded work against local activity, investigate gaps and overlaps, correct an entry note or log a nonbillable draft",
+    "precautions": [
+      "Activity is evidence, not a time entry. Inspect the current revision before correcting a note. Billing decisions and invoicing are separate."
+    ],
+    "examples": ["st -P PROJECT time audit", "st -P PROJECT time --help"]
+  },
+  {
     "surface": "st.records",
     "tier": "reference",
     "cmd": "st records list | sync | save|remove|share < record.json",

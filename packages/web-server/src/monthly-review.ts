@@ -309,6 +309,7 @@ export function monthlyReview(
 ) {
   const { items, reconciled } = inputs(store, entries, reviews, rules)
   const work: Record<string, Copy & { brief?: string }> = Object.create(null)
+  const pending = new Set<string>()
   const status = {
     pendingMinutes: 0,
     reviewedMinutes: 0,
@@ -364,6 +365,7 @@ export function monthlyReview(
         brief: group.decision.reason ? decision.description : group.decision.description,
       }
     } else {
+      pending.add(entry.id)
       status.pendingMinutes += minutes
       work[entry.id] = {
         title: 'Work summary pending',
@@ -380,7 +382,7 @@ export function monthlyReview(
       })
     }
   }
-  return { status, work }
+  return { status, work, pending }
 }
 
 type Check = {
