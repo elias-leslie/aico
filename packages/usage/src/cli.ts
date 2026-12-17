@@ -12,15 +12,16 @@ import { loadFacts } from './facts'
 import { loadPlans } from './plans'
 import {
   activitySummary,
+  compactCount,
   isActivityOnly,
   loadPoolMeta,
   PROVIDERS,
   poolProviderIds,
   type ReportActivity,
 } from './providers'
-import { lastDays, usageReport } from './report'
+import { lastDays, type UsageReport, usageReport } from './report'
 import { brief, type SpendInput, spendRows } from './spend'
-import type { ProjectRef } from './split'
+import { type ProjectRef, projectActivityDays } from './split'
 import { type Facts, micros } from './windows'
 
 export const USAGE_COMMANDS = ['usage'] as const
@@ -47,7 +48,8 @@ const USAGE = `Usage: aico usage [command]   (no command: show)
   aico usage collect [--no-status]   read each subscription's usage now and update its Status row
   aico usage [show] [--json]         what each subscription has left (Claude, Codex, Antigravity
                                      pools, Google AI Ultra 3rd-party Pi pilot, OpenCode Go) and
-                                     which projects the last 7 days of use came from
+                                     recent tokens, logged requests and use by project
+                                     (--json includes each day's usage)
 Subscriptions are shown as what is left and when it resets, not money. One session's tokens:
 aico recent show ID.
 `
@@ -92,7 +94,7 @@ function spendInput(db: ReturnType<typeof openUsage>, io: UsageCliIo): SpendInpu
   const now = io.now().toISOString()
   const plans = loadPlans(plansPath(io.dataDir))
   const saved = getState<Collected>(db, 'collected')
-  const splitDays = lastDays(now, config.project_split.days)
+  const splitDays = lastDays(now, projectActivityDays)
   const activity: Record<string, ReportActivity> = {}
   for (const provider of PROVIDERS) {
     if (provider.by_project || isActivityOnly(provider)) {
@@ -143,18 +145,6 @@ async function collectCommand(argv: string[], io: UsageCliIo): Promise<number> {
   }
 }
 
-/** 141,089,000 -> "141M": counts in a few characters. */
-const compact = (value: number): string =>
-  value >= 1e9
-    ? `${(value / 1e9).toFixed(1)}B`
-    : value >= 1e6
-      ? `${(value / 1e6).toFixed(value >= 1e7 ? 0 : 1)}M`
-      : value >= 1e4
-        ? `${(value / 1e3).toFixed(0)}K`
-        : value >= 1e3
-          ? `${(value / 1e3).toFixed(1)}K`
-          : String(Math.round(value))
-
 /** "62%", or "<1%" for a share that rounds to nothing. */
 const percent = (share: number): string => {
   const value = Math.round(share * 100)
@@ -166,21 +156,59 @@ export function projectLines(report: ReturnType<typeof usageReport>): string {
   if ('error' in report) return `By project: not available (${report.error})\n`
   let out = ''
   for (const provider of report.providers) {
-    const split = provider.by_project
-    if (!split.tracked) {
+    const primary = provider.by_project
+    if (!primary.tracked) {
       out += `${provider.name} by project: not tracked by project.\n`
       continue
     }
-    const days = config.project_split.days
-    if (!split.unit || split.items.length === 0) {
+    const days = projectActivityDays
+    if (!primary.unit || primary.items.length === 0) {
       out += `${provider.name} by project: nothing recorded in the last ${days} days.\n`
       continue
     }
-    const what = split.unit === 'credits' ? 'credits spent' : 'tokens'
-    out += `${provider.name} by project, last ${days} days (${compact(split.total)} ${what}):\n`
-    const width = Math.max(...split.items.map((item) => item.name.length))
-    for (const item of split.items)
-      out += `  ${item.name.padEnd(width)}  ${percent(item.share).padStart(4)}  ${compact(item.amount)}\n`
+    for (const split of [primary, provider.credits_by_project].filter((item) => item != null)) {
+      const credits = split.unit === 'credits'
+      const what = credits ? 'credits spent' : 'tokens'
+      const format = credits ? creditCount : compactCount
+      out += `${provider.name} by project, last ${days} days (${format(split.total)} ${what}):\n`
+      const width = Math.max(...split.items.map((item) => item.name.length))
+      for (const item of split.items)
+        out += `  ${item.name.padEnd(width)}  ${percent(item.share).padStart(4)}  ${format(item.amount)}\n`
+    }
+  }
+  return out
+}
+
+function creditCount(value: number): string {
+  return value.toLocaleString('en-US', { maximumFractionDigits: 1 })
+}
+
+function dailyLines(report: UsageReport): string {
+  let out = ''
+  for (const provider of report.providers) {
+    const { days } = provider.spend
+    const recorded = days.filter((day) => day.recorded)
+    if (!recorded.length) {
+      out += `${provider.name} activity: no daily usage recorded in this period.\n`
+      continue
+    }
+    const tokens = recorded.reduce((sum, day) => sum + day.tokens, 0)
+    const cached = recorded.reduce((sum, day) => sum + day.cached_tokens, 0)
+    const requests = recorded.reduce((sum, day) => sum + day.requests, 0)
+    const credits = recorded.reduce((sum, day) => sum + (day.credits ?? 0), 0)
+    const creditText = recorded.some((day) => day.credits !== null)
+      ? `, ${creditCount(credits)} credits drawn`
+      : ''
+    out += `${provider.name} activity (${recorded.length} of ${days.length} days recorded): ${compactCount(tokens)} tokens, ${compactCount(cached)} cached read tokens counted separately, ${requests.toLocaleString('en-US')} logged requests${creditText}.\n`
+    for (const pool of provider.pools ?? []) {
+      if (!pool.activity) continue
+      const { days: count, requests, tokens } = pool.activity
+      const measured = requests > 0 || tokens > 0
+      const activity = measured
+        ? `${compactCount(tokens)} tokens, ${requests.toLocaleString('en-US')} logged requests`
+        : 'no activity recorded'
+      out += `  ${pool.name} (last ${count} days): ${activity}.\n`
+    }
   }
   return out
 }
@@ -208,6 +236,7 @@ function showCommand(argv: string[], io: UsageCliIo, typed: boolean): number {
       return 0
     }
     for (const row of spendRows(input)) io.out(`${row.what}: ${row.meaning}\n`)
+    if (!('error' in report)) io.out(dailyLines(report))
     io.out(projectLines(report))
     io.out(`Collected ${localTime(micros(input.collectedAt) / 1000)}.\n`)
     return 0

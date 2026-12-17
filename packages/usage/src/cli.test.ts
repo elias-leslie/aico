@@ -6,7 +6,9 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { runUsageCli } from './cli'
 import { openUsage, plansPath, putState, usageDbPath } from './db'
+import { localDay } from './plans'
 import { storeReading } from './readings'
+import type { UsageReport } from './report'
 
 let dir: string
 beforeEach(() => {
@@ -71,6 +73,93 @@ it('shows by default, with local times that name their zone and no reset for an 
       expect(result.out).not.toContain('Z.')
     }
   }
+})
+
+it('reports recent token activity with older credit draws and keeps mixed periods separate', async () => {
+  seed()
+  const db = openUsage(usageDbPath(dir))
+  const day = (ago: number) => localDay(NOW - ago * 24 * HOUR)
+  const daily = db.prepare(
+    `INSERT INTO daily (day, provider, model, project, requests, input_tokens, cached_input_tokens,
+                        cache_write_tokens, output_tokens, credits_drawn)
+     VALUES (?, ?, 'm', ?, ?, ?, ?, ?, ?, ?)`,
+  )
+  daily.run(day(20), 'codex', 'old-project', 1, 5, 10, 0, 0, 40)
+  daily.run(day(0), 'codex', 'aico', 3, 200, 700, 50, 100, 0)
+  daily.run(day(0), 'antigravity', 'aico', 2, 500, 500, 0, 50, 0)
+  daily.run(day(0), 'antigravity-3p', 'aico', 1, 70, 30, 0, 30, 0)
+
+  const pastCredits = JSON.parse((await run(['--json'])).out) as UsageReport
+  const codex = pastCredits.providers.find((provider) => provider.id === 'codex')
+  expect(codex?.spend).toMatchObject({ unit: 'tokens', recorded_since: day(20) })
+  expect(codex?.spend.days.at(-1)).toMatchObject({
+    day: day(0),
+    recorded: true,
+    tokens: 350,
+    cached_tokens: 700,
+    requests: 3,
+    credits: 0,
+  })
+  expect(codex?.by_project).toMatchObject({ unit: 'tokens', total: 350 })
+  expect(codex?.credits_by_project).toBeUndefined()
+
+  daily.run(day(1), 'codex', 'aico', 1, 50, 0, 0, 0, 2.5)
+  db.close()
+  const mixed = JSON.parse((await run(['--json'])).out) as UsageReport
+  const mixedCodex = mixed.providers.find((provider) => provider.id === 'codex')
+  expect(mixedCodex?.by_project).toMatchObject({ unit: 'tokens', total: 400 })
+  expect(mixedCodex?.credits_by_project).toMatchObject({ unit: 'credits', total: 2.5 })
+  expect(mixedCodex?.spend.days.at(-2)).toMatchObject({
+    tokens: 50,
+    cached_tokens: 0,
+    requests: 1,
+    credits: 2.5,
+  })
+  const agy = mixed.providers.find((provider) => provider.id === 'antigravity')
+  expect(agy?.spend.days.at(-1)).toMatchObject({ tokens: 650, cached_tokens: 530, requests: 3 })
+  expect(agy?.pools?.map(({ id, activity }) => [id, activity?.tokens, activity?.requests])).toEqual(
+    [
+      ['antigravity', 550, 2],
+      ['antigravity-3p', 100, 1],
+    ],
+  )
+
+  const { out } = await run(['show'])
+  expect(out).toContain(
+    '400 tokens, 700 cached read tokens counted separately, 4 logged requests, 2.5 credits drawn.',
+  )
+  expect(out).toContain('Codex by project, last 7 days (400 tokens):')
+  expect(out).toContain('Gemini Models (last 7 days): 550 tokens, 2 logged requests.')
+})
+
+it('marks dates outside collection coverage as missing, including when the collection is stale', async () => {
+  seed()
+  const db = openUsage(usageDbPath(dir))
+  putState(db, 'collected', { at: new Date(NOW - 24 * HOUR).toISOString(), problems: {} })
+  db.prepare(
+    `INSERT INTO daily (day, provider, model, project, requests, cached_input_tokens)
+     VALUES (?, 'codex', 'm', 'aico', 1, 25)`,
+  ).run(localDay(NOW - 2 * 24 * HOUR))
+  db.close()
+
+  const { providers } = JSON.parse((await run(['--json'])).out) as UsageReport
+  const codex = providers.find((provider) => provider.id === 'codex')
+  expect(
+    codex?.spend.days
+      .slice(-4)
+      .map(({ recorded, tokens, cached_tokens, requests }) => [
+        recorded,
+        tokens,
+        cached_tokens,
+        requests,
+      ]),
+  ).toEqual([
+    [false, 0, 0, 0],
+    [true, 0, 25, 1],
+    [true, 0, 0, 0],
+    [false, 0, 0, 0],
+  ])
+  expect(providers.find((provider) => provider.id === 'claude')?.spend.days).toEqual([])
 })
 
 it('names the command and the problem on a mistake', async () => {

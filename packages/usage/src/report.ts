@@ -1,11 +1,10 @@
 // The Quota page's report: per provider, what is left in each window (or per pool for
 // multi-pool subscriptions like Antigravity), non-percentage bonus allowance metadata (Google
 // AI Ultra 3rd-party harness pilot in Pi), credits and runway, local activity breakdown, and
-// spend per day for the last days. Spend comes from the daily table; a provider with no daily
-// rows says so instead of zeros.
+// daily token activity, logged requests and credit draws. A provider with no daily rows
+// says so instead of zeros.
 
 import { existsSync, statSync } from 'node:fs'
-import config from '../data/usage.json' with { type: 'json' }
 import { type Database, getState, openUsage, plansPath, usageDbPath } from './db'
 import { loadFacts } from './facts'
 import { currentPlan, loadPlans, localDay } from './plans'
@@ -22,7 +21,7 @@ import {
   type ReportModelShare,
 } from './providers'
 import { answerText, combinePoolStatus, creditText, evaluatePools, windowText } from './spend'
-import { type ProjectRef, type ProjectSplit, projectSplit } from './split'
+import { type ProjectRef, type ProjectSplit, projectActivityDays, projectSplit } from './split'
 import { micros, optionUsage, type Usage, type Window, windowFacts } from './windows'
 
 export type { ReportActivity, ReportAllowance, ReportModelShare }
@@ -49,16 +48,21 @@ export interface ReportPool {
   status: Usage['status']
   answer: string
   windows: ReportWindow[]
+  /** Local transcript totals for this pool alone, over the recent project-split window. */
+  activity?: ReportActivity
 }
 
 export interface ReportDay {
   day: string
-  /** False for a day before the first spend on record: nothing is known, which is not zero. */
+  /** False when the date is outside the recorded period. */
   recorded: boolean
-  /** Credits drawn that day (null when the provider draws none). */
+  /** Credits drawn that day (null when the day or credit draws are unrecorded). */
   credits: number | null
   /** Tokens in, written to cache and out (cached reads are not counted). */
   tokens: number
+  /** Cache reads, stored separately from tokens. */
+  cached_tokens: number
+  /** Requests represented in the collected daily logs. */
   requests: number
 }
 
@@ -84,14 +88,16 @@ export interface ReportProvider {
   /** Why routing can't trust this provider's numbers (collection failed or too old), else null. */
   unreadable: string | null
   spend: {
-    /** What the bars count: credits when the provider draws them, else tokens, else nothing recorded. */
+    /** Legacy display unit. The daily fields report each measure independently. */
     unit: 'credits' | 'tokens' | null
-    /** First day with spend on record; days before it are not recorded, not zero. */
+    /** First day with local activity or credit draws on record. */
     recorded_since: string | null
     days: ReportDay[]
   }
   /** Where the last days' use came from, by project; `tracked: false` for a provider that cannot say. */
   by_project: ProjectSplit
+  /** Separate credit split when the token split and credit draws both have entries. */
+  credits_by_project?: ProjectSplit
 }
 
 export interface UsageReport {
@@ -128,43 +134,46 @@ function spendOf(
   db: Database,
   providerIds: readonly string[],
   days: string[],
+  collectedDay: string,
 ): ReportProvider['spend'] {
   const placeholders = providerIds.map(() => '?').join(', ')
-  const first = db
-    .prepare(`SELECT MIN(day) AS day FROM daily WHERE provider IN (${placeholders})`)
-    .get(...providerIds) as { day: string | null }
+  const today = days.at(-1) as string
+  const { first, has_credits } = db
+    .prepare(
+      `SELECT MIN(day) AS first, MAX(credits_drawn > 0) AS has_credits
+         FROM daily WHERE provider IN (${placeholders}) AND day <= ?`,
+    )
+    .get(...providerIds, today) as { first: string | null; has_credits: number | null }
+  if (!first) return { unit: null, recorded_since: null, days: [] }
   const rows = db
     .prepare(
       `SELECT day, SUM(credits_drawn) AS credits,
               SUM(input_tokens + cache_write_tokens + output_tokens) AS tokens,
+              SUM(cached_input_tokens) AS cached_tokens,
               SUM(requests) AS requests
          FROM daily WHERE provider IN (${placeholders}) AND day >= ? AND day <= ? GROUP BY day`,
     )
-    .all(...providerIds, days[0] as string, days.at(-1) as string) as unknown as {
+    .all(...providerIds, days[0] as string, today) as unknown as {
     day: string
     credits: number
     tokens: number
+    cached_tokens: number
     requests: number
   }[]
-  const total = db
-    .prepare(
-      `SELECT SUM(credits_drawn) AS credits, SUM(input_tokens + cache_write_tokens + output_tokens) AS tokens FROM daily WHERE provider IN (${placeholders})`,
-    )
-    .get(...providerIds) as { credits: number | null; tokens: number | null }
-  const unit = (total.credits ?? 0) > 0 ? 'credits' : (total.tokens ?? 0) > 0 ? 'tokens' : null
-  if (!first.day || !unit) return { unit: null, recorded_since: null, days: [] }
   const byDay = new Map(rows.map((row) => [row.day, row]))
+  const unit = rows.some((row) => row.credits > 0) ? 'credits' : 'tokens'
   return {
     unit,
-    recorded_since: first.day,
-    // A day before the first record is not recorded; from there on a day with no row is a quiet day.
+    recorded_since: first,
     days: days.map((day) => {
       const row = byDay.get(day)
+      const recorded = Boolean(row) || (day >= first && day <= collectedDay)
       return {
         day,
-        recorded: day >= (first.day as string),
-        credits: unit === 'credits' ? Math.round((row?.credits ?? 0) * 10) / 10 : null,
+        recorded,
+        credits: has_credits && recorded ? Math.round((row?.credits ?? 0) * 10) / 10 : null,
         tokens: row?.tokens ?? 0,
+        cached_tokens: row?.cached_tokens ?? 0,
         requests: row?.requests ?? 0,
       }
     }),
@@ -190,11 +199,31 @@ export function usageReport(
     const windows = windowFacts(facts.readings, now)
     const poolMeta = loadPoolMeta(db)
     const days = lastDays(now, SPEND_DAYS)
-    const splitDays = lastDays(now, config.project_split.days)
+    const splitDays = lastDays(now, projectActivityDays)
+    const collectedDay = localDay(micros(saved.at) / 1000)
     const providers = PROVIDERS.map((provider): ReportProvider => {
       const ids = poolProviderIds(provider)
-      const spend = spendOf(db as Database, ids, days)
-      const by_project = projectSplit(db as Database, provider.id, spend.unit, splitDays, projects)
+      const spend = spendOf(db as Database, ids, days, collectedDay)
+      const tokenProjects = projectSplit(
+        db as Database,
+        provider.id,
+        spend.unit ? 'tokens' : null,
+        splitDays,
+        projects,
+      )
+      const creditProjects =
+        tokenProjects.tracked && spend.days.some((day) => day.credits !== null)
+          ? projectSplit(db as Database, provider.id, 'credits', splitDays, projects)
+          : null
+      const by_project =
+        !tokenProjects.items.length && creditProjects?.items.length ? creditProjects : tokenProjects
+      const breakdown = {
+        spend,
+        by_project,
+        ...(creditProjects?.items.length && tokenProjects.items.length
+          ? { credits_by_project: creditProjects }
+          : {}),
+      }
       const activity =
         provider.by_project || isActivityOnly(provider)
           ? activitySummary(db as Database, ids, splitDays)
@@ -236,8 +265,7 @@ export function usageReport(
               ? null
               : (saved.problems?.[provider.id] ?? facts.unreadable?.[provider.id] ?? null),
           unreadable: facts.unreadable?.[provider.id] ?? null,
-          spend,
-          by_project,
+          ...breakdown,
         }
       }
 
@@ -259,6 +287,7 @@ export function usageReport(
           status: pool.usage.status,
           answer: pool.answer,
           windows: toReportWindows(pool.usage.windows),
+          activity: activitySummary(db as Database, [pool.id], splitDays),
         }))
         const primary = evaluated[0]
         return {
@@ -283,8 +312,7 @@ export function usageReport(
               ? null
               : (saved.problems?.[provider.id] ?? facts.unreadable?.[provider.id] ?? null),
           unreadable: facts.unreadable?.[provider.id] ?? null,
-          spend,
-          by_project,
+          ...breakdown,
         }
       }
 
@@ -311,8 +339,7 @@ export function usageReport(
             ? null
             : (saved.problems?.[provider.id] ?? facts.unreadable?.[provider.id] ?? null),
         unreadable: facts.unreadable?.[provider.id] ?? null,
-        spend,
-        by_project,
+        ...breakdown,
       }
     })
     return { as_of: now, collected_at: saved.at, providers }

@@ -7,11 +7,14 @@ import {
   barHeights,
   COLLECTION_OLD_MS,
   compact,
+  creditCount,
   dayLabel,
   dayText,
   dayValue,
   localDay,
+  type ProjectSplit,
   percent,
+  type SpendDay,
   sentence,
   splitDays,
   splitTitle,
@@ -225,7 +228,10 @@ export function ProviderDetails({
         <ActivitySummary activity={provider.activity} />
       )}
       <Spend provider={provider} now={now} />
-      <ByProject provider={provider} />
+      <ByProject name={provider.name} split={provider.by_project} />
+      {provider.credits_by_project && (
+        <ByProject name={provider.name} split={provider.credits_by_project} />
+      )}
     </>
   )
 }
@@ -259,6 +265,14 @@ function PoolSection({ pool }: { pool: UsagePool }) {
           No usage windows read yet for {pool.name}.
         </p>
       )}
+      {pool.activity && (
+        <p className={styles.spendNote}>
+          Last {pool.activity.days} days:{' '}
+          {pool.activity.requests || pool.activity.tokens
+            ? `${compact(pool.activity.tokens)} tokens · ${pool.activity.requests.toLocaleString('en-US')} logged requests`
+            : 'No activity recorded'}
+        </p>
+      )}
     </div>
   )
 }
@@ -282,7 +296,7 @@ function ActivitySummary({ activity }: { activity: UsageActivity }) {
       <p className={`${styles.figures} ${styles.muted}`}>
         <span>{compact(activity.tokens)} tokens</span>
         <span>
-          {activity.requests.toLocaleString('en-US')} request
+          {activity.requests.toLocaleString('en-US')} logged request
           {activity.requests === 1 ? '' : 's'}
         </span>
         <span>
@@ -346,98 +360,79 @@ function WindowRow({ window }: { window: UsageWindow }) {
 }
 
 function Spend({ provider, now }: { provider: UsageProvider; now: number }) {
-  const { unit, days } = provider.spend
-  if (!unit)
-    return (
-      <div className={styles.spend}>
-        <h3>Spend per day</h3>
-        <p className={styles.spendNote}>
-          Spend isn’t recorded for {provider.name}.
-        </p>
-      </div>
-    )
+  const { days } = provider.spend
   const today = localDay(now)
-  const { total, peak, recordedDays } = summarize(days, unit)
+  const { total, peak, recordedDays } = summarize(days, 'tokens')
   if (!recordedDays)
     return (
       <div className={styles.spend}>
-        <h3>{unitCaption(unit)}</h3>
+        <h3>Daily usage</h3>
         <p className={styles.spendNote}>
-          No daily usage recorded for {provider.name} in this period.
+          {days.length > 0
+            ? `No daily usage recorded for ${provider.name} in this period.`
+            : `Spend isn’t recorded for ${provider.name}.`}
         </p>
       </div>
     )
-  const heights = barHeights(days, unit)
-  const slot = 20
-  const width = slot * days.length
-  const unrecorded = days.length - recordedDays
+  const credits = summarize(days, 'credits')
+  const hasCachedReads = days.some(
+    (day) => day.recorded && day.cached_tokens !== undefined,
+  )
+  const cachedReads = days.reduce(
+    (sum, day) => sum + (day.recorded ? (day.cached_tokens ?? 0) : 0),
+    0,
+  )
+  const requests = days.reduce(
+    (sum, day) => sum + (day.recorded ? day.requests : 0),
+    0,
+  )
   return (
     <div className={styles.spend}>
-      <h3>{unitCaption(unit)}</h3>
+      <h3>{unitCaption('tokens')}</h3>
       <p className={`${styles.figures} ${styles.muted}`}>
         <span>
-          {compact(total)} {unit} over {recordedDays}{' '}
+          {compact(total)} tokens over {recordedDays}{' '}
           {recordedDays === 1 ? 'day' : 'days'}
         </span>
-        {peak > 0 && (
-          <span>
-            Most in a day: {compact(peak)} {unit}
-          </span>
+        {hasCachedReads && (
+          <span>{compact(cachedReads)} cached read tokens</span>
         )}
+        <span>
+          {requests.toLocaleString('en-US')} logged request
+          {requests === 1 ? '' : 's'}
+        </span>
+      </p>
+      <p className={styles.spendNote}>
+        Token totals include uncached input, cache writes and output. Cache
+        reads are counted separately.
       </p>
       {peak > 0 && (
-        <>
-          <svg
-            className={styles.chart}
-            viewBox={`0 0 ${width} 64`}
-            preserveAspectRatio="none"
-            role="img"
-            aria-label={`${provider.name} ${unit} per day, ${days.length} days. ${compact(total)} ${unit} in all, most in a day ${compact(peak)}. The table below has each day.`}
-          >
-            {days.map((day, i) => {
-              const h = heights[i]
-              const x = i * slot + 3
-              const tip = dayText(day, unit, today)
-              if (h === null)
-                return (
-                  <rect
-                    key={day.day}
-                    className={styles.gap}
-                    x={x}
-                    y={61}
-                    width={slot - 6}
-                    height={2}
-                    rx={1}
-                  >
-                    <title>{tip}</title>
-                  </rect>
-                )
-              const barH = Math.max(h * 60, dayValue(day, unit) ? 2 : 0)
-              return (
-                <rect
-                  key={day.day}
-                  className={day.day === today ? styles.today : styles.bar1}
-                  x={x}
-                  y={62 - barH}
-                  width={slot - 6}
-                  height={barH}
-                  rx={2}
-                >
-                  <title>{tip}</title>
-                </rect>
-              )
-            })}
-          </svg>
-          <div className={styles.axis} aria-hidden="true">
-            <span>{dayLabel(days[0]?.day ?? today, today)}</span>
-            <span>Today</span>
-          </div>
-        </>
+        <DailyBars
+          name={provider.name}
+          days={days}
+          unit="tokens"
+          today={today}
+        />
       )}
-      {unrecorded > 0 && (
+      {credits.recordedDays > 0 && (
+        <div className={styles.creditDraws}>
+          <h3>{unitCaption('credits')}</h3>
+          <p className={`${styles.figures} ${styles.muted}`}>
+            <span>{creditCount(credits.total)} credits drawn</span>
+          </p>
+          {credits.peak > 0 && (
+            <DailyBars
+              name={provider.name}
+              days={days}
+              unit="credits"
+              today={today}
+            />
+          )}
+        </div>
+      )}
+      {days.length !== recordedDays && (
         <p className={styles.spendNote}>
-          Spend isn’t recorded for {provider.name} before{' '}
-          {dayLabel(provider.spend.recorded_since ?? today, today)}.
+          {recordedDays} of {days.length} days recorded.
         </p>
       )}
       <details className={styles.table}>
@@ -446,25 +441,36 @@ function Spend({ provider, now }: { provider: UsageProvider; now: number }) {
           <thead>
             <tr>
               <th scope="col">Day</th>
-              <th scope="col">{unit === 'credits' ? 'Credits' : 'Tokens'}</th>
-              <th scope="col">Requests</th>
+              <th scope="col">Tokens</th>
+              {hasCachedReads && <th scope="col">Cached reads</th>}
+              <th scope="col">Logged requests</th>
+              {credits.recordedDays > 0 && <th scope="col">Credits</th>}
             </tr>
           </thead>
           <tbody>
-            {[...days].reverse().map((day) => {
-              const value = dayValue(day, unit)
-              return (
-                <tr key={day.day}>
-                  <th scope="row">{dayLabel(day.day, today)}</th>
-                  <td>{value === null ? 'Not recorded' : compact(value)}</td>
+            {[...days].reverse().map((day) => (
+              <tr key={day.day}>
+                <th scope="row">{dayLabel(day.day, today)}</th>
+                <td>{day.recorded ? compact(day.tokens) : 'Not recorded'}</td>
+                {hasCachedReads && (
                   <td>
-                    {value === null
-                      ? '—'
-                      : day.requests.toLocaleString('en-US')}
+                    {day.recorded && day.cached_tokens !== undefined
+                      ? compact(day.cached_tokens)
+                      : '—'}
                   </td>
-                </tr>
-              )
-            })}
+                )}
+                <td>
+                  {day.recorded ? day.requests.toLocaleString('en-US') : '—'}
+                </td>
+                {credits.recordedDays > 0 && (
+                  <td>
+                    {day.recorded && day.credits !== null
+                      ? creditCount(day.credits)
+                      : '—'}
+                  </td>
+                )}
+              </tr>
+            ))}
           </tbody>
         </table>
       </details>
@@ -472,9 +478,75 @@ function Spend({ provider, now }: { provider: UsageProvider; now: number }) {
   )
 }
 
-/** Which projects the last days' use came from (Claude and Codex); other providers cannot say. */
-function ByProject({ provider }: { provider: UsageProvider }) {
-  const split = provider.by_project
+function DailyBars({
+  name,
+  days,
+  unit,
+  today,
+}: {
+  name: string
+  days: SpendDay[]
+  unit: 'credits' | 'tokens'
+  today: string
+}) {
+  const { total, peak } = summarize(days, unit)
+  const format = unit === 'credits' ? creditCount : compact
+  const heights = barHeights(days, unit)
+  const slot = 20
+  const width = slot * days.length
+  return (
+    <>
+      <svg
+        className={styles.chart}
+        viewBox={`0 0 ${width} 64`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label={`${name} ${unit} per day, ${days.length} days. ${format(total)} ${unit} in all, most in a day ${format(peak)}. The table below has each day.`}
+      >
+        {days.map((day, i) => {
+          const height = heights[i]
+          const x = i * slot + 3
+          const tip = dayText(day, unit, today)
+          if (height === null)
+            return (
+              <rect
+                key={day.day}
+                className={styles.gap}
+                x={x}
+                y={61}
+                width={slot - 6}
+                height={2}
+                rx={1}
+              >
+                <title>{tip}</title>
+              </rect>
+            )
+          const barHeight = Math.max(height * 60, dayValue(day, unit) ? 2 : 0)
+          return (
+            <rect
+              key={day.day}
+              className={day.day === today ? styles.today : styles.bar1}
+              x={x}
+              y={62 - barHeight}
+              width={slot - 6}
+              height={barHeight}
+              rx={2}
+            >
+              <title>{tip}</title>
+            </rect>
+          )
+        })}
+      </svg>
+      <div className={styles.axis} aria-hidden="true">
+        <span>{dayLabel(days[0]?.day ?? today, today)}</span>
+        <span>{dayLabel(days.at(-1)?.day ?? today, today)}</span>
+      </div>
+    </>
+  )
+}
+
+/** Which projects the last days’ use came from. */
+function ByProject({ name, split }: { name: string; split: ProjectSplit }) {
   if (!split.tracked)
     return (
       <div className={styles.spend}>
@@ -487,18 +559,18 @@ function ByProject({ provider }: { provider: UsageProvider }) {
       <div className={styles.spend}>
         <h3>By project</h3>
         <p className={styles.spendNote}>
-          Nothing recorded for {provider.name} in the last {splitDays(split)}{' '}
-          days.
+          Nothing recorded for {name} in the last {splitDays(split)} days.
         </p>
       </div>
     )
   const unit = split.unit
+  const format = unit === 'credits' ? creditCount : compact
   return (
     <div className={styles.spend}>
       <h3>{splitTitle(split)}</h3>
       <p className={`${styles.figures} ${styles.muted}`}>
         <span>
-          {compact(split.total)} {unit} in all
+          {format(split.total)} {unit} in all
         </span>
       </p>
       <ul className={styles.projects} aria-label="Projects">
@@ -508,12 +580,12 @@ function ByProject({ provider }: { provider: UsageProvider }) {
               {item.name}
             </span>
             <span className={styles.projectFigures}>
-              {percent(item.share)} · {compact(item.amount)}
+              {percent(item.share)} · {format(item.amount)}
             </span>
             <div
               className={styles.shareBar}
               role="img"
-              aria-label={`${item.name}: ${percent(item.share)} of ${compact(split.total)} ${unit}`}
+              aria-label={`${item.name}: ${percent(item.share)} of ${format(split.total)} ${unit}`}
             >
               <span style={{ width: `${Math.max(item.share * 100, 1)}%` }} />
             </div>

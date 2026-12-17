@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { UsageReport } from '@/lib/quota-usage'
 import { QuotaPage } from './QuotaPage'
@@ -32,10 +32,10 @@ const provider = (over: object) => ({
   ...over,
 })
 
-const show = (providers: object[]) => {
+const show = (providers: object[], collectedAt = new Date().toISOString()) => {
   usage.report = {
     as_of: new Date().toISOString(),
-    collected_at: new Date().toISOString(),
+    collected_at: collectedAt,
     providers,
   } satisfies UsageReport | object
   return render(<QuotaPage />)
@@ -62,6 +62,90 @@ describe('Quota page copy', () => {
     expect(screen.queryByRole('img')).toBeNull()
     expect(
       screen.getByText('No daily usage recorded for Codex in this period.'),
+    ).toBeVisible()
+  })
+
+  it('shows tokens, cache reads, logged requests and credits separately in a mixed period', () => {
+    const tokenSplit = {
+      tracked: true,
+      unit: 'tokens',
+      from: '2026-11-01',
+      to: '2026-11-07',
+      total: 400,
+      items: [
+        { id: 'aico', name: 'Aico', kind: 'project', amount: 400, share: 1 },
+      ],
+    }
+    show(
+      [
+        provider({
+          id: 'codex',
+          name: 'Codex',
+          spend: {
+            unit: 'credits',
+            recorded_since: '2026-11-05',
+            days: [
+              {
+                day: '2026-11-05',
+                recorded: true,
+                tokens: 50,
+                cached_tokens: 0,
+                requests: 1,
+                credits: 2.5,
+              },
+              {
+                day: '2026-11-06',
+                recorded: true,
+                tokens: 350,
+                cached_tokens: 700,
+                requests: 3,
+                credits: 0,
+              },
+              {
+                day: '2026-11-07',
+                recorded: false,
+                tokens: 0,
+                cached_tokens: 0,
+                requests: 0,
+                credits: null,
+              },
+            ],
+          },
+          by_project: tokenSplit,
+          credits_by_project: {
+            ...tokenSplit,
+            unit: 'credits',
+            total: 2.5,
+            items: [{ ...tokenSplit.items[0], amount: 2.5 }],
+          },
+        }),
+      ],
+      new Date(Date.now() - 24 * 60 * 60_000).toISOString(),
+    )
+    expect(screen.getByText('400 tokens over 2 days')).toBeVisible()
+    expect(screen.getByText('700 cached read tokens')).toBeVisible()
+    expect(screen.getByText('4 logged requests')).toBeVisible()
+    expect(screen.getByText('2.5 credits drawn')).toBeVisible()
+    expect(screen.getByText('2 of 3 days recorded.')).toBeVisible()
+    expect(screen.getByText(/these numbers may be out of date/)).toBeVisible()
+    expect(
+      screen.getByRole('img', { name: /Codex tokens per day/ }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('img', { name: /Codex credits per day/ }),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Tokens by project, last 7 days')).toBeVisible()
+    expect(screen.getByText('Spent by project, last 7 days')).toBeVisible()
+    fireEvent.click(screen.getByText('Show each day'))
+    expect(
+      within(screen.getByRole('row', { name: /^Nov 6/ }))
+        .getAllByRole('cell')
+        .map((cell) => cell.textContent),
+    ).toEqual(['350', '700', '3', '0'])
+    expect(
+      within(screen.getByRole('row', { name: /^Nov 7/ })).getByText(
+        'Not recorded',
+      ),
     ).toBeVisible()
   })
 
@@ -183,6 +267,13 @@ describe('Quota page copy', () => {
           {
             id: 'antigravity',
             name: 'Gemini Models',
+            activity: {
+              days: 7,
+              tokens: 550,
+              requests: 2,
+              sessions: 1,
+              models: [],
+            },
             description:
               'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
             status: 'ok',
@@ -202,6 +293,13 @@ describe('Quota page copy', () => {
           {
             id: 'antigravity-3p',
             name: 'Claude and GPT models',
+            activity: {
+              days: 7,
+              tokens: 100,
+              requests: 1,
+              sessions: 1,
+              models: [],
+            },
             description:
               'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
             status: 'ok',
@@ -254,6 +352,12 @@ describe('Quota page copy', () => {
     ])
     expect(screen.getByText('Gemini Models')).toBeInTheDocument()
     expect(screen.getByText('Claude and GPT models')).toBeInTheDocument()
+    expect(
+      screen.getByText('Last 7 days: 550 tokens · 2 logged requests'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Last 7 days: 100 tokens · 1 logged requests'),
+    ).toBeInTheDocument()
     expect(
       screen.getByText('5h 98.2% left, resets Dec 11, 12:55 PM EST'),
     ).toBeInTheDocument()

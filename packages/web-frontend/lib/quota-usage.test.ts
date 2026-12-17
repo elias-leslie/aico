@@ -49,12 +49,20 @@ describe('spend bars', () => {
 
   it('says a day was not recorded instead of 0', () => {
     expect(dayText(days[0] as SpendDay, 'credits')).toBe('Nov 3: not recorded')
-    expect(dayText(days[2] as SpendDay, 'credits')).toBe(
-      'Nov 5: 40 credits, 1 request',
-    )
+    expect(dayText(days[2] as SpendDay, 'credits')).toBe('Nov 5: 40 credits')
     expect(dayText(days[3] as SpendDay, 'credits', '2026-11-06')).toBe(
-      'Today: 20 credits, 3 requests',
+      'Today: 20 credits',
     )
+  })
+
+  it('distinguishes missing credit data from a recorded zero', () => {
+    expect(
+      barHeights(
+        [day({}), day({ credits: 0 }), day({ credits: 0.5 })],
+        'credits',
+      ),
+    ).toEqual([null, 0, 1])
+    expect(dayText(day({ credits: 0.5 }), 'credits')).toBe('Nov 5: 0.5 credits')
   })
 
   it('does not divide by zero when nothing was spent', () => {

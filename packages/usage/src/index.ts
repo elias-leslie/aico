@@ -73,7 +73,13 @@ export {
   usageReport,
 } from './report'
 export { type SpendInput, spendRow, spendRows, when } from './spend'
-export { type ProjectRef, type ProjectShare, type ProjectSplit, projectSplit } from './split'
+export {
+  type ProjectRef,
+  type ProjectShare,
+  type ProjectSplit,
+  projectActivityDays,
+  projectSplit,
+} from './split'
 export {
   type Credit,
   type Facts,

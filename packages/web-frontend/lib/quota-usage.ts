@@ -16,6 +16,8 @@ export interface SpendDay {
   recorded: boolean
   credits: number | null
   tokens: number
+  /** Cache reads are separate from input, cache writes and output in `tokens`. */
+  cached_tokens?: number
   requests: number
 }
 
@@ -45,6 +47,7 @@ export interface UsagePool {
   status: UsageProvider['status']
   answer: string
   windows: UsageWindow[]
+  activity?: UsageActivity
 }
 
 export interface UsageModelShare {
@@ -105,6 +108,7 @@ export interface UsageProvider {
     days: SpendDay[]
   }
   by_project: ProjectSplit
+  credits_by_project?: ProjectSplit
 }
 
 export interface UsageReport {
@@ -124,6 +128,12 @@ export function compact(value: number): string {
   if (abs >= 1e4) return `${(value / 1e3).toFixed(0)}K`
   if (abs >= 1e3) return `${(value / 1e3).toFixed(1)}K`
   return String(Math.round(value))
+}
+
+export function creditCount(value: number): string {
+  return value < 1000
+    ? value.toLocaleString('en-US', { maximumFractionDigits: 1 })
+    : compact(value)
 }
 
 /** "Nov 5" for a local day "2026-11-05"; "Today" for the one matching `today`. */
@@ -153,19 +163,17 @@ export function dayValue(
   unit: 'credits' | 'tokens',
 ): number | null {
   if (!day.recorded) return null
-  return unit === 'credits' ? (day.credits ?? 0) : day.tokens
+  return unit === 'credits' ? day.credits : day.tokens
 }
 
 const UNIT_NAME = { credits: 'credits', tokens: 'tokens' } as const
 
 /** A caption for the unit: what the bars count. */
 export function unitCaption(unit: 'credits' | 'tokens'): string {
-  return unit === 'credits'
-    ? 'Credits used per day'
-    : 'Tokens per day (cached reads not counted)'
+  return unit === 'credits' ? 'Credits drawn per day' : 'Tokens per day'
 }
 
-/** One bar's sentence, for its tooltip and the chart's text: "Nov 5: 3.8K credits, 5,624 requests". */
+/** One bar's tooltip, such as "Nov 5: 3.8K credits". */
 export function dayText(
   day: SpendDay,
   unit: 'credits' | 'tokens',
@@ -174,8 +182,7 @@ export function dayText(
   const value = dayValue(day, unit)
   const name = dayLabel(day.day, today)
   if (value === null) return `${name}: not recorded`
-  const requests = `${day.requests.toLocaleString('en-US')} request${day.requests === 1 ? '' : 's'}`
-  return `${name}: ${compact(value)} ${UNIT_NAME[unit]}, ${requests}`
+  return `${name}: ${unit === 'credits' ? creditCount(value) : compact(value)} ${UNIT_NAME[unit]}`
 }
 
 export interface Summary {

@@ -8,6 +8,8 @@ import config from '../data/usage.json' with { type: 'json' }
 import type { Database } from './db'
 import { poolProviderIds, providerConfig } from './providers'
 
+export const projectActivityDays = config.project_split.days
+
 /** A registered project: the id is the folder name the collectors file its use under. */
 export interface ProjectRef {
   id: string
@@ -27,7 +29,7 @@ export interface ProjectShare {
 export interface ProjectSplit {
   /** False: this provider's use is not tracked by project (nothing else here is meaningful). */
   tracked: boolean
-  /** What the amounts count (the same unit as the provider's spend per day); null: nothing recorded. */
+  /** What the amounts count; null when no local activity is recorded. */
   unit: 'credits' | 'tokens' | null
   /** The local days counted, first and last. */
   from: string

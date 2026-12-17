@@ -183,6 +183,9 @@
   gap: 2px 14px;
   margin: 4px 0 6px;
 }
+.creditDraws {
+  margin-top: 12px;
+}
 .chart {
   display: block;
   width: 100%;
@@ -222,13 +225,14 @@
 .table th,
 .table td {
   text-align: right;
-  padding: 3px 0;
+  padding: 3px 4px;
   border-bottom: 1px solid var(--paper-veil);
 }
 .table th:first-child,
 .table td:first-child {
   text-align: left;
   font-weight: normal;
+  padding-left: 0;
 }
 .table th {
   color: var(--mist);
