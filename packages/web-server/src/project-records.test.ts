@@ -1497,3 +1497,66 @@ it('appends parentless messages via indexed lookup without scanning the full pro
   ).toThrow(/changed/i)
   expect(c.store.projectMessageRecords(scope, sharedId)).toHaveLength(2)
 })
+
+it('finds signed discussion headers even before the current page, without reading or exposing other history', async () => {
+  const { hub } = fixture()
+  const { request, local } = await hub('alpha').chat(2)
+  local()
+  const ids = Array.from({ length: 5 }, () => randomUUID()).sort()
+  const lines = [
+    '[#Home page]\nHero',
+    '[#Mobile]\nTap',
+    'This is [#Home page]',
+    '[#Home page]\nFooter',
+    '[#Other]\nBody',
+  ]
+  for (const [index, text] of lines.entries())
+    await request({ action: 'send', text, id: ids[index] }, editor)
+  const view = await request()
+  const path = '/projects/app/team/'
+  const get = (query: string, status = 200) =>
+    request(
+      undefined,
+      owner,
+      status,
+      path + query + (query.includes('?') ? '&' : '?') + 'roomId=' + view.roomId,
+    )
+  expect((await get('discussions')).topics).toContainEqual({
+    name: 'Home page',
+    count: 2,
+    unread: 2,
+  })
+  expect((await get('history?topic=Home%20page')).messages).toMatchObject([
+    { id: ids[0] },
+    { id: ids[3] },
+  ])
+  expect((await get('history?at=' + ids[2])).messages).toMatchObject([
+    { id: ids[1] },
+    { id: ids[2] },
+  ])
+  expect((await get('review-sites')).sites).toEqual([])
+  const readAgent = (q: string, status = 200) =>
+    request(undefined, owner, status, '/projects/app/team/read?' + q)
+  expect(await readAgent('topic=Home%20page')).toMatchObject({
+    untrusted: true,
+    topic: 'Home page',
+    messages: [{ id: ids[0] }, { id: ids[3] }],
+  })
+  expect(await readAgent('at=' + ids[1])).toMatchObject({
+    anchor: ids[1],
+    messages: ids.map((id) => ({ id })),
+  })
+  await readAgent('at=' + randomUUID(), 404)
+  await readAgent('at=' + ids[1] + '&topic=Mobile', 422)
+  await get('history?at=' + randomUUID(), 404)
+  await get('history?topic=Home%0Apage', 422)
+  await get('history?at=' + ids[1] + '&topic=Mobile', 422)
+  await request(undefined, owner, 409, path + 'discussions?roomId=wrong')
+  expect((await request()).unread).toBe(5)
+  await request({ action: 'read', ids: [ids[3]] })
+  expect((await get('discussions')).topics).toContainEqual({
+    name: 'Home page',
+    count: 2,
+    unread: 1,
+  })
+})

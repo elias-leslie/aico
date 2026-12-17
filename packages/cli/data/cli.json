@@ -149,6 +149,7 @@
         ["delivery", "preview, review and release project changes"],
         ["setup-assist", "view and answer private setup reports"],
         ["records", "list, save, share and sync project records"],
+        ["team", "read the selected project's Team chat discussion"],
         ["nightly", "the nightly full gate and live checks"],
         ["snapshots", "Btrfs work points of a project: take, list, restore"]
       ]

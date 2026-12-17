@@ -76,6 +76,7 @@ export const NATIVE = new Set([
   'delivery',
   'records',
   'setup-assist',
+  'team',
   'logs',
   'snapshots',
   'vm',
@@ -104,6 +105,7 @@ const OWN_SUBCOMMAND_HELP = new Set([
   'delivery',
   'records',
   'setup-assist',
+  'team',
 ])
 const CORE = new Set([
   ...NATIVE,
@@ -172,7 +174,7 @@ function rootHelp(cli: Cli): string {
   } catch {}
   if (cli.name === 'st') {
     const commands =
-      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|setup-assist|service|deploy|collab-release|logs|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|setup-assist|team|service|deploy|collab-release|logs|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
         .split('|')
         .filter((c) => listed(cli, c))
     return [

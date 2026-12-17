@@ -526,6 +526,10 @@ export interface TeamMessage {
   version: string | null
 }
 
+export type TeamMessageView = TeamMessage & {
+  state: ProjectRecordRow['state'] | 'local'
+}
+
 export interface ProjectRecordRow {
   version: string
   document: string
@@ -2633,20 +2637,114 @@ export class WebStore {
     }
   }
 
-  teamMessages(scope: string, reader: string, viewer: string, limit: number, before?: string) {
+  // A topic is an optional first line in the signed text. Older clients retain it,
+  // and the same room ACL still applies to topic counts, history and direct links.
+  teamTopics(scope: string, reader: string, viewer: string) {
+    return this.db
+      .prepare(`WITH visible AS (
+        SELECT m.id,m.at,substr(json_extract(m.data,'$.text')||char(10),1,instr(json_extract(m.data,'$.text')||char(10),char(10))-1) AS tag,
+          m.author!=? AND r.message IS NULL AS unread
+        FROM team_messages AS m
+        LEFT JOIN team_reads AS r ON m.scope=r.scope AND m.id=r.message AND r.reader=?
+        WHERE m.scope=? AND ${teamVisibility} AND json_extract(m.data,'$.text') LIKE '[#%]%'
+      ) SELECT substr(tag,3,length(tag)-3) AS name,count(*) AS count,sum(unread) AS unread
+        FROM visible WHERE substr(tag,-1)=']' GROUP BY tag ORDER BY max(at) DESC,tag`)
+      .all(reader, reader, scope, viewer) as unknown as {
+      name: string
+      count: number
+      unread: number
+    }[]
+  }
+
+  teamMessages(
+    scope: string,
+    reader: string,
+    viewer: string,
+    limit: number,
+    before?: string,
+    topic?: string,
+    at?: string,
+  ) {
+    const tag = topic ? '[#' + topic + ']' : null
+    // A reference to an invisible message must not reveal even its timestamp.
+    if (
+      at &&
+      !this.db
+        .prepare(`SELECT 1 FROM team_messages m WHERE m.scope=? AND m.id=? AND ${teamVisibility}`)
+        .get(scope, at, viewer)
+    )
+      return []
     return this.db
       .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state,
       m.author!=? AND r.message IS NULL AS unread FROM team_messages AS m
       LEFT JOIN team_reads AS r ON m.scope=r.scope AND m.id=r.message AND r.reader=?
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND ${teamVisibility}
+      ${tag ? "AND (json_extract(m.data,'$.text')=? OR instr(json_extract(m.data,'$.text'),?||char(10))=1)" : ''}
       ${before ? 'AND (m.at,m.id)<(SELECT at,id FROM team_messages WHERE scope=? AND id=?)' : ''}
+      ${at ? 'AND (m.at,m.id)<=(SELECT at,id FROM team_messages WHERE scope=? AND id=?)' : ''}
       ORDER BY m.at DESC,m.id DESC LIMIT ?`)
-      .all(reader, reader, scope, viewer, ...(before ? [scope, before] : []), limit)
+      .all(
+        reader,
+        reader,
+        scope,
+        viewer,
+        ...(tag ? [tag, tag] : []),
+        ...(before ? [scope, before] : []),
+        ...(at ? [scope, at] : []),
+        limit,
+      )
       .reverse() as unknown as (TeamMessage & {
       unread: number
       state: ProjectRecordRow['state'] | 'local'
     })[]
+  }
+
+  teamLatestMessages(
+    scope: string,
+    viewer: string,
+    limit: number,
+    topic?: string,
+  ): { messages: TeamMessageView[]; older: boolean } {
+    const rows = this.teamMessages(scope, '', viewer, limit + 1, undefined, topic)
+    const older = rows.length > limit
+    if (older) rows.shift()
+    return { messages: rows, older }
+  }
+
+  teamMessageWindow(
+    scope: string,
+    viewer: string,
+    id: string,
+    before: number,
+    after: number,
+  ): { messages: TeamMessageView[]; older: boolean; newer: boolean } | null {
+    const target = this.db
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state
+      FROM team_messages AS m
+      LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
+      WHERE m.scope=? AND m.id=? AND ${teamVisibility}`)
+      .get(scope, id, viewer) as unknown as TeamMessageView | undefined
+    if (!target) return null
+    const prev = this.db
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state
+      FROM team_messages AS m
+      LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
+      WHERE m.scope=? AND ${teamVisibility} AND (m.at,m.id)<(?,?)
+      ORDER BY m.at DESC,m.id DESC LIMIT ?`)
+      .all(scope, viewer, target.at, target.id, before + 1) as unknown as TeamMessageView[]
+    const older = prev.length > before
+    if (older) prev.pop()
+    const next = this.db
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state
+      FROM team_messages AS m
+      LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
+      WHERE m.scope=? AND ${teamVisibility} AND (m.at,m.id)>(?,?)
+      ORDER BY m.at ASC,m.id ASC LIMIT ?`)
+      .all(scope, viewer, target.at, target.id, after + 1) as unknown as TeamMessageView[]
+    const newer = next.length > after
+    if (newer) next.pop()
+    return { messages: [...prev.reverse(), target, ...next], older, newer }
   }
 
   readTeamMessages(scope: string, reader: string, viewer: string, ids: string[]) {

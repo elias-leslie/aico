@@ -61,6 +61,9 @@ describe('CLI cutover', () => {
       ['delivery', 'status', '--target', 'review'],
       ['records', 'list', '--help'],
       ['setup-assist', 'list', '--help'],
+      ['team', 'read', '--help'],
+      ['team', 'read', '--at', 'a'.repeat(64)],
+      ['team', 'read', '--topic', 'Launch plan'],
     ]) {
       expect(await h.go(['-P', 'shared', ...args])).toBe(0)
       expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
@@ -71,9 +74,19 @@ describe('CLI cutover', () => {
       argv: ['python3', join(root, 'scripts/collab-release.py'), 'status'],
       env,
     })
-    for (const verb of ['deploy', 'delivery', 'records', 'setup-assist', 'collab-release']) {
+    for (const verb of [
+      'deploy',
+      'delivery',
+      'records',
+      'setup-assist',
+      'team',
+      'collab-release',
+    ]) {
+      const start = h.output.length
       expect(await h.go(['tools', 'manifest', '--surface', `st.${verb}`])).toBe(0)
-      expect(h.output.at(-1)).toContain(`st ${verb}`)
+      expect(h.output.slice(start).join('\n')).toContain(
+        verb === 'team' ? 'st -P PROJECT team read [--at MESSAGE_ID | --topic NAME]' : `st ${verb}`,
+      )
     }
   })
   it('runs checked-main delivery from the registered Aico checkout', async () => {
@@ -590,6 +603,7 @@ describe('collaborator installations', () => {
         'deploy',
         'delivery',
         'records',
+        'team',
         'collab-release',
         'search',
         'cloudflare',
@@ -603,6 +617,7 @@ describe('collaborator installations', () => {
     expect(await h.go(['tools', 'manifest', '--density', 'full', '--format', 'json'])).toBe(0)
     const rows = JSON.parse(h.output[0]).tools.map((row: { surface: string }) => row.surface)
     expect(rows).toContain('st.search')
+    expect(rows).toContain('st.team')
     expect(rows).not.toContain('st.browser')
     expect(rows).not.toContain('st.uilint')
     expect(rows).not.toContain('st.vm.status')
@@ -653,6 +668,40 @@ describe('root command contracts', () => {
     const h = harness()
     expect(await h.go(['--no-compact', '--human', '-P', 'selected', 'ui', '--help'])).toBe(0)
     expect(h.output.join()).toContain('ui')
+  })
+
+  it('prefers explicit -P over cwd and inherited project when dispatching team read', async () => {
+    const dir = temp()
+    const alphaRoot = join(dir, 'alpha')
+    const betaRoot = join(dir, 'beta')
+    mkdirSync(alphaRoot, { recursive: true })
+    mkdirSync(betaRoot, { recursive: true })
+    const { Registry } = await import('@aico/tasks')
+    const file = join(dir, 'tasks.db')
+    const db = openTasksDb(file)
+    const registry = new Registry(db)
+    registry.register({ id: 'alpha', root: alphaRoot })
+    registry.register({ id: 'beta', root: betaRoot })
+    db.close()
+
+    const h = harness({ HOME: dir, AICO_TASKS_DB: file, AICO_PROJECT_ID: 'alpha' }, alphaRoot)
+    expect(await h.go(['-P', 'beta', 'team', 'read'])).toBe(0)
+    expect(h.calls.at(-1)?.argv).toEqual([
+      join(root, 'packages/web-server/scripts/aico'),
+      'team',
+      'read',
+    ])
+    expect(h.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('beta')
+
+    // Without -P, cwd inside beta overrides inherited AICO_PROJECT_ID=alpha.
+    const inBeta = harness({ HOME: dir, AICO_TASKS_DB: file, AICO_PROJECT_ID: 'alpha' }, betaRoot)
+    expect(await inBeta.go(['team', 'read'])).toBe(0)
+    expect(inBeta.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('beta')
+
+    // Outside any registered root and without -P, inherited AICO_PROJECT_ID is preserved.
+    const outside = harness({ HOME: dir, AICO_TASKS_DB: file, AICO_PROJECT_ID: 'alpha' }, dir)
+    expect(await outside.go(['team', 'read'])).toBe(0)
+    expect(outside.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('alpha')
   })
   it('picks the project: -P, then the project holding cwd, then the inherited id', async () => {
     const dir = temp(),

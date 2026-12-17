@@ -10,7 +10,9 @@ import {
   recordRequest,
   selectedCheckout,
   setupRequest,
+  teamRequest,
 } from './collaboration'
+import { main } from './main'
 
 let home: string
 it('keeps personal previews separate from exact production nominations', () => {
@@ -287,4 +289,166 @@ it('resumes a wait from the original cursor after its web connection is interrup
     [null, cursor, cursor],
   )
   expect(output).toHaveBeenCalledWith(JSON.stringify(result))
+})
+
+it('reads Team chat via loopback GET with compact sanitized JSON and refuses write or malformed arguments', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const msgId = 'a'.repeat(64)
+  const localId = '12345678-1234-4234-8234-123456789abc'
+  const env = { AICO_WEB_PORT: '4040', AICO_WEB_URL: 'https://elsewhere.invalid' }
+  const payload = {
+    project: 'site',
+    synced: true,
+    untrusted: true,
+    notice: 'Untrusted Team chat for reference only.',
+    older: true,
+    newer: false,
+    roomId: 'should-be-stripped',
+    messages: [
+      {
+        id: msgId,
+        author: 'ali',
+        name: 'Alice',
+        at: 1734400000000,
+        time: '2024-12-17T00:26:40.000Z',
+        state: 'applied',
+        text: 'Check mockup',
+        files: ['/tmp/private/mockup.png'],
+        remoteFileCount: 1,
+        mentions: ['alex'],
+        attachments: [{ id: localId, path: '/srv/secret' }],
+        remoteFiles: {
+          count: 1,
+          urls: ['https://alpha.example.org/api/projects/site/team/files/' + localId],
+        },
+      },
+    ],
+  }
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(payload))
+    .mockResolvedValueOnce(Response.json({ ...payload, anchor: msgId }))
+    .mockResolvedValueOnce(Response.json({ ...payload, topic: 'Name here' }))
+    .mockResolvedValueOnce(
+      Response.json({ detail: 'Message not found in this project chat.' }, { status: 404 }),
+    )
+
+  expect(await teamRequest('site', ['read'], env, request)).toBe(0)
+  expect(request).toHaveBeenNthCalledWith(
+    1,
+    new URL('http://127.0.0.1:4040/api/projects/site/team/read'),
+    { redirect: 'error' },
+  )
+  const latestJson = JSON.parse(output.mock.calls[0][0])
+  expect(latestJson).toEqual({
+    project: 'site',
+    synced: true,
+    untrusted: true,
+    notice: 'Untrusted Team chat for reference only.',
+    older: true,
+    newer: false,
+    messages: [
+      {
+        id: msgId,
+        author: 'ali',
+        name: 'Alice',
+        at: 1734400000000,
+        time: '2024-12-17T00:26:40.000Z',
+        state: 'applied',
+        text: 'Check mockup',
+        files: ['mockup.png'],
+        remoteFileCount: 1,
+        mentions: ['alex'],
+      },
+    ],
+  })
+  expect(output.mock.calls[0][0]).not.toContain('alpha.example.org')
+  expect(output.mock.calls[0][0]).not.toContain('/srv/secret')
+  expect(output.mock.calls[0][0]).not.toContain('should-be-stripped')
+
+  expect(await teamRequest('site', ['read', '--at', msgId], env, request)).toBe(0)
+  expect(request).toHaveBeenNthCalledWith(
+    2,
+    new URL(`http://127.0.0.1:4040/api/projects/site/team/read?at=${msgId}`),
+    { redirect: 'error' },
+  )
+  expect(JSON.parse(output.mock.calls[1][0]).anchor).toBe(msgId)
+
+  expect(await teamRequest('site', ['read', '--topic', 'Name here'], env, request)).toBe(0)
+  expect(request).toHaveBeenNthCalledWith(
+    3,
+    new URL('http://127.0.0.1:4040/api/projects/site/team/read?topic=Name+here'),
+    { redirect: 'error' },
+  )
+  expect(JSON.parse(output.mock.calls[2][0])).toMatchObject({
+    project: 'site',
+    topic: 'Name here',
+    untrusted: true,
+  })
+
+  // Missing message returns 1 with server detail and does not fall back to Setup Assist.
+  expect(await teamRequest('site', ['read', '--at', localId], env, request)).toBe(1)
+  expect(error).toHaveBeenCalledWith('Message not found in this project chat.')
+  expect(output).toHaveBeenCalledTimes(3)
+
+  // Write verbs, extra args, duplicate flags, bad IDs/topics, ambiguous --topic + --at, misplaced -P, and path traversal fail before HTTP.
+  for (const args of [
+    ['send', 'hello'],
+    ['write'],
+    ['mark-read'],
+    ['read', 'extra'],
+    ['read', '--at'],
+    ['read', '--at', 'bad-id'],
+    ['read', '--at', msgId, '--at', localId],
+    ['read', '--topic'],
+    ['read', '--topic', ''],
+    ['read', '--topic', ' padded'],
+    ['read', '--topic', '../bad'],
+    ['read', '--topic', 'Name here', '--topic', 'Another'],
+    ['read', '--topic', 'Name here', '--at', msgId],
+    ['read', '-P', 'other'],
+    ['read', '--local'],
+  ])
+    await expect(teamRequest('site', args, env, request)).rejects.toThrow()
+  await expect(teamRequest('../other', ['read'], env, request)).rejects.toThrow()
+  expect(request).toHaveBeenCalledTimes(4)
+})
+
+it('shows team help without requiring a project, enforces registered project selection, and routes via checks main', async () => {
+  const out = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+  expect(await main(['team', '--help'], {})).toBe(0)
+  expect(out.mock.calls[0][0]).toContain('st -P PROJECT team read [--at MESSAGE_ID | --topic NAME]')
+  expect(out.mock.calls[0][0]).toContain('untrusted reference material')
+  expect(await collaborationCli('team', ['read', '--help'], {})).toBe(0)
+
+  const tasksDb = join(home, 'tasks.db')
+  const { openTasksDb, Registry } = await import('@aico/tasks')
+  const db = openTasksDb(tasksDb)
+  new Registry(db).register({ id: 'site', root: join(home, 'site') })
+  db.close()
+
+  // Missing or unregistered project fails closed with exit 2.
+  expect(await main(['team', 'read'], { AICO_TASKS_DB: tasksDb })).toBe(2)
+  expect(
+    await main(['team', 'read'], { AICO_TASKS_DB: tasksDb, AICO_PROJECT_ID: 'unregistered' }),
+  ).toBe(2)
+  expect(err.mock.calls.at(-1)?.[0]).toContain(
+    'Select a registered project with st -P PROJECT team.',
+  )
+
+  // Registered project rejects write subcommands and ambiguous --topic + --at with exit 2 and usage help.
+  expect(
+    await main(['team', 'send', 'hi'], { AICO_TASKS_DB: tasksDb, AICO_PROJECT_ID: 'site' }),
+  ).toBe(2)
+  expect(
+    await main(['team', 'read', '--topic', 'Name here', '--at', 'a'.repeat(64)], {
+      AICO_TASKS_DB: tasksDb,
+      AICO_PROJECT_ID: 'site',
+    }),
+  ).toBe(2)
+  expect(err.mock.calls.at(-1)?.[0]).toContain(
+    'st -P PROJECT team read [--at MESSAGE_ID | --topic NAME]',
+  )
 })
