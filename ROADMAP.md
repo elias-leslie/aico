@@ -2,6 +2,7 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
+- Direct project discussions to agents and identify their Team replies (plan: docs/plans/team-agents.md)
 - Separate automation costs and controls from time tracking and service checks (plan: docs/plans/subscription-controls.md)
 - Verify review access across two authorized hubs before expanding beyond shared captures (plan: docs/plans/quiet-browsers.md)
 - Collab Aico: enroll Nate’s Mac and the hosted guest, verify live project sync in both directions and activate private delivery with scoped logins (plan: docs/plans/collab-aico.md)
