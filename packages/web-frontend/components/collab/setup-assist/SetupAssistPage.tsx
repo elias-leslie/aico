@@ -188,9 +188,11 @@ function ReplyState({
 }) {
   return (
     <span>
-      {event.helperSavedAt
-        ? `Saved on the Mac · ${updatedLabel.format(event.helperSavedAt)}`
-        : 'Saved in Aico · Mac delivery unconfirmed'}
+      {event.helperReturnedAt
+        ? `Returned to a local setup client · ${updatedLabel.format(event.helperReturnedAt)}`
+        : event.helperSavedAt
+          ? `Saved on the Mac · ${updatedLabel.format(event.helperSavedAt)}`
+          : 'Saved in Aico · Mac delivery unconfirmed'}
     </span>
   )
 }
@@ -319,11 +321,22 @@ function ThreadPanel({
             )
           }
         >
-          Couldn’t reach setup support.
+          Support delivery is unconfirmed.
         </Notice>
       )}
       {!thread.closed && thread.wake === 'pending' && (
         <Quiet role="status">Requesting setup support…</Quiet>
+      )}
+      {!thread.closed && thread.wake === 'sent' && thread.supportReceipt && (
+        <Quiet role="status">
+          {
+            {
+              listener: 'Report sent to a support listener.',
+              started: 'Support session started.',
+              queued: 'Report queued for the support session.',
+            }[thread.supportReceipt]
+          }
+        </Quiet>
       )}
       {!thread.closed && owner && (
         <form

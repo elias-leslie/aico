@@ -653,10 +653,25 @@ describe('Setup assistance', () => {
       lastSeenAt: timestamp + 200,
     })
     expect(await screen.findByText(/Saved on the Mac/)).toBeVisible()
+    data.threads[0].events = [
+      {
+        ...supportReply,
+        helperSavedAt: timestamp + 200,
+        helperReturnedAt: timestamp + 250,
+      },
+    ]
+    await refresh({
+      connected: true,
+      receipts: true,
+      lastSeenAt: timestamp + 250,
+    })
+    expect(
+      await screen.findByText(/Returned to a local setup client/),
+    ).toBeVisible()
     await refresh({ connected: false, lastSeenAt: timestamp + 200 })
     expect(await screen.findByText('Mac helper disconnected')).toBeVisible()
     expect(screen.getByText(/reopen the helper link/)).toBeVisible()
-    expect(screen.getByText(/Saved on the Mac/)).toBeVisible()
+    expect(screen.getByText(/Returned to a local setup client/)).toBeVisible()
   })
 
   it('resumes an exact thread and drops its history and popup when the account changes', async () => {

@@ -291,7 +291,6 @@ export function useSetupHelper(
       }
       if (active.refused === 'outdated') return
       if (message === 'unavailable') {
-        remember()
         setProblem('')
         setPhase('unavailable')
         return
@@ -303,8 +302,14 @@ export function useSetupHelper(
         setProblem('Download the latest Mac setup kit to connect this helper.')
         return
       }
-      const { report, threadId, popupId, savedReplyIds, connectRequest } =
-        message
+      const {
+        report,
+        threadId,
+        popupId,
+        savedReplyIds,
+        returnedReplyIds,
+        connectRequest,
+      } = message
       if (active.popupId && active.popupId !== popupId) {
         refuse(active)
         return
@@ -326,7 +331,13 @@ export function useSetupHelper(
         // Recheck current participant, project and closure before sharing replies.
         const thread = threadId
           ? await changeSetupThread(
-              { action: 'helper', project, id: threadId, savedReplyIds },
+              {
+                action: 'helper',
+                project,
+                id: threadId,
+                savedReplyIds,
+                returnedReplyIds,
+              },
               viewer,
               active.abort.signal,
             )

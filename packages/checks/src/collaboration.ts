@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { registryProjects } from '@aico/tasks'
 import { type DeployExecutor, deployCli } from './deploy'
@@ -350,6 +351,7 @@ export async function setupRequest(
   if (id) url.searchParams.set('id', id)
   if (after) url.searchParams.set('after', after)
   if (untilBlocked) url.searchParams.set('until', 'blocked')
+  if (action === 'wait') return waitForSetupReports(url, id, request)
   const post = action === 'reply' || action === 'close'
   const response = await request(url, {
     redirect: 'error',
@@ -373,9 +375,6 @@ export async function setupRequest(
   const data = (await response.json()) as {
     detail?: string
     owner?: boolean
-    id?: string
-    closed?: boolean
-    events?: unknown[]
     thread?: { id: string; updatedAt: number; closed: boolean; events?: { id: string }[] }
     threads?: { id: string; events: unknown[] }[]
   }
@@ -383,13 +382,7 @@ export async function setupRequest(
     console.error(data?.detail ?? 'Setup Assist unavailable')
     return 1
   }
-  if (action === 'wait') {
-    if (data.id !== id || typeof data.closed !== 'boolean' || !Array.isArray(data.events)) {
-      console.error(data.detail ?? 'Invalid setup response')
-      return 1
-    }
-    console.log(JSON.stringify({ id, closed: data.closed, events: data.events }))
-  } else if (post) {
+  if (post) {
     if (!data.thread || data.thread.id !== id) throw new Error('No receipt')
     console.log(
       JSON.stringify({
@@ -417,4 +410,47 @@ export async function setupRequest(
     )
   }
   return 0
+}
+
+async function waitForSetupReports(url: URL, id: string, request: typeof fetch) {
+  let interrupted = false
+  let cursor = url.searchParams.get('after')
+  while (true) {
+    const next = new URL(url)
+    if (cursor) next.searchParams.set('after', cursor)
+    const response = await request(next, { redirect: 'error' }).catch((error: unknown) => {
+      if (!(error instanceof TypeError)) throw error
+      return null
+    })
+    let body: string | null = null
+    if (response && ![502, 503, 504].includes(response.status)) {
+      cursor ??= response.headers.get('X-Setup-Cursor')
+      body = await response.text().catch((error: unknown) => {
+        if (!(error instanceof TypeError)) throw error
+        return null
+      })
+    } else await response?.body?.cancel().catch(() => {})
+    if (response && body?.trim()) {
+      const data = JSON.parse(body)
+      if (
+        !response.ok ||
+        data?.id !== id ||
+        typeof data.closed !== 'boolean' ||
+        !Array.isArray(data.events)
+      ) {
+        console.error(data?.detail ?? 'Invalid setup response')
+        return 1
+      }
+      console.log(JSON.stringify({ id, closed: data.closed, events: data.events }))
+      return 0
+    }
+    if (response && body !== null && !response.ok) {
+      console.error(`Setup Assist returned HTTP ${response.status}.`)
+      return 1
+    }
+    if (!interrupted)
+      console.error('Local Aico wait interrupted. Reconnecting to the setup thread…')
+    interrupted = true
+    await delay(1000)
+  }
 }

@@ -51,10 +51,10 @@ it('streams only participant reports after a reply and wakes the local owner on 
   expect((await fetch(url + '&after=' + randomUUID())).status).toBe(404)
   const waiting = await fetch(url)
   expect(waiting.status).toBe(200)
-  thread.events.push({ id: randomUUID(), state: 'reply' })
-  changed(id)
+  expect(waiting.headers.get('X-Setup-Cursor')).toBe(cursor)
   const report = { id: randomUUID(), state: 'working' }
   thread.events.push(report)
+  thread.events.push({ id: randomUUID(), state: 'reply' })
   expect(changed(id, cursor)).toBeUndefined()
   const expected = { id, closed: false, events: [report] }
   expect(await waiting.json()).toEqual(expected)

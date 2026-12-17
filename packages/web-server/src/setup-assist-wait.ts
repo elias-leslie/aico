@@ -22,7 +22,7 @@ export function registerSetupWait(
       const { query, req, res } = ctx
       const id = query.get('id') ?? ''
       const project = query.get('project') ?? ''
-      const after = query.get('after')
+      let after = query.get('after')
       const until = query.get('until')
       if (!fromThisMachine(req) || ctx.user?.role !== 'owner' || !id || !project)
         throw new HttpError(403, 'Use the local Aico owner account.')
@@ -35,10 +35,9 @@ export function registerSetupWait(
           closed: boolean
           events: { id: string; state: string }[]
         }
-        const at = after
-          ? thread.events.findIndex((e) => e.id === after)
-          : thread.events.findLastIndex((e) => e.state === 'reply')
-        if (after && at < 0) return null
+        after ??= thread.events.findLast((e) => e.state === 'reply')?.id ?? 'start'
+        const at = after === 'start' ? -1 : thread.events.findIndex((e) => e.id === after)
+        if (after !== 'start' && at < 0) return null
         const events = thread.events.slice(at + 1).filter((e) => e.state !== 'reply')
         return { id, closed: thread.closed, events }
       }
@@ -54,6 +53,7 @@ export function registerSetupWait(
       }
       const first = changes()
       if (!first) throw new HttpError(404, 'Check the project, setup thread and event ID.')
+      if (after !== null) res.setHeader('X-Setup-Cursor', after)
       if (ready(first)) return first
       const waiting = subscribers.get(id) ?? new Set<Subscriber>()
       subscribers.set(id, waiting)

@@ -266,3 +266,25 @@ it('lets support wait through progress with or without a cursor', async () => {
   await expect(run('wait', id, '--until-blocked', '--until-blocked')).rejects.toThrow()
   expect(request).toHaveBeenCalledTimes(2)
 })
+
+it('resumes a wait from the original cursor after its web connection is interrupted', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const cursor = '11111111-1234-4234-8234-123456789abc'
+  const result = { id, closed: false, events: [{ state: 'failed' }] }
+  const body = new ReadableStream({
+    start: (controller) => controller.error(new TypeError('terminated')),
+  })
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(body, { headers: { 'X-Setup-Cursor': cursor } }))
+    .mockRejectedValueOnce(new TypeError('fetch failed'))
+    .mockResolvedValueOnce(Response.json(result))
+  expect(
+    await setupRequest('site', ['wait', id], { AICO_WEB_PORT: '4040' }, undefined, request),
+  ).toBe(0)
+  expect(request.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('after'))).toEqual(
+    [null, cursor, cursor],
+  )
+  expect(output).toHaveBeenCalledWith(JSON.stringify(result))
+})

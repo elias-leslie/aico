@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
+  existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -66,7 +67,8 @@ Use one short sentence for details. Omit credentials, access codes and raw logs.
 Reports stay queued locally until you click Connect in the signed-in Aico tab.
 To switch threads, stop the helper and start with --new-session to keep the previous queue separate.
 Set AICO_SETUP_ASSIST_HUB and AICO_SETUP_ASSIST_PROJECT together to select a specific project for local commands.
-Wait prints the latest new reply and includes any others in the same batch.
+Wait returns replies that haven’t been returned to a local client yet, including replies already saved on disk.
+Use --after to replay replies after a known reply ID.
 Status shows the link to reopen if the browser disconnects. Keep both windows open.`
 
 const fail = (message) => {
@@ -177,6 +179,20 @@ class LocalState {
     return readJson(join(this.folder, 'thread.json'))
   }
 
+  returned(reply) {
+    return existsSync(join(this.folder, `returned-${reply.id}.json`))
+  }
+
+  recordReturn(reply) {
+    try {
+      writeJson(join(this.folder, `returned-${reply.id}.json`), true, true)
+      return true
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      return false
+    }
+  }
+
   saveUpdate(thread, ack, rejected) {
     if (!isId(thread?.id) || typeof thread.closed !== 'boolean' || !Array.isArray(thread.events)) {
       fail('Invalid Setup Assist update.')
@@ -256,6 +272,9 @@ class LocalState {
       pending: this.pending().length,
       rejected: thread ? (readJson(join(this.folder, 'rejected.json')) ?? []) : [],
       thread,
+      ...(thread && {
+        unreadReplies: thread.replies.filter((reply) => !this.returned(reply)).length,
+      }),
       ...(live?.mismatch
         ? { problem: switchMessage }
         : live && !live.connected && !thread?.closed
@@ -275,21 +294,25 @@ class LocalState {
   }
 
   async wait(after, signal) {
-    const initiallyActive = this.active()
-    let initial = true
+    if (after !== undefined && !isId(after)) fail('Reply ID is not in this project thread.')
     while (true) {
       signal?.throwIfAborted()
-      const current = this.active()
-      if (!initiallyActive || current?.key !== initiallyActive.key) return { running: false }
-      const live = await control(current, 'status')
-      if (!live) return { running: false }
-      if (live.mismatch) return { running: true, connected: false, problem: switchMessage }
+      const active = this.active()
+      const live = await control(active, 'status')
+      signal?.throwIfAborted()
+      if ((readJson(join(this.scopeDir, 'session.json'))?.id ?? null) !== this.session)
+        return { running: Boolean(live), connected: false, problem: switchMessage }
+      if (live?.mismatch) return { running: true, connected: false, problem: switchMessage }
       const thread = this.thread()
-      if (thread && live.threadId === thread.id) {
-        if (initial && after === undefined) after = thread.replies.at(-1)?.id
+      if (thread) {
         const cursor = thread.replies.findIndex((reply) => reply.id === after)
         if (after !== undefined && cursor === -1) fail('Reply ID is not in this project thread.')
-        const replies = thread.replies.slice(cursor + 1)
+        // The local queue was already authenticated and saved for this session.
+        // Each implicit wait claims a reply once, even across CLI and MCP processes.
+        const replies = thread.replies.slice(cursor + 1).filter((reply) => {
+          if (after === undefined && this.returned(reply)) return false
+          return this.recordReturn(reply) || after !== undefined
+        })
         if (replies.length)
           return {
             thread: thread.id,
@@ -298,7 +321,7 @@ class LocalState {
           }
         if (thread.closed) return { thread: thread.id, closed: true }
       }
-      initial = false
+      if (!active && !this.active()) return { running: false }
       await delay(1000, undefined, { signal })
     }
   }
@@ -372,6 +395,7 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
           threadId: next.threadId,
           report: sent,
           savedReplyIds: next.savedReplyIds,
+          ...(next.returnedReplyIds?.length ? { returnedReplyIds: next.returnedReplyIds } : {}),
           ...(next.connectRequest ? { connectRequest: next.connectRequest } : {}),
         },
         hub,
@@ -517,6 +541,11 @@ async function acceptBridge(request, response, state, link) {
         report: canReport ? (state.firstReport()?.report ?? null) : null,
         // Only acknowledge the replies read back from this verified session on disk.
         savedReplyIds: canReport ? thread.replies.map((reply) => reply.id) : [],
+        ...(canReport && {
+          returnedReplyIds: thread.replies
+            .filter((reply) => state.returned(reply))
+            .map((reply) => reply.id),
+        }),
       })
     }
     if (data?.action === 'refused') {
@@ -694,15 +723,28 @@ async function start(state, printOnly, newSession) {
   const previous = readJson(activePath)
   if (await control(previous, 'status'))
     fail('Setup Assist is already running. Stop it before starting again.')
-  await new Promise((ready, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', ready)
-  })
+  if (newSession) state = new LocalState(state.root, state.selection, randomUUID())
+  const relayPath = join(state.folder, 'relay.json')
+  const preferred = readJson(relayPath)?.port
+  const listen = (selected) =>
+    new Promise((ready, reject) => {
+      server.once('error', reject)
+      server.listen(selected, '127.0.0.1', () => {
+        server.removeListener('error', reject)
+        ready()
+      })
+    })
+  try {
+    await listen(Number.isInteger(preferred) && preferred > 0 && preferred <= 65535 ? preferred : 0)
+  } catch (error) {
+    if (error.code !== 'EADDRINUSE') throw error
+    await listen(0)
+  }
   port = server.address().port
   try {
     if (previous && readJson(activePath)?.key === previous.key) rmSync(activePath, { force: true })
-    if (newSession) state = new LocalState(state.root, state.selection, randomUUID())
     writeJson(activePath, { ...state.selection, session: state.session, key, port }, true)
+    writeJson(relayPath, { port })
     if (newSession) writeJson(join(state.scopeDir, 'session.json'), { id: state.session })
     writeJson(join(state.root, 'current.json'), state.selection)
   } catch (error) {
@@ -757,13 +799,13 @@ const toolSpecs = [
   {
     name: 'setup_wait',
     description:
-      'Wait for the latest new support reply or closure. Pass the last reply ID to receive all newer replies together.',
+      'Return pending support replies or wait for updates or closure. Pass a reply ID to replay all replies after it.',
     inputSchema: {
       type: 'object',
       properties: { after: { type: 'string' } },
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: true },
+    annotations: { destructiveHint: false },
   },
 ]
 

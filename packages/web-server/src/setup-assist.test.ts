@@ -55,7 +55,7 @@ function fixture() {
     store.close()
     rmSync(dir, { recursive: true, force: true })
   })
-  const wake = vi.fn(async (_project: string, _support: string, _id: string, _event: string) => {})
+  const wake = vi.fn<Parameters<typeof registerSetupAssist>[1]['wake']>(async () => 'started')
   function boot(router = new Router()) {
     registerSetupAssist(router, {
       store,
@@ -137,6 +137,7 @@ it('keeps helper activity separate from reports and records only confirmed reply
   await req(alice, { ...pulse, project: 'other' }, 403)
   await req(alice, { ...pulse, viewer: undefined }, 403)
   await req(alice, { ...pulse, savedReplyIds: [replyId, manual.id] }, 422)
+  await req(alice, { ...pulse, returnedReplyIds: [replyId] }, 422)
   expect((await req(owner)).threads[0].helper.connected).toBe(false)
   const legacy = (await req(alice, pulse)).thread
   expect(legacy.helper).toMatchObject({ connected: true, receipts: false })
@@ -149,6 +150,9 @@ it('keeps helper activity separate from reports and records only confirmed reply
   expect(active.helper).toEqual({ connected: true, receipts: true, lastSeenAt: 1800000002000 })
   expect(active.updatedAt).toBe(reply.thread.updatedAt)
   expect(active.events.at(-1).helperSavedAt).toBe(1800000001000)
+  expect(active.events.at(-1).helperReturnedAt).toBeUndefined()
+  await req(alice, { ...pulse, returnedReplyIds: [manual.id] }, 422)
+  await req(alice, { ...pulse, savedReplyIds: [replyId], returnedReplyIds: [replyId] })
   expect(wake).not.toHaveBeenCalled()
   clock.mockReturnValue(1800000014000)
   expect((await req(owner)).threads[0].helper.connected).toBe(false)
@@ -156,6 +160,7 @@ it('keeps helper activity separate from reports and records only confirmed reply
   const restarted = (await boot()(owner)).threads[0]
   expect(restarted.helper.connected).toBe(false)
   expect(restarted.events.at(-1).helperSavedAt).toBe(1800000001000)
+  expect(restarted.events.at(-1).helperReturnedAt).toBe(1800000002000)
   await req(owner, { action: 'close', id })
   expect((await req(alice, pulse)).thread).toMatchObject({
     closed: true,
@@ -211,7 +216,7 @@ it('wakes only for opted-in failures, deduplicates delivery and separates each r
   expect(wake).not.toHaveBeenCalled()
   await Promise.all([send(report), send(report)])
   await send(failure())
-  expect(wake.mock.calls).toEqual([['app', 'aico', id, report.id]])
+  expect(wake.mock.calls.map((call) => call.slice(0, 4))).toEqual([['app', 'aico', id, report.id]])
   expect((await req(alice)).threads[0]).toMatchObject({ wake: 'sent', events: expect.any(Array) })
   await req(owner, { action: 'reply', id, detail: 'Please run the check again.' })
   await send(report)
@@ -291,7 +296,11 @@ it('hands the failure to a waiting owner once and launches support again after d
   const failed = failure()
   await req(alice, { action: 'report', id, report: failed })
   await expect(interrupted.json()).rejects.toThrow()
-  await vi.waitFor(() => expect(wake.mock.calls).toEqual([['app', 'aico', id, failed.id]]))
+  await vi.waitFor(() =>
+    expect(wake.mock.calls.map((call) => call.slice(0, 4))).toEqual([
+      ['app', 'aico', id, failed.id],
+    ]),
+  )
   await req(owner, { ...reply, forReport: failed.id })
   wake.mockClear()
 
@@ -304,7 +313,7 @@ it('hands the failure to a waiting owner once and launches support again after d
   await closed
   const latest = failure()
   await req(alice, { action: 'report', id, report: latest })
-  expect(wake.mock.calls).toEqual([['app', 'aico', id, latest.id]])
+  expect(wake.mock.calls.map((call) => call.slice(0, 4))).toEqual([['app', 'aico', id, latest.id]])
   await req(owner, reply, 409)
 })
 it('drops late automated replies without replacing guidance or clearing a newer request', async () => {
@@ -343,10 +352,38 @@ it('preserves failed notifications for an idempotent retry, with no raw logs', a
   await send({ ...failure(), detail: 'line one\nline two' }, 422)
   await send({ ...failure(), detail: 'x'.repeat(501) }, 422)
   expect((await send(failure())).thread.wake).toBe('pending')
-  expect((await req(alice)).threads[0].wake).toBe('failed')
+  await vi.waitFor(async () => expect((await req(alice)).threads[0].wake).toBe('failed'))
   expect((await req(alice, { action: 'retry', id })).thread.wake).toBe('pending')
-  expect((await req(alice)).threads[0].wake).toBe('sent')
-  expect(wake.mock.calls[0]).toEqual(wake.mock.calls[1])
+  await vi.waitFor(async () => expect((await req(alice)).threads[0].wake).toBe('sent'))
+  expect(wake.mock.calls[0]?.slice(0, 4)).toEqual(wake.mock.calls[1]?.slice(0, 4))
+})
+
+it('recovers the pinned support root when a launch receipt was interrupted by a restart', async () => {
+  const { req, boot, wake } = fixture()
+  let finishLaunch!: () => void
+  const interrupted = new Promise<'started'>((resolve) => {
+    finishLaunch = () => resolve('started')
+  })
+  const { id } = (await req(alice, start)).thread
+  const report = failure()
+  const root = { project: 'aico', requestId: `setup-assist-${id}-${report.id}` }
+  wake.mockImplementationOnce(async (_project, _support, _id, _event, dispatch) => {
+    dispatch.remember(root)
+    return interrupted
+  })
+  await req(alice, { action: 'report', id, report })
+  await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce())
+  const restarted = boot()
+  const { threads } = await restarted(alice)
+  expect(threads[0]).toMatchObject({ wake: 'failed' })
+  expect(threads[0]).not.toHaveProperty('supportRoot')
+  await restarted(alice, { action: 'retry', id })
+  await vi.waitFor(async () => expect((await restarted(alice)).threads[0].wake).toBe('sent'))
+  expect(wake.mock.calls[1]?.[4].root).toEqual(root)
+  finishLaunch()
+  await restarted(owner, { action: 'reply', id, detail: 'Try again.' })
+  await boot()(alice, { action: 'report', id, report: failure() })
+  expect(wake.mock.calls[2]?.[4].root).toEqual(root)
 })
 it('serves only the signed-in recipient’s pinned kit, checks changes and revocation on read', async () => {
   const { req, file, config } = fixture()
@@ -372,25 +409,61 @@ it('serves only the signed-in recipient’s pinned kit, checks changes and revoc
 it('keeps support agents in owner-only projects and verifies a running launch before claiming delivery', async () => {
   const roots: string[] = []
   const prompts: string[] = []
+  const queued: (string | undefined)[] = []
+  let existing: { project: string; requestId: string } | undefined
+  let retained = false
+  const hostIdentity = '1234abcd'
   let status = 'pending'
   const tether = {
     projects: async () => [{ id: 'aico', root: '/app' }],
+    getSession: async (id: string) => ({
+      id,
+      rootRequestId: existing?.requestId,
+      generation: 'g',
+      projectId: 'aico',
+      status,
+    }),
     request: async (
       _method: string,
       path: string,
-      body?: { requestId: string; initialPrompt?: string },
+      body?: { requestId: string; initialPrompt?: string; line?: string },
     ) => {
       if (path === '/v1/tools') return { body: { defaultSlug: 'test' } }
+      if (path.startsWith('/v1/roots/'))
+        return retained
+          ? {
+              body: {
+                requestId: existing?.requestId,
+                owner: 'aico',
+                role: 'setup-assist',
+                hostIdentity,
+                generation: 'g',
+                status,
+              },
+            }
+          : { status: 404 }
+      if (path === `/v1/sessions/${hostIdentity}/deliveries`) {
+        queued.push(body?.line)
+        return { body: { id: 'queued', sessionId: hostIdentity } }
+      }
       if (body) {
         roots.push(body.requestId)
         if (body.initialPrompt) prompts.push(body.initialPrompt)
       }
-      return { body: { hostIdentity: 'example', status } }
+      return {
+        body: {
+          hostIdentity,
+          status,
+          requestId: body?.requestId,
+          role: 'setup-assist',
+          owner: 'aico',
+        },
+      }
     },
   } as unknown as Parameters<typeof wakeSetupSupport>[0]
   const id = randomUUID(),
     event = randomUUID()
-  const launch = (projects: string[]) =>
+  const launch = (projects: string[], report = event, pending = () => true) =>
     wakeSetupSupport(
       tether,
       {
@@ -401,7 +474,14 @@ it('keeps support agents in owner-only projects and verifies a running launch be
       'app',
       'aico',
       id,
-      event,
+      report,
+      {
+        root: existing,
+        pending,
+        remember: (root) => {
+          existing = root
+        },
+      },
     )
   await expect(launch(['Aico'])).rejects.toThrow('owner-only')
   expect(roots).toEqual([])
@@ -415,4 +495,14 @@ it('keeps support agents in owner-only projects and verifies a running launch be
   expect(prompts.at(-1)).toContain('tether ask create')
   expect(prompts.at(-1)).toContain('Do not publish')
   expect(prompts.at(-1)).toContain('Never request credentials')
+  retained = true
+  const created = roots.length
+  expect(await launch(['app'])).toBe('started')
+  expect(roots).toHaveLength(created)
+  const next = randomUUID()
+  expect(await launch(['app'], next, () => false)).toBeUndefined()
+  expect(queued).toEqual([])
+  expect(await launch(['app'], next)).toBe('queued')
+  expect(queued).toEqual([expect.stringContaining(`reply ${id} --for-report ${next}`)])
+  expect(roots).toHaveLength(created)
 })

@@ -5,7 +5,8 @@ umask 077
 export LC_ALL=C
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 
-usage='Usage: bash install-menu.sh --guest collab-NAME [--web-url http://127.0.0.1:3002] [--preview-url http://127.0.0.1:3040] [--check]'
+usage='Usage: bash install-menu.sh --guest collab-NAME [--web-url http://127.0.0.1:3002] [--preview-url http://127.0.0.1:3040] [--check]
+       bash install-menu.sh --guest collab-NAME --refresh [--check]'
 die() { printf '%s\n' "$*" >&2; exit 1; }
 origin() {
   [[ $1 =~ ^http://127\.0\.0\.1:([1-9][0-9]{0,4})/?$ ]] && (( BASH_REMATCH[1] <= 65535 ))
@@ -14,25 +15,22 @@ guest=
 web=http://127.0.0.1:3002
 preview=http://127.0.0.1:3040
 check=no
+refresh=no
+custom_urls=no
 while (( $# )); do
   case $1 in
     --guest) [[ $# -ge 2 && -z $guest ]] || die "$usage"; guest=$2; shift 2 ;;
-    --web-url) [[ $# -ge 2 ]] || die "$usage"; web=$2; shift 2 ;;
-    --preview-url) [[ $# -ge 2 ]] || die "$usage"; preview=$2; shift 2 ;;
+    --web-url) [[ $# -ge 2 ]] || die "$usage"; web=$2; custom_urls=yes; shift 2 ;;
+    --preview-url) [[ $# -ge 2 ]] || die "$usage"; preview=$2; custom_urls=yes; shift 2 ;;
+    --refresh) refresh=yes; shift ;;
     --check) check=yes; shift ;;
     --help|-h) printf '%s\n' "$usage"; exit 0 ;;
     *) die "$usage" ;;
   esac
 done
 [[ $guest =~ ^collab-[a-z0-9][a-z0-9-]{0,27}$ ]] || die "$usage"
-if ! origin "$web" || ! origin "$preview"; then
-  die 'Use local HTTP addresses on 127.0.0.1 with valid ports.'
-fi
+[[ $refresh != yes || $custom_urls != yes ]] || die 'Refresh keeps the installed local URLs. Remove --web-url and --preview-url.'
 [[ $(uname -s) == Darwin && $EUID != 0 ]] || die 'Run this as your regular user on the Mac.'
-lima=$(type -P limactl) || die 'Lima is missing on this Mac.'
-[[ $lima == /* && -x $lima ]] || die 'Lima needs an absolute executable path.'
-guests=$("$lima" list -q) || die 'Could not list Lima guests.'
-grep -Fxq -- "$guest" <<< "$guests" || die "Lima has no existing guest named $guest."
 
 label=dev.summitflow.aico.vm-menu
 domain=gui/$EUID
@@ -62,12 +60,35 @@ elif loaded; then
   die 'Another loaded login item already uses the Aico VM label.'
 fi
 
+if [[ $refresh == yes ]]; then
+  [[ -x $exe && $(read_key "$info" AicoGuestName) == "$guest" ]] ||
+    die "No Aico VM menu is installed for $guest. Use the install command with the guest’s local ports."
+  /usr/bin/codesign --verify --strict "$app"
+  lima=$(read_key "$info" AicoLimaPath)
+  web=$(read_key "$info" AicoWebURL)
+  preview=$(read_key "$info" AicoPreviewURL)
+  # Version 1 always used the default Lima directory in its login item.
+  lima_home=$(read_key "$info" AicoLimaHome 2>/dev/null) || lima_home="$HOME/.lima"
+else
+  lima=$(type -P limactl) || die 'Lima is missing on this Mac.'
+  lima_home="${LIMA_HOME:-$HOME/.lima}"
+fi
+if ! origin "$web" || ! origin "$preview"; then
+  die 'Use local HTTP addresses on 127.0.0.1 with valid ports.'
+fi
+[[ $lima == /*/limactl && -x $lima ]] || die 'Lima needs an absolute executable path.'
+lima_home=$(CDPATH= cd -- "$lima_home" && pwd -P) || die 'Could not find the Lima instance directory.'
+export LIMA_HOME="$lima_home"
+guests=$("$lima" list -q) || die 'Could not list Lima guests.'
+grep -Fxq -- "$guest" <<< "$guests" || die "Lima has no existing guest named $guest."
+
 if [[ $check == yes ]]; then
   [[ -x $exe && -f $agent && $(read_key "$agent" RunAtLoad) == true &&
      $(read_key "$info" LSUIElement) == true &&
      $(read_key "$info" AicoGuestName) == "$guest" &&
      $(read_key "$info" AicoWebURL) == "${web%/}" &&
      $(read_key "$info" AicoPreviewURL) == "${preview%/}" &&
+     $(read_key "$info" AicoLimaHome) == "$lima_home" &&
      $(read_key "$info" AicoLimaPath) == "$lima" ]] ||
     die 'The Aico VM app or login item is missing or has different settings.'
   /usr/bin/codesign --verify --strict "$app"
@@ -105,13 +126,14 @@ field CFBundleIdentifier "$label"
 field CFBundleName 'Aico VM'
 field CFBundleExecutable AicoMenu
 field CFBundlePackageType APPL
-field CFBundleVersion 1
-field CFBundleShortVersionString 1.0
+field CFBundleVersion 2
+field CFBundleShortVersionString 1.1
 field LSMinimumSystemVersion 13.0
 field AicoGuestName "$guest"
 field AicoWebURL "${web%/}"
 field AicoPreviewURL "${preview%/}"
 field AicoLimaPath "$lima"
+field AicoLimaHome "$lima_home"
 /usr/bin/plutil -insert LSUIElement -bool true "$plist"
 /usr/bin/codesign --force --sign - "$next"
 /usr/bin/codesign --verify --strict "$next"

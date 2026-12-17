@@ -240,8 +240,10 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   await browser.update(thread, { data: { ack: first.id } })
   expect(browser.outbound.at(-1).message.report).toEqual(second)
   expect(browser.outbound.at(-1).message.savedReplyIds).toEqual([reply.id])
+  expect(JSON.parse(cli('wait'))).toMatchObject({ reply: { id: reply.id } })
   await browser.update(thread, { data: { rejected: second.id } })
   expect(browser.outbound.at(-1).message.report).toEqual(third)
+  expect(browser.outbound.at(-1).message.returnedReplyIds).toEqual([reply.id])
   expect(browser.status.textContent).toContain('Submit it again with a shorter, plain description.')
   const next = { ...reply, id: randomUUID(), detail: 'Setup is ready.', at: 2 }
   thread.events.push(next, next)
@@ -419,6 +421,36 @@ it('keeps offline reports and private replies bound through account switches and
   expect(preserved.some((file) => file.includes(queued.id))).toBe(true)
   cli('stop')
   await fresh.exited
+})
+
+it('returns a saved reply after an abrupt helper restart and consumes its cursor for the next wait', async () => {
+  const { cli, start, launch } = fixture()
+  const first = await start()
+  const browser = simulateBrowser(pageScript(await (await fetch(first.local)).text()), first.local)
+  await browser.ready
+  const thread = { id: randomUUID(), closed: false, events: [] }
+  const reply = {
+    id: randomUUID(),
+    step: 'support',
+    state: 'reply',
+    detail: 'Check the VM.',
+    at: 1,
+  }
+  await browser.update({ ...thread, events: [reply] })
+  first.processHandle.kill('SIGKILL')
+  await first.exited
+  expect(JSON.parse(cli('wait'))).toMatchObject({ thread: thread.id, reply: { id: reply.id } })
+
+  const wait = launch('wait')
+  const restarted = await start()
+  expect(restarted.local.origin).toBe(first.local.origin)
+  await browser.tick()
+  const next = { ...reply, id: randomUUID(), detail: 'Try the next check.', at: 2 }
+  await browser.update({ ...thread, events: [reply, next] })
+  const result = []
+  for await (const line of { [Symbol.asyncIterator]: () => wait.lines }) result.push(line)
+  expect(await wait.exited).toEqual([0, null])
+  expect(JSON.parse(result.join('\n'))).toMatchObject({ thread: thread.id, reply: { id: next.id } })
 })
 
 it('downloads a single verified ZIP through the connected tab only on local request', async () => {

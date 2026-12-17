@@ -43,6 +43,7 @@ export type SetupEvent =
       detail: string
       at: number
       helperSavedAt?: number
+      helperReturnedAt?: number
     }
 
 export type SetupThread = {
@@ -53,6 +54,7 @@ export type SetupThread = {
   closed: boolean
   updatedAt: number
   wake: 'idle' | 'pending' | 'sent' | 'failed'
+  supportReceipt?: 'listener' | 'started' | 'queued'
   events: SetupEvent[]
   pageChecking?: boolean
   helper?: { connected: boolean; lastSeenAt?: number; receipts?: boolean }
@@ -157,7 +159,13 @@ export async function fetchConnectPackage(
 
 export type SetupAction =
   | { action: 'start'; project: string }
-  | { action: 'helper'; project: string; id: string; savedReplyIds?: string[] }
+  | {
+      action: 'helper'
+      project: string
+      id: string
+      savedReplyIds?: string[]
+      returnedReplyIds?: string[]
+    }
   | { action: 'report'; id: string; report: Report }
   | { action: 'reply'; id: string; detail: string }
   | { action: 'close' | 'retry'; id: string }
@@ -213,24 +221,30 @@ export function readHelperMessage(data: unknown, project: string) {
     (typeof threadId !== 'string' || !reportId.test(threadId))
   )
     return
-  const { popupId, savedReplyIds, connectRequest, report } = data
+  const { popupId, savedReplyIds, returnedReplyIds, connectRequest, report } =
+    data
   if (
     popupId !== undefined &&
     (typeof popupId !== 'string' || !reportId.test(popupId))
   )
     return
-  if (
-    savedReplyIds !== undefined &&
-    (!Array.isArray(savedReplyIds) ||
-      !savedReplyIds.every((id) => typeof id === 'string' && reportId.test(id)))
-  )
-    return
+  const validReplyIds = (ids: unknown): ids is string[] | undefined =>
+    ids === undefined ||
+    (Array.isArray(ids) &&
+      ids.every((id) => typeof id === 'string' && reportId.test(id)))
+  if (!validReplyIds(savedReplyIds) || !validReplyIds(returnedReplyIds)) return
   if (
     connectRequest !== undefined &&
     (typeof connectRequest !== 'string' || !reportId.test(connectRequest))
   )
     return
-  const pulse = { threadId, popupId, savedReplyIds, connectRequest }
+  const pulse = {
+    threadId,
+    popupId,
+    savedReplyIds,
+    returnedReplyIds,
+    connectRequest,
+  }
   if (report === null) return { ...pulse, report }
   if (threadId === null || !record(report)) return
   const { id, step, state, detail } = report
