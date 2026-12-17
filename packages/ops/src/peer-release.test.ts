@@ -468,9 +468,22 @@ function autoGuest(installed = false) {
   writeFileSync(join(releases, '.accepted'), `${sha}\n`)
   writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
   chmodSync(join(workDir, 'peer-release.sh'), 0o755)
-  writeFileSync(join(workDir, 'deploy-remote.sh'), `#!/bin/sh\necho "deploy:$*" >> "${log}"\n`, {
-    mode: 0o755,
-  })
+  // Like deploy-remote.sh, reactivating an installed SHA keeps its directory.
+  writeFileSync(
+    join(workDir, 'deploy-remote.sh'),
+    `#!/bin/sh
+set -eu
+echo "deploy:$*" >> "${log}"
+base="${peerHome}/.local/lib/aico"
+release="$base/releases/$3"
+if [ ! -d "$release" ]; then
+  mkdir -p "$release"
+  cp -R "$7/team" "$release/team"
+fi
+ln -sfn "$release" "$base/ops"
+`,
+    { mode: 0o755 },
+  )
   // Exercise the real Team selector with a synthetic approved project and toolkit.
   const config = join(dir, '.config/aico')
   mkdirSync(config, { recursive: true })
@@ -573,6 +586,8 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
       },
     )
   const build = (project: string) => {
+    // Each build test sends to a fresh guest while retaining the publisher cache.
+    rmSync(join(peerHome, '.local/lib/aico'), { recursive: true, force: true })
     const res = run(project)
     expect(res.status, res.stderr).toBe(0)
     const cache = readFileSync(log, 'utf8').trim().split('--collab-build ').at(-1)
@@ -581,6 +596,34 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
   }
   return { build, run, config, log, peerHome, workDir, sha }
 }
+
+it('reconciles a reactivated release’s stale Team settings in the same deployment job', () => {
+  const { run, config, peerHome, sha } = autoGuest(true)
+  const base = join(peerHome, '.local/lib/aico')
+  const release = join(base, 'releases', sha)
+  const overlay = join(release, '.hosted-team.json')
+  const drive = { projects: { site: { folderId: 'old-drive' } } }
+  const relay = { projects: { site: { origin: 'https://relay.example.org', repoId: 42 } } }
+  writeFileSync(join(config, 'team-relay.json'), JSON.stringify(relay), { mode: 0o600 })
+  mkdirSync(join(release, 'team'), { recursive: true })
+  writeFileSync(join(release, 'team/context.json'), '{"project":"site"}')
+  writeFileSync(join(release, 'team/team-drive.json'), JSON.stringify(drive))
+  writeFileSync(overlay, JSON.stringify({ project: 'site', presets: { 'team-drive': drive } }), {
+    mode: 0o600,
+  })
+  const prior = join(base, 'releases', 'c'.repeat(40))
+  mkdirSync(prior)
+  symlinkSync(prior, join(base, 'ops'))
+  const result = run('site')
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('now runs')
+  expect(JSON.parse(readFileSync(overlay, 'utf8'))).toEqual({
+    project: 'site',
+    presets: { 'team-relay': relay },
+  })
+  expect(readFileSync(join(release, 'team/team-drive.json'), 'utf8')).toBe(JSON.stringify(drive))
+  expect(existsSync(join(prior, '.hosted-team.json'))).toBe(false)
+})
 
 function currentGuest() {
   const guest = autoGuest(true)

@@ -263,8 +263,7 @@ select_team_presets() {
   done
 }
 
-# Refresh only public project settings between code deployments. A missing
-# preset removes a prior default, even if the original bundle still has it.
+# Missing presets remove prior defaults, even if the original bundle still has them.
 prepare_hosted_team() {
   local work="$1" i kind
   local presets=() files=()
@@ -401,8 +400,14 @@ if [ "$have" != "$want" ]; then
     }
   fi
   release="now runs ${want:0:8} (was ${have:0:8})"
-elif [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
-  COLLAB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aico-hosted-team.XXXXXX")"
+fi
+
+# Even a successful deployment can reactivate a previous install of this
+# commit. Its settings may predate the current project export.
+if [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
+  if [[ -z $COLLAB_TMP ]]; then
+    COLLAB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aico-hosted-team.XXXXXX")"
+  fi
   prepare_hosted_team "$COLLAB_TMP"
   digest=$(sha256sum "$COLLAB_TMP/overlay")
   state=$(hosted_team "${digest%% *}" check) || {
