@@ -1,5 +1,6 @@
 // Only the source repository's Git objects cross into the push process. Local Git
 // config, hooks, credentials, working files and push URLs stay in the checkout.
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   accessSync,
@@ -117,14 +118,58 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
   return sha
 }
 
+/** Only metadata reaches ST. Git invokes the CLI directly on its private credential pipe. */
+function checkGithubCli(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  login: string,
+  source: string,
+  branch: string,
+) {
+  const api = (path: string) => {
+    const result = spawnSync('gh', ['api', '--hostname', 'github.com', path], {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      encoding: 'utf8',
+    })
+    if (result.status !== 0)
+      throw new DeploymentError('Check GitHub CLI sign-in and access to the preview repository.')
+    return JSON.parse(result.stdout)
+  }
+  if (api('user')?.login !== login)
+    throw new DeploymentError('The active GitHub CLI account does not match the preview login.')
+  const repo = api(`repos/${source}`)
+  if (
+    repo?.full_name !== source ||
+    repo.private !== true ||
+    repo.archived !== false ||
+    repo.permissions?.push !== true ||
+    typeof repo.default_branch !== 'string' ||
+    !repo.default_branch ||
+    repo.default_branch === branch
+  )
+    throw new DeploymentError('Check the private repository, preview branch and push access.')
+}
+
 export function pushPreview(
   root: string,
   target: DeployTarget,
   sha: string,
   source: string,
-  tokenFile: string,
+  credential: string | { login: string },
 ): void {
   const env = environment()
+  if (typeof credential !== 'string') {
+    // Use the guest's installed tools and saved account. Ignore caller PATH,
+    // profile overrides, CI credentials, alternate hosts and debug settings.
+    env.PATH = '/usr/local/bin:/usr/bin:/bin'
+    env.GH_CONFIG_DIR = join(homedir(), '.config/gh')
+    env.GH_PROMPT_DISABLED = '1'
+    env.GH_NO_UPDATE_NOTIFIER = '1'
+    env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR
+    env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS
+  }
   const objects = realpathSync(
     git(
       root,
@@ -165,14 +210,25 @@ export function pushPreview(
     symlinkSync(hook, join(bare, 'hooks/pre-push'))
     // A new branch's outgoing verifier reads the same live private default ref.
     // Keep the credential out of Git argv, config, diagnostics and the environment.
-    env.AICO_DEPLOY_SOURCE_FILE = tokenFile
     run('config', 'http.followRedirects', 'false')
     run('config', 'credential.useHttpPath', 'true')
-    run(
-      'config',
-      `credential.${url}.helper`,
-      '!credential() { if test "$1" = get; then printf "username=x-access-token\\npassword=%s\\n" "$(cat -- "$AICO_DEPLOY_SOURCE_FILE")"; fi; }; credential',
-    )
+    const helper = `credential.${url}.helper`
+    if (typeof credential === 'string') {
+      env.AICO_DEPLOY_SOURCE_FILE = credential
+      run(
+        'config',
+        helper,
+        '!credential() { if test "$1" = get; then printf "username=x-access-token\\npassword=%s\\n" "$(cat -- "$AICO_DEPLOY_SOURCE_FILE")"; fi; }; credential',
+      )
+    } else {
+      checkGithubCli(bare, env, credential.login, source, target.branch)
+      run('config', `credential.${url}.username`, credential.login)
+      run(
+        'config',
+        helper,
+        '!credential() { if test "$1" = get; then gh auth git-credential get; fi; }; credential',
+      )
+    }
     const old = run('ls-remote', '--refs', url, ref).trim()
     if (old) {
       const [before, name] = old.split('\t')

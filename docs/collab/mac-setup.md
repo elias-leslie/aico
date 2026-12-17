@@ -12,9 +12,15 @@ Only the person running the coding session needs an agent. Both people can use A
 
 To end viewing, change the project exception to **Hidden**. Changes has separate switches. Canceling a setup link leaves existing browser access in place.
 
+## Start a session on your VM
+
+Open [Aico](https://aico.summitflow.dev/) and choose **New session**. Under **Runs on**, choose your Ubuntu VM. Choose **Agent** and a tool, or **Shell** for a terminal. Pick the project and start. The session appears in the same sidebar. The checkout, processes and sign-ins stay on the selected VM.
+
+Use **My machines** to save your preferred order. **Open shell** there selects the VM and Shell in the usual launcher. **Not linked** means Aico still needs a verified connection. It says nothing about whether Ubuntu is running. You can select another available VM without changing your order. The Mac menu can start a stopped VM.
+
 ## Let someone help inside Ubuntu
 
-Open **Settings → Collaborators → People** on the hub that runs the session. Expand the person’s row and check the project and the collaboration VM. A separate Ubuntu hub needs its own protected browser connection and the helper’s named sign-in. The sign-in indicator reports configuration. Test that the helper can actually open the hub. Team sync and Setup Assist do not provide terminal access.
+Open **Settings → Collaborators → People** on the hub that runs the session. Expand the person’s row and check the project and the collaboration VM. For an independently hosted Ubuntu VM, first pair the VM with the shared hub using [guest control](../fleet-link.md#managed-ubuntu-guests). The helper uses their own account on the shared hub. Team sync and Setup Assist do not provide terminal access.
 
 - **For this session**, start a shell or agent on the collaboration VM. Under **Join one session**, choose the session and select **Allow Join**. The other person opens the session and chooses **Join** to type. **Stop sharing** removes the exception. It also expires when the run ends or is replaced, the server restarts, or the person’s permissions change. Existing Watch access stays in place.
 - **For ongoing help**, turn on **Allow new sessions until turned off**. They can start their own shells and agents on the assigned VM. Keep other people’s sessions **Hidden** unless you also want to share them. Choose **Watch** to let them read or **Join** to let them type. A project setting overrides the default.

@@ -23,7 +23,38 @@ Set the executor variable `CLOUDFLARE_ACCOUNT_ID` and the secret `SOURCE_READ` w
 
 ## Configure each guest
 
-Use `~/.config/aico/delivery.json`, owned by the guest user and writable only by that user. Example for Nate, with placeholder identities and file paths only.
+Use `~/.config/aico/delivery.json`, owned by the guest user and writable only by that user.
+
+### Personal preview with an existing GitHub CLI sign-in
+
+When the project has its own reviewed push workflow, the guest can use its existing GitHub CLI account for `st -P seeyousunday delivery preview --target mine`. Set the exact account login and the digest of the one reviewed workflow. The configured user needs push access to the private source repository. This route supports only the actor’s own preview. It keeps GitHub CLI’s existing permission scope. Aico checks the account, source, branch, workflow and accepted commit before sending it. Git requests credentials through the CLI helper for the source URL. No token file or global Git configuration change is needed.
+
+```json
+{
+  "projects": {
+    "seeyousunday": {
+      "actor": "nate",
+      "executor": {
+        "sourceGithubCli": true,
+        "sourceLogin": "REPLACE_WITH_SOURCE_LOGIN",
+        "source": "SeeYouSundayOrg/seeyousunday",
+        "targets": {
+          "nate": {
+            "branch": "preview/nate",
+            "worker": "seeyousunday-preview-nate",
+            "hostname": "nate.seeyousunday.com",
+            "workflowSha256": "REPLACE_WITH_REVIEWED_SHA256"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Private executor
+
+Use this configuration for executor dispatch, shared review and inspection. The example uses placeholder identities and file paths. Keep this route separate from the GitHub CLI option.
 
 ```json
 {

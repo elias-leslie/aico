@@ -9,7 +9,8 @@ import { parseArgs } from 'node:util'
 import config from '../data/deploy.json' with { type: 'json' }
 import { checkedPreview, DeploymentError, type DeployTarget, pushPreview } from './deploy-source'
 
-export interface DeployExecutor {
+interface DispatchExecutor {
+  sourceGithubCli?: false
   repository: string
   workflow: string
   ref: string
@@ -22,6 +23,17 @@ export interface DeployExecutor {
   sourceTokenFile?: string
   targets: Record<string, DeployTarget>
 }
+
+/** A signed-in guest can use its own push-triggered preview without an executor account. */
+export type DeployExecutor =
+  | DispatchExecutor
+  | {
+      sourceGithubCli: true
+      sourceLogin: string
+      source: string
+      sourceTokenFile?: never
+      targets: Record<string, DeployTarget>
+    }
 
 export interface DeployContext {
   actor: string
@@ -45,18 +57,31 @@ function row(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
+function validExecutor(executor: DeployExecutor) {
+  if (executor.sourceGithubCli === true)
+    return (
+      executor.sourceTokenFile === undefined &&
+      typeof executor.sourceLogin === 'string' &&
+      /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/.test(executor.sourceLogin)
+    )
+  return (
+    (executor.sourceGithubCli === undefined || executor.sourceGithubCli === false) &&
+    repository.test(executor.repository) &&
+    executor.source.toLowerCase() !== executor.repository.toLowerCase() &&
+    /^[\w.-]+\.ya?ml$/.test(executor.workflow) &&
+    slug.test(executor.ref) &&
+    !!executor.login
+  )
+}
+
 function targetFor({ actor, executor, project }: DeployContext, name: string) {
   if (
     !slug.test(actor) ||
     !slug.test(project) ||
     ['review', 'production', 'mine'].includes(actor) ||
     !executor ||
-    !repository.test(executor.repository) ||
     !repository.test(executor.source) ||
-    executor.source.toLowerCase() === executor.repository.toLowerCase() ||
-    !/^[\w.-]+\.ya?ml$/.test(executor.workflow) ||
-    !slug.test(executor.ref) ||
-    !executor.login ||
+    !validExecutor(executor) ||
     !own(executor.targets, actor) ||
     !own(executor.targets, name)
   )
@@ -129,7 +154,7 @@ async function authorized(root: string, login: string, repo: string, file: strin
   return { key, defaultBranch: data.default_branch }
 }
 
-async function dispatch(executor: DeployExecutor, key: string, inputs: Record<string, string>) {
+async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<string, string>) {
   const path = `/repos/${executor.repository}/actions/workflows/${executor.workflow}/dispatches`
   const run = await github(key, path, { ref: executor.ref, inputs })
   const id = run.workflow_run_id
@@ -141,7 +166,7 @@ async function dispatch(executor: DeployExecutor, key: string, inputs: Record<st
   return { id: Number(id), url }
 }
 
-async function requireReviewer(executor: DeployExecutor, key: string) {
+async function requireReviewer(executor: DispatchExecutor, key: string) {
   const env = await github(key, `/repos/${executor.repository}/environments/production`)
   const rules = Array.isArray(env.protection_rules)
     ? env.protection_rules.map(row).filter((rule) => rule.type === 'required_reviewers')
@@ -162,7 +187,7 @@ async function requireReviewer(executor: DeployExecutor, key: string) {
 
 // Only read the receipt of a separate inspection job. No source checkout or
 // build step ever runs in that workflow invocation.
-async function inspect(executor: DeployExecutor, key: string, inputs: Record<string, string>) {
+async function inspect(executor: DispatchExecutor, key: string, inputs: Record<string, string>) {
   const { id, url } = await dispatch(executor, key, inputs)
   const base = `/repos/${executor.repository}/actions`
   const path = `${base}/runs/${id}`
@@ -284,6 +309,11 @@ async function deploy(argv: string[], ctx: DeployContext) {
   const target = targetFor(ctx, name)
   const { branch, worker, hostname } = target
   const inputs = { project, actor, target: name, source: executor.source, branch, worker, hostname }
+  if (
+    executor.sourceGithubCli &&
+    (action !== 'preview' || selected !== 'mine' || !target.workflowSha256)
+  )
+    throw new DeploymentError('This GitHub CLI connection only supports your pinned preview.')
   const sha = action === 'preview' ? checkedPreview(root, target, executor.source) : null
   if (sha && executor.sourceTokenFile) {
     const route = await authorized(
@@ -297,7 +327,9 @@ async function deploy(argv: string[], ctx: DeployContext) {
     pushPreview(root, target, sha, executor.source, executor.sourceTokenFile)
   }
   if (sha && target.workflowSha256) {
-    if (!executor.sourceTokenFile)
+    if (executor.sourceGithubCli)
+      pushPreview(root, target, sha, executor.source, { login: executor.sourceLogin })
+    else if (!executor.sourceTokenFile)
       throw new DeploymentError('This push-triggered preview needs its project GitHub connection.')
     return {
       ...inputs,
@@ -306,6 +338,7 @@ async function deploy(argv: string[], ctx: DeployContext) {
       url: `https://github.com/${executor.source}/actions?query=branch%3A${encodeURIComponent(branch)}`,
     }
   }
+  if (executor.sourceGithubCli) throw new DeploymentError('No private executor configured.')
   const { key, defaultBranch } = await authorized(
     root,
     executor.login,

@@ -20,8 +20,20 @@ import { pushPreview } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
 
+// Never let a fixture reach the developer's active GitHub CLI or transport.
+const gh = vi.hoisted(() => vi.fn())
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof import('node:child_process')>()
+  return {
+    ...real,
+    spawnSync: (cmd: string, args: string[], options: object) =>
+      cmd === 'gh' ? gh(args, options) : real.spawnSync(cmd, args, options),
+  }
+})
+
 const roots: string[] = []
 afterEach(() => {
+  gh.mockReset()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
@@ -273,6 +285,121 @@ it('pins Nate’s native workflow, refuses divergence and uses only its scanned 
     state: 'source_on_remote',
     revision: sha,
   })
+  expect(calls).toEqual([])
+})
+
+it('uses the saved GitHub CLI account only for a verified native preview on its own branch', async () => {
+  const { root, ctx, out, err } = fixture()
+  const workflow = 'fixture workflow'
+  const { sha, check } = checkout(root, 'preview/nate', workflow)
+  const target = {
+    ...targets.nate,
+    workflowSha256: createHash('sha256').update(workflow).digest('hex'),
+  }
+  ctx.actor = 'nate'
+  ctx.executor = {
+    sourceGithubCli: true,
+    sourceLogin: login,
+    source: policy.source,
+    targets: { nate: target, review: targets.review, production: targets.production },
+  }
+  const calls = mockHub()
+  const home = dirname(root)
+  vi.stubEnv('HOME', home)
+  for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'GH_DEBUG'])
+    vi.stubEnv(key, 'fixture-only')
+  const repo = {
+    full_name: policy.source,
+    private: true,
+    archived: false,
+    default_branch: 'main',
+    permissions: { push: true },
+  }
+  let metadata: object = repo
+  gh.mockImplementation((args) => ({
+    status: 0,
+    stdout: JSON.stringify(args[3] === 'user' ? { login } : metadata),
+  }))
+  const local = vcs.git
+  const pushes: string[][] = []
+  const url = `https://github.com/${policy.source}.git`
+  const ref = 'refs/heads/preview/nate'
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    if (args[0] === 'ls-remote') return pushes.length ? `${sha}\t${ref}\n` : ''
+    if (args[0] === 'push') {
+      pushes.push(args)
+      expect(env?.HOME).not.toBe(home)
+      expect(env?.GH_CONFIG_DIR).toBe(join(home, '.config/gh'))
+      expect(env?.AICO_DEPLOY_SOURCE_FILE).toBeUndefined()
+      expect(lstatSync(join(cwd, 'hooks/pre-push')).isSymbolicLink()).toBe(true)
+      expect(local(cwd, ['config', `credential.${url}.username`], undefined, env).trim()).toBe(
+        login,
+      )
+      const helper = local(cwd, ['config', `credential.${url}.helper`], undefined, env)
+      expect(helper).toContain('if test "$1" = get; then gh auth git-credential get')
+      expect(readFileSync(join(cwd, 'config'), 'utf8')).not.toContain('fixture-only')
+      return ''
+    }
+    return local(cwd, args, input, env)
+  })
+  const run = () => deployCli(['preview', '--target', 'mine'], ctx)
+  check('quick')
+  expect(await run()).toBe(1)
+  check('acceptance')
+  expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(1)
+  expect(await deployCli(['status'], ctx)).toBe(1)
+  expect(await deployCli(['production', '--revision', revision], ctx)).toBe(1)
+  expect(await deployCli(['rollback', '--version', version], ctx)).toBe(1)
+  const pin = target.workflowSha256
+  target.workflowSha256 = ''
+  expect(await run()).toBe(1)
+  target.workflowSha256 = digest
+  expect(await run()).toBe(1)
+  target.workflowSha256 = pin
+  ctx.executor.sourceLogin = ''
+  expect(await run()).toBe(1)
+  ctx.executor.sourceLogin = login
+  Object.assign(ctx.executor, { sourceTokenFile: 'unexpected' })
+  expect(await run()).toBe(1)
+  delete ctx.executor.sourceTokenFile
+  expect(gh).not.toHaveBeenCalled()
+  gh.mockReturnValueOnce({ status: 0, stdout: JSON.stringify({ login: 'other' }) })
+  expect(await run()).toBe(1)
+  gh.mockReturnValueOnce({ status: 1, stderr: 'fixture-only' })
+  expect(await run()).toBe(1)
+  for (const change of [
+    { full_name: 'other/repository' },
+    { archived: true },
+    { private: false },
+    { permissions: { push: false } },
+    { default_branch: target.branch },
+  ]) {
+    metadata = { ...repo, ...change }
+    expect(await run()).toBe(1)
+  }
+  expect(pushes).toEqual([])
+  metadata = repo
+  expect(await run()).toBe(0)
+  expect(await run()).toBe(0)
+  expect(pushes).toEqual([
+    ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', url, `${sha}:${ref}`],
+  ])
+  expect(gh.mock.calls.slice(-2).map(([args]) => args)).toEqual([
+    ['api', '--hostname', 'github.com', 'user'],
+    ['api', '--hostname', 'github.com', `repos/${policy.source}`],
+  ])
+  for (const [, options] of gh.mock.calls) {
+    expect(options.env.GH_CONFIG_DIR).toBe(join(home, '.config/gh'))
+    expect(options.env.GH_PROMPT_DISABLED).toBe('1')
+    expect(options.env.PATH).not.toBe(process.env.PATH)
+    expect(JSON.stringify(options.env)).not.toContain('fixture-only')
+  }
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
+    state: 'source_on_remote',
+    revision: sha,
+  })
+  expect(JSON.stringify(err.mock.calls)).not.toContain('fixture-only')
+  expect(fetch).not.toHaveBeenCalled()
   expect(calls).toEqual([])
 })
 

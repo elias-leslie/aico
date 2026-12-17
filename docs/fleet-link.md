@@ -1,7 +1,8 @@
 # Fleet link (M11a)
 
 The Tether daemon owns one TLS 1.3 connection per configured peer pair. The
-machine with the lower short hostname dials; either end opens channels. Control
+machine with the lower short hostname dials by default. WAN peer hubs can set
+an explicit dialing direction. Roles determine who can open each channel. Control
 HTTP, event streams, terminal processes, uploads, notes sync and job leases use
 that connection. SSH is a manual administration/rescue route, never a fallback.
 
@@ -36,7 +37,7 @@ the link on these two targets, so update the lending machines first.
 
 ## Enrollment
 
-Run `tether fleet identity` on the new machine. Its JSON contains only the
+Run `tether fleet identity ROLE` on the new machine. Its JSON contains only the
 machine's public key, short hostname and enrollment code. Save that public JSON
 on the approving machine, then run:
 
@@ -52,10 +53,23 @@ replacement key is refused. The daemon never writes pins. Initial enrollment
 uses the owner's administration route to distribute the approved public
 allowlist to both machines. No existing credentials are copied.
 
-The allowlist is a JSON list of `{ "name": "short-hostname", "publicKey":
-"base64-SPKI" }`. It must be root-owned and not group/world writable. Removing
+The allowlist contains `pins` and the consumed `usedAskIds`. A pin includes
+`name`, `publicKey` (base64 SPKI), `role` and any explicit guest management grant.
+The file must be root-owned, with group and world writes disabled. Removing
 a pin disconnects its live connection and prevents reconnect without restarting
 the daemon. An unreadable or malformed allowlist fails closed.
+
+## Managed Ubuntu guests
+
+On the shared hub, use **New session → Runs on**, choose the Ubuntu VM, select an agent or Shell, then pick a project. Each session stays on the selected machine. The hub checks account, machine and project permissions. The guest provides its own project paths and installed tools. Signing into an agent is a separate action on that guest.
+
+During enrollment, give each end only the other machine's public identity. Run `tether fleet identity collaborator` on the guest. On the hub, run `tether fleet identity collaborator --manage GUEST --until-revoked` with the guest’s exact hostname. For temporary access, use `--expires-at UNIX_MS` instead of `--until-revoked`. On each receiving machine, compare the enrollment code, check the requested rights and follow the approval procedure above. When the hub will manage the guest, use `tether fleet enroll MANAGER_FILE --prepare-manager` on a configured guest with a loopback listener. This stages the receive-only configuration and opens the guest owner's request. It leaves existing sync peers alone. The owner can decline. Root applies an approved grant with `tether fleet approve`. A fresh guest must load the route at Tether startup.
+
+The hub dials the guest through its local TCP forwarder. Register the guest in the hub’s Tether host list with `peerHub: true`, its actual guest socket path and no power or forwarding commands. In both Fleet settings use `wan: true`, `peerHub: true`, `personal: false`, empty `databases` and `tools`, and omit `syncUsers`. Set `dial: true` on the hub and `dial: false` on the guest. The guest needs no reverse Tether host entry. Use a distinct identity for web replication. The shared launcher does not open a second site or forward browser credentials.
+
+The hub receives command and terminal access as the VM user. This includes the user's files and signed-in tools across projects. It grants no reverse shell into the hub. Removing the manager pin or reaching expiry disconnects the link. Commands already started can continue. Repeat web pairing cannot silently replace a manager grant. Each serving hub requires its own approval.
+
+Verify the machine with `st aico remote list`, `st aico remote status HOST` and `st aico remote exec HOST -- hostname -s`. Start a terminal with `st aico remote shell HOST --project PROJECT`. Ctrl+] detaches. Reattach using `--attach SESSION`. Use the same host name with `st aico remote agent` to place an agent. `st aico remote reboot HOST` checks for an idle, eligible VM and verifies that the boot ID changed. A stopped VM or sleeping Mac needs local power control.
 
 ## Configuration
 
@@ -73,7 +87,8 @@ data. A missing file leaves a standalone machine. Required fields:
 Listeners must name an existing local private IPv4 or loopback address. Public
 addresses, wildcard binds, DNS names and IPv6 are refused. Peer addresses are
 also literal private IPv4/loopback addresses. Declare live listeners with
-host-steward (`aico declare`) before starting them. There is no internet ingress path.
+host-steward (`aico declare`) before starting them. Managed WAN guests expose only a pinned Fleet transport
+through their outbound tunnel to a loopback listener. The browser stays on the shared hub.
 
 The `hosts.json` catalog still owns presentation, wake and placement metadata.
 Only names present in the fleet configuration are federated. Use the actual

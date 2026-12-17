@@ -5,13 +5,14 @@ Elias and Nate need to open Aico from a phone, laptop or desktop, see which mach
 ## What connects to what
 
 ```text
-Installed Aico ──► local Aico ──► local project and agents
-
-Phone or laptop ──► Cloudflare Access + Tunnel ──► signed-in Aico
-                                                    │
-                            My machines ────────────┘
-                                 ├─► preferred or best eligible machine
-                                 └─► independent VM in its own protected site
+Desktop, laptop or phone ──► aico.summitflow.dev
+                               │
+                               New session · Runs on
+                               ├─► primary or standby
+                               ├─► hosted VM
+                               └─► approved Ubuntu VM on a collaborator’s Mac
+                               │
+                               One sidebar for the resulting sessions
 
 Each enrolled Aico
   ├──► Cloudflare Worker ⇄ presence and change notices ⇄ other enrolled Aicos
@@ -19,7 +20,7 @@ Each enrolled Aico
   └──► Google Drive      ⇄ private project files shared by link
 ```
 
-Local work needs no relay. A project can run on one machine or span several people and devices. Choose an eligible machine manually, set an order, or let Aico weigh spare CPU, memory and response time. Switching the launch destination leaves running work in place. An independent browser address authenticates the visitor again and never receives a forwarded session. Each person can grant the other temporary or ongoing access to their approved development VM. Everyone handles their own coding tool sign-ins.
+Local work needs no relay. A project can run on one machine or span several people and devices. Choose an eligible machine manually, set an order, or let Aico weigh spare CPU, memory and response time. Switching the launch destination leaves running work in place. All machines use one session picker. The selected machine provides the checkout, tools and terminal. Each person can grant the other temporary or ongoing access to their approved development VM. Everyone handles their own coding tool sign-ins.
 
 **What survives an outage.** If the Worker is down, signed Git sync continues on its normal schedule. If Git is down, Aico keeps pending edits locally. If the originating machine sleeps, other enrolled machines retain the history they already received. They can still open authorized Drive links. A standby with its own local Team room cannot publish on the primary's behalf. A running VM needs its own connected management path before a teammate can work on it.
 
@@ -32,7 +33,7 @@ Verify the shared system independently of any one person's onboarding. Track the
 | Worker and signed records | A live test on the free Worker delivered 32 of 32 events to a second controlled client with 23 ms p95. Anonymous requests were denied. The project room showed both authors, a connected relay and an empty outbox. | The timing covers a change notice. Visible chat delivery also depends on Git and rendering. Isolated peers tested offline recovery, duplicates and reconnect. |
 | Google Drive and review | Verified the private project folder, its two authorized accounts and a test file upload, readback and removal. The Team editor recognized a private file link in an unsent draft. Three preview choices were visible. | The viewer opens Drive to transfer files. No second-person sign-in or large-file speed test was performed. |
 | Local development | The Mac agent reported version 9, four CPUs, 8 GiB RAM, 47 GiB free, healthy Aico, Tether, jobs and preview. Claude Code, Codex, Gemini, Pi and Aico Agent were available. | Keep local work on loopback. Check the refreshed menu, its login item and resource display separately. People sign into providers themselves. |
-| Guest access | The owner granted ongoing launch and Join on the Ubuntu VM. The Mac agent verified the signed refresh, installed the helper and passed the guest prerequisites. The older browser tab did not support connector activation. | Complete the authenticated enrollment below. Test the actual remote session independently. |
+| Guest access | The owner granted ongoing launch and Join on the Ubuntu VM. The Mac agent verified the signed refresh, installed the helper and passed the guest prerequisites. The protected guest passed its direct shell and reboot checks. | Verify the separate machine grant with an actual shell launch through the primary hub. |
 | Main hub, standby and hosted guest | All three reached the same release. A shell started from the main hub appeared in the hosted SeeYouSunday project and ended cleanly. The two hubs agreed on each person's machine order. The hosted VM loaded the same Drive folder and all three preview addresses after a fresh update. The next run left unchanged settings untouched. | Use Team on the main hub for hosted sessions. The standby and hosted VM each have a local room. Independent publishing requires a separate repository login and a signing identity recognized by all readers and the relay. |
 | Performance and review | Gemini 4 Neon and Astra 6.3 reviewed and retested independently. A 25-event burst used four refresh requests, down from 50. Astra measured 162 ms p95 over 24 deliveries between local Git peers. Neon confirmed that 15 out of 15 warm sends skipped an extra fetch. | Timings exclude internet GitHub latency. Keep the remote authorization and history checks on each exchange. The primary checks access again after waiting for session data. |
 
@@ -43,15 +44,13 @@ Verify the shared system independently of any one person's onboarding. Track the
 - The hosted VM initially rejected group-writable settings from a Git checkout. The updater now protects the selected export during checkout and cache reuse. It checks an existing writable context against the accepted Git object before replacing it. A fresh live deployment and a second run at the same version both preserved the project folder and previews.
 - The Worker carries no chat history. In the isolated disconnect exercise, both peers recovered and delivered the queued message once after 14.6 seconds. The standby is a launch fallback. Only a machine enrolled in the records repository can independently contribute to shared history.
 
-### Ongoing access to an independently hosted Ubuntu VM
+### Ongoing access to a collaborator's Ubuntu VM
 
-1. Prepare the restricted browser address, current signed helper and exact device offer before the first connection. Verify that the tab supports the exchange while the operator is present. Reuse the existing signed-in session. If a legacy tab cannot handle the offer, reconnect with the current page before calling setup complete.
-2. Have the local agent inspect the offer and confirm the device, site, existing accounts and permissions. The issuer's fingerprint identifies the offer. The inspection prints an approval command tied to that offer and the current rights, including temporary and ongoing VM grants. Use that command only for the reviewed scope. Install the connector on an idle guest. Keep its credential encrypted inside Ubuntu. Preserve local loopback access and independent login choices.
-3. From the authorized account, open the protected guest address, check the machine and project, start a fresh SeeYouSunday shell, verify its host and project root, then end only the test session. Verify an unauthorized request is rejected. Check that the service is enabled on boot and that the Mac helper can go away without breaking access. Test a reboot only when it will not interrupt work.
-4. Keep the independent browser entry distinct from a Fleet launch target. Offer a direct link for the appropriate users. Reserve automatic placement for machines whose availability and project access the launcher can check. A remote browser session can manage a running Ubuntu guest. The Mac menu controls VM power and resizing. A sleeping Mac cannot serve its guest.
-5. For future collaborators, repeat these checks with their own accounts, VM, signing identity and access duration. A solo installation needs none of the sharing steps. Preserve per-machine manual updates, pins and explicit revocation. Never treat a shared public device fingerprint as a login secret.
-
-Once verified, add the independent hub to the server owner's private `~/.config/aico/browser-hubs.json` on each serving hub. Use a JSON array of objects with `host` (guest name), `origin` (exact HTTPS origin starting with the guest name), `project` and `accounts` (the approved account digests from the offer). Set mode 0600. **My machines** and **New session** show a link only to listed accounts with host and project access. The application sends no credentials or draft, makes no background request to the site and never compares the site to available Fleet machines. Remove the link when decommissioning a guest. Revoke access on the guest itself.
+1. Use the guest's signed installer and connect its outbound tunnel. Keep local access on loopback. The Mac menu controls VM power and resizing. A sleeping Mac cannot serve its guest.
+2. Enroll the two public machine identities for [guest control](../fleet-link.md#managed-ubuntu-guests). Keep the web sync peer, management route and each user's project access distinct. Team messages, Setup Assist reports and a working guest URL never establish session access.
+3. From the shared hub, open **New session**, select the VM under **Runs on**, choose **Shell** and pick the project. Verify the host, project root and same-window sidebar entry. End the test shell. Check reconnection and permission denial independently.
+4. Save the per-account order in **My machines**. A machine awaiting enrollment stays visible. The user can choose a different machine manually. After first connection, an offline VM can fall back according to the saved order for new sessions.
+5. Enroll every serving hub that needs command access separately. Failover preserves preference order. It cannot transfer one machine's private key or grant to another. A solo installation needs no guest enrollment.
 
 ### Long sessions
 
