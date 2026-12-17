@@ -175,6 +175,12 @@
     "when": "reply to a Team post from the local agent session asked to answer it"
   },
   {
+    "surface": "st.team.post",
+    "tier": "reference",
+    "cmd": "st -P PROJECT team post [--topic NAME] [--id UUID] < update.txt",
+    "when": "post an attributed update from an authorized local project agent"
+  },
+  {
     "surface": "st.collab-release",
     "tier": "reference",
     "cmd": "st collab-release status | check | update | rollback",

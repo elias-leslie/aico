@@ -3,7 +3,7 @@
 // reference text and can reply to the post they were explicitly asked about.
 import { createHash, randomUUID } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
-import type { TetherClient } from '@aico/tether-client'
+import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import {
@@ -827,6 +827,26 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     if (!resolved.ok) throw denied()
     return resolved.user
   }
+
+  function sendAgent(
+    team: Room,
+    user: RequestUser | undefined,
+    session: SessionDescriptor,
+    id: string,
+    text: string,
+    topic: string,
+  ) {
+    return send(
+      team,
+      user,
+      {
+        id,
+        roomId: team.roomId,
+        text: `${topic}[Agent reply by ${teamAgentAttribution(session, team.scope)}]\n${text}`,
+      },
+      true,
+    )
+  }
   const requireAgents = (project: string, user: RequestUser | undefined, roomId: unknown) => {
     const team = room(project, user)
     if (!team.canSend || !agents?.canAct(user)) throw denied()
@@ -923,17 +943,46 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw new HttpError(422, 'Write a Team reply without a discussion header.')
       const { team, user, session, anchor, request } = await addressedPost(ctx, post, sessionId)
       const original = JSON.parse(anchor.data) as Stored
-      const message = send(
-        team,
-        user,
-        {
-          id: request.request,
-          roomId: team.roomId,
-          text: `${topicTag(original.text)}[Agent reply by ${teamAgentAttribution(session, team.scope)}]\n${text}`,
-        },
-        true,
-      )
+      const message = sendAgent(team, user, session, request.request, text, topicTag(original.text))
       return { message, at: post }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    `${path}/agent-post`,
+    async (ctx) => {
+      const owner = ctx.user
+      if (!owner || !agents || !isLocalDesktopRequest(ctx)) throw denied()
+      const body = objectBody(await ctx.body())
+      if (Object.keys(body).some((key) => !['id', 'topic', 'session', 'text'].includes(key)))
+        throw new HttpError(422, 'Aico sets the agent and Team audience.')
+      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+      const id = optionalString(body, 'id', { pattern: recordId }) ?? randomUUID()
+      const topic = optionalString(body, 'topic', { max: 70 })
+      if (topic !== undefined && !validTopic(topic))
+        throw new HttpError(422, 'Check the discussion name.')
+      const text = requiredString(body, 'text', { max: 3600 }).trim()
+      if (!text || text.startsWith('[#') || agentReplyText(text).agent)
+        throw new HttpError(422, 'Write a Team update and select its discussion with --topic.')
+      const project = ctx.params.id
+      const { session, user } = await agents.postingSession(
+        project,
+        sessionId,
+        owner,
+        (email) => {
+          if (email === owner.email) return owner
+          const directory = users()
+          if (!directory.enabled) throw denied()
+          const identity = directory.resolve({ viaCloudflare: true, email })
+          if (!identity.ok) throw denied()
+          return identity.user
+        },
+        (session) => (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session),
+      )
+      const team = room(project, user)
+      return { message: sendAgent(team, user, session, id, text, topic ? `[#${topic}]\n` : '') }
     },
     { ownerOnly: true },
   )

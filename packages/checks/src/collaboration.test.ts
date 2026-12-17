@@ -504,6 +504,47 @@ it('posts a reply only from the addressed local session and takes its text from 
   output.mockRestore()
 })
 
+it('posts an attributed update from a local session with an optional topic and retry ID', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const message = 'a'.repeat(64)
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const topic = 'Release plan'
+  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ message }))
+  const env = {
+    AICO_WEB_PORT: '4040',
+    AICO_WEB_URL: 'https://outside.example.org',
+    AICO_WIDGET_ID: 'aico-widget-aabb1234',
+  }
+  const input = vi.fn(() => '  Synthetic update.\n')
+  for (const args of [
+    ['post', '--at', message],
+    ['post', '--id', message],
+    ['post', '--topic', '../private'],
+    ['post', '--agent'],
+    ['read', '--id', id],
+  ])
+    await expect(teamRequest('site', args, env, request, input)).rejects.toThrow()
+  await expect(
+    teamRequest('site', ['post'], { ...env, AICO_WIDGET_ID: undefined }, request, input),
+  ).rejects.toThrow()
+  expect(request).not.toHaveBeenCalled()
+  expect(input).not.toHaveBeenCalled()
+  expect(
+    await teamRequest('site', ['post', '--topic', topic, '--id', id], env, request, input),
+  ).toBe(0)
+  expect(request).toHaveBeenCalledWith(
+    new URL('http://127.0.0.1:4040/api/projects/site/team/agent-post'),
+    {
+      redirect: 'error',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, topic, session: 'aabb1234', text: 'Synthetic update.' }),
+    },
+  )
+  expect(JSON.parse(output.mock.calls[0][0])).toEqual({ message })
+  output.mockRestore()
+})
+
 it('shows team help without requiring a project, enforces registered project selection, and routes via checks main', async () => {
   const out = vi.spyOn(console, 'log').mockImplementation(() => {})
   const err = vi.spyOn(console, 'error').mockImplementation(() => {})

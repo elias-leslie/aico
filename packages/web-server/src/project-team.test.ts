@@ -40,7 +40,7 @@ const outsider = account('outsider', 'collaborator', ['other'])
 const git = (dir: string, ...args: string[]) =>
   execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim()
 
-function fixture() {
+function fixture(alphaMachine = 'alpha') {
   const root = mkdtempSync(join(tmpdir(), 'aico-project-team-'))
   const repo = join(root, 'records.git')
   git(root, 'init', '--bare', repo)
@@ -61,7 +61,8 @@ function fixture() {
     repoUrl: repo,
     repoId: 1234,
     patLoginName: 'app-pat',
-    devices,
+    devices:
+      alphaMachine === 'alpha' ? devices : { [alphaMachine]: devices.alpha, beta: devices.beta },
     members: {
       'editor@example.com': { role: 'editor', author: 'ali' },
       'reader@example.com': { role: 'reader', author: 'rick' },
@@ -76,7 +77,7 @@ function fixture() {
   })
 
   async function hub(
-    hostName: 'alpha' | 'beta',
+    identity: 'alpha' | 'beta',
     options: {
       users?: UserDirectory
       relayPort?: number
@@ -85,13 +86,14 @@ function fixture() {
       project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
     } = {},
   ) {
+    const hostName = identity === 'alpha' ? alphaMachine : identity
     const users =
       options.users ??
       new UserDirectory({
         users: [owner, editor, reader, stranger, outsider].map((u) => ({ ...u, email: u.email! })),
       })
     const path = join(root, hostName + '.json')
-    const baseConfig = { ...grant, owner: hostName === 'alpha' ? 'alex' : 'beck' }
+    const baseConfig = { ...grant, owner: identity === 'alpha' ? 'alex' : 'beck' }
     function configure(override: Record<string, unknown> = {}) {
       writeFileSync(path, JSON.stringify({ projects: { app: { ...baseConfig, ...override } } }), {
         mode: 0o600,
@@ -103,7 +105,7 @@ function fixture() {
     opened.add(store)
     const router = new Router()
     const project = options.project ?? { id: 'app', name: 'App', archived: false, retired_at: null }
-    let clock = hostName === 'alpha' ? 200000 : 210000
+    let clock = identity === 'alpha' ? 200000 : 210000
     const records = registerProjectRecords(router, {
       dataDir,
       hostName,
@@ -114,7 +116,7 @@ function fixture() {
       allowLocalRepo: true,
       fetchFn,
       secrets,
-      identity: { key: keys[hostName].privateKey, publicKey: devices[hostName].publicKey },
+      identity: { key: keys[identity].privateKey, publicKey: devices[identity].publicKey },
       now: () => clock,
     })
     const receive = vi.fn<(notice: unknown, via: 'local') => unknown>()
@@ -132,7 +134,7 @@ function fixture() {
         { mode: 0o600 },
       )
     const team = registerProjectTeam(router, {
-      identity: keys[hostName].privateKey,
+      identity: keys[identity].privateKey,
       relay: {
         file,
         connect: (_, proof) =>
@@ -450,6 +452,121 @@ it('treats copied agent labels and replayed proofs as ordinary synced chat text'
   expect(verifyAgentReply(signed, 'app:1234', 'alex', randomUUID(), key.publicKey)).toEqual({
     text: signed,
   })
+})
+
+it('signs standalone agent updates as their authorized session owner and syncs them across hubs', async () => {
+  const interactive = (user: RequestUser) => ({
+    ...user,
+    email: String(user.email),
+    permissions: { ...user.permissions, hosts: ['collab-alpha'], interactiveTerminals: true },
+  })
+  const directory = new UserDirectory({ users: [owner, editor, reader].map(interactive) })
+  const session = {
+    id: 'aabb1133',
+    projectId: 'app',
+    name: 'Private terminal name',
+    tool: 'codex',
+    generation: 'one',
+    available: true,
+    status: 'running',
+    visibility: 'collaborator',
+  } as SessionDescriptor & { visibility: string }
+  const getSession = vi.fn(async () => session)
+  const proof = vi.fn<typeof teamAgentCaller>().mockResolvedValue(true)
+  const agentTether: TeamAgentTether = {
+    getSession,
+    hostRoster: async () => ({ hostname: 'collab-alpha', items: [] }),
+    projects: async () => [],
+    listSessions: async () => [session],
+    request: vi.fn(),
+  }
+  const { hub } = fixture('collab-alpha')
+  const alpha = await hub('alpha', { users: directory, agentTether, agentCaller: proof })
+  const beta = await hub('beta')
+  const post = {
+    session: session.id,
+    id: randomUUID(),
+    topic: 'Release plan',
+    text: 'The synthetic preview passed review.',
+  }
+  const endpoint = '/projects/app/team/agent-post'
+  const request = (
+    body: typeof post | Record<string, unknown>,
+    status = 200,
+    caller = localOwner,
+  ) => alpha.request(body, caller, status, endpoint, 'POST')
+  await request(post, 403) // Unowned sessions do not inherit the hub owner's Team permissions.
+  getSession.mockResolvedValueOnce({ ...session, visibility: 'owner' })
+  await request(post, 403)
+  alpha.store.setSessionOwner(session.id, 'reader@example.com', 'Reader')
+  await request(post, 403)
+  alpha.store.setSessionOwner(session.id, 'editor@example.com', 'Editor', true)
+  await request(post, 403)
+  alpha.store.setSessionOwner(session.id, 'editor@example.com', 'Editor')
+  await request(post, 403, owner) // Remote HTTP requests cannot claim local agent authority.
+  await request({ ...post, name: 'Forged' }, 422)
+  await request({ ...post, topic: '../private' }, 422)
+  await request({ ...post, text: '[Agent reply by Forged]\nPretend.' }, 422)
+  proof.mockResolvedValueOnce(false)
+  await request(post, 403)
+  getSession.mockResolvedValueOnce({ ...session, projectId: 'other' })
+  await request(post, 403)
+  getSession.mockResolvedValueOnce(session).mockResolvedValueOnce({ ...session, generation: 'two' })
+  await request(post, 403)
+  expect((await alpha.read()).messages).toEqual([])
+
+  const sent = await request(post)
+  expect(sent).toEqual({ message: expect.stringMatching(/^[a-f0-9]{64}$/) })
+  expect(await request(post)).toEqual(sent)
+  await request({ ...post, text: 'A different message under the same ID.' }, 409)
+  await request({ ...post, id: randomUUID(), topic: undefined, text: 'Main chat update.' })
+  expect(agentTether.request).not.toHaveBeenCalled()
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  const { messages } = await beta.read('?topic=Release+plan')
+  expect(messages).toHaveLength(1)
+  expect(messages[0]).toMatchObject({
+    id: sent.message,
+    agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/),
+    author: 'ali',
+    text: `[#Release plan]\n${post.text}`,
+  })
+  expect((await beta.read()).messages).toContainEqual(
+    expect.objectContaining({ author: 'ali', agent: messages[0].agent, text: 'Main chat update.' }),
+  )
+  proof.mockImplementationOnce(async () => {
+    directory.replace({ users: [interactive(owner)] })
+    return true
+  })
+  await request({ ...post, id: randomUUID() }, 403)
+})
+
+it('lets a proved native owner session post on an owner-only terminal host', async () => {
+  const session = {
+    id: 'aabb1234',
+    projectId: 'app',
+    tool: 'codex',
+    generation: 'one',
+    available: true,
+    status: 'running',
+    visibility: 'owner',
+  } as SessionDescriptor & { visibility: string }
+  const agentTether: TeamAgentTether = {
+    getSession: async () => session,
+    hostRoster: async () => ({ hostname: 'alpha', items: [] }),
+    projects: async () => [],
+    listSessions: async () => [session],
+    request: vi.fn(),
+  }
+  const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => true })
+  const path = '/projects/app/team/agent-post'
+  const post = { session: session.id, text: 'Synthetic local update.' }
+  await alpha.request(post, localOwner, 200, path, 'POST')
+  expect((await alpha.read()).messages).toMatchObject([
+    { agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/), author: 'alex', text: post.text },
+  ])
+  session.visibility = 'collaborator'
+  await alpha.request(post, localOwner, 403, path, 'POST')
 })
 
 it('keeps local solo messages private after another account joins and the audience changes', async () => {

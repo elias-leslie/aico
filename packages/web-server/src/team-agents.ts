@@ -16,6 +16,8 @@ export type TeamAgentTether = Pick<
   TetherClient,
   'listSessions' | 'getSession' | 'projects' | 'request' | 'hostRoster'
 >
+// The local Tether session detail includes the audience without exposing owner email.
+type LocalSession = SessionDescriptor & { visibility?: 'owner' | 'shared' | 'collaborator' }
 const SESSION_ID = /^[0-9a-f]{8}$/
 const LABEL = /[^\p{L}\p{N} ._()-]/gu
 const REPLY = /^\[Agent reply by ([\p{L}\p{N} ._()-]{1,80})\]$/mu
@@ -80,6 +82,8 @@ export function verifyAgentReply(
 }
 
 export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: string) {
+  const unavailable = () => new HttpError(403, 'This agent is unavailable for this project.')
+
   function canAct(user?: RequestUser) {
     return (
       (!user?.multiUser || user.role === 'owner' || user.permissions.interactiveTerminals) &&
@@ -154,8 +158,44 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
         session.generation !== generation ||
         !eligible(project, session, user)
       )
-        throw new HttpError(403, 'This agent is unavailable for this project.')
+        throw unavailable()
       return session
+    },
+    async postingSession(
+      project: string,
+      id: string,
+      localOwner: RequestUser,
+      resolveOwner: (email: string) => RequestUser,
+      prove: (session: SessionDescriptor) => Promise<boolean>,
+    ) {
+      if (!SESSION_ID.test(id)) throw unavailable()
+      const read = (): Promise<LocalSession> => tetherCall(() => tether.getSession(id))
+      const allowsUnregisteredOwner = !canCollaboratorInteractOnHost(
+        { ...localOwner, multiUser: true, role: 'collaborator' },
+        null,
+        { localHostName: hostName },
+      )
+      const actor = (session: LocalSession) => {
+        const owner = store.sessionOwner(id, true)
+        if (owner?.machineScoped || (!owner && !allowsUnregisteredOwner)) throw unavailable()
+        const user = owner ? resolveOwner(owner.email) : localOwner
+        if (
+          session.id !== id ||
+          session.visibility !== user.role ||
+          !eligible(project, session, user)
+        )
+          throw unavailable()
+        return user
+      }
+      const session = await read()
+      const before = actor(session)
+      await requireLocalHost(before)
+      if (!(await prove(session))) throw unavailable()
+      const current = await read()
+      const user = actor(current)
+      if (current.generation !== session.generation || user.email !== before.email)
+        throw unavailable()
+      return { session: current, user }
     },
     async start(project: string, user: RequestUser | undefined, reauthorize: () => void) {
       await requireLocalHost(user)

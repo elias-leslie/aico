@@ -801,7 +801,9 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
     if (
       verb === 'team' &&
-      (rest[0] === 'reply' || (rest[0] === 'read' && rest.includes('--agent')))
+      (rest[0] === 'reply' ||
+        rest[0] === 'post' ||
+        (rest[0] === 'read' && rest.includes('--agent')))
     ) {
       cli.selectedEnv = (options.ownEnv ?? withOwnWidget)(cli.selectedEnv)
       return delegate([verb, ...rest])

@@ -64,6 +64,7 @@ describe('CLI cutover', () => {
       ['team', 'read', '--help'],
       ['team', 'read', '--at', 'a'.repeat(64)],
       ['team', 'read', '--topic', 'Launch plan'],
+      ['team', 'post', '--topic', 'Launch plan'],
     ]) {
       expect(await h.go(['-P', 'shared', ...args])).toBe(0)
       expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
