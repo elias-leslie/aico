@@ -148,9 +148,17 @@ function projectRoot(
   return projects.find((p) => p.id === project)?.root || (project === 'aico' ? io.repoRoot : '')
 }
 
-function routes(policy: Policy, io: CaretakerIo, cwd = io.repoRoot, health?: ModelHealth[]) {
+function routes(
+  policy: Policy,
+  io: CaretakerIo,
+  cwd = io.repoRoot,
+  health?: ModelHealth[],
+  manual = false,
+) {
+  const enabled = () => manual || automaticAi(io.dataDir)[health ? 'diagnosis' : 'providerChecks']
   return {
     sub: async (model: string, question: string, schema?: unknown, effort?: string) => {
+      if (!enabled()) return { failed: 'Automatic checks are off.', stop: true }
       const { outcome } = await ask(
         {
           model,
@@ -185,6 +193,7 @@ function routes(policy: Policy, io: CaretakerIo, cwd = io.repoRoot, health?: Mod
           }
     },
     free: async (model: string, question: string) => {
+      if (!enabled()) throw new Error('Automatic checks are off.')
       const settle = beginModelActivity(io.dataDir, {
         source: health ? 'caretaker' : 'provider-check',
         provider: 'google',
@@ -212,11 +221,12 @@ async function askModels(
   text: string,
   skipSub: boolean,
   project: string,
+  manual = false,
 ): Promise<ModelAnswer | { failed: string }> {
   const health: ModelHealth[] = []
   const cwd = projectRoot(io, project)
   if (!cwd && !skipSub) return { failed: 'Cannot verify the local project for diagnosis' }
-  const via = routes(policy, io, cwd, health)
+  const via = routes(policy, io, cwd, health, manual)
   const choices = skipSub
     ? []
     : diagnosisModels(policy, await availableRoutes(io, policy.role, project))
@@ -555,6 +565,7 @@ async function checkRoutes(io: CaretakerIo, policy: Policy, state: CaretakerStat
   if (state.routesAt && now - state.routesAt < policy.route_check_hours * 3600_000) return
   state.routesAt = now
   const { state: shown, meaning } = await routeCheck(policy, routes(policy, io))
+  if (!automaticAi(io.dataDir).providerChecks) return
   // Due with the first pass after route_check_hours: a pass from now, then that long.
   const { next_run, run_by, run_id } = jobSchedule('caretaker', io.env)
   const due = next_run
@@ -631,6 +642,8 @@ async function drill(io: CaretakerIo, args: string[]): Promise<number> {
         // Only the drill row: the real rows are the real pass's business.
         rows: async () => (await deps(io, policy).rows()).filter((row) => row.id === DRILL_ROW()),
         wakeFixAgent: undefined,
+        ask: (text, project) =>
+          askModels(policy, io, text, args.includes('--free-tier'), project, true),
       },
       args.includes('--free-tier'),
     )
@@ -690,7 +703,7 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
     const projects = io.projects ?? registryProjects(io.env)
     const settings = automaticAi(io.dataDir)
     const caretaker = deps({ ...io, projects }, POLICY, {
-      diagnosisEnabled: settings.diagnosis,
+      diagnosisEnabled: () => settings.diagnosis && automaticAi(io.dataDir).diagnosis,
       ...(!settings.repairs && { wakeFixAgent: undefined }),
     })
     const rows = await caretaker.rows()

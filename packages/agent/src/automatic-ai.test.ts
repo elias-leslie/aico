@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   AutomaticBillingPaused,
   automaticAi,
@@ -20,7 +20,10 @@ const meta = { project: 'p', model: 'light', provider: 'example', transport: 'cl
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'aico-model-activity-'))
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.unstubAllEnvs()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 it('keeps the toggles independent across reopens and refuses partial invalid writes', async () => {
   expect(automaticAi(dir).billing).toBe(true)
@@ -121,4 +124,36 @@ it('stops a queued batch switched off after admission without changing interacti
   })
   end('done', { input: 0, output: 0 })
   expect(modelActivity(dir, 0).rows[0]).toMatchObject({ completed: 1, measured: 0, tokens: null })
+})
+
+it('uses Web’s store when only AICO_WEB_DB is set and pauses on unreadable settings', async () => {
+  vi.stubEnv('AICO_WEB_DB', join(dir, 'web.db'))
+  vi.stubEnv('AICO_DATA_DIR', undefined)
+  saveAutomaticAi(dir, { billing: false })
+  expect(automaticBillingAvailable()).toBe(false)
+  await expect(withAutomaticBilling('sample', async () => 42)).rejects.toThrow(
+    AutomaticBillingPaused,
+  )
+  const db = openAgentDb(agentDbPath(dir))
+  db.exec('PRAGMA user_version=9999')
+  db.close()
+  expect(automaticAi()).toMatchObject({
+    billing: false,
+    providerChecks: false,
+    diagnosis: false,
+    repairs: false,
+  })
+  expect(automaticBillingAvailable()).toBe(false)
+  expect(() => modelActivity(dir, 0)).toThrow()
+})
+
+it('attributes job calls without persisting arbitrary arguments or overriding known routes', () => {
+  beginModelActivity(dir, { ...meta, job: 'nightly' })('done')
+  beginModelActivity(dir, { ...meta, job: 'nightly', source: 'provider-check' })('done')
+  beginModelActivity(dir, { ...meta, job: 'nightly private words' })('done')
+  expect(
+    modelActivity(dir, 0)
+      .rows.map((row) => row.source)
+      .sort(),
+  ).toEqual(['job:nightly', 'other', 'provider-check'])
 })

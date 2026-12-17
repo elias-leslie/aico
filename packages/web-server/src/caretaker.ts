@@ -139,7 +139,7 @@ export interface Answer {
 export type ModelAnswer = Answer & { model: string }
 
 export interface CaretakerDeps {
-  diagnosisEnabled?: boolean
+  diagnosisEnabled?(): boolean
   now(): number
   /** The rows as a reader sees them. */
   rows(): Promise<ProblemRow[]>
@@ -664,7 +664,7 @@ export async function pass(
         state.episodes[id] = episode
       return
     }
-    if (deps.diagnosisEnabled === false) {
+    if (deps.diagnosisEnabled?.() === false) {
       if (serious) await tellUntried(row, 'Automatic diagnosis is off. No action was taken.')
       return
     }
@@ -690,6 +690,7 @@ export async function pass(
       .ask(question(policy, row, candidates, logs), projectOf(row))
       .catch((error: Error) => ({ failed: error.message }))
     if ('failed' in answer) {
+      if (deps.diagnosisEnabled?.() === false) return
       state.askAfter = now + policy.no_model_wait_minutes * 60_000
       state.unanswered ??= []
       if (!state.unanswered.includes(id)) state.unanswered.push(id)

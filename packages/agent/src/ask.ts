@@ -26,7 +26,12 @@ import { Catalog, contextDbPath, route } from '@aico/context'
 import { agyAnswerFlags, agyReaderFlags } from '@aico/shared/agy-lockdown'
 import type { AssistantMessage, Models } from '@earendil-works/pi-ai'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
-import { beginModelActivity, inAutomaticBilling, type UsageSource } from './automatic-ai'
+import {
+  activityDirectory,
+  beginModelActivity,
+  inAutomaticBilling,
+  type UsageSource,
+} from './automatic-ai'
 import { dataDir } from './cli'
 import { codexAnswer } from './codex-answer'
 import { issueOf, type ModelHealth, observeModel, recordModelHealth } from './model-health'
@@ -298,6 +303,7 @@ async function viaClaude(
   deps: AskDeps,
   silenceMs: number,
   scratch: string,
+  dispatch: () => void,
 ): Promise<Answer> {
   const args = [
     '-p',
@@ -319,6 +325,7 @@ async function viaClaude(
   if (req.effort) args.push('--effort', req.effort)
   if (schema !== undefined) args.push('--json-schema', JSON.stringify(schema))
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !API_ENV.test(k)))
+  dispatch()
   const run = await runCli(deps.bins?.claude ?? 'claude', args, prompt, env, scratch, silenceMs)
   if (run.silent) return silentOutcome(entry.id, silenceMs)
   if (run.missing)
@@ -412,6 +419,7 @@ async function viaAgy(
   harness: Harness,
   silenceMs: number,
   scratch: string,
+  dispatch: () => void,
 ): Promise<Answer> {
   const nativeSchema =
     schema !== undefined && !req.images?.length && !req.publicSearch && !req.schemaInPrompt
@@ -463,6 +471,7 @@ async function viaAgy(
       },
       tokens: NO_TOKENS,
     }
+  dispatch()
   const run = await runCli(deps.bins?.agy ?? 'agy', args, null, process.env, scratch, silenceMs)
   if (run.silent) return silentOutcome(entry.id, silenceMs)
   if (run.missing)
@@ -538,10 +547,12 @@ async function viaOllama(
   silenceMs: number,
   egress: Egress,
   env: NodeJS.ProcessEnv,
+  dispatch: () => void,
 ): Promise<Answer> {
   const base = env.AICO_OLLAMA_URL || harness.ask.ollama_url
   const denied = transportRefusal(egress, model, base)
   if (denied) return { outcome: denied, tokens: NO_TOKENS }
+  dispatch()
   const watch = silenceWatch(silenceMs)
   const arm = watch.arm
   arm()
@@ -615,6 +626,7 @@ async function viaPiCli(
   deps: AskDeps,
   silenceMs: number,
   scratch: string,
+  dispatch: () => void,
 ): Promise<Answer> {
   const model = entry.id.slice(entry.provider.length + 1)
   const args = [
@@ -635,6 +647,7 @@ async function viaPiCli(
     system,
   ]
   if (req.effort) args.push('--thinking', req.effort)
+  dispatch()
   const run = await runCli(deps.bins?.pi ?? 'pi', args, prompt, process.env, scratch, silenceMs)
   if (run.silent) return silentOutcome(entry.id, silenceMs)
   if (run.missing)
@@ -708,6 +721,7 @@ async function viaPi(
   harness: Harness,
   silenceMs: number,
   egress: Egress,
+  dispatch: () => void,
 ): Promise<Answer> {
   const provider = (harness.providers as Record<string, string>)[entry.provider] as string
   const name = entry.id.startsWith(`${entry.provider}/`)
@@ -728,6 +742,7 @@ async function viaPi(
       tokens: NO_TOKENS,
     }
   const level = thinking(model, req.effort ?? 'medium')
+  dispatch()
   const watch = silenceWatch(silenceMs)
   const arm = watch.arm
   arm()
@@ -932,9 +947,10 @@ export async function ask(
   const user = [files, req.question].filter(Boolean).join('\n\n')
   const scratch = mkdtempSync(join(tmpdir(), 'aico-ask-'))
   let answer: Answer
-  try {
+  const dispatch = () => {
     if (inAutomaticBilling() || (!deps.context && !deps.bins && !deps.models)) {
-      settle = beginModelActivity(dataDir(env), {
+      settle = beginModelActivity(activityDirectory(env), {
+        job: env.AICO_JOB_KIND,
         source: req.usageSource,
         project,
         model: entry.id,
@@ -942,6 +958,9 @@ export async function ask(
         transport: run,
       })
     }
+  }
+  try {
+    if (run === 'codex') dispatch()
     if (run === 'codex') {
       const watch = silenceWatch(silenceMs)
       try {
@@ -969,6 +988,7 @@ export async function ask(
               deps,
               silenceMs,
               scratch,
+              dispatch,
             )
           : run === 'agy'
             ? await viaAgy(
@@ -980,12 +1000,23 @@ export async function ask(
                 harness,
                 silenceMs,
                 scratch,
+                dispatch,
               )
             : run === 'pi-cli'
-              ? await viaPiCli(entry, user, system, req, deps, silenceMs, scratch)
+              ? await viaPiCli(entry, user, system, req, deps, silenceMs, scratch, dispatch)
               : run === 'ollama'
-                ? await viaOllama(entry.id, user, system, req, harness, silenceMs, egress, env)
-                : await viaPi(entry, user, system, req, deps, harness, silenceMs, egress)
+                ? await viaOllama(
+                    entry.id,
+                    user,
+                    system,
+                    req,
+                    harness,
+                    silenceMs,
+                    egress,
+                    env,
+                    dispatch,
+                  )
+                : await viaPi(entry, user, system, req, deps, harness, silenceMs, egress, dispatch)
   } catch (error) {
     settle?.('error')
     throw error

@@ -3,6 +3,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import Link from 'next/link'
 import { useState } from 'react'
+import { Switch } from '@/components/settings/kit'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { compact } from '@/lib/quota-usage'
 import styles from './AutomaticAiPanel.module.css'
@@ -24,7 +25,7 @@ const sources = {
   other: 'Other model request',
 }
 type Activity = {
-  source: keyof typeof sources
+  source: keyof typeof sources | `job:${string}`
   project: string
   provider: string
   model: string
@@ -53,7 +54,11 @@ function ActivityEntry({ row }: { row: Activity }) {
   return (
     <li className={styles.entry}>
       <div>
-        <strong>{sources[row.source]}</strong>
+        <strong>
+          {row.source.startsWith('job:')
+            ? `Scheduled · ${row.source.slice(4)}`
+            : sources[row.source as keyof typeof sources]}
+        </strong>
         {row.project && <> · {row.project}</>}
         <small>
           {[row.provider, row.model, row.transport].filter(Boolean).join(' · ')}
@@ -125,28 +130,25 @@ export function AutomaticAiPanel() {
     label: string,
     note: string,
   ) => (
-    <label className={styles.toggle}>
+    <div className={styles.toggle}>
       <span>
         <strong>{label}</strong>
         <small>{note}</small>
       </span>
-      <input
-        type="checkbox"
-        role="switch"
-        aria-checked={settings?.[key] ?? false}
-        aria-label={label}
+      <Switch
+        label={label}
         checked={settings?.[key] ?? false}
         disabled={disabled}
-        onChange={(event) =>
-          save.mutate({ [key]: event.currentTarget.checked })
-        }
+        onChange={(on) => save.mutate({ [key]: on })}
       />
-    </label>
+    </div>
   )
   const count = data?.billingUsed ?? 0
   const cap = settings?.billingDailyLimit ?? 0
   const draft = limit ?? (cap ? String(cap) : '')
-  const valid = /^\d*$/.test(draft) && Number.isSafeInteger(Number(draft))
+  const valid =
+    draft === '' ||
+    (/^[1-9]\d*$/.test(draft) && Number.isSafeInteger(Number(draft)))
   const summary = settings
     ? [
         !settings.billing
@@ -216,7 +218,7 @@ export function AutomaticAiPanel() {
                 <small>
                   {valid
                     ? `${count} used today${cap ? ` of ${cap}` : ''}. Each fallback counts. Clear the limit for unlimited review.`
-                    : 'Enter a whole number or leave it blank.'}
+                    : 'Use a positive whole number. To stop requests, turn off automatic billing review.'}
                 </small>
               </div>
               <div>

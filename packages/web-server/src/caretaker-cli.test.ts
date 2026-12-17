@@ -504,3 +504,14 @@ it('keeps the Status pass alive without probes, diagnosis or new launches', asyn
   ).toMatchObject({ woken: false, reason: 'Automatic repairs are off' })
   expect(run).toHaveBeenCalledTimes(1)
 })
+
+it('rechecks the provider switch before contacting a second service in the same pass', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ rows: [] }))
+  ask.mockImplementationOnce(async () => {
+    saveAutomaticAi(io.dataDir, { providerChecks: false })
+    return { outcome: { kind: 'done', text: 'ready' } }
+  })
+  expect(await runCaretakerCli(['run'], { ...io, projects: [] })).toBe(0)
+  expect(ask).toHaveBeenCalledTimes(1)
+  expect(generate).not.toHaveBeenCalled()
+})

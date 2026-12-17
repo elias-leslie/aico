@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { aicoDataDir } from '@aico/shared/data-dir'
 import { maskSecrets } from '@aico/shared/secrets'
 import { type Database, transaction } from '@aico/store'
@@ -8,13 +9,16 @@ import { agentDbPath, openAgentDb } from './transcript'
 
 export type AutomaticAi = typeof defaults
 export type UsageSource = 'billing' | 'caretaker' | 'provider-check' | 'other'
-type Source = UsageSource | 'automatic-billing' | 'repair-launch'
+type Source = UsageSource | 'automatic-billing' | 'repair-launch' | `job:${string}`
 const billing = new AsyncLocalStorage<{ project: string; dir: string }>()
 export class AutomaticBillingPaused extends Error {}
 export class InvalidAutomaticAi extends Error {}
 
-function directory() {
-  return aicoDataDir(process.env)
+/** Match Web's dataDirPath even on a hub configured with only AICO_WEB_DB. */
+export function activityDirectory(env = process.env) {
+  return !env.AICO_DATA_DIR?.trim() && env.AICO_WEB_DB
+    ? resolve(dirname(env.AICO_WEB_DB))
+    : aicoDataDir(env)
 }
 
 function withDb<T>(dir: string, fn: (db: Database) => T): T {
@@ -44,9 +48,20 @@ function settings(db: Database): AutomaticAi {
   return row ? { ...defaults, ...validate(JSON.parse(String(row.settings))) } : { ...defaults }
 }
 
-export function automaticAi(dir = directory()): AutomaticAi {
+export function automaticAi(dir = activityDirectory()): AutomaticAi {
   if (!existsSync(agentDbPath(dir))) return { ...defaults }
-  return withDb(dir, settings)
+  try {
+    return withDb(dir, settings)
+  } catch {
+    // The owner endpoint reads settings directly to surface the error. Keep ordinary checks working.
+    return {
+      billing: false,
+      billingDailyLimit: 0,
+      repairs: false,
+      diagnosis: false,
+      providerChecks: false,
+    }
+  }
 }
 
 export function saveAutomaticAi(dir: string, patch: unknown): AutomaticAi {
@@ -83,9 +98,13 @@ function available(db: Database, now: number) {
   return rule.billing && (!rule.billingDailyLimit || countToday(db, now) < rule.billingDailyLimit)
 }
 
-export function automaticBillingAvailable(dir = directory()): boolean {
+export function automaticBillingAvailable(dir = activityDirectory()): boolean {
   if (!existsSync(agentDbPath(dir))) return defaults.billing
-  return withDb(dir, (db) => available(db, Date.now()))
+  try {
+    return withDb(dir, (db) => available(db, Date.now()))
+  } catch {
+    return false
+  }
 }
 
 export function inAutomaticBilling() {
@@ -95,7 +114,7 @@ export function inAutomaticBilling() {
 export async function withAutomaticBilling<T>(
   project: string,
   fn: () => Promise<T>,
-  dir = directory(),
+  dir = activityDirectory(),
 ): Promise<T> {
   if (!automaticBillingAvailable(dir))
     throw new AutomaticBillingPaused(
@@ -117,7 +136,8 @@ interface RequestInfo {
   provider: string
   model: string
   transport: string
-  source?: Source
+  source?: UsageSource | 'automatic-billing' | 'repair-launch'
+  job?: string
 }
 
 /** Reserve one actual provider attempt, including each fallback. A crashed call stays incomplete.
@@ -145,7 +165,10 @@ function reserve(dir: string, info: RequestInfo) {
   const context = billing.getStore()
   const target = context?.dir ?? dir
   const now = Date.now()
-  const source = context ? 'automatic-billing' : (info.source ?? 'other')
+  const job = info.job && /^[a-z0-9][a-z0-9_.-]*$/iu.test(info.job) ? identifier(info.job) : ''
+  const source: Source = context
+    ? 'automatic-billing'
+    : (info.source ?? (job ? `job:${job}` : 'other'))
   const id = withDb(target, (db) =>
     transaction(db, () => {
       if (context && !available(db, now))

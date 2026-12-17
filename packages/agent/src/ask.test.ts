@@ -1010,3 +1010,21 @@ it('meters the dispatched model once and blocks a fallback before launching its 
     }),
   ])
 })
+
+it('does not use a billing request when a local Antigravity preflight rejects the input', async () => {
+  const store = join(dir, 'billing-preflight')
+  const agy = fakeBin('unused-agy', echoing(agyResult({})))
+  await withAutomaticBilling(
+    'example',
+    async () => {
+      const result = await ask(request('gemini-3.8-flash', { question: 'x'.repeat(131072) }), {
+        context,
+        bins: { agy },
+      })
+      expect(result.outcome).toMatchObject({ kind: 'bad_input', too_big: true })
+      expect(existsSync(agy + '.args')).toBe(false)
+    },
+    store,
+  )
+  expect(modelActivity(store, 0).billingUsed).toBe(0)
+})

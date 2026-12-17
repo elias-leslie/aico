@@ -39,38 +39,10 @@
   align-items: center;
   gap: 14px;
   padding: 12px 0;
-  cursor: pointer;
 }
 .toggle + .toggle,
 .entry {
   border-top: 1px solid var(--paper-veil);
-}
-.toggle input {
-  appearance: none;
-  flex: none;
-  border: 1px solid var(--mist);
-  width: 36px;
-  height: 21px;
-  border-radius: 16px;
-  cursor: pointer;
-  margin: 0;
-}
-.toggle input::before {
-  display: block;
-  content: "";
-  width: 13px;
-  height: 13px;
-  border-radius: 50%;
-  margin: 3px;
-  background: var(--mist);
-}
-.toggle input:checked {
-  background: var(--beacon);
-  border-color: var(--beacon);
-}
-.toggle input:checked::before {
-  transform: translateX(15px);
-  background: var(--paper);
 }
 .panel small,
 .entry time {
@@ -144,13 +116,5 @@
   }
   .panel form input {
     font-size: 16px;
-  }
-}
-@media (forced-colors: active) {
-  .toggle input {
-    appearance: auto;
-  }
-  .toggle input::before {
-    display: none;
   }
 }

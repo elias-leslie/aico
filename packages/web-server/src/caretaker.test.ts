@@ -763,14 +763,14 @@ describe('caretaker deploy handling and short-lived fixing-agent wake', () => {
 
 it('observes new failures with diagnosis off and handles the pending failure once enabled', async () => {
   const h = harness([job], () => ({ diagnosis: 'Fix', action: 'rerun-x' }))
-  h.deps.diagnosisEnabled = false
+  h.deps.diagnosisEnabled = () => false
   await h.go()
   h.advance(20)
   await h.go()
   expect(h.questions).toHaveLength(0)
   expect(h.state.calls).toBe(0)
   expect(h.ran).toHaveLength(0)
-  h.deps.diagnosisEnabled = true
+  h.deps.diagnosisEnabled = () => true
   await h.go()
   expect(h.questions).toHaveLength(1)
 })
