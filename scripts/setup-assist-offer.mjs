@@ -90,6 +90,26 @@ export function listen(folder, id, offer) {
   return server
 }
 
+// Reading process.stdin switches the pipe to nonblocking mode. The issuer
+// may still be waiting on the network when this process starts.
+export async function readIssuer(input) {
+  const bytes = Buffer.alloc(3000)
+  let size = 0
+  try {
+    for await (const chunk of input) {
+      try {
+        check(size + chunk.length <= bytes.length)
+        size += chunk.copy(bytes, size)
+      } finally {
+        chunk.fill(0)
+      }
+    }
+    return Buffer.from(bytes.subarray(0, size).toString('utf8').trim())
+  } finally {
+    bytes.fill(0)
+  }
+}
+
 async function run() {
   process.umask(0o077)
   const [option, file, ...extra] = process.argv.slice(2)
@@ -97,9 +117,7 @@ async function run() {
   const stat = lstatSync(file)
   check(stat.isFile() && stat.uid === process.getuid() && !(stat.mode & 0o077))
   const profile = JSON.parse(readFileSync(file, 'utf8'))
-  const bytes = readFileSync(0)
-  const token = Buffer.from(bytes.toString('utf8').trim())
-  bytes.fill(0)
+  const token = await readIssuer(process.stdin)
   const offer = makeOffer(profile, token)
   const folder = process.env.XDG_RUNTIME_DIR || '/run/user/' + process.getuid()
   const server = listen(folder, profile.id, offer)

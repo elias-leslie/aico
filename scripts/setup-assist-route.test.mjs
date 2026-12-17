@@ -4,8 +4,9 @@ import { lstatSync, mkdtempSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { expect, it, onTestFinished } from 'vitest'
-import { listen, makeOffer } from './setup-assist-offer.mjs'
+import { listen, makeOffer, readIssuer } from './setup-assist-offer.mjs'
 import {
   browserSettings,
   claim,
@@ -180,4 +181,15 @@ it('refuses personal hosts, mismatched credentials, extra private fields, change
   expect(() => browserSettings(p, settings, overview)).toThrow()
   expect(unit).toContain('LoadCredentialEncrypted=')
   expect(unit).toContain('--token-file %d/')
+})
+
+it('waits for a delayed issuer and reads its entire bounded reply', async () => {
+  const stream = new PassThrough()
+  const result = readIssuer(stream)
+  await Promise.resolve()
+  stream.write('example')
+  await Promise.resolve()
+  stream.end('-fixture\n')
+  expect((await result).toString()).toBe('example-fixture')
+  await expect(readIssuer([Buffer.alloc(3001)])).rejects.toThrow()
 })
