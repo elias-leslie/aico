@@ -266,35 +266,40 @@ function WorkRecords({
                 >
                   <label>
                     Work title
-                    <input
-                      className="lantern-input"
-                      value={title}
-                      maxLength={240}
-                      disabled={update.isPending}
-                      onChange={(event) => setTitle(event.target.value)}
-                      required
-                    />
+                    <span className="lantern-field">
+                      <input
+                        placeholder="What are you changing?"
+                        value={title}
+                        maxLength={240}
+                        disabled={update.isPending}
+                        onChange={(event) => setTitle(event.target.value)}
+                        required
+                      />
+                    </span>
                   </label>
                   <label>
                     Branch
-                    <input
-                      className="lantern-input"
-                      value={branch}
-                      maxLength={2000}
-                      disabled={update.isPending}
-                      onChange={(event) => setBranch(event.target.value)}
-                    />
+                    <span className="lantern-field">
+                      <input
+                        placeholder="Your working branch"
+                        value={branch}
+                        maxLength={2000}
+                        disabled={update.isPending}
+                        onChange={(event) => setBranch(event.target.value)}
+                      />
+                    </span>
                   </label>
                   <label>
                     Repository paths
-                    <textarea
-                      className="lantern-input"
-                      rows={2}
-                      value={pathText}
-                      disabled={update.isPending}
-                      onChange={(event) => setPathText(event.target.value)}
-                      placeholder="One file or folder per line"
-                    />
+                    <span className="lantern-field area">
+                      <textarea
+                        rows={2}
+                        value={pathText}
+                        disabled={update.isPending}
+                        onChange={(event) => setPathText(event.target.value)}
+                        placeholder="One file or folder per line"
+                      />
+                    </span>
                   </label>
                   {invalidPath && (
                     <p className={styles.warning} role="alert">
