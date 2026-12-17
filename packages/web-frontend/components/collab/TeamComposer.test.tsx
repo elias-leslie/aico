@@ -1,0 +1,300 @@
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { useState } from 'react'
+import { expect, it, vi } from 'vitest'
+import type {
+  Team,
+  TeamAction,
+  TeamMember,
+  TeamMessage,
+} from '@/lib/api/project-team'
+import { emptyDraft, TeamComposer, type TeamDraft } from './TeamComposer'
+
+const member = (id: string, name: string): TeamMember => ({
+  id,
+  name,
+  state: 'offline',
+  focus: null,
+  lastSeen: null,
+  sessions: [],
+})
+
+const team: Team = {
+  roomId: 'current-room',
+  revision: 'revision',
+  older: false,
+  localHistory: false,
+  enabled: true,
+  canSend: true,
+  me: 'me',
+  remote: false,
+  members: [
+    member('me', 'Nadia'),
+    member('nate', 'Nate Freeman'),
+    member('nia', 'Nia White'),
+  ],
+  messages: [],
+  unread: 0,
+  heartbeatMs: 20000,
+}
+
+const message: TeamMessage = {
+  id: 'message-id',
+  author: 'nate',
+  name: 'Nate Freeman',
+  text: 'Can you review this?\nThe second line is context.',
+  attachments: [],
+  state: 'local',
+  at: 1,
+  unread: false,
+  notified: false,
+  mentions: ['me'],
+}
+
+type Send = Extract<TeamAction, { action: 'send' }>
+
+function setup({
+  initial = emptyDraft,
+  reply = null,
+  topic,
+  current = team,
+  send = vi.fn<(body: Send) => Promise<void>>().mockResolvedValue(undefined),
+}: {
+  initial?: TeamDraft
+  reply?: TeamMessage | null
+  topic?: string
+  current?: Team
+  send?: (body: Send) => Promise<void>
+} = {}) {
+  const cancel = vi.fn()
+  function Harness() {
+    const [draft, save] = useState(initial)
+    const [quote, setQuote] = useState(reply)
+    return (
+      <TeamComposer
+        project="app"
+        team={current}
+        draft={draft}
+        save={save}
+        send={send}
+        reply={quote}
+        topic={topic}
+        onCancelReply={() => {
+          setQuote(null)
+          cancel()
+        }}
+      />
+    )
+  }
+  render(<Harness />)
+  const input = screen.getByRole<HTMLTextAreaElement>('textbox', {
+    name: 'Message the team',
+  })
+  const enter = () => fireEvent.keyDown(input, { key: 'Enter' })
+  const type = (value: string) =>
+    fireEvent.change(input, {
+      target: {
+        value,
+        selectionStart: value.length,
+        selectionEnd: value.length,
+      },
+    })
+  return { input, enter, type, send, cancel }
+}
+
+it('suggests only other room members and selects the highlighted notification with the keyboard', async () => {
+  const { input, type, enter, send } = setup()
+  input.focus()
+  type('Please take a look @N')
+  const suggestions = screen.getByRole('listbox', {
+    name: 'Choose someone to notify',
+  })
+  expect(
+    within(suggestions).queryByRole('option', { name: 'Nadia' }),
+  ).toBeNull()
+  expect(
+    within(suggestions).getByRole('option', { name: 'Nate Freeman' }),
+  ).toHaveAttribute('aria-selected', 'true')
+  fireEvent.keyDown(input, { key: 'ArrowDown' })
+  expect(
+    within(suggestions).getByRole('option', { name: 'Nia White' }),
+  ).toHaveAttribute('aria-selected', 'true')
+  enter()
+  expect(send).not.toHaveBeenCalled()
+  expect(input).toHaveValue('Please take a look @Nia White ')
+  expect(input).toHaveFocus()
+  expect(
+    screen.getByRole('list', { name: 'People to notify' }),
+  ).toHaveTextContent('Nia White')
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Please take a look @Nia White',
+        roomId: team.roomId,
+        notify: ['nia'],
+      }),
+    ),
+  )
+  await waitFor(() => expect(input).toHaveValue(''))
+})
+
+it('dismisses suggestions without notifying anyone and ignores email addresses', async () => {
+  const { input, type, enter, send } = setup()
+  type('Write to nate@example.org')
+  expect(screen.queryByRole('listbox')).toBeNull()
+  type('Thanks @nate')
+  expect(screen.getByRole('listbox')).toBeVisible()
+  expect(fireEvent.keyDown(input, { key: 'Escape' })).toBe(false)
+  expect(screen.queryByRole('listbox')).toBeNull()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Thanks @nate',
+        notify: [],
+      }),
+    ),
+  )
+})
+
+it('lets a user remove an explicit notification without changing their text', async () => {
+  const { input, type, enter, send } = setup()
+  type('@Nat')
+  fireEvent.click(screen.getByRole('option', { name: 'Nate Freeman' }))
+  expect(input).toHaveValue('@Nate Freeman ')
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'Remove notification for Nate Freeman',
+    }),
+  )
+  expect(input).toHaveValue('@Nate Freeman ')
+  expect(screen.queryByRole('list', { name: 'People to notify' })).toBeNull()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ notify: [] })),
+  )
+})
+
+it('lets the separate notification picker add someone without editing the message', async () => {
+  const { input, type, enter, send } = setup()
+  type('Draft text')
+  fireEvent.click(screen.getByRole('button', { name: 'Notify people' }))
+  const nate = screen.getByRole('checkbox', { name: 'Nate Freeman' })
+  expect(nate).toHaveFocus()
+  fireEvent.click(nate)
+  expect(input).toHaveValue('Draft text')
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Draft text',
+        notify: ['nate'],
+      }),
+    ),
+  )
+})
+
+it('focuses a reply without editing the draft and preserves the quote across an exact retry', async () => {
+  const send = vi
+    .fn<(body: Send) => Promise<void>>()
+    .mockRejectedValueOnce(new Error('Disconnected'))
+    .mockResolvedValueOnce(undefined)
+  const { input, type, enter, cancel } = setup({ reply: message, send })
+  expect(input).toHaveFocus()
+  expect(input).toHaveValue('')
+  expect(screen.getByText('Replying to Nate Freeman')).toBeVisible()
+  type('I’ll review it.')
+  enter()
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Your draft is still here.',
+  )
+  expect(input).toHaveValue('I’ll review it.')
+  expect(screen.getByText('Replying to Nate Freeman')).toBeVisible()
+  expect(cancel).not.toHaveBeenCalled()
+  const first = send.mock.calls[0][0]
+  expect(first).toMatchObject({
+    text: '> Nate Freeman: Can you review this? The second line is context.\n\nI’ll review it.',
+    notify: [],
+  })
+  enter()
+  await waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+  expect(send.mock.calls[1][0]).toEqual(first)
+  expect(input).toHaveValue('')
+})
+
+it('shows an attached filename in a quote and canceling leaves the draft intact', async () => {
+  const { input, enter, send, cancel } = setup({
+    initial: { ...emptyDraft, text: 'I have it.' },
+    reply: {
+      ...message,
+      text: '',
+      attachments: [
+        { id: 'file', name: 'review.pdf', type: 'application/pdf', size: 184 },
+      ],
+    },
+  })
+  expect(screen.getByText('review.pdf')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel reply' }))
+  expect(input).toHaveValue('I have it.')
+  expect(cancel).toHaveBeenCalledOnce()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'I have it.',
+        notify: [],
+      }),
+    ),
+  )
+})
+
+it('caps the full quote and gives the draft the rest of the wire length', async () => {
+  const { type, input, enter, send } = setup({
+    reply: { ...message, text: 'long '.repeat(60) },
+  })
+  expect(input.maxLength).toBe(3828)
+  type('x'.repeat(3828))
+  enter()
+  await waitFor(() => expect(send).toHaveBeenCalled())
+  const submitted = vi.mocked(send).mock.calls[0][0].text
+  const [quote, body] = submitted.split('\n\n')
+  expect(quote).toHaveLength(170)
+  expect(quote).toMatch(/^> Nate Freeman: .+…$/)
+  expect(body).toHaveLength(3828)
+  expect(submitted).toHaveLength(4000)
+})
+
+it('puts the topic before the quote, reserves space for both, and retries the same message', async () => {
+  const send = vi
+    .fn<(body: Send) => Promise<void>>()
+    .mockRejectedValueOnce(new Error('Disconnected'))
+    .mockResolvedValueOnce(undefined)
+  const { input, type, enter } = setup({
+    topic: 'planning',
+    reply: message,
+    send,
+  })
+  const prefix =
+    '[#planning]\n> Nate Freeman: Can you review this? The second line is context.\n\n'
+  expect(input.maxLength).toBe(4000 - prefix.length)
+  enter()
+  expect(send).not.toHaveBeenCalled()
+  type('I have time today.')
+  enter()
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Your draft is still here.',
+  )
+  expect(send.mock.calls[0][0]).toMatchObject({
+    text: prefix + 'I have time today.',
+    notify: [],
+  })
+  enter()
+  await waitFor(() => expect(input).toHaveValue(''))
+  expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0])
+})

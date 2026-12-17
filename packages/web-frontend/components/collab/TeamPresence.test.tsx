@@ -16,6 +16,8 @@ vi.mock('@/lib/hooks/use-auth-session', () => ({
 afterEach(() => vi.unstubAllGlobals())
 
 function fixture(sessionProject = 'app') {
+  const openWindow = vi.fn(() => null)
+  vi.stubGlobal('open', openWindow)
   const projects: TeamProject[] = [
     {
       id: 'app',
@@ -160,6 +162,7 @@ function fixture(sessionProject = 'app') {
     projects,
     client,
     result,
+    openWindow,
     fail: (value: boolean) => {
       failSend = value
     },
@@ -227,7 +230,7 @@ it('keeps screenshots and drafts separate by project, sends explicit mentions an
 })
 
 it('shows one in-app alert for a new mention and never presents a composer to a read-only member', async () => {
-  const { projects, client, team } = fixture('private')
+  const { projects, client, team, openWindow } = fixture('private')
   await screen.findByRole('button', { name: 'Team chat' })
   expect(screen.queryByRole('status')).toBeNull()
   team.canSend = false
@@ -235,6 +238,7 @@ it('shows one in-app alert for a new mention and never presents a composer to a 
   await act(async () => {
     await client.invalidateQueries({ queryKey: ['team-projects'] })
   })
+  expect(openWindow).not.toHaveBeenCalled()
   fireEvent.click(await screen.findByText(/You were mentioned/))
   expect(
     await screen.findByText('This chat is read-only for you.'),
@@ -351,19 +355,134 @@ it('keeps history readable without sharing an earlier draft across room changes'
   )
 })
 
-it('opens Team chat in a separate window synchronously on click and reports blocked pop-ups', async () => {
+function teamPopup(pathname = 'blank', search = '') {
+  const load = (href: string) => {
+    const url = new URL(href, window.location.href)
+    location.pathname = url.pathname
+    location.search = url.search
+  }
+  const location = { pathname, search, replace: vi.fn(load) }
+  return {
+    closed: false,
+    focus: vi.fn(),
+    location,
+    history: {
+      replaceState: vi.fn((_state, _title, url: string) => load(url)),
+    },
+  }
+}
+
+it('opens the named Team window on the first desktop click, then reuses it in place', async () => {
+  const { projects, client } = fixture()
+  const popup = teamPopup()
+  const openWindow = vi.fn(() => popup)
+  vi.stubGlobal('open', openWindow)
+  const team = await screen.findByRole('button', { name: 'Team chat' })
+  fireEvent.click(team)
+  expect(openWindow).toHaveBeenCalledWith(
+    '',
+    'aico-team',
+    'popup,width=840,height=720',
+  )
+  expect(popup.location.replace).toHaveBeenCalledExactlyOnceWith(
+    '/team?project=app',
+  )
+  expect(screen.queryByRole('dialog')).toBeNull()
+  popup.location.search = '?project=app&topic=Home+page+design'
+  fireEvent.click(team)
+  expect(popup.focus).toHaveBeenCalledTimes(2)
+  expect(popup.location.replace).toHaveBeenCalledOnce()
+  expect(popup.history.replaceState).not.toHaveBeenCalled()
+  expect(popup.location.search).toBe('?project=app&topic=Home+page+design')
+
+  projects[1].unread = 1
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['team-projects'] })
+  })
+  fireEvent.click(
+    await screen.findByRole('button', { name: /^Team chat · 1 unread/ }),
+  )
+  expect(popup.location.replace).toHaveBeenCalledOnce()
+  expect(popup.history.replaceState).toHaveBeenCalledExactlyOnceWith(
+    null,
+    '',
+    '/team?project=two',
+  )
+  expect(popup.focus).toHaveBeenCalledTimes(3)
+  fireEvent.click(
+    screen.getByRole('button', { name: /Team chat for Community/ }),
+  )
+  expect(popup.location.replace).toHaveBeenCalledOnce()
+  expect(popup.history.replaceState).toHaveBeenLastCalledWith(
+    null,
+    '',
+    '/team?project=app',
+  )
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('opens authorized Team session links in the source Aico frame', async () => {
+  const { onSession } = fixture()
+  const popup = teamPopup()
+  vi.stubGlobal(
+    'open',
+    vi.fn(() => popup),
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'Team chat' }))
+  const request = (source: typeof popup, project: string) =>
+    window.dispatchEvent(
+      new CustomEvent('aico:team-session-request', {
+        cancelable: true,
+        detail: { source, project, session: 'permitted' },
+      }),
+    )
+  expect(request(teamPopup(), 'app')).toBe(true)
+  expect(request(popup, 'private')).toBe(true)
+  expect(onSession).not.toHaveBeenCalled()
+  expect(request(popup, 'app')).toBe(false)
+  expect(onSession).toHaveBeenCalledExactlyOnceWith('permitted')
+})
+
+it('keeps Team inside the mobile frame without trying to open a browser window', async () => {
+  const { openWindow, open } = fixture()
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query === '(pointer: coarse)',
+  }))
+  await open()
+  expect(openWindow).not.toHaveBeenCalled()
+  expect(
+    screen.queryByRole('button', { name: 'Open in new window' }),
+  ).toBeNull()
+})
+
+it('pops out Team from a snapped desktop Aico app with a fine pointer', async () => {
+  fixture()
+  vi.stubGlobal('innerWidth', 560)
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: ['(pointer: fine)', '(display-mode: standalone)'].includes(query),
+  }))
+  const popup = teamPopup()
+  vi.stubGlobal(
+    'open',
+    vi.fn(() => popup),
+  )
+  fireEvent.click(await screen.findByRole('button', { name: 'Team chat' }))
+  expect(popup.location.replace).toHaveBeenCalledExactlyOnceWith(
+    '/team?project=app',
+  )
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('falls back to an inline chat on a blocked first click and supports an explicit retry', async () => {
   const { open } = fixture()
   await open()
-  const focus = vi.fn()
-  const openSpy = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce({
-    closed: false,
-    focus,
-  })
+  const popup = teamPopup()
+  const openSpy = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce(popup)
   vi.stubGlobal('open', openSpy)
 
   fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
   expect(openSpy).toHaveBeenCalledWith(
-    '/team?project=app',
+    '',
     'aico-team',
     'popup,width=840,height=720',
   )
@@ -371,9 +490,44 @@ it('opens Team chat in a separate window synchronously on click and reports bloc
   expect(screen.getByText('Hello team')).toBeVisible()
 
   fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
-  expect(focus).toHaveBeenCalledOnce()
+  expect(popup.location.replace).toHaveBeenCalledExactlyOnceWith(
+    '/team?project=app',
+  )
+  expect(popup.focus).toHaveBeenCalledOnce()
   await waitFor(() => expect(screen.queryByText('Hello team')).toBeNull())
 })
+
+it.each([
+  { existing: false, topic: 'Home page design' },
+  { existing: true, topic: 'Home page design' },
+  { existing: true, topic: '' },
+])(
+  'pops out the embedded selection "$topic" (existing window: $existing)',
+  async ({ existing, topic }) => {
+    const { open, team } = fixture()
+    if (topic) team.messages[0].text = `[#${topic}]\nHello team`
+    await open()
+    if (topic)
+      fireEvent.click(screen.getByRole('button', { name: `#${topic}` }))
+    const popup = existing
+      ? teamPopup('/team', '?project=app&topic=Old')
+      : teamPopup()
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => popup),
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
+
+    const selection = new URLSearchParams(popup.location.search)
+    expect(selection.get('project')).toBe('app')
+    expect(selection.get('topic')).toBe(topic || null)
+    expect(popup.location.replace).toHaveBeenCalledTimes(existing ? 0 : 1)
+    expect(popup.history.replaceState).toHaveBeenCalledTimes(existing ? 1 : 0)
+    expect(popup.focus).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  },
+)
 
 it('pastes screenshots via clipboardData.items with generated names, inline thumbnails, preview lightbox, drag-drop, and limits', async () => {
   const createObjectURL = vi.fn(() => 'blob:shot-preview')

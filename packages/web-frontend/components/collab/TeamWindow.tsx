@@ -1,12 +1,13 @@
 'use client'
 
-import { useRouter, useSearchParams } from 'next/navigation'
+import { useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isPermanentRefusal } from '@/lib/api-fetch'
 import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
 import styles from './Team.module.css'
 import { TeamView } from './TeamDialog'
 import {
+  openTeamSession,
   teamWindowHref,
   useProjectPresence,
   useTeamProjects,
@@ -15,12 +16,12 @@ import {
 
 export function TeamWindow() {
   const params = useSearchParams()
-  const router = useRouter()
   const requested = params.get('project')?.trim() || null
   const auth = useAuthSession()
   const actor = auth.email ?? auth.role
   const visible = useVisible()
   const [selected, setSelected] = useState<string | null>(requested)
+  const [sessionBlocked, setSessionBlocked] = useState(false)
   const prevRequested = useRef<string | null>(requested)
   const { summary, projects } = useTeamProjects(
     actor,
@@ -32,6 +33,7 @@ export function TeamWindow() {
     if (requested !== prevRequested.current) {
       prevRequested.current = requested
       setSelected(requested)
+      setSessionBlocked(false)
     }
   }, [requested])
 
@@ -42,8 +44,8 @@ export function TeamWindow() {
     const initial = projects.find((p) => p.unread > 0) ?? projects[0]
     if (!initial) return
     setSelected(initial.id)
-    router.replace(teamWindowHref(initial.id))
-  }, [requested, selected, projects, router])
+    window.history.replaceState(null, '', teamWindowHref(initial.id))
+  }, [requested, selected, projects])
 
   const defaultProject =
     !requested && !selected
@@ -69,13 +71,11 @@ export function TeamWindow() {
   const team =
     query.isError || query.isPaused || !query.data?.enabled ? null : query.data
 
-  const selectProject = useCallback(
-    (id: string) => {
-      setSelected(id)
-      router.replace(teamWindowHref(id))
-    },
-    [router],
-  )
+  const selectProject = useCallback((id: string) => {
+    setSelected(id)
+    setSessionBlocked(false)
+    window.history.replaceState(null, '', teamWindowHref(id))
+  }, [])
 
   useEffect(() => {
     document.title = activeProject
@@ -85,11 +85,15 @@ export function TeamWindow() {
 
   const openSession = useCallback(
     (sessionId: string) => {
-      const href = `/?session=${encodeURIComponent(sessionId)}`
-      const opened = window.open(href, '_blank', 'noopener')
-      if (!opened) router.push(href)
+      if (
+        activeProject &&
+        team?.members.some((member) =>
+          member.sessions.some(({ id }) => id === sessionId),
+        )
+      )
+        setSessionBlocked(!openTeamSession(activeProject.id, sessionId))
     },
-    [router],
+    [activeProject, team],
   )
 
   if (
@@ -178,6 +182,12 @@ export function TeamWindow() {
         standalone
         projects={projects}
         project={activeProject}
+        selectedTopic={params.get('topic') ?? ''}
+        selectTopic={(topic) => {
+          const query = new URLSearchParams({ project: activeProject.id })
+          if (topic) query.set('topic', topic)
+          window.history.replaceState(null, '', '/team?' + query.toString())
+        }}
         team={team}
         visible={visible}
         error={query.isError || query.isPaused}
@@ -188,6 +198,11 @@ export function TeamWindow() {
         }}
         onSession={openSession}
       />
+      {sessionBlocked && (
+        <p role="status" className={styles.popOutAlert}>
+          Allow pop-ups to open the session.
+        </p>
+      )}
     </main>
   )
 }

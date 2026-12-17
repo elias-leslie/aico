@@ -1,0 +1,197 @@
+.trigger {
+  flex: none;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10030;
+  background: var(--scrim);
+}
+
+.panel {
+  position: fixed;
+  inset: 0;
+  z-index: 10031;
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  box-sizing: border-box;
+  width: min(440px, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--frame-edge);
+  border-radius: 14px;
+  background: var(--rim);
+  color: var(--bone);
+  box-shadow: var(--shadow-soft);
+  font: 14px / 1.4 var(--font-ui);
+  outline: none;
+}
+
+.header,
+.notice,
+.comparison,
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.header h2 {
+  margin: 0;
+  font: 500 22px / 1.2 var(--font-display);
+}
+
+.header button {
+  flex: none;
+}
+
+.notice,
+.note {
+  margin: 0;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.fields {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fields label {
+  color: var(--bone);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.fields :is(input, select) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 36px;
+  margin-top: 4px;
+  padding: 5px 9px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 7px;
+  background: var(--paper);
+  color: var(--bone);
+  font: 14px / 1.3 var(--font-ui);
+}
+
+.fields :is(input, select):focus-visible,
+.panel :is(button, a, input[type="checkbox"]):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
+}
+
+.fields input::placeholder {
+  color: var(--mist);
+}
+
+.error {
+  display: block;
+  margin: 4px 0 0;
+  color: var(--term-error-text);
+  font-size: 12px;
+}
+
+.reviewLinks {
+  display: grid;
+  min-width: 0;
+}
+
+.primary,
+.comparison a {
+  display: flex;
+  align-content: center;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 5px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 5px 0;
+  color: var(--beacon);
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+:is(.primary, .comparison a):hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.panel svg {
+  flex: none;
+}
+
+.primary small,
+.comparison small {
+  flex: 0 0 100%;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.comparisons {
+  display: grid;
+  min-width: 0;
+  margin: 8px 0 0;
+  padding: 2px 0 0;
+  border: 0;
+}
+
+.comparisons legend {
+  margin-bottom: 3px;
+  padding: 0;
+  color: var(--bone);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.comparison {
+  border-top: 1px solid var(--paper-veil);
+}
+
+.comparison label {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  color: var(--mist);
+  font-size: 13px;
+}
+
+.comparison input {
+  accent-color: var(--lantern);
+}
+
+.actions {
+  justify-content: flex-end;
+  padding-top: 12px;
+  border-top: 1px solid var(--paper-veil);
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .trigger,
+  .panel :is(button, input, select, a, .comparison label) {
+    min-height: 44px;
+  }
+
+  .fields :is(input, select) {
+    font-size: 16px;
+  }
+}
+
+.comparison input[type="checkbox"] {
+  min-height: auto;
+}

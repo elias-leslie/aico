@@ -116,9 +116,11 @@ export function teamHistory(
   roomId: string,
   local: boolean,
   before?: string,
+  topic?: string,
 ) {
   const params = new URLSearchParams({ roomId })
   if (local) params.set('local', '1')
+  if (topic) params.set('topic', topic)
   if (before) params.set('before', before)
   return apiFetch<Pick<Team, 'messages' | 'older'>>(
     `${teamPath(project)}/history?${params}`,

@@ -1,7 +1,15 @@
 'use client'
 
-import { useInfiniteQuery } from '@tanstack/react-query'
-import { Download, ExternalLink, FileText, Maximize2 } from 'lucide-react'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import {
+  ArrowDown,
+  Download,
+  ExternalLink,
+  FileText,
+  Maximize2,
+  Search,
+  X,
+} from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   openTeamFileInApp,
@@ -11,10 +19,18 @@ import {
   teamFileUrl,
   teamHistory,
 } from '@/lib/api/project-team'
-import { shortWhen } from '@/lib/short-when'
 import { canOpenSideWindow } from '@/lib/utils/device'
 import styles from './Team.module.css'
+import {
+  dayLabel,
+  dayStamp,
+  MessageActions,
+  MessageText,
+  SentAt,
+  TeamAvatar,
+} from './TeamConversation'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
+import { splitTopic } from './TeamTopics'
 import { formatFileSize, isPreviewableImageType } from './team-clipboard'
 
 const delivery = {
@@ -281,17 +297,58 @@ function RemoteFiles({
 export function TeamMessages({
   project,
   local,
-  team,
+  team: all,
+  topic,
+  choose,
   visible,
   read,
+  reply,
+  searching,
+  closeSearch,
 }: {
+  reply?: (message: TeamMessage) => void
+  topic: string
+  choose: (name: string) => void
+  searching: boolean
+  closeSearch: () => void
   project: string
   local: boolean
   team: Team
   visible: boolean
   read: (ids: string[]) => Promise<void>
 }) {
+  const discussion = useQuery({
+    queryKey: ['team-topic', project, all.me, all.roomId, topic, all.revision],
+    queryFn: () => teamHistory(project, all.roomId, false, undefined, topic),
+    enabled: !!topic && !local && visible,
+    retry: false,
+    gcTime: 0,
+    placeholderData: (previous, q) =>
+      q?.queryKey[1] === project &&
+      q.queryKey[2] === all.me &&
+      q.queryKey[3] === all.roomId &&
+      q.queryKey[4] === topic
+        ? previous
+        : undefined,
+  })
+  const team =
+    topic && !local
+      ? { ...all, ...(discussion.data ?? { messages: [], older: false }) }
+      : all
+  const [filter, setFilter] = useState('')
+  const [sender, setSender] = useState('')
+  const [category, setCategory] = useState<'all' | 'files' | 'mentions'>('all')
+  const [away, setAway] = useState(false)
+  const searchBox = useRef<HTMLInputElement>(null)
   const log = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (searching) searchBox.current?.focus()
+    else {
+      setFilter('')
+      setSender('')
+      setCategory('all')
+    }
+  }, [searching])
   const nearEnd = useRef(true)
   const initialized = useRef(false)
   const [failed, setFailed] = useState(false)
@@ -308,9 +365,17 @@ export function TeamMessages({
       : team.messages
   const first = recent[0]?.id
   const pages = useInfiniteQuery({
-    queryKey: ['team-history', project, team.me, team.roomId, local, first],
+    queryKey: [
+      'team-history',
+      project,
+      team.me,
+      team.roomId,
+      local,
+      first,
+      topic,
+    ],
     queryFn: ({ pageParam }) =>
-      teamHistory(project, team.roomId, local, pageParam),
+      teamHistory(project, team.roomId, local, pageParam, topic),
     initialPageParam: local ? undefined : first,
     getNextPageParam: (page) => (page.older ? page.messages[0]?.id : undefined),
     enabled: local,
@@ -339,6 +404,37 @@ export function TeamMessages({
       })
     } else setScrollback((previous) => (previous.length ? [] : previous))
   }, [pages.data, team.messages, local])
+  const query = filter.toLocaleLowerCase().trim()
+  const filtered = searching && !!(query || sender || category !== 'all')
+  const shown = filtered
+    ? messages.filter((m) => {
+        if (sender && sender !== m.author) return false
+        if (
+          category === 'files' &&
+          !(m.attachments.length || m.remoteFiles?.count)
+        )
+          return false
+        if (category === 'mentions' && !m.notified) return false
+        return (
+          !query ||
+          [m.name, m.text, ...m.attachments.map((file) => file.name)].some(
+            (value) => value.toLocaleLowerCase().includes(query),
+          )
+        )
+      })
+    : messages
+  const position = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const view = log.current
+    if (!view) return
+    if (filtered) {
+      position.current ??= view.scrollTop
+      view.scrollTop = 0
+    } else if (position.current !== null) {
+      view.scrollTop = position.current
+      position.current = null
+    }
+  }, [filtered])
   const hasEarlier = pages.data ? pages.hasNextPage : !local && team.older
   const latest = messages.at(-1)
   const latestId = latest?.id
@@ -353,7 +449,7 @@ export function TeamMessages({
   }, [pages.isFetching])
   useLayoutEffect(() => {
     const view = log.current
-    if (!view || !latestId) return
+    if (!view || !latestId || filtered) return
     const firstUnread = view.querySelector<HTMLElement>('[data-unread]')
     if (!initialized.current && firstUnread) {
       view.scrollTop = firstUnread.offsetTop
@@ -361,8 +457,8 @@ export function TeamMessages({
       view.scrollTop = view.scrollHeight
     }
     initialized.current = true
-  }, [latestId, latestMine])
-  const unread = messages
+  }, [latestId, latestMine, filtered])
+  const unread = shown
     .filter((message) => message.unread && !acknowledged.has(message.id))
     .map((message) => message.id)
     .join(' ')
@@ -388,7 +484,7 @@ export function TeamMessages({
         if (ids.length)
           void read(ids)
             .then(() => {
-              if (older.length)
+              if (older.length || topic)
                 setAcknowledged((previous) => new Set([...previous, ...ids]))
             })
             .catch(() => setFailed(true))
@@ -398,101 +494,273 @@ export function TeamMessages({
     for (const node of view.querySelectorAll('[data-unread]'))
       observer.observe(node)
     return () => observer.disconnect()
-  }, [visible, read, unread, failed, older.length])
+  }, [visible, read, unread, failed, older.length, topic])
 
   const desktopOpen = Boolean(team.desktopOpen)
+  const firstUnseen = shown.findIndex(
+    (m) => m.unread && !acknowledged.has(m.id),
+  )
+  const [openingUnread] = useState(
+    () => team.messages.find((m) => m.unread)?.id,
+  )
+  const marker =
+    openingUnread &&
+    !local &&
+    !filtered &&
+    shown.some((m) => m.id === openingUnread)
+      ? openingUnread
+      : shown[firstUnseen]?.id
 
   return (
     <>
-      <div
-        ref={log}
-        className={styles.thread}
-        role="log"
-        aria-label="Team messages"
-        aria-live="polite"
-        onScroll={(event) => {
-          const view = event.currentTarget
-          nearEnd.current =
-            view.scrollHeight - view.scrollTop - view.clientHeight < 32
-        }}
-      >
-        {(hasEarlier || pages.isError) && (
-          <button
-            type="button"
-            className="lantern-btn small ghost"
-            disabled={pages.isFetching}
-            onClick={() => {
-              const view = log.current
-              if (view)
-                anchor.current = {
-                  height: view.scrollHeight,
-                  top: view.scrollTop,
+      {searching && (
+        <div className={styles.searchBar}>
+          <div>
+            <Search size={15} aria-hidden />
+            <input
+              type="search"
+              data-team-search="true"
+              ref={searchBox}
+              aria-label="Search loaded messages"
+              placeholder="Find a message or file"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  closeSearch()
                 }
-              void pages.fetchNextPage()
-            }}
-          >
-            {pages.isFetching
-              ? 'Loading…'
-              : pages.isError
-                ? 'Retry earlier messages'
-                : 'Load earlier messages'}
-          </button>
-        )}
-        {local && pages.isLoading && (
-          <p role="status">Loading earlier messages…</p>
-        )}
-        {!messages.length && !pages.isFetching && !pages.isError && (
-          <p className={styles.empty}>
-            No messages yet. This chat is shared with the project team.
-          </p>
-        )}
-        {messages.map((message) => {
-          const mine = message.author === team.me
-          return (
-            <article
-              key={message.id}
-              data-unread={
-                message.unread && !acknowledged.has(message.id)
-                  ? message.id
-                  : undefined
+              }}
+            />
+            <button
+              type="button"
+              className="lantern-icon-btn"
+              aria-label="Close search"
+              onClick={closeSearch}
+            >
+              <X size={16} />
+            </button>
+          </div>
+          <div>
+            <select
+              aria-label="Filter by sender"
+              value={sender}
+              onChange={(event) => setSender(event.target.value)}
+            >
+              <option value="">Everyone</option>
+              {team.members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              aria-pressed={category === 'files'}
+              onClick={() =>
+                setCategory(category === 'files' ? 'all' : 'files')
               }
             >
-              <header>
-                <strong data-mine={mine}>
-                  {message.name}
-                  {mine ? ' · You' : ''}
-                </strong>
-                <time dateTime={new Date(message.at).toISOString()}>
-                  {shortWhen(message.at)}
-                </time>
-                {mine && <small>{delivery[message.state]}</small>}
-                {message.notified && <b>Mentioned you</b>}
-              </header>
-              {message.text && <p>{message.text}</p>}
-              {mine && message.mentions?.length > 0 && (
-                <small>
-                  Notified{' '}
-                  {team.members
-                    .filter((m) => message.mentions.includes(m.id))
-                    .map((m) => m.name)
-                    .join(', ')}
-                </small>
-              )}
-              {message.attachments.map((item) => (
-                <FileTile
-                  key={item.id}
-                  item={item}
-                  project={project}
-                  desktopOpen={desktopOpen}
-                  onPreview={setLightbox}
-                />
-              ))}
-              {message.remoteFiles && message.remoteFiles.count > 0 && (
-                <RemoteFiles files={message.remoteFiles} />
-              )}
-            </article>
-          )
-        })}
+              Files
+            </button>
+            {!local && (
+              <button
+                type="button"
+                aria-pressed={category === 'mentions'}
+                onClick={() =>
+                  setCategory(category === 'mentions' ? 'all' : 'mentions')
+                }
+              >
+                Mentions
+              </button>
+            )}
+            <small aria-live="polite">
+              {filtered ? shown.length + ' of ' : ''}
+              {messages.length} loaded
+            </small>
+          </div>
+        </div>
+      )}
+      <div className={styles.logWrap}>
+        <div
+          ref={log}
+          className={styles.thread}
+          role="log"
+          aria-label="Team messages"
+          aria-live="polite"
+          onScroll={(event) => {
+            const view = event.currentTarget
+            nearEnd.current =
+              view.scrollHeight - view.scrollTop - view.clientHeight < 32
+            setAway(!nearEnd.current)
+          }}
+        >
+          {(hasEarlier || pages.isError) && (
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              disabled={pages.isFetching}
+              onClick={() => {
+                const view = log.current
+                if (view)
+                  anchor.current = {
+                    height: view.scrollHeight,
+                    top: view.scrollTop,
+                  }
+                void pages.fetchNextPage()
+              }}
+            >
+              {pages.isFetching
+                ? 'Loading…'
+                : pages.isError
+                  ? 'Retry earlier messages'
+                  : 'Load earlier messages'}
+            </button>
+          )}
+          {local && pages.isLoading && (
+            <p role="status">Loading earlier messages…</p>
+          )}
+          {topic && discussion.isError && (
+            <button
+              className="lantern-btn small"
+              type="button"
+              onClick={() => void discussion.refetch()}
+            >
+              Couldn’t load this discussion. Retry
+            </button>
+          )}
+          {topic && discussion.isLoading && (
+            <p className={styles.empty}>Loading discussion…</p>
+          )}
+          {!messages.length &&
+            !(topic && (discussion.isError || discussion.isLoading)) &&
+            !pages.isFetching &&
+            !pages.isError && (
+              <p className={styles.empty}>
+                {topic
+                  ? 'Start this discussion with a message. Everyone in the project can read it.'
+                  : 'No messages yet. This chat is shared with the project team.'}
+              </p>
+            )}
+          {filtered && !shown.length && (
+            <p className={styles.empty}>No matches in the loaded messages.</p>
+          )}
+          {shown.map((message, index) => {
+            const mine = message.author === team.me
+            const { topic: subject, text } = splitTopic(message.text)
+            const prev = shown[index - 1]
+            const newDay = !prev || dayStamp(prev.at) !== dayStamp(message.at)
+            const boundary = marker === message.id
+            const joined =
+              !filtered &&
+              !newDay &&
+              !boundary &&
+              message.author === prev?.author &&
+              subject === splitTopic(prev.text).topic &&
+              message.at - prev.at < 5 * 60_000
+            return (
+              <div key={message.id}>
+                {newDay && (
+                  <div className={styles.dateLine}>{dayLabel(message.at)}</div>
+                )}
+                {boundary && <div className={styles.newLine}>New messages</div>}
+                <article
+                  data-grouped={joined}
+                  aria-label={message.name}
+                  data-unread={
+                    message.unread && !acknowledged.has(message.id)
+                      ? message.id
+                      : undefined
+                  }
+                >
+                  {!joined ? (
+                    <TeamAvatar
+                      id={message.author}
+                      name={message.name}
+                      mine={mine}
+                    />
+                  ) : (
+                    <span className={styles.groupTime}>
+                      <SentAt at={message.at} />
+                    </span>
+                  )}
+                  <div className={styles.messageBody}>
+                    <header>
+                      {!joined && (
+                        <strong data-mine={mine}>
+                          {message.name}
+                          {mine ? ' · You' : ''}
+                        </strong>
+                      )}
+                      {!joined && <SentAt at={message.at} />}
+                      {!joined && subject && !topic && !local && (
+                        <button
+                          type="button"
+                          className={styles.subject}
+                          onClick={() => choose(subject)}
+                        >
+                          #{subject}
+                        </button>
+                      )}
+                      {mine &&
+                        (!joined ||
+                          message.state !== prev?.state ||
+                          message.state === 'saved') && (
+                          <small>{delivery[message.state]}</small>
+                        )}
+                      {message.notified && <b>Mentioned you</b>}
+                    </header>
+                    {text && <MessageText text={text} />}
+                    {mine && message.mentions?.length > 0 && (
+                      <small>
+                        Notified{' '}
+                        {team.members
+                          .filter((m) => message.mentions.includes(m.id))
+                          .map((m) => m.name)
+                          .join(', ')}
+                      </small>
+                    )}
+                    {message.attachments.map((item) => (
+                      <FileTile
+                        key={item.id}
+                        item={item}
+                        project={project}
+                        desktopOpen={desktopOpen}
+                        onPreview={setLightbox}
+                      />
+                    ))}
+                    {message.remoteFiles && message.remoteFiles.count > 0 && (
+                      <RemoteFiles files={message.remoteFiles} />
+                    )}
+                  </div>
+                  <MessageActions
+                    message={message}
+                    reply={reply}
+                    project={local ? undefined : project}
+                  />
+                </article>
+              </div>
+            )
+          })}
+        </div>
+        {away && !filtered && (
+          <button
+            className={styles.jump}
+            type="button"
+            onClick={() => {
+              const view = log.current
+              if (view) {
+                view.scrollTop = view.scrollHeight
+                nearEnd.current = true
+                setAway(false)
+              }
+            }}
+          >
+            <ArrowDown size={14} aria-hidden />
+            Latest messages
+          </button>
+        )}
       </div>
       {failed && (
         <div role="alert">

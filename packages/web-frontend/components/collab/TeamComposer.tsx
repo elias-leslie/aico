@@ -1,11 +1,13 @@
 'use client'
 
-import { AtSign, FileText, Paperclip, Send, X } from 'lucide-react'
+import { AtSign, FileText, Paperclip, Reply, Send, X } from 'lucide-react'
 import {
   type RefObject,
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react'
@@ -13,10 +15,12 @@ import {
   type Team,
   type TeamAction,
   type TeamFile,
+  type TeamMember,
+  type TeamMessage,
   uploadTeamFile,
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
-import styles from './Team.module.css'
+import styles from './TeamComposer.module.css'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
 import {
   extractClipboardFiles,
@@ -35,6 +39,7 @@ export interface TeamDraft {
   files: PendingFile[]
   notify: string[]
   attempt?: string
+  attemptPrefix?: string
   sending?: boolean
   error?: string
 }
@@ -43,6 +48,53 @@ export interface TeamComposerHandle {
   focus: () => void
 }
 export const emptyDraft: TeamDraft = { text: '', files: [], notify: [] }
+
+const MAX_MESSAGE_LENGTH = 4000
+const MAX_QUOTE_LENGTH = 170
+
+interface Mention {
+  start: number
+  end: number
+  query: string
+}
+
+function mentionAt(value: string, start: number, end: number): Mention | null {
+  if (start !== end) return null
+  const at = value.lastIndexOf('@', start - 1)
+  if (at < 0 || at === start || (at > 0 && !/[\s([{“"‘']/.test(value[at - 1])))
+    return null
+  const query = value.slice(at + 1, start)
+  if (!/^[\p{L}\p{M}\p{N}_. '’-]*$/u.test(query)) return null
+  const suffix =
+    query && !query.endsWith(' ')
+      ? value.slice(end).match(/^[\p{L}\p{M}\p{N}_'’-]*/u)?.[0]
+      : ''
+  return { start: at, end: end + (suffix?.length ?? 0), query }
+}
+
+function oneLine(text: string) {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function truncate(text: string, limit: number) {
+  return text.length <= limit
+    ? text
+    : `${text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '')}…`
+}
+
+function quoteReply(message: TeamMessage) {
+  const name = truncate(
+    oneLine(message.name) || 'Teammate',
+    MAX_QUOTE_LENGTH - '> : …'.length,
+  )
+  const source =
+    oneLine(message.text) ||
+    oneLine(message.attachments[0]?.name ?? '') ||
+    'Attachment'
+  const prefix = `> ${name}: `
+  const excerpt = truncate(source, MAX_QUOTE_LENGTH - prefix.length)
+  return { name, excerpt, line: prefix + excerpt }
+}
 
 function PendingThumbnail({
   file,
@@ -88,6 +140,9 @@ export function TeamComposer({
   save,
   send,
   composerRef,
+  reply,
+  onCancelReply,
+  topic,
 }: {
   project: string
   team: Team
@@ -95,25 +150,61 @@ export function TeamComposer({
   save: (draft: TeamDraft) => void
   send: (body: Extract<TeamAction, { action: 'send' }>) => Promise<void>
   composerRef?: RefObject<TeamComposerHandle | null>
+  reply?: TeamMessage | null
+  onCancelReply?: () => void
+  topic?: string
 }) {
+  const [mention, setMention] = useState<Mention | null>(null)
   const [choosing, setChoosing] = useState(false)
+  const [optionIndex, setOptionIndex] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState<LightboxImage | null>(null)
   const dragDepth = useRef(0)
   const pick = useRef<HTMLInputElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const picker = useRef<HTMLFieldSetElement>(null)
+  const nextCaret = useRef<number | null>(null)
+  const submitting = useRef(false)
+  const listId = useId()
+  const pickerId = useId()
+  const hintId = useId()
+  const replyId = useId()
   const people = team.members.filter((m) => m.id !== team.me)
-  const notify = people
-    .map((m) => m.id)
-    .filter((id) => draft.notify.includes(id))
+  const recipients = people.filter(({ id }) => draft.notify.includes(id))
+  const notify = recipients.map(({ id }) => id)
+  const query = mention?.query.trim().toLowerCase() ?? ''
+  const suggestions =
+    team.canSend && !draft.sending && mention
+      ? people.filter(
+          ({ name, id }) =>
+            name.toLowerCase().includes(query) ||
+            id.toLowerCase().includes(query),
+        )
+      : []
+  const activeIndex = Math.min(optionIndex, suggestions.length - 1)
+  const activeOptionId =
+    activeIndex >= 0 ? `${listId}-${suggestions[activeIndex].id}` : undefined
+  const quoted = reply ? quoteReply(reply) : undefined
+  const prefix =
+    (topic ? `[#${topic}]\n` : '') + (quoted ? `${quoted.line}\n\n` : '')
+  const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
+  const text = draft.text.trim()
+  const textTooLong = prefix.length + text.length > MAX_MESSAGE_LENGTH
+  const locked = draft.sending || !team.canSend
   const edit = useCallback(
     (patch: Partial<TeamDraft>) =>
-      save({ ...draft, attempt: undefined, error: undefined, ...patch }),
+      save({
+        ...draft,
+        attempt: undefined,
+        attemptPrefix: undefined,
+        error: undefined,
+        ...patch,
+      }),
     [draft, save],
   )
   const add = useCallback(
     (incoming: readonly File[] | FileList) => {
-      if (draft.sending) return
+      if (locked) return
       const checked = validateIncomingFiles(
         draft.files.length,
         incoming,
@@ -134,8 +225,60 @@ export function TeamComposer({
         ],
       })
     },
-    [draft, edit, save, team.maxFileBytes],
+    [draft, edit, locked, save, team.maxFileBytes],
   )
+
+  useEffect(() => {
+    if (reply?.id) input.current?.focus()
+  }, [reply?.id])
+
+  useEffect(() => {
+    if (choosing) picker.current?.querySelector('input')?.focus()
+  }, [choosing])
+
+  useLayoutEffect(() => {
+    if (nextCaret.current === null) return
+    const caret = nextCaret.current
+    nextCaret.current = null
+    input.current?.focus()
+    input.current?.setSelectionRange(caret, caret)
+  })
+
+  useEffect(() => {
+    if (activeOptionId)
+      document
+        .getElementById(activeOptionId)
+        ?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeOptionId])
+
+  function trackMention(field: HTMLTextAreaElement) {
+    setChoosing(false)
+    setMention(mentionAt(field.value, field.selectionStart, field.selectionEnd))
+    setOptionIndex(0)
+  }
+
+  function selectMention(person: TeamMember) {
+    if (!mention || locked) return
+    const rest = draft.text.slice(mention.end)
+    const name = oneLine(person.name) || person.id
+    const marker = `@${name}${/^\s/.test(rest) ? '' : ' '}`
+    const text = draft.text.slice(0, mention.start) + marker + rest
+    if (text.length > maxTextLength) {
+      save({ ...draft, error: 'Shorten your message to add this mention.' })
+      setMention(null)
+      return
+    }
+    nextCaret.current = mention.start + marker.length
+    if (text === draft.text) {
+      input.current?.setSelectionRange(nextCaret.current, nextCaret.current)
+      nextCaret.current = null
+    }
+    edit({
+      text,
+      notify: notify.includes(person.id) ? notify : [...notify, person.id],
+    })
+    setMention(null)
+  }
 
   useImperativeHandle(
     composerRef,
@@ -146,11 +289,22 @@ export function TeamComposer({
     [add],
   )
 
-  const ready = !draft.sending && (draft.text.trim() || draft.files.length > 0)
+  const ready =
+    !locked && !textTooLong && (text.length > 0 || draft.files.length > 0)
   const submit = async () => {
-    if (!ready) return
-    const attempt = draft.attempt ?? crypto.randomUUID()
-    save({ ...draft, sending: true, error: undefined, attempt })
+    if (!ready || submitting.current) return
+    submitting.current = true
+    setMention(null)
+    const attempt =
+      ((draft.attemptPrefix ?? '') === prefix && draft.attempt) ||
+      crypto.randomUUID()
+    save({
+      ...draft,
+      sending: true,
+      error: undefined,
+      attempt,
+      attemptPrefix: prefix,
+    })
     const files = draft.files.slice()
     try {
       const attachments: string[] = []
@@ -165,12 +319,13 @@ export function TeamComposer({
         action: 'send',
         roomId: team.roomId,
         id: attempt,
-        text: draft.text.trim(),
+        text: prefix + text,
         attachments,
         notify,
       })
       save(emptyDraft)
       setChoosing(false)
+      if (reply) onCancelReply?.()
       setPreview(null)
       input.current?.focus()
     } catch (error) {
@@ -178,11 +333,14 @@ export function TeamComposer({
         ...draft,
         files,
         attempt,
+        attemptPrefix: prefix,
         error:
           error instanceof ApiError
             ? error.message
             : 'Couldn’t send. Your draft is still here. Try again.',
       })
+    } finally {
+      submitting.current = false
     }
   }
   return (
@@ -190,6 +348,7 @@ export function TeamComposer({
       <form
         className={styles.compose}
         data-dragging={dragging}
+        aria-busy={draft.sending || undefined}
         onSubmit={(event) => {
           event.preventDefault()
           void submit()
@@ -218,6 +377,30 @@ export function TeamComposer({
           }
         }}
       >
+        {quoted && (
+          <div className={styles.reply} id={replyId}>
+            <Reply size={16} aria-hidden />
+            <span>
+              <strong>Replying to {quoted.name}</strong>
+              <small>{quoted.excerpt}</small>
+            </span>
+            {onCancelReply && (
+              <button
+                type="button"
+                aria-label="Cancel reply"
+                title="Cancel reply"
+                className="lantern-icon-btn compact"
+                disabled={locked}
+                onClick={() => {
+                  onCancelReply()
+                  input.current?.focus()
+                }}
+              >
+                <X size={15} aria-hidden />
+              </button>
+            )}
+          </div>
+        )}
         {draft.files.length > 0 && (
           <ul aria-label="Attached files" className={styles.pending}>
             {draft.files.map(({ file, key }, i) => (
@@ -231,7 +414,7 @@ export function TeamComposer({
                   type="button"
                   aria-label={`Remove ${file.name}`}
                   className="lantern-icon-btn compact"
-                  disabled={draft.sending}
+                  disabled={locked}
                   onClick={() =>
                     edit({ files: draft.files.filter((_, j) => i !== j) })
                   }
@@ -242,81 +425,148 @@ export function TeamComposer({
             ))}
           </ul>
         )}
-        {choosing && (
-          <fieldset disabled={draft.sending} className={styles.notify}>
-            <legend>
-              Notify people · Everyone in this project can read the message.
-            </legend>
-            {people.map((person) => (
-              <label key={person.id}>
+        {recipients.length > 0 && (
+          <div className={styles.notifications}>
+            <span>Notify</span>
+            <ul aria-label="People to notify">
+              {recipients.map(({ id, name }) => (
+                <li key={id}>
+                  <span title={name}>{name}</span>
+                  <button
+                    type="button"
+                    className="lantern-icon-btn compact"
+                    aria-label={`Remove notification for ${name}`}
+                    title={`Remove notification for ${name}`}
+                    disabled={locked}
+                    onClick={() => {
+                      edit({
+                        notify: notify.filter((recipient) => recipient !== id),
+                      })
+                      input.current?.focus()
+                    }}
+                  >
+                    <X size={13} aria-hidden />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {choosing && people.length > 0 && (
+          <fieldset
+            className={styles.picker}
+            id={pickerId}
+            ref={picker}
+            disabled={locked}
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape') return
+              event.preventDefault()
+              event.stopPropagation()
+              setChoosing(false)
+              input.current?.focus()
+            }}
+          >
+            <legend>Notify people in this room</legend>
+            {people.map(({ id, name }) => (
+              <label key={id}>
                 <input
                   type="checkbox"
-                  checked={notify.includes(person.id)}
+                  data-team-mention-open="true"
+                  checked={notify.includes(id)}
                   onChange={(event) =>
                     edit({
                       notify: event.target.checked
-                        ? [...notify, person.id]
-                        : notify.filter((id) => id !== person.id),
+                        ? [...notify, id]
+                        : notify.filter((recipient) => recipient !== id),
                     })
                   }
                 />
-                {person.name}
+                {name}
               </label>
             ))}
           </fieldset>
         )}
-        {draft.error && <p role="alert">{draft.error}</p>}
-        <div className={styles.input}>
-          <input
-            hidden
-            multiple
-            type="file"
-            aria-label="Choose files"
-            ref={pick}
-            onChange={(event) => {
-              if (event.currentTarget.files) add(event.currentTarget.files)
-              event.currentTarget.value = ''
-            }}
-          />
-          <button
-            type="button"
-            title="Attach files"
-            aria-label="Attach files"
-            className="lantern-icon-btn"
-            disabled={draft.sending}
-            onClick={() => pick.current?.click()}
-          >
-            <Paperclip size={18} aria-hidden />
-          </button>
-          {people.length > 0 && (
-            <button
-              type="button"
-              className="lantern-icon-btn"
-              title="Notify people"
-              aria-label="Notify people"
-              disabled={draft.sending}
-              aria-expanded={choosing}
-              onClick={() => setChoosing(!choosing)}
-            >
-              <AtSign size={18} aria-hidden />
-              {notify.length > 0 && <b>{notify.length}</b>}
-            </button>
-          )}
+        {suggestions.length > 0 && (
+          <div className={styles.suggestions}>
+            <span id={`${listId}-label`}>Choose someone to notify</span>
+            <div role="listbox" id={listId} aria-labelledby={`${listId}-label`}>
+              {suggestions.map((person, index) => (
+                <button
+                  key={person.id}
+                  type="button"
+                  role="option"
+                  id={`${listId}-${person.id}`}
+                  aria-selected={index === activeIndex}
+                  tabIndex={-1}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => selectMention(person)}
+                >
+                  <AtSign size={15} aria-hidden />
+                  <span>{person.name}</span>
+                  {notify.includes(person.id) && <small>Selected</small>}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {(draft.error || textTooLong) && (
+          <p className={styles.error} role="alert">
+            {draft.error ??
+              `Shorten your message to ${maxTextLength.toLocaleString()} characters.`}
+          </p>
+        )}
+        <div className={styles.editor}>
           <textarea
             ref={input}
             rows={2}
-            maxLength={4000}
+            maxLength={maxTextLength}
             aria-label="Message the team"
+            aria-describedby={reply ? `${replyId} ${hintId}` : hintId}
+            aria-autocomplete={people.length > 0 ? 'list' : undefined}
+            aria-controls={activeIndex >= 0 ? listId : undefined}
+            aria-activedescendant={activeOptionId}
+            data-team-mention-open={activeIndex >= 0 ? 'true' : undefined}
             placeholder="Message the team…"
             value={draft.text}
-            readOnly={draft.sending}
-            onChange={(event) => edit({ text: event.currentTarget.value })}
-            onKeyDown={(event) => {
+            readOnly={locked}
+            onBlur={() => setMention(null)}
+            onClick={(event) => trackMention(event.currentTarget)}
+            onChange={(event) => {
+              edit({ text: event.currentTarget.value })
+              trackMention(event.currentTarget)
+            }}
+            onKeyUp={(event) => {
               if (
-                event.key === 'Enter' &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
+                ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)
               ) {
+                trackMention(event.currentTarget)
+              }
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || locked) return
+              if (activeIndex >= 0) {
+                if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                  event.preventDefault()
+                  const step = event.key === 'ArrowDown' ? 1 : -1
+                  setOptionIndex(
+                    (activeIndex + step + suggestions.length) %
+                      suggestions.length,
+                  )
+                  return
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setMention(null)
+                  return
+                }
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault()
+                  selectMention(suggestions[activeIndex])
+                  return
+                }
+              }
+              if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 void submit()
               }
@@ -330,25 +580,77 @@ export function TeamComposer({
               }
             }}
           />
-          <button
-            type="submit"
-            className="lantern-btn primary"
-            disabled={!ready}
-            aria-label={draft.sending ? 'Sending message' : 'Send message'}
-            title="Send message"
-          >
-            <Send size={17} aria-hidden />
-          </button>
+          <div className={styles.toolbar}>
+            <input
+              hidden
+              multiple
+              type="file"
+              aria-label="Choose files"
+              ref={pick}
+              onChange={(event) => {
+                if (event.currentTarget.files) add(event.currentTarget.files)
+                event.currentTarget.value = ''
+              }}
+            />
+            <button
+              type="button"
+              title="Attach files"
+              aria-label="Attach files"
+              className="lantern-icon-btn"
+              disabled={locked}
+              onClick={() => pick.current?.click()}
+            >
+              <Paperclip size={17} aria-hidden />
+            </button>
+            {people.length > 0 && (
+              <button
+                type="button"
+                className="lantern-icon-btn"
+                title="Notify people"
+                aria-label="Notify people"
+                disabled={locked}
+                aria-expanded={choosing}
+                aria-controls={choosing ? pickerId : undefined}
+                onClick={() => {
+                  setMention(null)
+                  setChoosing(!choosing)
+                }}
+              >
+                <AtSign size={17} aria-hidden />
+              </button>
+            )}
+            <button
+              type="submit"
+              className={`lantern-btn primary small ${styles.send}`}
+              disabled={!ready}
+              aria-label={draft.sending ? 'Sending message' : 'Send message'}
+            >
+              <Send size={15} aria-hidden />
+              {draft.sending ? 'Sending…' : 'Send'}
+            </button>
+          </div>
         </div>
-        <small>
-          {draft.sending
-            ? 'Sending…'
-            : dragging
+        <div className={styles.hints} id={hintId}>
+          <small className={styles.keys}>
+            {activeIndex >= 0 ? (
+              <>
+                <kbd>↑ ↓</kbd> to choose · <kbd>Enter</kbd> to add ·{' '}
+                <kbd>Esc</kbd> to close
+              </>
+            ) : (
+              <>
+                <kbd>Enter</kbd> to send · <kbd>Shift+Enter</kbd> for a new line
+              </>
+            )}
+          </small>
+          <small>
+            {dragging
               ? 'Drop files to attach.'
               : team.remote
-                ? 'Text syncs across hubs. Files stay on this hub · paste a screenshot or drop files here.'
-                : 'Paste a screenshot or drop files here.'}
-        </small>
+                ? 'Files stay on this hub.'
+                : 'Paste or drop files to attach.'}
+          </small>
+        </div>
       </form>
       {preview && (
         <TeamImageLightbox image={preview} onClose={() => setPreview(null)} />

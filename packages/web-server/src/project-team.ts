@@ -9,6 +9,7 @@ import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import {
   objectBody,
   optionalString,
+  RAW,
   type RequestContext,
   type Router,
   requiredString,
@@ -566,7 +567,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     })
     const desktopOpen = canOpenDesktop(ctx)
     const { messages, older } = page(team, undefined, false, desktopOpen)
-    const revision = digest([team.roomId, desktopOpen, messages])
+    // Offline arrivals can be older than the room page but still visible
+    // in a named discussion. Refresh that view on new and read receipts too.
+    const receipt = store.teamUnread(team.scope, team.me, team.viewer)
+    const revision = digest([team.roomId, desktopOpen, messages, receipt])
     const unchanged = revision === knownRevision
     return {
       enabled: true,
@@ -582,7 +586,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       maxFileBytes: deps.maxBytes,
       members,
       messages: unchanged ? [] : messages,
-      unread: store.teamUnread(team.scope, team.me, team.viewer).unread,
+      unread: receipt.unread,
       heartbeatMs,
     }
   }
@@ -659,6 +663,19 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   router.on('GET', path + '/read', readRoom, access)
   const validTopic = (name: string) =>
     name === name.trim() && /^[\p{L}\p{N}][\p{L}\p{N} .,_&+!?()’-]{0,69}$/u.test(name)
+  const openDiscussion = (ctx: RequestContext) => {
+    const team = room(ctx.params.project, ctx.user)
+    const { topic } = ctx.params
+    if (topic !== undefined && !validTopic(topic))
+      throw new HttpError(422, 'Choose a discussion from this room.')
+    const query = new URLSearchParams({ project: team.id })
+    if (topic) query.set('topic', topic)
+    ctx.res.writeHead(302, { Location: `/team?${query}`, 'Cache-Control': 'no-store' })
+    ctx.res.end()
+    return RAW
+  }
+  router.on('GET', '/team/discussion/:project/', openDiscussion, access)
+  router.on('GET', '/team/discussion/:project/:topic/', openDiscussion, access)
   router.on(
     'GET',
     path + '/review-sites',

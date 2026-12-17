@@ -1,9 +1,16 @@
 'use client'
 
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowUpRight, SquareArrowOutUpRight, Users, X } from 'lucide-react'
+import {
+  ArrowUpRight,
+  MessageCircle,
+  Search,
+  SquareArrowOutUpRight,
+  Users,
+  X,
+} from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Team, TeamProject } from '@/lib/api/project-team'
+import type { Team, TeamMessage, TeamProject } from '@/lib/api/project-team'
 import { shortWhen } from '@/lib/short-when'
 import { canOpenSideWindow } from '@/lib/utils/device'
 import styles from './Team.module.css'
@@ -13,7 +20,11 @@ import {
   type TeamComposerHandle,
   type TeamDraft,
 } from './TeamComposer'
+import { TeamAvatar } from './TeamConversation'
 import { TeamMessages } from './TeamMessages'
+import { TeamReview } from './TeamReview'
+import { splitTopic, TeamTopics, validTopic } from './TeamTopics'
+import { TeamWork } from './TeamWork'
 import { extractClipboardFiles } from './team-clipboard'
 import { openTeamWindow, type TeamAct } from './use-team'
 
@@ -29,6 +40,13 @@ function Members({
   const [focus, setFocus] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const rank = { online: 0, away: 1, offline: 2 }
+  const members = [...team.members].sort(
+    (a, b) =>
+      Number(b.id === team.me) - Number(a.id === team.me) ||
+      rank[a.state] - rank[b.state] ||
+      a.name.localeCompare(b.name),
+  )
   const me = team.members.find((m) => m.id === team.me)
   const apply = async () => {
     if (focus === null || busy) return
@@ -45,91 +63,100 @@ function Members({
   }
   return (
     <aside className={styles.people} aria-label="Project activity">
-      <h3 className="lantern-sec">Project activity</h3>
-      {team.members.map((member) => (
+      <h3 className="lantern-sec">
+        People <span>{members.length}</span>
+      </h3>
+      {members.map((member) => (
         <section key={member.id}>
-          <strong>
-            <span data-state={member.state} aria-hidden />
-            {member.name}
-            {member.id === team.me ? ' · You' : ''}
-          </strong>
-          <small>
-            {member.state === 'online'
-              ? 'Online'
-              : member.state === 'away'
-                ? 'Away'
-                : 'Offline'}
-            {member.state !== 'online' && member.lastSeen
-              ? ` · ${shortWhen(member.lastSeen)}`
-              : ''}
-          </small>
-          {member.focus && <p>{member.focus}</p>}
-          {member.sessions.map((session) => (
-            <button
-              type="button"
-              className={styles.session}
-              key={session.id}
-              onClick={() => onSession(session.id)}
-            >
-              <ArrowUpRight size={14} aria-hidden />
-              <span>
-                {session.name}
-                <small>
-                  {' '}
-                  · {session.state === 'blocked' ? 'Waiting' : 'Working'}
-                </small>
-              </span>
-            </button>
-          ))}
-          {member.id === team.me &&
-            (focus === null ? (
+          <TeamAvatar
+            name={member.name}
+            id={member.id}
+            mine={member.id === team.me}
+            state={member.state}
+          />
+          <div className={styles.memberDetail}>
+            <strong>
+              {member.name}
+              {member.id === team.me ? ' · You' : ''}
+            </strong>
+            <small>
+              {member.state === 'online'
+                ? 'Online'
+                : member.state === 'away'
+                  ? 'Away'
+                  : 'Offline'}
+              {member.state !== 'online' && member.lastSeen
+                ? ` · ${shortWhen(member.lastSeen)}`
+                : ''}
+            </small>
+            {member.focus && <p>{member.focus}</p>}
+            {member.sessions.map((session) => (
               <button
                 type="button"
-                className={styles.share}
-                onClick={() => setFocus(me?.focus ?? '')}
+                className={styles.session}
+                key={session.id}
+                onClick={() => onSession(session.id)}
               >
-                {me?.focus ? 'Edit status' : 'Share what you’re working on'}
+                <ArrowUpRight size={14} aria-hidden />
+                <span>
+                  {session.name}
+                  <small>
+                    {' '}
+                    · {session.state === 'blocked' ? 'Waiting' : 'Working'}
+                  </small>
+                </span>
               </button>
-            ) : (
-              <form
-                onSubmit={(event) => {
-                  event.preventDefault()
-                  void apply()
-                }}
-              >
-                <label>
-                  Visible to this project
-                  <input
-                    type="text"
-                    maxLength={160}
-                    value={focus}
-                    onChange={(event) => setFocus(event.currentTarget.value)}
-                    disabled={busy}
-                  />
-                </label>
+            ))}
+            {member.id === team.me &&
+              (focus === null ? (
                 <button
-                  className="lantern-btn small"
-                  type="submit"
-                  disabled={busy}
-                >
-                  {focus.trim() ? 'Share' : 'Clear'}
-                </button>
-                <button
-                  className="lantern-btn small ghost"
                   type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setFocus(null)
-                    setFailed(false)
+                  className={styles.share}
+                  onClick={() => setFocus(me?.focus ?? '')}
+                >
+                  {me?.focus ? 'Edit status' : 'Share what you’re working on'}
+                </button>
+              ) : (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault()
+                    void apply()
                   }}
                 >
-                  Cancel
-                </button>
-                {failed && (
-                  <p role="alert">Couldn’t share your status. Try again.</p>
-                )}
-              </form>
-            ))}
+                  <label>
+                    Visible to this project
+                    <input
+                      type="text"
+                      maxLength={160}
+                      value={focus}
+                      onChange={(event) => setFocus(event.currentTarget.value)}
+                      disabled={busy}
+                    />
+                  </label>
+                  <button
+                    className="lantern-btn small"
+                    type="submit"
+                    disabled={busy}
+                  >
+                    {focus.trim() ? 'Share' : 'Clear'}
+                  </button>
+                  <button
+                    className="lantern-btn small ghost"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setFocus(null)
+                      setFailed(false)
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  {failed && (
+                    <p role="alert">Couldn’t share your status. Try again.</p>
+                  )}
+                </form>
+              ))}
+          </div>
         </section>
       ))}
     </aside>
@@ -146,8 +173,10 @@ export interface TeamViewProps {
   retry: () => void
   act: TeamAct
   onSession: (id: string) => void
+  selectedTopic?: string
+  selectTopic?: (name: string) => void
   standalone?: boolean
-  onPopOut?: () => void
+  onPopOut?: (topic: string) => void
   popOutBlocked?: boolean
 }
 
@@ -163,6 +192,8 @@ export function TeamView({
   retry,
   act,
   onSession,
+  selectedTopic,
+  selectTopic,
   standalone = false,
   onPopOut,
   popOutBlocked = false,
@@ -177,7 +208,26 @@ export function TeamView({
     (ids: string[]) => act({ action: 'read', ids, roomId }),
     [act, roomId],
   )
-  const draftKey = JSON.stringify([project.id, roomId])
+  const [localTopic, setLocalTopic] = useState<{ key: string; name: string }>()
+  const key = JSON.stringify([project.id, roomId])
+  const requested =
+    selectedTopic ?? (localTopic?.key === key ? localTopic.name : '')
+  const topic = validTopic(requested) ? requested : ''
+  const choose = (name: string) => {
+    if (selectTopic) selectTopic(name)
+    else setLocalTopic({ key, name })
+    setArchive(null)
+    setSearching(false)
+  }
+  const draftKey = JSON.stringify([project.id, roomId, topic])
+  const [replies, setReplies] = useState<Record<string, TeamMessage | null>>({})
+  const reply = replies[draftKey]
+  const [searching, setSearching] = useState(false)
+  const [hidePeople, setHidePeople] = useState(false)
+  const hasDraft =
+    Object.values(drafts).some(
+      (d) => d.text || d.files.length || d.notify.length || d.sending,
+    ) || Object.values(replies).some(Boolean)
   const draft = drafts[draftKey] ?? emptyDraft
   const save = (next: TeamDraft) =>
     setDrafts((current) => ({ ...current, [draftKey]: next }))
@@ -204,6 +254,7 @@ export function TeamView({
   return (
     <div className={styles.surface}>
       <header className={styles.top}>
+        <MessageCircle className={styles.chatIcon} size={20} aria-hidden />
         {standalone ? (
           <h1>Team chat</h1>
         ) : (
@@ -226,13 +277,46 @@ export function TeamView({
         ) : (
           <strong title={project.name}>{project.name}</strong>
         )}
+        {team && !error && (
+          <>
+            <button
+              type="button"
+              title="Find in conversation"
+              aria-label="Find in conversation"
+              aria-pressed={searching}
+              className="lantern-icon-btn"
+              onClick={() => {
+                setSearching(!searching)
+                setPeople(false)
+              }}
+            >
+              <Search size={17} />
+            </button>
+            <button
+              type="button"
+              title={hidePeople ? 'Show people' : 'Hide people'}
+              aria-label={hidePeople ? 'Show people' : 'Hide people'}
+              aria-expanded={!hidePeople}
+              className={styles.showPeople}
+              onClick={() => setHidePeople(!hidePeople)}
+            >
+              <Users size={16} />
+              <span>{team.members.length}</span>
+            </button>
+          </>
+        )}
         {showPopOut && (
           <button
             type="button"
             className="lantern-icon-btn"
             aria-label="Open in new window"
-            title="Open in new window"
-            onClick={onPopOut}
+            title={
+              hasDraft
+                ? 'Send or clear your drafts before opening a new window'
+                : 'Open in new window'
+            }
+            disabled={hasDraft}
+            onClick={() => onPopOut?.(topic)}
           >
             <SquareArrowOutUpRight size={17} aria-hidden />
           </button>
@@ -273,18 +357,57 @@ export function TeamView({
             <Users size={16} aria-hidden />
             <span>
               {online?.length
-                ? `${online.join(', ')} online`
+                ? `${online.length > 2 ? online.length : online.join(', ')} online`
                 : 'Project activity'}
             </span>
             <b>{people ? 'Back to chat' : 'People'}</b>
           </button>
-          <div className={styles.body} key={draftKey} data-people={people}>
+          <div
+            className={styles.body}
+            key={draftKey}
+            data-people={people}
+            data-collapsed={hidePeople}
+          >
             <Members team={team} act={act} onSession={onSession} />
             <section
               className={styles.chat}
               aria-label={`${project.name} chat`}
             >
-              {team.localHistory && (
+              {!local && (
+                <div className={styles.toolbar}>
+                  <TeamTopics
+                    team={team}
+                    project={project.id}
+                    topic={topic}
+                    select={choose}
+                  />
+                  {team.canSend && !draft.sending && (
+                    <TeamReview
+                      project={project.id}
+                      roomId={team.roomId}
+                      add={(text) => {
+                        save({
+                          ...draft,
+                          text: [draft.text.trimEnd(), text]
+                            .filter(Boolean)
+                            .join('\n'),
+                          attempt: undefined,
+                          error: undefined,
+                        })
+                        composerRef.current?.focus()
+                      }}
+                    />
+                  )}
+                  {team.remote && (
+                    <TeamWork
+                      project={project.id}
+                      topic={topic}
+                      heartbeatMs={team.heartbeatMs}
+                    />
+                  )}
+                </div>
+              )}
+              {team.localHistory && !topic && (
                 <button
                   type="button"
                   className="lantern-btn small ghost"
@@ -300,6 +423,35 @@ export function TeamView({
                 project={project.id}
                 visible={visible}
                 read={read}
+                topic={topic}
+                choose={choose}
+                searching={searching}
+                closeSearch={() => setSearching(false)}
+                reply={
+                  team.canSend && !local
+                    ? (target) => {
+                        const from = splitTopic(target.text)
+                        if (!topic && from.topic) {
+                          const targetKey = JSON.stringify([
+                            project.id,
+                            roomId,
+                            from.topic,
+                          ])
+                          setReplies((old) => ({
+                            ...old,
+                            [targetKey]: { ...target, text: from.text },
+                          }))
+                          choose(from.topic)
+                          return
+                        }
+                        setReplies((old) => ({
+                          ...old,
+                          [draftKey]: { ...target, text: from.text },
+                        }))
+                        composerRef.current?.focus()
+                      }
+                    : undefined
+                }
               />
               {local ? (
                 <p className={styles.empty}>
@@ -310,9 +462,18 @@ export function TeamView({
                   project={project.id}
                   team={team}
                   draft={draft}
+                  topic={topic}
                   save={save}
                   send={act}
                   composerRef={composerRef}
+                  reply={reply}
+                  onCancelReply={() =>
+                    setReplies((old) =>
+                      old[draftKey] === reply
+                        ? { ...old, [draftKey]: null }
+                        : old,
+                    )
+                  }
                 />
               ) : (
                 <p className={styles.empty}>This chat is read-only for you.</p>
@@ -350,8 +511,8 @@ export function TeamDialog({
   const opener = useRef<HTMLElement | null>(null)
   if (!project) return null
 
-  const popOut = () => {
-    if (openTeamWindow(project.id)) {
+  const popOut = (topic: string) => {
+    if (openTeamWindow(project.id, topic)) {
       setPopOutBlocked(false)
       select(null)
     } else {
@@ -374,6 +535,14 @@ export function TeamDialog({
         <Dialog.Content
           className={`lantern-sheet ${styles.sheet}`}
           aria-describedby={undefined}
+          onEscapeKeyDown={(event) => {
+            if (
+              event.target instanceof HTMLElement &&
+              (event.target.dataset.teamMentionOpen === 'true' ||
+                event.target.dataset.teamSearch === 'true')
+            )
+              event.preventDefault()
+          }}
           onOpenAutoFocus={() => {
             opener.current = document.activeElement as HTMLElement
           }}

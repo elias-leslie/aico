@@ -16,6 +16,10 @@ export const EMPTY_STRINGS: string[] = []
 
 const TEAM_WINDOW = 'aico-team'
 const TEAM_WINDOW_FEATURES = 'popup,width=840,height=720'
+const TEAM_SESSION_REQUEST = 'aico:team-session-request'
+let activeTeamWindow: Window | null = null
+
+type TeamSessionRequest = { source: Window; project: string; session: string }
 
 export type TeamAct = (
   body:
@@ -23,20 +27,97 @@ export type TeamAct = (
     | { action: 'focus'; focus: string; roomId: string },
 ) => Promise<void>
 
-export function teamWindowHref(projectId?: string | null): string {
-  return projectId ? `/team?project=${encodeURIComponent(projectId)}` : '/team'
+export function teamWindowHref(
+  projectId?: string | null,
+  topic?: string,
+): string {
+  if (!projectId) return '/team'
+  const params = new URLSearchParams({ project: projectId })
+  if (topic) params.set('topic', topic)
+  return `/team?${params}`
 }
 
 /** Open Team chat in a separate desktop window synchronously from a click handler. */
-export function openTeamWindow(projectId?: string | null): boolean {
-  const popup = window.open(
-    teamWindowHref(projectId),
-    TEAM_WINDOW,
-    TEAM_WINDOW_FEATURES,
-  )
-  if (!popup || popup.closed) return false
-  popup.focus()
-  return true
+export function openTeamWindow(
+  projectId?: string | null,
+  topic?: string,
+): boolean {
+  try {
+    // A URL passed to open reloads an existing named window and clears its drafts.
+    const popup = window.open('', TEAM_WINDOW, TEAM_WINDOW_FEATURES)
+    if (!popup || popup === window || popup.closed) return false
+    const href = teamWindowHref(projectId, topic)
+    if (popup.location.pathname.replace(/\/$/, '') !== '/team') {
+      popup.location.replace(href)
+    } else if (projectId) {
+      const current = new URLSearchParams(popup.location.search)
+      const projectChanged = current.get('project') !== projectId
+      const topicChanged =
+        topic !== undefined && (current.get('topic') ?? '') !== topic
+      if (projectChanged || topicChanged) {
+        // The App Router reflects this change in useSearchParams without a reload.
+        popup.history.replaceState(null, '', href)
+      }
+    }
+    activeTeamWindow = popup
+    popup.focus()
+    return true
+  } catch {
+    // Keep Team usable in-app if the browser limits access to the named window.
+    return false
+  }
+}
+
+export function listenForTeamSessions(
+  open: (project: string, session: string) => boolean,
+) {
+  const receive = (event: Event) => {
+    const request = (event as CustomEvent<TeamSessionRequest>).detail
+    if (
+      !activeTeamWindow ||
+      activeTeamWindow.closed ||
+      request?.source !== activeTeamWindow ||
+      typeof request.project !== 'string' ||
+      typeof request.session !== 'string'
+    )
+      return
+    if (open(request.project, request.session)) event.preventDefault()
+  }
+  window.addEventListener(TEAM_SESSION_REQUEST, receive)
+  return () => window.removeEventListener(TEAM_SESSION_REQUEST, receive)
+}
+
+export function openTeamSession(project: string, session: string): boolean {
+  const opener = window.opener as Window | null
+  try {
+    if (
+      opener &&
+      !opener.closed &&
+      opener.location.origin === window.location.origin &&
+      !opener.dispatchEvent(
+        new CustomEvent<TeamSessionRequest>(TEAM_SESSION_REQUEST, {
+          cancelable: true,
+          detail: { source: window, project, session },
+        }),
+      )
+    ) {
+      opener.focus()
+      return true
+    }
+  } catch {
+    // The original Aico window may have left this site.
+  }
+  try {
+    const popup = window.open(
+      `/?session=${encodeURIComponent(session)}`,
+      '_blank',
+    )
+    if (!popup || popup === window || popup.closed) return false
+    popup.opener = null
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function useVisible() {

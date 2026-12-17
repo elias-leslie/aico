@@ -1,0 +1,197 @@
+import { Bot, Check, Copy, Reply } from 'lucide-react'
+import { Fragment, useEffect, useState } from 'react'
+import type { TeamMessage } from '@/lib/api/project-team'
+import styles from './Team.module.css'
+import { teamReference } from './TeamTopics'
+
+export function TeamAvatar({
+  name,
+  id,
+  mine,
+  state,
+}: {
+  name: string
+  id: string
+  mine: boolean
+  state?: string
+}) {
+  const parts = name.trim().split(/\s+/)
+  const initials = [parts[0], ...(parts.length > 1 ? [parts.at(-1)] : [])]
+    .map((word) => [...(word ?? '')][0])
+    .join('')
+    .toUpperCase()
+  const tone = [...id].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 3, 0)
+  return (
+    <span
+      className={styles.avatar}
+      data-tone={mine ? 'me' : tone}
+      aria-hidden="true"
+    >
+      {initials || '?'}
+      {state && <i data-state={state} />}
+    </span>
+  )
+}
+
+const day = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+})
+const time = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric',
+  minute: '2-digit',
+})
+export function dayStamp(at: number) {
+  return day.format(at)
+}
+export function dayLabel(at: number) {
+  const today = new Date()
+  if (dayStamp(at) === dayStamp(+today)) return 'Today'
+  today.setDate(today.getDate() - 1)
+  return dayStamp(at) === dayStamp(+today) ? 'Yesterday' : dayStamp(at)
+}
+
+export function SentAt({ at }: { at: number }) {
+  return (
+    <time
+      title={new Date(at).toLocaleString()}
+      dateTime={new Date(at).toISOString()}
+    >
+      {time.format(at)}
+    </time>
+  )
+}
+
+// Keep the wire format plain text so mixed-version rooms see the same content.
+// Never request a link preview or render arbitrary Markdown or HTML.
+function Inline({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(https?:\/\/[^\s<>"`]+|`[^`\n]+`)/gi).map((part, index) => {
+        if (!part) return null
+        const key = index + part.slice(0, 12)
+        if (part.startsWith('`'))
+          return <code key={key}>{part.slice(1, -1)}</code>
+        if (/^https?:\/\//i.test(part)) {
+          const href = part.replace(/[.,;:!?\])]+$/, '')
+          if (URL.canParse(href)) {
+            const url = new URL(href)
+            if (!url.username && !url.password)
+              return (
+                <Fragment key={key}>
+                  <a target="_blank" rel="noopener noreferrer" href={url.href}>
+                    {href}
+                  </a>
+                  {part.slice(href.length)}
+                </Fragment>
+              )
+          }
+        }
+        return part
+      })}
+    </>
+  )
+}
+
+export function MessageText({ text }: { text: string }) {
+  const quote = /^> ([^\n]{1,240})\n\n/.exec(text)
+  const rest = quote ? text.slice(quote[0].length) : text
+  let offset = 0
+  const chunks = rest.split(/(```[\s\S]*?```)/g).map((chunk) => {
+    offset += chunk.length
+    return { chunk, key: offset }
+  })
+  return (
+    <div className={styles.messageText}>
+      {quote && <blockquote>{quote[1]}</blockquote>}
+      {chunks.map(({ chunk, key }) =>
+        chunk.startsWith('```') &&
+        chunk.endsWith('```') &&
+        chunk.length >= 6 ? (
+          <pre key={key}>{chunk.slice(3, -3).replace(/^\n|\n$/g, '')}</pre>
+        ) : chunk ? (
+          <p key={key}>
+            <Inline text={chunk} />
+          </p>
+        ) : null,
+      )}
+    </div>
+  )
+}
+
+export function MessageActions({
+  message,
+  project,
+  reply,
+}: {
+  message: TeamMessage
+  project?: string
+  reply?: (message: TeamMessage) => void
+}) {
+  const [copy, setCopy] = useState<'copied' | 'agent' | 'failed' | null>(null)
+  useEffect(() => {
+    if (!copy) return
+    const t = window.setTimeout(() => setCopy(null), 2200)
+    return () => window.clearTimeout(t)
+  }, [copy])
+  const reference = project ? teamReference(project, '', message.id) : ''
+  if (!reply && !message.text && !reference) return null
+  return (
+    <div className={styles.messageActions} data-feedback={!!copy}>
+      {copy && (
+        <span role="status">
+          {copy === 'copied'
+            ? 'Copied'
+            : copy === 'agent'
+              ? 'Agent instructions copied'
+              : 'Couldn’t copy'}
+        </span>
+      )}
+      {message.text && (
+        <button
+          type="button"
+          title="Copy message"
+          aria-label={`Copy message from ${message.name}`}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(message.text)
+              setCopy('copied')
+            } catch {
+              setCopy('failed')
+            }
+          }}
+        >
+          {copy === 'copied' ? <Check size={15} /> : <Copy size={15} />}
+        </button>
+      )}
+      {reference && (
+        <button
+          type="button"
+          title="Copy for agent"
+          aria-label={`Copy agent instructions for message from ${message.name}`}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(reference)
+              setCopy('agent')
+            } catch {
+              setCopy('failed')
+            }
+          }}
+        >
+          <Bot size={16} />
+        </button>
+      )}
+      {reply && (
+        <button
+          type="button"
+          title="Reply"
+          aria-label={`Reply to ${message.name}`}
+          onClick={() => reply(message)}
+        >
+          <Reply size={16} />
+        </button>
+      )}
+    </div>
+  )
+}

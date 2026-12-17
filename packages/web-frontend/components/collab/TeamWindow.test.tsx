@@ -7,12 +7,11 @@ import { extractClipboardFiles, validateIncomingFiles } from './team-clipboard'
 
 const nav = vi.hoisted(() => ({
   params: new URLSearchParams('project=app'),
-  replace: vi.fn(),
   push: vi.fn(),
 }))
 vi.mock('next/navigation', () => ({
   useSearchParams: () => nav.params,
-  useRouter: () => ({ replace: nav.replace, push: nav.push }),
+  useRouter: () => ({ push: nav.push }),
 }))
 
 const auth = vi.hoisted(() => ({
@@ -173,12 +172,25 @@ function createFixture(
   })
   vi.stubGlobal('fetch', fetch)
   const client = new QueryClient()
-  render(
+  const view = () => (
     <QueryClientProvider client={client}>
       <TeamWindow />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
-  return { actions, opened, uploads, fetch, client, projects }
+  const { rerender } = render(view())
+  return {
+    actions,
+    opened,
+    uploads,
+    fetch,
+    client,
+    projects,
+    externalProject(project: string) {
+      window.history.replaceState(null, '', `/team?project=${project}`)
+      nav.params = new URLSearchParams(window.location.search)
+      rerender(view())
+    },
+  }
 }
 
 describe('TeamWindow standalone page', () => {
@@ -187,7 +199,7 @@ describe('TeamWindow standalone page', () => {
     auth.role = 'owner'
     auth.email = 'owner@example.org'
     nav.params = new URLSearchParams('project=app')
-    nav.replace.mockClear()
+    window.history.replaceState(null, '', '/team?project=app')
     nav.push.mockClear()
   })
 
@@ -238,7 +250,7 @@ describe('TeamWindow standalone page', () => {
     fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), {
       target: { value: 'two' },
     })
-    expect(nav.replace).toHaveBeenCalledWith('/team?project=two')
+    expect(window.location.search).toBe('?project=two')
     expect(await screen.findByText('Billing thread')).toBeVisible()
   })
 
@@ -247,9 +259,7 @@ describe('TeamWindow standalone page', () => {
     const { client, projects } = createFixture()
     expect(await screen.findByText('Billing thread')).toBeVisible()
     expect(document.title).toBe('Billing · Team chat · Aico')
-    await waitFor(() =>
-      expect(nav.replace).toHaveBeenCalledWith('/team?project=two'),
-    )
+    await waitFor(() => expect(window.location.search).toBe('?project=two'))
 
     // Clearing unread on the active room and receiving unread on another project must not jump rooms.
     projects[1].unread = 0
@@ -272,7 +282,7 @@ describe('TeamWindow standalone page', () => {
       await screen.findByText('This project chat isn’t available.'),
     ).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Open Community' }))
-    expect(nav.replace).toHaveBeenCalledWith('/team?project=app')
+    expect(window.location.search).toBe('?project=app')
     expect(await screen.findByText('Standalone works!')).toBeVisible()
   })
 
@@ -284,18 +294,91 @@ describe('TeamWindow standalone page', () => {
     ).toBeVisible()
   })
 
-  it('opens a teammate session in a separate browser tab without closing Team chat', async () => {
-    const popup = { focus: vi.fn() }
+  it('keeps the original chat and draft when the source Aico window opens a teammate session', async () => {
+    const openSpy = vi.fn()
+    const focus = vi.fn()
+    const dispatchEvent = vi.fn((event: CustomEvent) => {
+      expect(event.detail).toEqual({
+        source: window,
+        project: 'app',
+        session: 'sess-1',
+      })
+      event.preventDefault()
+      return !event.defaultPrevented
+    })
+    vi.stubGlobal('opener', { location: window.location, dispatchEvent, focus })
+    vi.stubGlobal('open', openSpy)
+    createFixture()
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Message the team'), {
+      target: { value: 'Unsent message' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Chat polish/ }))
+    expect(dispatchEvent).toHaveBeenCalledOnce()
+    expect(focus).toHaveBeenCalledOnce()
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('Message the team')).toHaveValue(
+      'Unsent message',
+    )
+  })
+
+  it('opens a teammate session in a separate tab if there is no source window', async () => {
+    const popup = { opener: window, closed: false }
     const openSpy = vi.fn().mockReturnValue(popup)
     vi.stubGlobal('open', openSpy)
     createFixture()
     expect(await screen.findByText('Standalone works!')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: /Chat polish/ }))
-    expect(openSpy).toHaveBeenCalledWith(
-      '/?session=sess-1',
-      '_blank',
-      'noopener',
+    expect(openSpy).toHaveBeenCalledWith('/?session=sess-1', '_blank')
+    expect(popup.opener).toBeNull()
+    expect(screen.getByText('Standalone works!')).toBeVisible()
+  })
+
+  it('keeps the Team window and draft when opening a separate session is blocked', async () => {
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => null),
     )
+    createFixture()
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Message the team'), {
+      target: { value: 'Unsent message' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Chat polish/ }))
+    expect(
+      await screen.findByText('Allow pop-ups to open the session.'),
+    ).toBeVisible()
+    expect(screen.getByLabelText('Message the team')).toHaveValue(
+      'Unsent message',
+    )
+    expect(nav.push).not.toHaveBeenCalled()
+  })
+
+  it('retains each room’s draft and attachments when the named window receives another project', async () => {
+    const { externalProject } = createFixture()
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    const message = () => screen.getByLabelText('Message the team')
+    fireEvent.change(message(), { target: { value: 'Community draft' } })
+    fireEvent.paste(message(), {
+      clipboardData: {
+        files: [new File(['notes'], 'notes.txt', { type: 'text/plain' })],
+      },
+    })
+    expect(screen.getByText('notes.txt')).toBeVisible()
+
+    externalProject('two')
+    expect(await screen.findByText('Billing thread')).toBeVisible()
+    expect(message()).toHaveValue('')
+    expect(screen.queryByText('notes.txt')).toBeNull()
+    fireEvent.change(message(), { target: { value: 'Billing draft' } })
+
+    externalProject('app')
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    expect(message()).toHaveValue('Community draft')
+    expect(screen.getByText('notes.txt')).toBeVisible()
+    externalProject('two')
+    expect(await screen.findByText('Billing thread')).toBeVisible()
+    expect(message()).toHaveValue('Billing draft')
   })
 })
 

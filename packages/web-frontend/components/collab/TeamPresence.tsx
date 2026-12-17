@@ -15,10 +15,13 @@ import {
 } from 'react'
 import type { TeamProject } from '@/lib/api/project-team'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import { canOpenSideWindow } from '@/lib/utils/device'
 import { useFrame } from '../frame/FrameContext'
 import styles from './Team.module.css'
 import {
   EMPTY_STRINGS,
+  listenForTeamSessions,
+  openTeamWindow,
   useProjectPresence,
   useTeamProjects,
   useVisible,
@@ -164,10 +167,21 @@ export function TeamPresence({
     (id?: string) => {
       const target =
         id ?? projects.find((p) => p.unread)?.id ?? currentId ?? projects[0]?.id
-      if (target) setSelected(target)
+      if (!target || !projects.some((p) => p.id === target)) return
+      if (opened || !canOpenSideWindow() || !openTeamWindow(target))
+        setSelected(target)
       setNotice(null)
     },
-    [projects, currentId],
+    [projects, currentId, opened],
+  )
+  useEffect(
+    () =>
+      listenForTeamSessions((projectId, sessionId) => {
+        if (!projects.some((p) => p.id === projectId)) return false
+        onSession(sessionId)
+        return true
+      }),
+    [projects, onSession],
   )
   const activeProjectId = project?.id
   const contextValue = useMemo(

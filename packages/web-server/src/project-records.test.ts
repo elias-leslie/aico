@@ -1553,7 +1553,10 @@ it('finds signed discussion headers even before the current page, without readin
   await get('history?at=' + ids[1] + '&topic=Mobile', 422)
   await request(undefined, owner, 409, path + 'discussions?roomId=wrong')
   expect((await request()).unread).toBe(5)
-  await request({ action: 'read', ids: [ids[3]] })
+  await request({ action: 'read', ids: [ids[0]] })
+  expect(
+    await request({ action: 'heartbeat', active: true, knownRevision: view.revision }),
+  ).toMatchObject({ unchanged: false, unread: 4 })
   expect((await get('discussions')).topics).toContainEqual({
     name: 'Home page',
     count: 2,

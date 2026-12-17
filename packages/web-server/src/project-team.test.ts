@@ -195,6 +195,10 @@ function fixture() {
       local: () => writeFileSync(path, JSON.stringify({ projects: {} }), { mode: 0o600 }),
       request,
       syncRecords,
+      openDiscussion(path: string, user: RequestUser | undefined = localOwner) {
+        caller = user
+        return fetch(new URL(path, base), { redirect: 'manual' })
+      },
       advance: (ms: number) => {
         clock += ms
       },
@@ -596,4 +600,39 @@ it('filters named discussions via ?topic= in the current authorized room on eith
   await alpha.read('?topic=', localOwner, 422)
   await alpha.read('?topic=%20padded', localOwner, 422)
   await alpha.read('?topic=../bad', localOwner, 422)
+})
+
+it('shares a query-free discussion link in signed chat and opens it only for room members', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha')
+  const beta = await hub('beta', { users: new UserDirectory(null) })
+  const topic = 'Café’s launch (2)!'
+  const path = `/team/discussion/app/${encodeURIComponent(topic)}/`
+  const share = `https://hub.example.org${path}`
+
+  await alpha.request(
+    { action: 'send', id: randomUUID(), text: `[#${topic}]\nSee ${share}`, notify: [] },
+    editor,
+  )
+  await alpha.syncRecords()
+  await beta.syncRecords(undefined)
+
+  const route = await alpha.openDiscussion(path, reader)
+  expect(route.status).toBe(302)
+  expect(route.headers.get('cache-control')).toBe('no-store')
+  expect(route.headers.get('location')).toBe(
+    `/team?${new URLSearchParams({ project: 'app', topic })}`,
+  )
+  const topicQuery = new URLSearchParams({ topic })
+  expect((await beta.read(`?${topicQuery}`, undefined)).messages).toMatchObject([
+    { text: `[#${topic}]\nSee ${share}` },
+  ])
+  const all = await alpha.openDiscussion('/team/discussion/app/?next=https://other.example.org')
+  expect(all.status).toBe(302)
+  expect(all.headers.get('location')).toBe('/team?project=app')
+  expect((await alpha.openDiscussion(path, stranger)).status).toBe(403)
+  expect((await alpha.openDiscussion(path, outsider)).status).toBe(403)
+  expect((await alpha.openDiscussion('/team/discussion/app/Launch%2Fplan/', editor)).status).toBe(
+    422,
+  )
 })
