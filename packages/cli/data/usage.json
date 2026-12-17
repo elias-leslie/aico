@@ -138,6 +138,16 @@
     "examples": ["st -P PROJECT records list", "st -P PROJECT records --help"]
   },
   {
+    "surface": "st.team.work",
+    "tier": "reference",
+    "cmd": "st -P PROJECT team work list|check|start|finish",
+    "when": "coordinate files and branches with project collaborators",
+    "examples": [
+      "st -P PROJECT team work list",
+      "st -P PROJECT team work check --branch NAME --path RELATIVE"
+    ]
+  },
+  {
     "surface": "st.team",
     "tier": "reference",
     "cmd": "st -P PROJECT team read [--at MESSAGE_ID | --topic NAME]",

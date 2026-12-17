@@ -32,6 +32,7 @@
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",
+    "./team-work": "./src/team-work.ts",
     "./test-runs": "./src/test-runs.ts",
     "./time": "./src/time.ts",
     "./tool-login": "./src/tool-login.ts"
