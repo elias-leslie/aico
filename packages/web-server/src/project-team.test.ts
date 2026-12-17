@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
+import { blobPath, sha256 } from '@aico/notes/blobs'
 import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -213,6 +214,7 @@ function fixture() {
 
     return {
       base,
+      dataDir,
       start: () => {
         records.start()
         team.start()
@@ -228,7 +230,7 @@ function fixture() {
       local: () => writeFileSync(path, JSON.stringify({ projects: {} }), { mode: 0o600 }),
       request,
       syncRecords,
-      openDiscussion(path: string, user: RequestUser | undefined = localOwner) {
+      open(path: string, user: RequestUser | undefined = localOwner) {
         caller = user
         return fetch(new URL(path, base), { redirect: 'manual' })
       },
@@ -454,6 +456,145 @@ it('reads the current synced room on either authorized hub with stable IDs, file
     devices: { ...devices, beta: { ...devices.beta, role: 'reader', authors: [] } },
   })
   expect((await beta.read('', undefined)).messages).toHaveLength(2)
+})
+
+it('syncs matched captures and a pin on its exact signed revision without sharing private files', async () => {
+  const { hub, devices, fetchFn } = fixture()
+  const alpha = await hub('alpha')
+  const betaOwner = account('beta-owner', 'owner')
+  const beta = await hub('beta', {
+    users: new UserDirectory({
+      users: [{ ...betaOwner, email: betaOwner.email! }],
+    }),
+  })
+  const origin = 'https://alpha.example.org'
+  beta.configure({ devices: { ...devices, alpha: { ...devices.alpha, hubUrl: origin } } })
+  const [red, blue, green] = [
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==',
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/wHwAEAQH/cetH5QAAAABJRU5ErkJggg==',
+  ].map((png) => Buffer.from(png, 'base64')) as [Buffer, Buffer, Buffer]
+  const files = '/projects/app/team/files'
+  const upload = async (bytes: Buffer, name: string) => {
+    const form = new FormData()
+    form.append('file', new Blob([bytes], { type: 'image/png' }), `${name}.png`)
+    return (await alpha.request(form, editor, 200, files)).id as string
+  }
+  const [preview, first, second] = [
+    {
+      file: await upload(red, 'preview'),
+      name: 'Preview',
+      page: 'https://preview.example.org/about',
+      digest: sha256(red),
+    },
+    {
+      file: await upload(blue, 'first'),
+      name: 'Review',
+      page: 'https://review.example.org/about',
+      digest: sha256(blue),
+      commit: 'abc1234',
+    },
+    {
+      file: await upload(green, 'second'),
+      name: 'Review',
+      page: 'https://review.example.org/about',
+      digest: sha256(green),
+      commit: 'def4567',
+    },
+  ] as const
+  const reviewId = randomUUID()
+  const reviewText = (kind: 'review' | 'pin', data: unknown, text: string) =>
+    `[#About page]\n${text}\n\x60\x60\x60team-${kind}\n${JSON.stringify(data)}\n\x60\x60\x60`
+  const publish = (candidate: typeof first | typeof second) => {
+    const captures = [preview, candidate]
+    return alpha.request(
+      {
+        action: 'send',
+        id: randomUUID(),
+        text: reviewText(
+          'review',
+          { id: reviewId, width: 1, height: 1, captures },
+          'Design review for /about',
+        ),
+        attachments: captures.map(({ file }) => file),
+      },
+      editor,
+    )
+  }
+
+  const firstPost = (await publish(first)).messages.at(-1)
+  expect(firstPost).toMatchObject({ author: 'ali', id: expect.stringMatching(/^[0-9a-f]{64}$/) })
+  await alpha.syncRecords()
+  await beta.syncRecords(betaOwner)
+  const peerPost = (await beta.request(undefined, betaOwner)).messages.at(-1)
+  const urls = [
+    `${origin}/api${files}/${preview.file}`,
+    `${origin}/api${files}/${first.file}`,
+  ] as const
+  expect(peerPost).toMatchObject({
+    id: firstPost.id,
+    text: firstPost.text,
+    attachments: [],
+    remoteFiles: { count: 2, urls },
+  })
+
+  const originFile = (url: string, user: RequestUser) => alpha.open(new URL(url).pathname, user)
+  const [previewUrl, firstUrl] = urls
+  for (const [url, capture] of [
+    [previewUrl, preview],
+    [firstUrl, first],
+  ] as const) {
+    const response = await originFile(url, reader)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('cache-control')).toBe('private, no-store')
+    expect(sha256(Buffer.from(await response.arrayBuffer()))).toBe(capture.digest)
+    expect((await beta.open(new URL(url).pathname, betaOwner)).status).toBe(403)
+    expect((await originFile(url, stranger)).status).toBe(403)
+  }
+
+  const pin = { message: peerPost.id, slot: 0, digest: preview.digest, x: 20, y: 50 }
+  const pinText = reviewText('pin', pin, 'Align the heading.')
+  await beta.request({ action: 'send', id: randomUUID(), text: pinText }, betaOwner)
+  await beta.syncRecords(betaOwner)
+  await alpha.syncRecords()
+  const feedback = (await alpha.request(undefined, editor)).messages.at(-1)
+  expect(feedback).toMatchObject({ author: 'beck', text: pinText })
+  alpha.advance(15_000)
+  const nextPost = (await publish(second)).messages.at(-1)
+  await alpha.syncRecords()
+  await beta.syncRecords(betaOwner)
+  expect(nextPost.id).not.toBe(pin.message)
+  expect(nextPost.text).toContain(preview.digest)
+  expect(nextPost.text).toContain(second.digest)
+  const original = await beta.read(`?at=${pin.message}`, betaOwner)
+  const next = await beta.read(`?at=${nextPost.id}`, betaOwner)
+  expect(original.anchor).toBe(pin.message)
+  expect(original.messages).toContainEqual(
+    expect.objectContaining({ id: pin.message, text: firstPost.text }),
+  )
+  expect(next.anchor).toBe(nextPost.id)
+  expect(next.messages).toContainEqual(
+    expect.objectContaining({ id: nextPost.id, text: nextPost.text }),
+  )
+  await beta.read(`?at=${randomUUID()}`, betaOwner, 404)
+
+  const originalBlob = blobPath(join(alpha.dataDir, 'team-files'), first.digest)
+  writeFileSync(originalBlob, red)
+  const altered = await originFile(firstUrl, reader)
+  expect(altered.status).toBe(200)
+  expect(sha256(Buffer.from(await altered.arrayBuffer()))).toBe(preview.digest)
+  const afterAlteration = await beta.read(`?at=${pin.message}`, betaOwner)
+  expect(afterAlteration.messages).toContainEqual(
+    expect.objectContaining({ id: pin.message, text: firstPost.text }),
+  )
+  unlinkSync(originalBlob)
+  expect((await originFile(firstUrl, reader)).status).toBe(404)
+
+  alpha.configure({ members: { 'editor@example.com': { role: 'editor', author: 'ali' } } })
+  await alpha.request(undefined, reader, 403)
+  expect((await originFile(previewUrl, reader)).status).toBe(403)
+  expect((await originFile(previewUrl, editor)).status).toBe(200)
+  expect(fetchFn).not.toHaveBeenCalled()
 })
 
 it('uses scoped indexed point lookup and bounded context without scanning full history', async () => {
@@ -748,7 +889,7 @@ it('shares a query-free discussion link in signed chat and opens it only for roo
   await alpha.syncRecords()
   await beta.syncRecords(undefined)
 
-  const route = await alpha.openDiscussion(path, reader)
+  const route = await alpha.open(path, reader)
   expect(route.status).toBe(302)
   expect(route.headers.get('cache-control')).toBe('no-store')
   expect(route.headers.get('location')).toBe(
@@ -758,12 +899,10 @@ it('shares a query-free discussion link in signed chat and opens it only for roo
   expect((await beta.read(`?${topicQuery}`, undefined)).messages).toMatchObject([
     { text: `[#${topic}]\nSee ${share}` },
   ])
-  const all = await alpha.openDiscussion('/team/discussion/app/?next=https://other.example.org')
+  const all = await alpha.open('/team/discussion/app/?next=https://other.example.org')
   expect(all.status).toBe(302)
   expect(all.headers.get('location')).toBe('/team?project=app')
-  expect((await alpha.openDiscussion(path, stranger)).status).toBe(403)
-  expect((await alpha.openDiscussion(path, outsider)).status).toBe(403)
-  expect((await alpha.openDiscussion('/team/discussion/app/Launch%2Fplan/', editor)).status).toBe(
-    422,
-  )
+  expect((await alpha.open(path, stranger)).status).toBe(403)
+  expect((await alpha.open(path, outsider)).status).toBe(403)
+  expect((await alpha.open('/team/discussion/app/Launch%2Fplan/', editor)).status).toBe(422)
 })
