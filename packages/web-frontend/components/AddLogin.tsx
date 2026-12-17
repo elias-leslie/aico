@@ -128,6 +128,11 @@ export function AddLogin({
         </label>
         {kind === ACCOUNT ? (
           <>
+            <Quiet>
+              Aico fills these details for the agent. The signed-in site may
+              still show your name or email. Use a test account for shared
+              reviews.
+            </Quiet>
             <label>
               Site name
               <input

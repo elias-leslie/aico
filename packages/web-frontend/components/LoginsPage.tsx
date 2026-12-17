@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
+import { fetchPreviews } from '@/lib/api/previews'
 import { useHosts } from '@/lib/hooks/use-hosts'
 import {
   api,
@@ -48,6 +49,41 @@ function Block({
       <h3 className="lantern-sec">{title}</h3>
       {children}
     </section>
+  )
+}
+
+/** Same owner-only destination as Preview. A missing viewer never blocks saved accounts. */
+function BrowserSessions() {
+  const [destination, setDestination] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetchPreviews({}, controller.signal)
+      .then(({ agentBrowserUrl }) => {
+        if (!agentBrowserUrl || controller.signal.aborted) return
+        const url = new URL(agentBrowserUrl)
+        if (!url.username && !url.password) setDestination(url.href)
+      })
+      .catch(() => {}) // Optional on this hub.
+    return () => controller.abort()
+  }, [])
+  if (!destination) return null
+  return (
+    <Block title="Agent browsers">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Quiet>
+          Choose a session to watch or take control. For a saved website, use
+          Add login and choose Account login.
+        </Quiet>
+        <a
+          href={destination}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="lantern-btn small"
+        >
+          Watch agent browser
+        </a>
+      </div>
+    </Block>
   )
 }
 
@@ -194,6 +230,7 @@ export function LoginsPage() {
           }}
         />
       )}
+      {data && !data.readOnly && <BrowserSessions />}
       <Block title="Coding agents">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Quiet>Coding-agent sign-ins live in Settings → AI providers.</Quiet>

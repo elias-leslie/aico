@@ -814,3 +814,44 @@ it('marks an account login hunters OK from its row, and shows the badge', async 
     screen.getAllByRole('switch', { name: 'Allow assigned hunters' }),
   ).toHaveLength(1)
 })
+
+it.each([
+  [false, 'https://browser.example.test/', true],
+  [true, 'https://browser.example.test/', false],
+  [false, 'javascript:void(0)', false],
+  [false, undefined, false],
+] as const)(
+  'offers only a configured personal viewer (%s, %s)',
+  async (readOnly, url, offered) => {
+    const fetcher = vi.fn(async (path: string) =>
+      Response.json(
+        path === '/api/previews'
+          ? { items: [], agentBrowserUrl: url }
+          : path.endsWith('/sessions')
+            ? { sessions: [] }
+            : path.endsWith('/audit')
+              ? { events: [] }
+              : { entries: [entry], assignments: {}, readOnly },
+      ),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    render(<LoginsPage />)
+    await screen.findByText('scratch')
+    if (!readOnly) {
+      await waitFor(() =>
+        expect(
+          fetcher.mock.calls.some(([path]) => path === '/api/previews'),
+        ).toBe(true),
+      )
+    }
+    const name = 'Watch agent browser'
+    if (!offered) {
+      expect(screen.queryByRole('link', { name })).toBeNull()
+      return
+    }
+    const link = await screen.findByRole('link', { name })
+    expect(link).toHaveAttribute('href', url)
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  },
+)
