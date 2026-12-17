@@ -96,13 +96,22 @@ export function createWebServer(
       .verify(req.headers)
       .then((verified) => {
         if (!verified.ok) return refuseUpgrade(socket, 403, 'Forbidden', verified.refusal)
+        const { expiresAt } = verified
+        if (verified.identity.viaCloudflare && (!expiresAt || expiresAt <= Date.now()))
+          return refuseUpgrade(socket, 403, 'Forbidden', 'access_required')
         const resolved = users.resolve(verified.identity)
         if (!resolved.ok) return refuseUpgrade(socket, 403, 'Forbidden', resolved.refusal)
-        upgrade(req, socket, head, resolved.user)
+        upgrade(req, socket, head, resolved.user, expiresAt)
       })
       .catch(() => refuseUpgrade(socket, 500, 'Internal Server Error', 'unexpected'))
   })
-  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, user: RequestUser) {
+  function upgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    user: RequestUser,
+    expiresAt: number | null,
+  ) {
     const match = TERMINAL_PATH.exec(new URL(req.url ?? '/', 'http://localhost').pathname)
     if (!match) return refuseUpgrade(socket, 404, 'Not Found', 'not_found')
     let sessionId: string
@@ -112,7 +121,7 @@ export function createWebServer(
       return refuseUpgrade(socket, 400, 'Bad Request', 'invalid_session')
     }
     sockets.handleUpgrade(req, socket, head, (ws) => {
-      terminals.serve(ws, req, sessionId, user).catch((error) => {
+      terminals.serve(ws, req, sessionId, user, expiresAt).catch((error) => {
         console.error(`[aico-web] terminal ${sessionId} failed:`, error)
         ws.close(1011, 'internal error')
       })

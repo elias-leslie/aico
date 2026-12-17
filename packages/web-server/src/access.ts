@@ -31,7 +31,8 @@ export interface AccessIdentity {
 }
 
 export type AccessResult =
-  | { ok: true; identity: AccessIdentity }
+  /** Signed expiry in milliseconds, without HTTP clock leeway. Local requests have no expiry. */
+  | { ok: true; identity: AccessIdentity; expiresAt: number | null }
   | { ok: false; refusal: AccessRefusal }
 
 /** Headers only Cloudflare's edge sets on a request it forwards. */
@@ -82,7 +83,7 @@ export class AccessVerifier {
   /** Verify a request and return its verified Access identity (or refusal). Local requests pass without a token. */
   async verify(headers: IncomingHttpHeaders): Promise<AccessResult> {
     if (!viaCloudflare(headers))
-      return { ok: true, identity: { viaCloudflare: false, email: null } }
+      return { ok: true, identity: { viaCloudflare: false, email: null }, expiresAt: null }
     const token = headers['cf-access-jwt-assertion']
     if (typeof token !== 'string' || !this.config) return { ok: false, refusal: 'access_required' }
     const host = HOST_PATTERN.exec((headers.host ?? '').toLowerCase())?.[1]
@@ -92,7 +93,7 @@ export class AccessVerifier {
     if (!claims) return { ok: false, refusal: 'access_required' }
     const rawEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : ''
     const email = rawEmail.includes('@') ? rawEmail : null
-    return { ok: true, identity: { viaCloudflare: true, email } }
+    return { ok: true, identity: { viaCloudflare: true, email }, expiresAt: claims.expiresAt }
   }
 
   /** Why a request is refused, or null. Only requests the Cloudflare edge forwarded are checked. */
@@ -104,7 +105,7 @@ export class AccessVerifier {
   private async validClaims(
     token: string,
     audience: string,
-  ): Promise<Record<string, unknown> | null> {
+  ): Promise<{ email: unknown; expiresAt: number } | null> {
     const parts = token.split('.')
     if (parts.length !== 3) return null
     const [h64, p64, s64] = parts as [string, string, string]
@@ -119,17 +120,18 @@ export class AccessVerifier {
       key,
       Buffer.from(s64, 'base64url'),
     )
-    if (!signed) return null
+    if (!signed || typeof claims.exp !== 'number') return null
+    const expiresAt = claims.exp * 1000
     const now = this.now() / 1000
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud]
     const valid =
       aud.includes(audience) &&
       claims.iss === `https://${this.config?.teamDomain}` &&
       claims.type === 'app' &&
-      typeof claims.exp === 'number' &&
+      Number.isFinite(expiresAt) &&
       claims.exp + LEEWAY_S > now &&
       (claims.nbf === undefined || (typeof claims.nbf === 'number' && claims.nbf - LEEWAY_S <= now))
-    return valid ? claims : null
+    return valid ? { email: claims.email, expiresAt } : null
   }
 
   private async key(kid: string): Promise<KeyObject | undefined> {

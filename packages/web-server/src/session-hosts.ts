@@ -215,11 +215,12 @@ export function registerSessionHostRoutes(
     // Never probe an independent hub, include it in rankings or send the
     // current session there. The destination authenticates each visit.
     const links =
-      user?.email && !scoped && !ctx.params.email
+      user?.email && !ctx.params.email
         ? browserHubs(join(homedir(), '.config/aico/browser-hubs.json'), user.email).filter(
             ({ host, project, origin }) =>
               origin !== 'https://' + deps.publicHost &&
               choices.isPeer(host) &&
+              (!work || work.some((grant) => grant.host === host && grant.project === project)) &&
               canAccessHost(user, host) &&
               canAccessProject(user, project),
           )

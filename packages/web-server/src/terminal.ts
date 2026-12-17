@@ -72,6 +72,11 @@ export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
 export const SESSION_DEAD_CODE = 4000
 /** Closed because the user lacks permission for this project/session or their access changed. */
 const ACCESS_DENIED_CODE = 4003
+/** The page refreshes its identity and reconnects on this reason. */
+const REFRESH_ACCESS = JSON.stringify({
+  error: 'permissions_changed',
+  message: 'Access permissions changed; reconnect to continue',
+})
 /** Closed for a reason the page retries ("service restart"). */
 export const RECONNECT_CODE = 1012
 
@@ -352,13 +357,7 @@ export class TerminalHub {
       // Denied connections may still be completing their close handshake.
       if (socket.readyState !== WebSocket.OPEN) continue
       try {
-        socket.close(
-          ACCESS_DENIED_CODE,
-          JSON.stringify({
-            error: 'permissions_changed',
-            message: 'Access permissions changed; reconnect to continue',
-          }),
-        )
+        socket.close(ACCESS_DENIED_CODE, REFRESH_ACCESS)
         closed += 1
       } catch {
         // Socket already closed.
@@ -474,7 +473,8 @@ export class TerminalHub {
     ws: WebSocket,
     req: IncomingMessage,
     sessionId: string,
-    user?: RequestUser,
+    user: RequestUser,
+    expiresAt: number | null,
   ): Promise<void> {
     const { tether } = this.deps
     const viewer: ViewerLabel = { app: 'web', device: deviceLabel(req.headers['user-agent']) }
@@ -484,6 +484,15 @@ export class TerminalHub {
       ws.close(SESSION_DEAD_CODE, JSON.stringify({ error: 'session_dead', message }))
     if (!SESSION_ID.test(sessionId)) return dead('Invalid session id')
 
+    ws.on('error', () => {})
+    // Check the signed deadline on each frame too: a busy event loop can delay the heartbeat.
+    const validSocket = () => {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      if (expiresAt === null || Date.now() < expiresAt) return true
+      ws.close(ACCESS_DENIED_CODE, REFRESH_ACCESS)
+      return false
+    }
+    if (!validSocket()) return
     let open = true
     let cleanup = () => {}
     let alive = true
@@ -493,18 +502,27 @@ export class TerminalHub {
       set.set(ws, sessionId)
       this.socketsByEmail.set(userKey, set)
     }
-    const beat = setInterval(() => {
-      if (!alive) return ws.terminate()
-      alive = false
-      ws.ping()
-    }, HEARTBEAT_MS)
+    // Wake at expiry even if idle, using the socket's existing heartbeat timer.
+    let beat: NodeJS.Timeout
+    const scheduleBeat = () => {
+      const delay =
+        expiresAt === null ? HEARTBEAT_MS : Math.min(HEARTBEAT_MS, expiresAt - Date.now())
+      beat = setTimeout(() => {
+        if (!validSocket()) return
+        if (!alive) return ws.terminate()
+        alive = false
+        ws.ping()
+        scheduleBeat()
+      }, delay)
+    }
+    scheduleBeat()
     ws.on('pong', () => {
       alive = true
     })
     ws.on('close', () => {
       open = false
       this.sharedSockets.delete(ws)
-      clearInterval(beat)
+      clearTimeout(beat)
       if (userKey) {
         const set = this.socketsByEmail.get(userKey)
         set?.delete(ws)
@@ -512,7 +530,6 @@ export class TerminalHub {
       }
       cleanup()
     })
-    ws.on('error', () => {})
 
     // Messages that arrive before the client exists wait here.
     const early: ClientMessage[] = []
@@ -522,6 +539,7 @@ export class TerminalHub {
       firstArrived = resolve
     })
     ws.on('message', (data, isBinary) => {
+      if (!dispatch && !validSocket()) return
       const buffer = Buffer.isBuffer(data)
         ? data
         : Array.isArray(data)
@@ -544,7 +562,7 @@ export class TerminalHub {
       return
     }
     if (!descriptor) return dead('Session not found')
-    if (!open || ws.readyState !== WebSocket.OPEN) return
+    if (!open || !validSocket()) return
     const owner =
       this.deps.sessionControl?.terminalOwner(sessionId) ??
       this.deps.sessionOwner?.(sessionId) ??
@@ -581,7 +599,7 @@ export class TerminalHub {
     }
     const temporary = this.deps.sessionControl?.allows(user, sharedTarget) === true
     const validRun = (run: string) => {
-      if (ws.readyState !== WebSocket.OPEN) return false
+      if (!validSocket()) return false
       if (
         !temporary ||
         (run === sharedTarget.generation && this.deps.sessionControl?.allows(user, sharedTarget))
@@ -647,11 +665,12 @@ export class TerminalHub {
         : requestedMode === 'join'
           ? false
           : otherOwnersSession
+    if (!validRun(sharedTarget.generation ?? '')) return
     ws.send(
       controlFrame({ __ctrl: true, transport: 'control', history_lines: this.deps.historyLines }),
     )
     const sendAccessMode = (joinRefused?: 'personal_host' | 'not_allowed') => {
-      if (ws.readyState !== WebSocket.OPEN) return
+      if (!validSocket()) return
       ws.send(
         controlFrame({
           __ctrl: true,

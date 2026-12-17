@@ -1,7 +1,7 @@
 import { generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
 import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type AccessConfig, AccessVerifier, viaCloudflare } from './access'
 import { Router } from './http'
 import { createWebServer } from './server'
@@ -153,19 +153,32 @@ describe('the web server', () => {
     expect(await get(edge(token({}, other.privateKey)))).toBe(403)
   })
 
-  it('refuses a tunnel WebSocket without a token', async () => {
-    const status = await new Promise<number>((resolve, reject) => {
+  const upgrade = (headers: Record<string, string>) =>
+    new Promise<number>((resolve, reject) => {
       request({
         port,
         host: '127.0.0.1',
-        path: '/api/terminal/x',
-        headers: { ...edge(), connection: 'Upgrade', upgrade: 'websocket' },
+        path: '/ws/x',
+        headers: { ...headers, connection: 'Upgrade', upgrade: 'websocket' },
       })
         .on('response', (res) => resolve(res.statusCode ?? 0))
         .on('upgrade', () => resolve(101))
         .on('error', reject)
         .end()
     })
-    expect(status).toBe(403)
+
+  it('refuses a tunnel WebSocket without a token', async () => {
+    expect(await upgrade(edge())).toBe(403)
+  })
+
+  it('does not use HTTP clock leeway to open an already expired terminal', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(NOW)
+    try {
+      const headers = edge(token({ exp: NOW / 1000 }))
+      expect(await get(headers)).toBe(200)
+      expect(await upgrade(headers)).toBe(403)
+    } finally {
+      now.mockRestore()
+    }
   })
 })

@@ -1,6 +1,7 @@
+import { spawn } from 'node:child_process'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { lstatSync, mkdtempSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import {
   browserSettings,
   claim,
   digest,
+  guestReview,
   installedProfile,
   installedUnit,
   rollback,
@@ -167,20 +169,92 @@ it('refuses personal hosts, mismatched credentials, extra private fields, change
     ],
   }
   const before = structuredClone(overview)
-  const updated = browserSettings(p, settings, overview)
+  const { identity: updated } = browserSettings(p, settings, overview)
   expect(updated).toEqual({
     ...settings,
     hosts: { browser_frontend: p.host, other: 'kept' },
     access: { team_domain: p.team, audiences: { [p.host]: p.audience } },
   })
   expect(overview).toEqual(before)
-  expect(browserSettings(p, updated, overview)).toBe(updated)
+  expect(browserSettings(p, updated, overview).identity).toBe(updated)
   expect(() => browserSettings({ ...p, audience: 'b'.repeat(64) }, updated, overview)).toThrow()
   expect(() => browserSettings({ ...p, collaborators: [] }, settings, overview)).toThrow()
   permissions.hosts.push('workstation')
   expect(() => browserSettings(p, settings, overview)).toThrow()
   expect(unit).toContain('LoadCredentialEncrypted=')
   expect(unit).toContain('--token-file %d/')
+})
+
+it('binds the inspected offer to each account and its complete permissions until activation', () => {
+  const { p, offer } = fixture()
+  const dir = mkdtempSync(join(tmpdir(), 'guest-review-'))
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const path = join(dir, 'review')
+  const settings = { runtime: { backend_port: p.port }, hosts: { browser_frontend: 'localhost' } }
+  const overview = {
+    multiUserEnabled: true,
+    hub: { name: p.guest, personalHost: false, interactiveCollabAllowed: true },
+    users: [
+      { role: 'owner', email: 'owner@example.com' },
+      ...['friend', 'other'].map((n) => ({
+        role: 'collaborator',
+        email: n + '@example.com',
+        permissions: {
+          projects: ['site', 'other'],
+          hosts: [p.guest],
+          interactiveTerminals: n === 'other',
+          yourSessions: 'hidden',
+          yourSessionsByProject: { other: 'watch', site: 'hidden' },
+        },
+      })),
+    ],
+  }
+  const review = (o = overview) => browserSettings(p, settings, o)
+  const initial = review()
+  expect(() => guestReview(path, offer, initial.grants, true)).toThrow()
+  guestReview(path, offer, initial.grants, false)
+  expect(lstatSync(path).mode & 0o777).toBe(0o600)
+  expect(readFileSync(path, 'utf8')).toMatch(/^[a-f0-9]{64}$/)
+  expect(() => guestReview(path, offer + 'different', initial.grants, true)).toThrow()
+  const reordered = structuredClone(overview)
+  reordered.users[1].permissions.projects.reverse()
+  reordered.users[1].permissions.yourSessionsByProject = { site: 'hidden', other: 'watch' }
+  reordered.users.reverse()
+  expect(review(reordered)).toEqual(initial)
+  guestReview(path, offer, review(reordered).grants, true)
+  for (const patch of [
+    { projects: 'all' },
+    { projects: ['site', 'another'] },
+    { interactiveTerminals: true },
+    { yourSessions: 'join' },
+    { yourSessionsByProject: { other: 'watch', site: 'join' } },
+    { managePreviews: true },
+    { linkPeerHub: true },
+  ]) {
+    const changed = structuredClone(overview)
+    Object.assign(changed.users[1].permissions, patch)
+    const next = review(changed)
+    expect(next.identity).toEqual(initial.identity)
+    expect(next.grants).not.toBe(initial.grants)
+    expect(() => guestReview(path, offer, next.grants, true)).toThrow()
+  }
+  const swapped = structuredClone(overview)
+  swapped.users[1].permissions.interactiveTerminals = true
+  swapped.users[2].permissions.interactiveTerminals = false
+  expect(review(swapped).grants).not.toBe(initial.grants)
+})
+
+it('exits on guest rejection even with the parent waiting to send the sealed reply', async () => {
+  const code = readFileSync(new URL('./setup-assist-route.mjs', import.meta.url), 'utf8')
+  const child = spawn(process.execPath, [
+    '--input-type=module',
+    '-e',
+    code + '\nawait guestRun().catch(()=>{process.exitCode=1})',
+  ])
+  onTestFinished(() => child.stdin.end())
+  const exited = once(child, 'close')
+  child.stdin.write('{"guest":"invalid"}\n')
+  expect((await exited)[0]).toBe(1)
 })
 
 it('waits for a delayed issuer and reads its entire bounded reply', async () => {

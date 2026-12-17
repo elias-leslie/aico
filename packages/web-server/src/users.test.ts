@@ -1,4 +1,5 @@
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
+import { once } from 'node:events'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -20,7 +21,7 @@ import { canAccessHost, loadUsersConfig, resolvePermissions, UserDirectory } fro
 const TEAM = 'team.cloudflareaccess.com'
 const AUD = 'a'.repeat(64)
 const PHONE_AUD = 'b'.repeat(64)
-const NOW = 1_800_000_000_000
+const NOW = Math.floor(Date.now() / 1000) * 1000
 
 const accessConfig: AccessConfig = {
   teamDomain: TEAM,
@@ -171,18 +172,21 @@ describe('AccessVerifier.verify and UserDirectory', () => {
     expect(ok).toEqual({
       ok: true,
       identity: { viaCloudflare: true, email: 'alice@gmail.com' },
+      expiresAt: NOW + 600_000,
     })
 
     const svc = await access.verify(edgeHeaders(jwt({ aud: [PHONE_AUD] }), 'phone.example'))
     expect(svc).toEqual({
       ok: true,
       identity: { viaCloudflare: true, email: null },
+      expiresAt: NOW + 600_000,
     })
 
     const local = await access.verify({ host: '127.0.0.1:3002' })
     expect(local).toEqual({
       ok: true,
       identity: { viaCloudflare: false, email: null },
+      expiresAt: null,
     })
   })
 
@@ -1632,6 +1636,37 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
     server.closeAllConnections?.()
     await new Promise<void>((resolve) => server.close(() => resolve()))
     store.close()
+  })
+
+  it('checks the new account on reconnect after an interactive Access token expires', async () => {
+    const connect = (email: string, lifetime: number) => {
+      const token = jwt({ email, exp: NOW / 1000 + lifetime })
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/2222bbbb?mode=join`, {
+        headers: { ...edgeHeaders(token), origin: 'https://collab.example' },
+      })
+      openSockets.push(ws)
+      return ws
+    }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(NOW)
+      const guest = connect('joiner@gmail.com', 10)
+      await once(guest, 'open')
+      guest.send('before')
+      await vi.waitFor(() => expect(links[0]?.written).toEqual(['before']))
+      vi.setSystemTime(NOW + 10_000)
+      guest.send('after')
+      const [code, reason] = await once(guest, 'close')
+      expect(code).toBe(4003)
+      expect(reason.toString()).toContain('permissions_changed')
+      expect(links[0].written).toEqual(['before'])
+      const [denied, why] = await once(connect('hidden@gmail.com', 600), 'close')
+      expect(denied).toBe(4003)
+      expect(why.toString()).toContain('session_hidden')
+      expect(links).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('hides owner sessions when yourSessions is hidden while keeping collaborator own sessions visible', async () => {

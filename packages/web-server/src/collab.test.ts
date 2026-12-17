@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -155,6 +156,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
         verify: async () => ({
           ok: true,
           identity: { email: verifiedEmail, viaCloudflare: true },
+          expiresAt: Date.now() + 600_000,
         }),
       } as never,
       users,
@@ -1085,7 +1087,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       { serve: vi.fn(), stop: vi.fn() } as never,
       undefined,
       {
-        verify: async () => ({ ok: true, identity: { viaCloudflare: false, email: null } }),
+        verify: async () => ({
+          ok: true,
+          identity: { viaCloudflare: false, email: null },
+          expiresAt: null,
+        }),
       } as never,
       users,
     )
@@ -1289,7 +1295,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       terminals,
       undefined,
       {
-        verify: async () => ({ ok: true, identity: { viaCloudflare: true, email: currentEmail } }),
+        verify: async () => ({
+          ok: true,
+          identity: { viaCloudflare: true, email: currentEmail },
+          expiresAt: Date.now() + 600_000,
+        }),
       } as never,
       users,
     )
@@ -1586,6 +1596,19 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         })
         tether.hostname = machineGrant.host
         const otherHost = 'collab-away'
+        vi.stubEnv('HOME', hub.dir)
+        const settingsDir = join(hub.dir, '.config/aico')
+        mkdirSync(settingsDir, { recursive: true })
+        const shortcut = { host: otherHost, project, origin: 'https://collab-away.example.com' }
+        const accounts = [createHash('sha256').update(email).digest('hex')]
+        writeFileSync(
+          join(settingsDir, 'browser-hubs.json'),
+          JSON.stringify([
+            { ...shortcut, accounts },
+            { ...shortcut, accounts, project: 'private-proj' },
+          ]),
+          { mode: 0o600 },
+        )
         const peer = {
           name: otherHost,
           hostname: otherHost,
@@ -1609,11 +1632,14 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           permissions: { interactiveTerminals: false },
           workProjects: [project],
         })
-        expect(await (await call('/api/session-hosts?placement=1')).json()).toMatchObject({
+        const roster = await (await call('/api/session-hosts?placement=1')).json()
+        expect(roster).toMatchObject({
           hostname: remote ? null : host,
           items: remote ? [{ name: host }] : [],
           work: [{ host, project, expiresAt: grant.expiresAt }],
         })
+        if (remote) expect(roster).toMatchObject({ browserHubs: [shortcut] })
+        else expect(roster).not.toHaveProperty('browserHubs')
         const placementPath = `/v1/projects?placement=1${remote ? `&host=${host}` : ''}`
         tether.hostAnswers.set(`GET ${placementPath}`, {
           status: 200,
@@ -1704,6 +1730,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           workAccess: { email, projects: [] },
         })
       } finally {
+        vi.unstubAllEnvs()
         await close()
       }
     },
@@ -2280,6 +2307,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         verify: async () => ({
           ok: true,
           identity: { email: actorEmail, viaCloudflare: true },
+          expiresAt: Date.now() + 600_000,
         }),
       } as never,
       localUsers,
@@ -2569,7 +2597,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       { serve: vi.fn(), closeAll: vi.fn() } as never,
       createStaticSite(join(relDir, 'static')),
       {
-        verify: async () => ({ ok: true, identity: { email: actor, viaCloudflare: true } }),
+        verify: async () => ({
+          ok: true,
+          identity: { email: actor, viaCloudflare: true },
+          expiresAt: Date.now() + 600_000,
+        }),
       } as never,
       relUsers,
     )

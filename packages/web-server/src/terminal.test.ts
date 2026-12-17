@@ -4,6 +4,7 @@ import { TetherError } from '@aico/tether-client'
 import { FLEET_BIN } from '@aico/tether-client/term/remote'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
+import { AccessVerifier } from './access'
 import { Router } from './http'
 import { createWebServer } from './server'
 import { SessionControl } from './session-control'
@@ -95,6 +96,7 @@ let tether: FakeTether
 let hub: TerminalHub
 let deps: TerminalDeps
 let users: UserDirectory
+let access: AccessVerifier
 let links: FakeLink[]
 let activity: string[]
 /** What tmux says of the session's window: unclaimed unless a test says so. */
@@ -109,6 +111,7 @@ beforeEach(async () => {
   activity = []
   windowState = { cols: 80, rows: 24, pinned: false, clients: [4242] }
   users = new UserDirectory(null)
+  access = new AccessVerifier(null)
   deps = {
     tether: tether.client,
     historyLines: 123,
@@ -128,7 +131,7 @@ beforeEach(async () => {
     new Router(),
     hub,
     undefined,
-    undefined,
+    access,
     users,
   )
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -136,6 +139,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   hub.stop()
   server.closeAllConnections()
   await new Promise((resolve) => server.close(resolve))
@@ -813,6 +817,21 @@ describe('terminal socket', () => {
     expect(error.message).toMatch(/403/)
     expect(tether.callsOf('attach')).toEqual([])
   })
+
+  it('keeps the local terminal usable across a clock change and the next heartbeat', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const view = open(tether.add({}).id)
+    await view.next((frame) => frame.transport === 'control')
+    view.ws.send(ctrl({ probe: true }))
+    await view.next((frame) => frame.pong === true)
+    view.controls.length = 0
+    vi.setSystemTime(Date.now() + 86_400_000)
+    await vi.advanceTimersByTimeAsync(30_000)
+    view.ws.send('still local')
+    view.ws.send(ctrl({ probe: true }))
+    await view.next((frame) => frame.pong === true)
+    expect(links[0].written).toEqual(['still local'])
+  })
 })
 
 describe('shared machine terminal', () => {
@@ -857,6 +876,63 @@ describe('shared machine terminal', () => {
     view.ws.send(ctrl({ probe: true }))
     return { session, view }
   }
+
+  const expiringGuest = () => {
+    vi.spyOn(access, 'verify').mockImplementation(async () => ({
+      ok: true,
+      identity: { email, viaCloudflare: true },
+      expiresAt: Date.now() + 10_000,
+    }))
+  }
+
+  it.each(['input', 'output'])(
+    'blocks %s at identity expiry even with a standing grant',
+    async (direction) => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      expiringGuest()
+      const { session, view } = await join()
+      await view.next((frame) => frame.pong === true)
+      vi.setSystemTime(Date.now() + 10_000)
+      if (direction === 'input') view.ws.send('expired')
+      else links[0].emit('private')
+      await until(() => view.ws.readyState === WebSocket.CLOSED)
+      const closed = await view.closed
+      expect(closed.code).toBe(4003)
+      expect(JSON.parse(closed.reason).error).toBe('permissions_changed')
+      expect(links[0].written).toEqual([])
+      expect(view.data).toEqual([])
+      expect(tether.sessions.has(session.id)).toBe(true)
+    },
+  )
+
+  it('expires an idle socket and accepts a fresh identity on the same session', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    expiringGuest()
+    const { session, view } = await join()
+    await view.next((frame) => frame.pong === true)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect((await view.closed).code).toBe(4003)
+    const renewed = open(`${session.id}?mode=join`)
+    await renewed.next((frame) => frame.access_mode === 'interactive')
+    renewed.ws.send('after refresh')
+    renewed.ws.send(ctrl({ probe: true }))
+    await renewed.next((frame) => frame.pong === true)
+    expect(links[1].written).toEqual(['after refresh'])
+  })
+
+  it('does not attach after the verified identity expires while waiting for Tether', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    expiringGuest()
+    const attach = tether.attach.bind(tether)
+    vi.spyOn(tether, 'attach').mockImplementation(async (id) => {
+      const result = await attach(id)
+      vi.setSystemTime(Date.now() + 10_000)
+      return result
+    })
+    const { view } = await join()
+    expect((await view.closed).code).toBe(4003)
+    expect(links).toHaveLength(0)
+  })
 
   it('rechecks before sending output even when an expiry callback has not yet run', async () => {
     const { view } = await join()

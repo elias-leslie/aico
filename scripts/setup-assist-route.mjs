@@ -141,17 +141,37 @@ export function browserSettings(p, existing, overview) {
       (r.projects === 'all' || (Array.isArray(r.projects) && r.projects.includes(p.project))) &&
         isDeepStrictEqual(r.hosts, [p.guest]),
     )
+  // Keep the permissions separate from identity.json. Bind each account to
+  // all its resolved rights, including per-project overrides, ignoring order.
+  const accounts = Object.fromEntries(
+    overview.users.map((u) => [subject(u), { role: u.role, permissions: u.permissions }]),
+  )
+  const grants = digest(
+    JSON.stringify({ accounts, dedicated: overview.dedicatedHosts?.[p.guest] }, (_, value) => {
+      if (Array.isArray(value)) return [...value].sort()
+      if (!value || typeof value !== 'object') return value
+      return Object.fromEntries(
+        Object.keys(value)
+          .sort()
+          .map((key) => [key, value[key]]),
+      )
+    }),
+  )
   const hosts = existing.hosts
   const a = existing.access ?? {}
   const access = { team_domain: p.team, audiences: { [p.host]: p.audience } }
-  if (hosts.browser_frontend === p.host && isDeepStrictEqual(a, access)) return existing
+  if (hosts.browser_frontend === p.host && isDeepStrictEqual(a, access))
+    return { identity: existing, grants }
   check(
     hosts.browser_frontend === 'localhost' &&
       Object.keys(a).every((k) => ['team_domain', 'audiences'].includes(k)) &&
       (!a.team_domain || a.team_domain === p.team) &&
       isDeepStrictEqual(a.audiences ?? {}, {}),
   )
-  return { ...existing, hosts: { ...hosts, browser_frontend: p.host }, access }
+  return {
+    identity: { ...existing, hosts: { ...hosts, browser_frontend: p.host }, access },
+    grants,
+  }
 }
 
 const unitName = 'cloudflared-collab.service'
@@ -200,6 +220,15 @@ function replace(path, before, after) {
   }
 }
 
+// Inspection and approval are separate commands. Keep their binding private
+// to this VM, without changing the issuer's offer or wire fingerprint.
+export function guestReview(path, offer, grants, approving) {
+  const review = digest(JSON.stringify([digest(offer), grants]))
+  if (approving) check(owned(path).toString() === review)
+  else if (lstatSync(path, { throwIfNoEntry: false })) replace(path, owned(path), review)
+  else writeFileSync(path, review, { mode: 0o600, flag: 'wx' })
+}
+
 async function local(p, path) {
   const res = await fetch('http://127.0.0.1:' + p.port + path, { redirect: 'error' })
   check(res.ok)
@@ -223,7 +252,7 @@ function prerequisites() {
   }
 }
 
-async function verifyWeb(p) {
+async function verifyWeb(p, reviewed) {
   const health = JSON.parse(
     run('/usr/bin/curl', [
       '--noproxy',
@@ -237,7 +266,9 @@ async function verifyWeb(p) {
       'http://127.0.0.1:' + p.port + '/health',
     ]),
   )
-  const hub = (await local(p, '/api/collab')).hub
+  const overview = await local(p, '/api/collab')
+  check(isDeepStrictEqual(reviewed, browserSettings(p, reviewed.identity, overview)))
+  const hub = overview.hub
   check(
     health.status === 'healthy' &&
       health.tether.status === 'healthy' &&
@@ -287,8 +318,8 @@ export function rollback(steps) {
   check(!failed)
 }
 
-async function install(p, path, original, updated, token) {
-  const next = Buffer.from(JSON.stringify(updated, null, 2) + '\n')
+async function install(p, path, original, reviewed, token) {
+  const next = Buffer.from(JSON.stringify(reviewed.identity, null, 2) + '\n')
   let saved = false
   let wroteUnit = false
   let wroteKey = false
@@ -311,7 +342,7 @@ async function install(p, path, original, updated, token) {
     replace(path, original, next)
     saved = true
     web()
-    await verifyWeb(p)
+    await verifyWeb(p, reviewed)
     service('enable', '--now', unitName)
     service('is-active', '--quiet', unitName)
   } catch {
@@ -335,8 +366,18 @@ async function install(p, path, original, updated, token) {
 // This entry runs only in the named Lima guest. The Mac relays public
 // metadata and a sealed response, never executable input from the browser.
 async function guestRun() {
-  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
-  const receive = async () => JSON.parse((await lines.next()).value)
+  const reader = createInterface({ input: process.stdin })
+  const lines = reader[Symbol.asyncIterator]()
+  try {
+    await guestRequest(async () => JSON.parse((await lines.next()).value))
+  } finally {
+    // The parent waits for a claim before sending the second line. A failed
+    // preflight must release stdin even when that line will never arrive.
+    reader.close()
+  }
+}
+
+async function guestRequest(receive) {
   const { guest, offer, approval, stop, resume } = await receive()
   check(
     guestName.test(guest) &&
@@ -364,13 +405,14 @@ async function guestRun() {
   check(p.guest === guest && (!approval || digest(offer) === approval))
   const path = join(homedir(), '.config/aico/identity.json')
   const original = owned(path)
-  const overview = await local(p, '/api/collab')
-  const next = browserSettings(p, JSON.parse(original), overview)
   const device = (await local(p, '/api/projects/' + p.project + '/records/pairing')).device
   check(device.name === guest && device.publicKey === p.signer)
+  if (!resume) prerequisites()
+  const overview = await local(p, '/api/collab')
+  const next = browserSettings(p, JSON.parse(original), overview)
   if (resume) {
-    check(isDeepStrictEqual(next, JSON.parse(original)))
-    await verifyWeb(p)
+    check(isDeepStrictEqual(next.identity, JSON.parse(original)))
+    await verifyWeb(p, next)
     service('daemon-reload')
     const property = (name) =>
       service('show', '--property=' + name, '--value', unitName)
@@ -390,7 +432,7 @@ async function guestRun() {
     }
     return
   }
-  prerequisites()
+  guestReview(join(homedir(), '.local/state/aico/connector-review'), offer, next.grants, !!approval)
   if (!approval) {
     console.log(
       JSON.stringify({
@@ -399,7 +441,7 @@ async function guestRun() {
           .map(({ permissions: r }) => ({
             projects: r.projects === 'all' ? 'all' : r.projects.length,
             launch: r.interactiveTerminals,
-            sessions: r.yourSessions,
+            sessions: r.yourSessionsByProject?.[p.project] ?? r.yourSessions,
           })),
       }),
     )
@@ -475,7 +517,7 @@ async function main() {
       '--',
       'bash',
       '-euc',
-      'exec flock -sn "$HOME/.local/state/aico/collab-release/lock" node --input-type=module -e "$1"',
+      'exec flock -xn "$HOME/.local/state/aico/collab-release/lock" node --input-type=module -e "$1"',
       'aico',
       source,
     ],
@@ -519,7 +561,7 @@ async function main() {
       ? 'Protected connector stopped and disabled.'
       : approve || resume
         ? 'Connector active. Verify the named browser sign-in.'
-        : 'Guest checks passed. No changes made.',
+        : 'Guest checks passed. Access stays unchanged. The VM saved a fingerprint of the reviewed permissions.',
   )
 }
 
