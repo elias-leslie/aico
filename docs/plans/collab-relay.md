@@ -2,7 +2,35 @@
 
 Elias and Nate need to open Aico from a phone, laptop or desktop, see which machines are available, share work and pick up from each other. Keep normal browsing, DNS, the main agent workspace and local development independent of any new service. No WARP, VPN, paid activation, R2 or reliance on Ultra. Retain one browser entry point, Access and outbound Tunnel, per-account machine preferences, authorized Fleet management and wakeable fallback VMs.
 
-## Plan
+## Rollout and acceptance
+
+**Finish the ongoing Ubuntu connection first.** A successful Setup Assist message, editor role, active tunnel, or Team presence proves only that specific step. Keep onboarding open until the named helper can start a new project session without the Mac browser or the Mac agent doing any work.
+
+| Area | Evidence on December 17 | What closes it |
+| --- | --- | --- |
+| Records and Team | Both sides reported published records, no pending edits and simultaneous presence. Drive and three preview choices were visible. | Keep signed Git history authoritative. Recheck a pull and publication after updating either guest. |
+| Local development | The Mac agent reported version 9, four CPUs, 8 GiB RAM, 47 GiB free, healthy Aico, Tether, jobs and preview. Claude Code, Codex, Gemini, Pi and Aico Agent were available. | Keep local work on loopback. Check the refreshed menu, its login item and resource display separately. People sign into providers themselves. |
+| Guest access | The owner granted ongoing launch and Join on the Ubuntu VM. The Mac agent verified the signed refresh, installed the helper and passed the guest prerequisites. The older browser tab did not support connector activation. | Complete the authenticated enrollment below. Test the actual remote session independently. |
+| Main hub, standby and hosted guest | Main hub and standby previously matched. Testing the hosted guest exposed a packaging failure in installed jobs. The checkout fix and regression test passed locally. | Verify the accepted build, health and version on each eligible running machine. Preserve prior power state and active sessions. |
+| Performance and review | Independent Neon and Astra reviews completed. A two-peer relay test delivered 32 of 32 events with 23 ms p95. A 25-event burst used four refresh requests, down from 50. | These measure relay and refresh behavior. Include Git transfer and browser rendering when measuring visible message delivery. |
+
+### Ongoing access to an independently hosted Ubuntu VM
+
+1. Prepare the restricted browser address, current signed helper and exact device offer before the first connection. Verify that the tab supports the exchange while the operator is present. Reuse the existing signed-in session. If a legacy tab cannot handle the offer, reconnect with the current page before calling setup complete.
+2. Have the local agent inspect the offer and confirm the device, site, existing accounts and permissions. Install only the approved connector on an idle guest. Keep its credential encrypted inside Ubuntu. Preserve local loopback access and independent login choices.
+3. From the authorized account, open the protected guest address, check the machine and project, start a fresh SeeYouSunday shell, verify its host and project root, then end only the test session. Verify an unauthorized request is rejected. Check that the service is enabled on boot and that the Mac helper can go away without breaking access. Test a reboot only when it will not interrupt work.
+4. Keep the independent browser entry distinct from a Fleet launch target. Offer a direct link for the appropriate users. Reserve automatic placement for machines whose availability and project access the launcher can check. A remote browser session can manage a running Ubuntu guest. The Mac menu controls VM power and resizing. A sleeping Mac cannot serve its guest.
+5. For future collaborators, repeat these checks with their own accounts, VM, signing identity and access duration. A solo installation needs none of the sharing steps. Preserve per-machine manual updates, pins and explicit revocation. Never treat a shared public device fingerprint as a login secret.
+
+### Long sessions
+
+The live terminal can lose older rows when an agent redraws its screen. The browser also limits a seed to 20,000 history rows. A live Codex session had just 1,071 retained rows even though Aico could return the original user message from the saved transcript. Raising the terminal limit cannot address both cases.
+
+Use the existing paged transcript for a **Beginning** action and earlier reading, leaving terminal input and rendering intact. Read the first page directly, then fetch pages in either direction near the viewport. Keep the visible message anchored as pages arrive, cap mounted rows, cancel stale requests on session changes and follow live output only after **Return to live**. Prefer the saved conversation for agents. Use bounded terminal pages for shells where available. Explain when history is missing or trimmed. Keep owner history private and recheck session access on every shared read.
+
+This follows the separation between [T3 Code’s virtualized conversation](https://github.com/pingdotgg/t3code/blob/main/apps/web/src/components/chat/MessagesTimeline.tsx) and its [bounded terminal history](https://github.com/pingdotgg/t3code/blob/main/docs/user/terminal.md). Validate fast opening and steady memory on desktop and phone, a live agent producing output, switching sessions, an expired grant, compaction and a terminal redraw. This is a design recommendation pending implementation.
+
+## Reviewed architecture
 
 1. Review this plan independently with Gemini 4 Neon and a fresh Astra 6.3. Resolve omissions against the running hub and the code before implementation.
 2. Keep signed Git records and per-machine outboxes as durable history. Add a small Workers Free service with a hibernating SQLite Durable Object per authorized project. Aico servers connect outbound without a browser. Authenticate each connection against enrolled project device keys and the exact repository, check expiry and revocation, and reject replay and oversized input. Push changes, availability and presence. Authorize locally before displaying anything. Use the existing Aico request and approval paths for grants, wake, handoff and commands. Keep sessions, credentials, terminal streams and file bytes off the relay.
