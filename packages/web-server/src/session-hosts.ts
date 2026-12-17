@@ -1,8 +1,11 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { TetherClient } from '@aico/tether-client'
 import { sessionLatencyScaleMs } from './config'
 import type { WebStore } from './db'
 import { objectBody, type RequestContext, type Router } from './http'
 import { tetherCall } from './lifecycle'
+import { browserHubs } from './maintenance-link'
 import type { SessionControl } from './session-control'
 import { HttpError } from './tether'
 import {
@@ -72,6 +75,7 @@ async function rankMachines(
 }
 
 interface SessionHostDeps extends InteractiveHostBoundary {
+  publicHost?: string | null
   users?: () => UserDirectory | undefined
   sessionControl?: SessionControl
   tether: TetherClient
@@ -208,6 +212,18 @@ export function registerSessionHostRoutes(
               (!work || work.some((g) => g.host === host && g.project === project)),
           )
         : []
+    // Never probe an independent hub, include it in rankings or send the
+    // current session there. The destination authenticates each visit.
+    const links =
+      user?.email && !scoped && !ctx.params.email
+        ? browserHubs(join(homedir(), '.config/aico/browser-hubs.json'), user.email).filter(
+            ({ host, project, origin }) =>
+              origin !== 'https://' + deps.publicHost &&
+              choices.isPeer(host) &&
+              canAccessHost(user, host) &&
+              canAccessProject(user, project),
+          )
+        : []
     // An inaccessible order is distinct from never having chosen one. Don't
     // reveal any revoked names, or substitute a machine outside that order.
     return {
@@ -215,6 +231,7 @@ export function registerSessionHostRoutes(
       items,
       order,
       unlinked,
+      ...(links.length && { browserHubs: links }),
       ...(work && { work }),
       ...(orderUnavailable && { orderUnavailable: true }),
       ...(bestAvailable && { bestAvailable, ranked }),

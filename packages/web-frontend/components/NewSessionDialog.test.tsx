@@ -58,6 +58,7 @@ const hostState = vi.hoisted(() => ({
     | { host: string; project: string; expiresAt: number | null }[]
     | undefined,
   unlinked: [] as string[],
+  browserHubs: [] as { host: string; origin: string; project: string }[],
   saveOrder: vi.fn<(names: string[]) => Promise<void>>(),
   refetch: vi.fn(),
   hosts: [] as Array<{
@@ -164,6 +165,7 @@ describe('NewSessionDialog', () => {
     hostState.ranked = []
     hostState.work = undefined
     hostState.unlinked = []
+    hostState.browserHubs = []
     hostState.saveOrder.mockReset().mockResolvedValue(undefined)
     auth.isCollaborator = false
     auth.status = 'ready'
@@ -525,6 +527,50 @@ describe('NewSessionDialog', () => {
     expect(screen.getByText(/No online match/)).toBeVisible()
     expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
   })
+
+  it('keeps independent browser hubs separate from launch choices and filters by the chosen project', () => {
+    const hub = {
+      host: 'mac',
+      project: 'neri',
+      origin: 'https://mac.example.org',
+    }
+    hostState.browserHubs = [
+      hub,
+      { host: 'desk', project: 'aico', origin: 'https://desk.example.org' },
+    ]
+    hostState.unlinked = ['mac']
+    hostState.order = ['mac', 'davion-sidarli']
+    const { onStart } = renderDialog('neri')
+    const link = screen.getByRole('link')
+    expect(link).toHaveAttribute('href', hub.origin)
+    const machines = within(screen.getByRole('group', { name: 'Runs on' }))
+    expect(machines.queryByRole('button', { name: /mac/ })).toBeNull()
+    expect(machines.queryByRole('link')).toBeNull()
+    expect(screen.getByText(/mac opens separately/)).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /Start Claude Code in Neri/ }),
+    ).toBeEnabled()
+    fireEvent.click(screen.getByRole('radio', { name: /Aico/ }))
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      'https://desk.example.org',
+    )
+    expect(onStart).not.toHaveBeenCalled()
+    expect(hostState.saveOrder).not.toHaveBeenCalled()
+  })
+
+  it.each(['loading', 'failed'])(
+    'hides cached browser hubs when host lookups are %s',
+    (state) => {
+      hostState.browserHubs = [
+        { host: 'mac', project: 'aico', origin: 'https://mac.example.org' },
+      ]
+      hostState.isLoading = state === 'loading'
+      hostState.isError = state === 'failed'
+      renderDialog('aico')
+      expect(screen.queryByRole('link')).toBeNull()
+    },
+  )
 
   it('shows the unlinked Mac and starts SeeYouSunday on the next wakeable VM without forwarding a local path', () => {
     const mac = 'collab-nate-mbp'

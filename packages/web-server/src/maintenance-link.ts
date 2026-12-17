@@ -83,24 +83,44 @@ export function readManager(dir: string, guest: string): Manager | null {
   return { ...value, email: value.email.trim().toLowerCase() }
 }
 
+function target({ host, origin, project }: Target): Target {
+  const url = new URL(origin)
+  if (
+    typeof host !== 'string' ||
+    !GUEST.test(host) ||
+    typeof project !== 'string' ||
+    !LABEL.test(project) ||
+    url.protocol !== 'https:' ||
+    url.origin !== origin ||
+    url.port ||
+    !url.hostname.startsWith(host + '.')
+  )
+    throw new HttpError(503, 'Check the VM address.')
+  return { host, origin, project }
+}
+
+// Bookmarks only. Deliberately kept out of the maintenance targets, which
+// are used to send signed requests. No account identifiers leave this hub.
+export function browserHubs(path: string, email: string): Target[] {
+  try {
+    if (!existsSync(path)) return []
+    const entries = JSON.parse(privateFile(path)) as (Target & { accounts: string[] })[]
+    const id = createHash('sha256').update(email.trim().toLowerCase()).digest('hex')
+    return entries
+      .filter((row) => Array.isArray(row.accounts) && row.accounts.includes(id))
+      .map(target)
+  } catch {
+    // Unavailable bookmarks must not break local or Fleet launches.
+    return []
+  }
+}
+
 export function readTargets(dir: string): Target[] {
   const path = join(dir, 'targets.json')
   if (!existsSync(path)) return []
   const targets = JSON.parse(privateFile(path)) as Target[]
   if (!Array.isArray(targets)) throw new HttpError(503, 'Check your VM connections.')
-  return targets.map(({ host, origin, project }) => {
-    const url = new URL(origin)
-    if (
-      !GUEST.test(host) ||
-      !LABEL.test(project) ||
-      url.protocol !== 'https:' ||
-      url.origin !== origin ||
-      url.port ||
-      !url.hostname.startsWith(host + '.')
-    )
-      throw new HttpError(503, 'Check the VM address.')
-    return { host, origin, project }
-  })
+  return targets.map(target)
 }
 
 export function pin(manager: Manager) {

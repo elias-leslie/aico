@@ -53,6 +53,45 @@ const renderEditor = () => {
 const click = (name: string) =>
   fireEvent.click(screen.getByRole('button', { name }))
 
+it('opens only exact browser origins, keeping saved machine order and rechecking on refresh', async () => {
+  const hub = {
+    host: 'mac',
+    project: 'site',
+    origin: 'https://mac.example.org',
+  }
+  vi.mocked(apiFetch)
+    .mockResolvedValueOnce({
+      ...roster,
+      browserHubs: [
+        hub,
+        ...[
+          'javascript:alert(1)',
+          'http://mac.example.org',
+          'https://mac.example.org@other.example.org',
+          'https://other.example.org',
+          hub.origin + ':8080',
+          hub.origin + '/session',
+          hub.origin + '?project=site',
+          hub.origin + '#login',
+        ].map((origin) => ({ ...hub, origin })),
+      ],
+    })
+    .mockResolvedValueOnce(roster)
+  renderEditor()
+  const link = await screen.findByRole('link')
+  expect(link).toHaveAccessibleName(/mac.example.org site Opens in a new tab/)
+  expect(link).toHaveAttribute('href', hub.origin)
+  expect(link).toHaveAttribute('target', '_blank')
+  expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  expect(screen.getByText('Opens separately')).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent('guest')
+  expect(screen.getByRole('button', { name: 'Save order' })).toBeDisabled()
+  expect(apiFetch).toHaveBeenCalledTimes(1)
+  click('Refresh machines')
+  await screen.findByText('Not linked')
+  expect(screen.queryByRole('link')).toBeNull()
+})
+
 it('opts in to Best available without replacing the existing order', async () => {
   vi.mocked(apiFetch)
     .mockResolvedValueOnce(roster)

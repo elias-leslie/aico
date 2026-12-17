@@ -37,6 +37,7 @@ import {
 } from '@/lib/hooks/use-session-machines'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { AgentIcon, getAgentColor } from './AgentIcon'
+import { BrowserHubs, browserHubsFor } from './BrowserHubs'
 import { SessionHostOrder } from './SessionHostOrder'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
@@ -319,6 +320,9 @@ export function NewSessionDialog({
     projects.find((p) => p.enabled !== false)?.id ??
     null
   const project = visibleProjects.find((p) => p.id === projectId)
+  const hubs = creating ? [] : browserHubsFor(roster, projectId)
+  const opensSeparately = (name: string) =>
+    roster.unlinked.includes(name) && hubs.some((hub) => hub.host === name)
   const focusProject = (index: number) => {
     const target = visibleProjects[index]
     const row = results.current?.children[index] as
@@ -689,6 +693,7 @@ export function NewSessionDialog({
                   data-testid="new-session-hosts"
                 >
                   {machines.map((machine) => {
+                    if (opensSeparately(machine.name)) return null
                     const status = machineStatus(machine)
                     const rank = order.indexOf(machine.name)
                     return (
@@ -766,10 +771,14 @@ export function NewSessionDialog({
                     {pickedHost} is no longer listed. Pick a host to continue.
                   </Note>
                 ) : !localAllowed && !hosts.length ? (
-                  <Note>
-                    No session hosts are available for your account. Ask the
-                    project owner to check your access.
-                  </Note>
+                  hubs.length ? (
+                    <Note>Open Aico on a machine below to start there.</Note>
+                  ) : (
+                    <Note>
+                      No session hosts are available for your account. Ask the
+                      project owner to check your access.
+                    </Note>
+                  )
                 ) : bestAvailable || order.length || roster.orderUnavailable ? (
                   <p
                     role="status"
@@ -800,12 +809,17 @@ export function NewSessionDialog({
                     ) : !automatic ? (
                       'No preferred machine is available. Pick a machine for this session.'
                     ) : automatic !== order[0] ? (
-                      `${order[0]} is unavailable. Using ${targetHostname}.`
+                      opensSeparately(order[0]) ? (
+                        `${order[0]} opens separately. Using ${targetHostname} here.`
+                      ) : (
+                        `${order[0]} is unavailable. Using ${targetHostname}.`
+                      )
                     ) : (
                       'First choice · Pick another machine for just this session.'
                     )}
                   </p>
                 ) : null}
+                <BrowserHubs hubs={hubs} className="mx-[18px] mt-3" />
               </div>
 
               <div className="flex-none pb-1">

@@ -1,5 +1,5 @@
-import { generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -897,6 +897,55 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
         ws.once('error', reject)
       })
       expect(lost).toBe(4003)
+    }
+  })
+
+  it('shows authorized browser shortcuts separately without granting placement or access', async () => {
+    vi.stubEnv('HOME', dir)
+    try {
+      const path = join(dir, '.config/aico/browser-hubs.json')
+      mkdirSync(join(dir, '.config/aico'), { recursive: true })
+      const api = '/api/session-hosts?placement=1'
+      const viewer = (email: string) => edgeHeaders(jwt({ email }))
+      const multi = viewer('multi@gmail.com')
+      const owner = viewer('owner@gmail.com')
+      const nate = viewer('nate@gmail.com')
+      const link = {
+        host: 'collab-nate-mbp',
+        origin: 'https://collab-nate-mbp.example.org',
+        project: 'seeyousunday',
+      }
+      const accounts = ['multi@gmail.com', 'nate@gmail.com'].map((id) =>
+        createHash('sha256').update(id).digest('hex'),
+      )
+      const save = (settings: typeof link) =>
+        writeFileSync(path, JSON.stringify([{ ...settings, accounts }]), { mode: 0o600 })
+      tether.hostRows = []
+      const before = (await httpRequest(port, 'GET', api, multi)).json
+      save(link)
+      expect((await httpRequest(port, 'GET', api, multi)).json).toEqual({
+        ...before,
+        browserHubs: [link],
+      })
+      for (const headers of [nate, owner])
+        expect((await httpRequest(port, 'GET', api, headers)).json.browserHubs).toBeUndefined()
+      const hidden = async () =>
+        expect((await httpRequest(port, 'GET', api, multi)).json).toEqual(before)
+      for (const origin of [
+        'http://collab-nate-mbp.example.org',
+        link.origin + '/go',
+        'https://other.example.org',
+      ]) {
+        save({ ...link, origin })
+        await hidden()
+      }
+      save({ ...link, project: 'elsewhere' })
+      await hidden()
+      save(link)
+      chmodSync(path, 0o644)
+      await hidden()
+    } finally {
+      vi.unstubAllEnvs()
     }
   })
 

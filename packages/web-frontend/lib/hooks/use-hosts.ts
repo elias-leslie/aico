@@ -71,6 +71,8 @@ export interface HostRoster {
   bestAvailable?: boolean
   ranked?: { host: string; projects: string[]; measured: boolean }[]
   unlinked?: string[]
+  /** Independent Aico sites. Only the destination can authorize a session. */
+  browserHubs?: { host: string; origin: string; project: string }[]
   /** Restricted to these live machine grants when present. */
   work?: { host: string; project: string; expiresAt: number | null }[]
 }
@@ -109,6 +111,7 @@ export function useHosts(enabled = true, watch = false, account?: string) {
     bestAvailable: query.data?.bestAvailable === true,
     ranked: query.data?.ranked ?? [],
     unlinked: query.data?.unlinked ?? [],
+    browserHubs: query.data?.browserHubs ?? [],
     work: query.data?.work,
     saveOrder: async (order: string[], bestAvailable = false) => {
       const updated = await apiFetch<HostRoster>(

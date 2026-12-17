@@ -17,6 +17,7 @@ import {
   preferredMachine,
   type useSessionMachines,
 } from '@/lib/hooks/use-session-machines'
+import { BrowserHubs, browserHubsFor } from './BrowserHubs'
 import { MachineSharing } from './MachineSharing'
 import { SheetTitleBar } from './SheetChrome'
 
@@ -65,7 +66,12 @@ export function SessionHostOrder({
     setError('')
     onClose?.()
   }
-  const others = machines.filter((m) => !names.includes(m.name))
+  const hubs = browserHubsFor(roster, projectId)
+  const others = machines.filter(
+    (m) =>
+      !names.includes(m.name) &&
+      !(m.state === 'unlinked' && hubs.some((hub) => hub.host === m.name)),
+  )
   const move = (index: number, offset: number) => {
     const next = [...names]
     const [moved] = next.splice(index, 1)
@@ -120,9 +126,12 @@ export function SessionHostOrder({
                     machine.canWake &&
                     !machine.wake
                   ? 'Off · Starts on demand'
-                  : machine
-                    ? machineStatus(machine)
-                    : 'No longer available'}
+                  : machine?.state === 'unlinked' &&
+                      hubs.some((hub) => hub.host === name)
+                    ? 'Opens separately'
+                    : machine
+                      ? machineStatus(machine)
+                      : 'No longer available'}
               {machine?.detail && ` · ${machine.detail}`}
             </span>
           </span>
@@ -290,6 +299,7 @@ export function SessionHostOrder({
                     <ul>{others.map((m) => row(m.name))}</ul>
                   </>
                 )}
+                {onClose && <BrowserHubs hubs={hubs} className="mt-4" />}
               </>
             )}
             {onClose && roster.owner && roster.auth.multiUser && (
