@@ -69,14 +69,27 @@ const githubUnavailable = () =>
   new RecordsAccessError(
     'Check GitHub CLI sign-in on this device and access to the private records repository.',
   )
+
+const offlineStatus = (status: number) => status >= 500 || status === 408 || status === 429
+
+function githubOffline(stderr: string) {
+  // gh reports HTTP status on stderr. Match the direct API path without forwarding diagnostics.
+  const status = /\bHTTP (\d{3})\b/i.exec(stderr)?.[1]
+  if (status) return offlineStatus(Number(status))
+  return /error connecting to|could not resolve|no such host|temporary failure in name resolution|failed to connect|network is unreachable|connection (reset|refused)|timed out|i\/o timeout|TLS handshake timeout|context deadline exceeded/i.test(
+    stderr,
+  )
+}
+
 function githubMetadata(path: string) {
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     execFile(
       'gh',
       ['api', '--hostname', 'github.com', path],
       { env: ghEnvironment(), timeout: 15000 },
-      (error, stdout) => {
-        if (error) return reject(error.killed ? offline() : githubUnavailable())
+      (error, stdout, stderr) => {
+        if (error)
+          return reject(error.killed || githubOffline(stderr) ? offline() : githubUnavailable())
         try {
           resolve(JSON.parse(stdout))
         } catch {
@@ -142,7 +155,7 @@ async function repository(
     throw offline()
   }
   if (!result.ok) {
-    if (result.status >= 500 || [408, 429].includes(result.status)) throw offline()
+    if (offlineStatus(result.status)) throw offline()
     throw access()
   }
   const repo = (await result.json().catch(() => null)) as Record<string, unknown> | null

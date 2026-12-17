@@ -66,11 +66,14 @@ export function createLifecycle(deps: LifecycleDeps) {
   const { tether, store } = deps
   const size = deps.defaultSize ?? DEFAULT_SIZE
 
-  async function listSessions(userEmail?: string | null): Promise<WebSession[]> {
+  async function listSessions(
+    userEmail?: string | null,
+    read = () => tether.listSessions(),
+  ): Promise<WebSession[]> {
     const links = new Map(store.listLinks().map((link) => [link.session_id, link]))
     const seen = userEmail ? store.userSeenAt(userEmail) : store.seenAt()
     const owners = store.sessionOwners(true)
-    const descriptors = await tetherCall(() => tether.listSessions())
+    const descriptors = await tetherCall(read)
     const sessions = descriptors
       .filter((descriptor) => typeof descriptor.id === 'string')
       .map((descriptor) =>

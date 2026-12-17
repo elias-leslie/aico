@@ -294,6 +294,35 @@ it.each(['initial', 'final'])(
   },
 )
 
+it('separates GitHub CLI outages from sign-in failures without forwarding diagnostics', async () => {
+  const { hub, project, root, marker } = fixture()
+  project.repoUrl = url
+  delete project.patLoginName
+  project.githubCli = { login: 'sam', id: 456 }
+  const a = hub('one')
+  a.save()
+  writeFileSync(join(root, 'gh'), '#!/bin/sh\ncat "$HOME/failure" >&2\nexit 1\n', { mode: 0o700 })
+  for (const [reason, kind] of [
+    ['error connecting to api.github.com', RecordsOffline],
+    ['dial tcp: lookup api.github.com: no such host', RecordsOffline],
+    ['read tcp: i/o timeout', RecordsOffline],
+    ['gh: Request Timeout (HTTP 408)', RecordsOffline],
+    ['gh: Too Many Requests (HTTP 429)', RecordsOffline],
+    ['HTTP 502: Bad Gateway', RecordsOffline],
+    ['gh: Service Unavailable (HTTP 503)', RecordsOffline],
+    ['gh: Bad credentials (HTTP 401)', RecordsAccessError],
+    ['gh: Forbidden (HTTP 403)', RecordsAccessError],
+    ['gh: Not Found (HTTP 404)', RecordsAccessError],
+    ['Run gh auth login', RecordsAccessError],
+  ] as const) {
+    writeFileSync(join(root, 'failure'), reason + '\n' + marker)
+    const error = await a.sync().catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(kind)
+    expect(String(error).includes(marker)).toBe(false)
+  }
+  expect(a.store.projectRecords(project.scope)[0].state).toBe('saved')
+})
+
 it('uses only the selected GitHub CLI account for the pinned repository and never falls back to stored logins', async () => {
   const { hub, project, root, marker } = fixture()
   project.repoUrl = url

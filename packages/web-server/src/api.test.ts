@@ -1,6 +1,6 @@
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { TetherError, wakeChoices } from '@aico/tether-client'
+import { TetherError, TetherUnavailable, wakeChoices } from '@aico/tether-client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildApi } from './api'
 import { Asks } from './asks'
@@ -10,10 +10,11 @@ import { Shows } from './shows'
 import { TerminalHub } from './terminal'
 import { FakeTether } from './testing'
 import { QUIET } from './testing-notices'
-import { UserDirectory } from './users'
+import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 let tether: FakeTether
 let store: WebStore
+let api: ReturnType<typeof buildApi>
 let server: Server
 let base: string
 
@@ -44,7 +45,7 @@ async function call(
 beforeEach(async () => {
   tether = new FakeTether()
   store = new WebStore(':memory:')
-  const api = buildApi({
+  api = buildApi({
     tether: tether.client,
     store,
     uploads: {
@@ -328,6 +329,59 @@ describe('session history', () => {
 })
 
 describe('sessions', () => {
+  // Enter both routes in the same turn, before the fake Tether promise settles.
+  async function display(path: string, user?: RequestUser) {
+    let body = ''
+    const res = {
+      statusCode: 0,
+      setHeader() {},
+      end(text: string) {
+        body = text
+      },
+    }
+    await api.handle({ method: 'GET' } as never, res as never, new URL(path, base), user)
+    return { status: res.statusCode, body: JSON.parse(body) }
+  }
+
+  it('shares only overlapping sidebar reads for one viewer and sees later changes', async () => {
+    const pane = store.createPane({ projectId: null, name: 'Shell', activeMode: 'shell' })
+    const session = tether.add()
+    store.link(session.id, pane.id, 'shell')
+    const list = vi.spyOn(tether, 'listSessions')
+    const pendingPanes = display('/api/panes')
+    store.markSeen([session.id], 123)
+    const [panes, sessions, guest] = await Promise.all([
+      pendingPanes,
+      display('/api/sessions'),
+      display('/api/sessions', {
+        email: 'guest@example.org',
+        name: 'Guest',
+        role: 'collaborator',
+        mode: 'cloudflare-access',
+        multiUser: true,
+        permissions: resolvePermissions('collaborator'),
+      }),
+    ])
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(panes.body.items[0].sessions[0]).toMatchObject({ id: session.id, seen_at: null })
+    expect(sessions.body.items[0]).toMatchObject({ id: session.id, seen_at: 123 })
+    expect(guest).toMatchObject({ status: 200, body: { items: [] } })
+    tether.sessions.delete(session.id)
+    expect((await display('/api/sessions')).body.items).toEqual([])
+    expect(list).toHaveBeenCalledTimes(3)
+  })
+
+  it('drops a failed sidebar read before the next request', async () => {
+    const list = vi
+      .spyOn(tether, 'listSessions')
+      .mockRejectedValueOnce(new TetherUnavailable('down'))
+    const pair = await Promise.all([display('/api/panes'), display('/api/sessions')])
+    expect(pair.map((response) => response.status)).toEqual([503, 503])
+    expect(list).toHaveBeenCalledTimes(1)
+    expect((await display('/api/panes')).status).toBe(200)
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
   it('lists every Tether session, linked ones with their tab', async () => {
     const pane = store.createPane({ projectId: null, name: 'Shell', activeMode: 'shell' })
     const linked = tether.add({ tool: 'shell' })
@@ -463,7 +517,6 @@ describe('sessions', () => {
 
   it('answers Tether being down as 503', async () => {
     tether.listSessions = async () => {
-      const { TetherUnavailable } = await import('@aico/tether-client')
       throw new TetherUnavailable('down')
     }
     const { status, body } = await call('GET', '/api/sessions')

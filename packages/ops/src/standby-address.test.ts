@@ -10,14 +10,23 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function machine(workstationUp: boolean, connectorOn: boolean) {
+function machine(workstationUp: boolean, connectorOn: boolean, healthy = true) {
   const dir = mkdtempSync(join(tmpdir(), 'standby-address-'))
   dirs.push(dir)
   const tool = (name: string, body: string) => {
     writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`)
     chmodSync(join(dir, name), 0o755)
   }
-  tool('ssh', `exit ${workstationUp ? 0 : 255}`)
+  tool('ssh', workstationUp ? 'for arg do command="$arg"; done; sh -c "$command"' : 'exit 255')
+  tool(
+    'curl',
+    `case "$*" in
+      *:20299/ready) echo '{"readyConnections":4}' ;;
+      *:3002/health) case "$*" in *-f*) exit ${healthy ? 0 : 22} ;; esac ;;
+      *:3002/) exit 0 ;;
+      *) exit 1 ;;
+    esac`,
+  )
   tool('systemctl', `exit ${connectorOn ? 0 : 3}`)
   tool('sudo', `echo "$4" >> ${join(dir, 'changes')}`)
   const run = () =>
@@ -52,4 +61,10 @@ it('touches nothing when already right, and exits clean with the workstation off
   on.run()
   on.run()
   expect(on.changes()).toBe('')
+})
+
+it('uses the standby when the page answers but the session service is unhealthy', () => {
+  const m = machine(true, false, false)
+  expect(m.run().status).toBe(0)
+  expect(m.changes()).toBe('start')
 })

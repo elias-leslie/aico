@@ -216,6 +216,23 @@ export function buildApi(deps: ApiDeps): Router {
         }
       : session
 
+  // The sidebar requests panes and sessions together. Share only the pending
+  // Tether read for that viewer. Lifecycle and access checks keep their own reads.
+  const displayReads = new Map<string | null, ReturnType<typeof tether.listSessions>>()
+  async function displaySessions(user?: RequestUser) {
+    const viewer = user?.email ?? null
+    const sessions = await listSessions(seenEmail(user), () => {
+      const pending = displayReads.get(viewer)
+      if (pending) return pending
+      const read = tether.listSessions().finally(() => displayReads.delete(viewer))
+      displayReads.set(viewer, read)
+      return read
+    })
+    return sessions
+      .filter((session) => canSeeSession(user, session))
+      .map((session) => sessionForViewer(user, session))
+  }
+
   const requireSessionView = (
     user: RequestUser | undefined,
     session: {
@@ -284,12 +301,8 @@ export function buildApi(deps: ApiDeps): Router {
     'GET',
     '/api/panes',
     async (ctx) => {
-      const allKnown = await sessionsById(seenEmail(ctx.user))
-      const known = new Map(
-        [...allKnown.entries()]
-          .filter(([, session]) => canSeeSession(ctx.user, session))
-          .map(([id, session]) => [id, sessionForViewer(ctx.user, session)] as const),
-      )
+      const sessions = await displaySessions(ctx.user)
+      const known = new Map(sessions.map((session) => [session.id, session]))
       const byPane = groupSessionsByPane(known.values())
       const items = store
         .listPanes()
@@ -699,11 +712,7 @@ export function buildApi(deps: ApiDeps): Router {
       // Tabs are never detached any more, so include_detached changes nothing.
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
-      const items = [
-        ...(await listSessions(email))
-          .filter((session) => canSeeSession(ctx.user, session))
-          .map((session) => sessionForViewer(ctx.user, session)),
-      ] as unknown[]
+      const items: unknown[] = await displaySessions(ctx.user)
       if (deps.chats && isCollaborator(ctx.user)) {
         const allowed = await chatAccess(deps.sessionControl, tether, ctx.user)
         if (allowed)
