@@ -163,6 +163,12 @@
     ]
   },
   {
+    "surface": "st.team.agent-read",
+    "tier": "reference",
+    "cmd": "st -P PROJECT team read --at MESSAGE_ID --agent",
+    "when": "read the Team request addressed to this local agent session"
+  },
+  {
     "surface": "st.team.reply",
     "tier": "reference",
     "cmd": "st -P PROJECT team reply --at MESSAGE_ID < reply.txt",

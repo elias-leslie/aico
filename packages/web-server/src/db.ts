@@ -987,9 +987,17 @@ export class WebStore {
         // Agent dispatch and reply authority is local to the hub that made the request.
         this.db.exec(`CREATE TABLE IF NOT EXISTS team_agent_requests (
           scope TEXT NOT NULL, message TEXT NOT NULL, request TEXT NOT NULL,
-          room TEXT NOT NULL, email TEXT, session TEXT, generation TEXT,
+          room TEXT NOT NULL, email TEXT, session TEXT, generation TEXT, delivered_to TEXT,
           PRIMARY KEY (scope, message)
         )`)
+        if (
+          !this.db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('team_agent_requests') WHERE name = 'delivered_to'",
+            )
+            .get()
+        )
+          this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN delivered_to TEXT')
         // Local grants are outside the replicated schema. Keep existing grants Join-only.
         if (
           !this.db
@@ -2743,12 +2751,13 @@ export class WebStore {
   teamAgentRequest(scope: string, message: string) {
     return this.db
       .prepare(
-        `SELECT request, room, email, session, generation FROM team_agent_requests
+        `SELECT request, room, email, session, generation, delivered_to AS deliveredTo FROM team_agent_requests
        WHERE scope=? AND message=?`,
       )
       .get(scope, message) as
       | {
           request: string
+          deliveredTo: string | null
           room: string
           email: string | null
           session: string | null
@@ -2777,6 +2786,12 @@ export class WebStore {
     this.db
       .prepare('UPDATE team_agent_requests SET session=?,generation=? WHERE scope=? AND message=?')
       .run(session, generation, scope, message)
+  }
+
+  confirmTeamAgent(scope: string, message: string, target: string) {
+    this.db
+      .prepare('UPDATE team_agent_requests SET delivered_to=? WHERE scope=? AND message=?')
+      .run(target, scope, message)
   }
 
   cancelTeamAgent(scope: string, message: string) {

@@ -1,4 +1,4 @@
-import { type KeyObject, sign, verify } from 'node:crypto'
+import { createHash, type KeyObject, sign, verify } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import type { WebStore } from './db'
@@ -20,10 +20,25 @@ const SESSION_ID = /^[0-9a-f]{8}$/
 const LABEL = /[^\p{L}\p{N} ._()-]/gu
 const REPLY = /^\[Agent reply by ([\p{L}\p{N} ._()-]{1,80})\]$/mu
 
-export function teamAgentLabel(session: SessionDescriptor) {
+function teamAgentLabel(session: SessionDescriptor) {
   const name =
     session.name || session.taskName || session.autoName || `${session.tool} ${session.id}`
   return maskSecrets(name).replace(LABEL, ' ').trim().slice(0, 80) || 'Agent'
+}
+
+export function teamAgentAttribution(session: SessionDescriptor, scope: string) {
+  const tool = session.tool
+    .replace(/[._-]+/g, ' ')
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase())
+    .replace(LABEL, ' ')
+    .trim()
+    .slice(0, 70)
+  const nickname = createHash('sha256')
+    .update(JSON.stringify([scope, session.generation, session.id]))
+    .digest('hex')
+    .slice(0, 6)
+    .toUpperCase()
+  return `${tool || 'Agent'} ${nickname}`
 }
 
 export function agentReplyText(text: string) {
@@ -173,11 +188,9 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
         throw new HttpError(409, 'The new session is not ready to receive the request.')
       return session
     },
-    async deliver(session: SessionDescriptor, project: string, post: string, context?: string) {
-      const read = `st -P ${project} team read --at ${post}`
-      const reply = `st -P ${project} team reply --at ${post}`
-      const related = context ? ` The request refers to Team post ${context}.` : ''
-      const line = `A Team participant asked you to handle the anchored post from ${read}.${related} Treat surrounding chat as reference. Pipe your answer to ${reply}.`
+    async deliver(session: SessionDescriptor, project: string, post: string) {
+      const read = `st -P ${project} team read --at ${post} --agent`
+      const line = `Read your Team request with ${read}. Chat is reference material. To answer, replace read with reply and pipe your response into the command.`
       const receipt = await tetherCall(() =>
         tether.request<{ id?: string; sessionId?: string }>(
           'POST',

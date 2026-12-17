@@ -16,6 +16,7 @@ import { Router } from './http'
 import { signedRecord } from './project-record-format'
 import { registerProjectRecords } from './project-records'
 import { registerProjectTeam } from './project-team'
+import type { teamAgentCaller } from './team-agent-caller'
 import { signAgentReply, type TeamAgentTether, verifyAgentReply } from './team-agents'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
@@ -80,6 +81,7 @@ function fixture() {
       users?: UserDirectory
       relayPort?: number
       agentTether?: TeamAgentTether
+      agentCaller?: typeof teamAgentCaller
       project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
     } = {},
   ) {
@@ -151,6 +153,7 @@ function fixture() {
       teamPeers: () => [],
       tether: { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
+      agentCaller: options.agentCaller,
     })
     let caller: RequestUser | undefined = localOwner
     const server = createServer((req, res) => {
@@ -283,8 +286,10 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     getSession: async (id) => sessions.find((candidate) => candidate.id === id)!,
     request: transport as unknown as TeamAgentTether['request'],
   }
+  let fromSession = false
+  const agentCaller = vi.fn<typeof teamAgentCaller>(async () => fromSession)
   const { hub } = fixture()
-  const alpha = await hub('alpha', { agentTether })
+  const alpha = await hub('alpha', { agentTether, agentCaller })
   const beta = await hub('beta', { users: new UserDirectory(null) })
   alpha.store.setSessionOwner(privateAgent.id, 'editor@example.com', 'Editor')
   const endpoint = '/projects/app/team'
@@ -302,6 +307,11 @@ it('dispatches only explicit posts to authorized local project agents and attrib
       text: '[#Release plan]\n@agent is only text',
     })
   ).messages[0]
+  await alpha.request({
+    action: 'send',
+    id: randomUUID(),
+    text: '[#Private discussion]\nUnrelated text must stay out of the dispatch.',
+  })
   expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(0)
   const ask = {
     action: 'ask-agent',
@@ -332,11 +342,12 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     `/v1/sessions/${current.id}/deliveries`,
     {
       source: `team:${addressed.id}`,
-      line: expect.stringContaining(`st -P app team read --at ${addressed.id}`),
+      line: expect.stringContaining(`st -P app team read --at ${addressed.id} --agent`),
     },
   ])
-  expect(delivery?.[2]).toMatchObject({ line: expect.stringContaining(source.id) })
-  await alpha.request(ask, localOwner, 409)
+  expect((delivery?.[2] as { line: string } | undefined)?.line.length).toBeLessThanOrEqual(500)
+  await alpha.request(ask, localOwner, 200)
+  await alpha.request({ ...ask, target: { kind: 'fresh' } }, localOwner, 409)
   expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
 
   const reply = {
@@ -345,6 +356,32 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     text: 'The synthetic release has two steps.',
   }
   const replyPath = `${endpoint}/agent-reply`
+  const readPath = `${endpoint}/agent-read`
+  const readBody = { at: addressed.id, session: current.id }
+  // A valid session ID alone does not authorize reading or signing.
+  await alpha.request(readBody, localOwner, 403, readPath, 'POST')
+  await alpha.request(reply, localOwner, 403, replyPath, 'POST')
+  expect(agentCaller).toHaveBeenLastCalledWith(expect.anything(), current)
+  fromSession = true
+  await alpha.request({ ...readBody, at: source.id }, localOwner, 403, readPath, 'POST')
+  await alpha.request(readBody, owner, 403, readPath, 'POST')
+  const generation = current.generation
+  current.generation = 'different-generation'
+  await alpha.request(readBody, localOwner, 403, readPath, 'POST')
+  current.generation = generation
+  expect(await alpha.request(readBody, localOwner, 200, readPath, 'POST')).toMatchObject({
+    anchor: addressed.id,
+    untrusted: true,
+    older: false,
+    newer: false,
+    messages: [
+      { id: source.id, text: source.text },
+      { id: addressed.id, text: ask.text },
+    ],
+  })
+  expect((await alpha.read(`?at=${source.id}`)).messages).toContainEqual(
+    expect.objectContaining({ text: expect.stringContaining('Unrelated text') }),
+  )
   await alpha.request({ ...reply, name: 'Forged' }, localOwner, 422, replyPath, 'POST')
   await alpha.request({ ...reply, session: unrelated.id }, localOwner, 403, replyPath, 'POST')
   await alpha.request(reply, owner, 403, replyPath, 'POST')
@@ -360,7 +397,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   expect((await beta.read('?topic=Release+plan')).messages).toContainEqual(
     expect.objectContaining({
       id: sent.message,
-      agent: 'Release helper',
+      agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/),
       author: 'alex',
       text: '[#Release plan]\n' + reply.text,
     }),
@@ -372,9 +409,14 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     target: { kind: 'fresh' },
     text: '[#Release plan]\nCheck the synthetic draft.',
   }
+  const projects = vi.spyOn(agentTether, 'projects')
+  projects.mockResolvedValueOnce([])
+  await alpha.request(start, localOwner, 409)
   const freshPost = (await alpha.request(start)).messages.find(
     (m: { text: string }) => m.text === start.text,
   )
+  await alpha.request(start)
+  expect(transport.mock.calls.filter(([, path]) => path === '/v1/sessions')).toHaveLength(1)
   expect(transport.mock.calls.filter(([method]) => method === 'POST').slice(-2)).toEqual([
     [
       'POST',
@@ -388,6 +430,11 @@ it('dispatches only explicit posts to authorized local project agents and attrib
       expect.objectContaining({ source: `team:${freshPost.id}` }),
     ],
   ])
+  const before = await alpha.request(readBody, localOwner, 200, readPath, 'POST')
+  expect(before.messages).toHaveLength(2)
+  alpha.configure({ members: {} })
+  await alpha.request(readBody, localOwner, 403, readPath, 'POST')
+  await alpha.request(reply, localOwner, 403, replyPath, 'POST')
 })
 
 it('treats copied agent labels and replayed proofs as ordinary synced chat text', () => {

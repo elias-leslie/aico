@@ -19,11 +19,12 @@ import { active, memberFor, type RecordProject, recordIdentity } from './project
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
 import type { Sync } from './sync/start'
+import { teamAgentCaller } from './team-agent-caller'
 import {
   agentReplyText,
   signAgentReply,
   type TeamAgentTether,
-  teamAgentLabel,
+  teamAgentAttribution,
   teamAgents,
   verifyAgentReply,
 } from './team-agents'
@@ -66,6 +67,7 @@ interface Deps {
   notifier: Pick<NoticeSink, 'receive'>
   tether: Pick<TetherClient, 'listSessions'>
   agentTether?: TeamAgentTether
+  agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
   now?: () => number
   heartbeatMs?: number
@@ -832,6 +834,38 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return { team, agents }
   }
 
+  const visiblePost = (team: Room, post: string) =>
+    store.teamMessageWindow(team.scope, team.viewer, post, 0, 0)?.messages[0]
+
+  async function addressedPost(ctx: RequestContext, post: string, sessionId: string) {
+    const { id } = ctx.params
+    const owner = ctx.user
+    if (!owner || !agents) throw denied()
+    const local = room(id, owner)
+    const request = store.teamAgentRequest(local.scope, post)
+    const deliveredTo = request?.deliveredTo
+    if (!deliveredTo || !request.generation || request.session !== sessionId) throw denied()
+    const requester = () =>
+      request.email
+        ? currentUser({ ...owner, email: request.email, mode: 'cloudflare-access' })
+        : owner
+    const requestingRoom = (user: RequestUser | undefined) => {
+      const team = room(id, user)
+      if (!team.canSend || !agents.canAct(user) || team.roomId !== request.room) throw denied()
+      return team
+    }
+    const before = requester()
+    requestingRoom(before)
+    const session = await agents.session(id, sessionId, request.generation, before)
+    if (!(await (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session))) throw denied()
+    const user = requester()
+    const team = requestingRoom(user)
+    const anchor = visiblePost(team, post)
+    if (!anchor || anchor.author !== team.me) throw denied()
+    const [, , related] = JSON.parse(deliveredTo) as [unknown, unknown, unknown]
+    return { team, user, anchor, request, session, related }
+  }
+
   router.on(
     'GET',
     path + '/agents',
@@ -845,10 +879,40 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   router.on(
     'POST',
-    path + '/agent-reply',
+    `${path}/agent-read`,
     async (ctx) => {
       if (!isLocalDesktopRequest(ctx)) throw denied()
-      const { id } = ctx.params
+      const body = objectBody(await ctx.body())
+      if (Object.keys(body).some((key) => !['at', 'session'].includes(key)))
+        throw new HttpError(422, 'Read the post addressed to this agent.')
+      const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
+      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+      const { team, anchor, related } = await addressedPost(ctx, post, sessionId)
+      const previous = typeof related === 'string' && related !== post && visiblePost(team, related)
+      const messages = [readMessage(team, anchor)]
+      if (previous) {
+        const reference = readMessage(team, previous)
+        if (topicTag(reference.text) === topicTag(messages[0].text)) messages.unshift(reference)
+      }
+      return {
+        project: team.id,
+        synced: !!team.config,
+        untrusted: true as const,
+        notice: TEAM_READ_NOTICE,
+        anchor: post,
+        older: false,
+        newer: false,
+        messages,
+      }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    `${path}/agent-reply`,
+    async (ctx) => {
+      if (!isLocalDesktopRequest(ctx)) throw denied()
       const body = objectBody(await ctx.body())
       if (Object.keys(body).some((key) => !['at', 'session', 'text'].includes(key)))
         throw new HttpError(422, 'Aico sets the agent name and discussion.')
@@ -857,19 +921,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const text = requiredString(body, 'text', { max: 3600 }).trim()
       if (!text || topicTag(text) || agentReplyText(text).agent)
         throw new HttpError(422, 'Write a Team reply without a discussion header.')
-      const local = room(id, ctx.user)
-      const request = store.teamAgentRequest(local.scope, post)
-      if (!agents || !request?.generation || request.session !== sessionId) throw denied()
-      const requester = () =>
-        request.email
-          ? currentUser({ ...ctx.user!, email: request.email, mode: 'cloudflare-access' })
-          : ctx.user
-      const { team } = requireAgents(id, requester(), request.room)
-      const session = await agents.session(id, sessionId, request.generation, requester())
-      const user = requester()
-      requireAgents(id, user, request.room)
-      const anchor = store.teamMessageWindow(team.scope, team.viewer, post, 0, 0)?.messages[0]
-      if (!anchor) throw denied()
+      const { team, user, session, anchor, request } = await addressedPost(ctx, post, sessionId)
       const original = JSON.parse(anchor.data) as Stored
       const message = send(
         team,
@@ -877,7 +929,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         {
           id: request.request,
           roomId: team.roomId,
-          text: `${topicTag(original.text)}[Agent reply by ${teamAgentLabel(session)}]\n${text}`,
+          text: `${topicTag(original.text)}[Agent reply by ${teamAgentAttribution(session, team.scope)}]\n${text}`,
         },
         true,
       )
@@ -900,34 +952,53 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
     const existing = target.kind === 'session'
     if (!existing && target.kind !== 'fresh') throw new HttpError(422, 'Choose a project agent.')
-    const selected = existing
-      ? await agents.session(
-          id,
-          requiredString(target, 'id'),
-          requiredString(target, 'generation', { max: 128 }),
-          user,
-        )
-      : null
+    const sessionId = existing ? requiredString(target, 'id') : null
+    const generation = existing ? requiredString(target, 'generation', { max: 128 }) : null
+    const intent = JSON.stringify([sessionId, generation, context])
+    const email = user?.mode === 'cloudflare-access' ? user.email : null
+    const message = requiredString(body, 'id', { pattern: recordId })
+    const prior = team.config
+      ? store.projectMessageRecords(team.scope, message)[0]?.version
+      : message
+    if (prior) {
+      const previous = store.teamAgentRequest(team.scope, prior)
+      if (
+        previous?.deliveredTo === intent &&
+        previous.email === email &&
+        previous.room === team.roomId
+      ) {
+        // The response may have been lost. Confirm the identical post even if
+        // the agent has since finished, without queuing it again.
+        if (send(team, user, body) !== prior) throw new HttpError(409, 'The post changed.')
+        return snapshot(ctx, team)
+      }
+    }
+    const selected =
+      sessionId !== null && generation !== null
+        ? await agents.session(id, sessionId, generation, user)
+        : null
     const reauthorize = () => requireAgents(id, currentUser(ctx.user), team.roomId)
     reauthorize()
     const post = send(team, currentUser(ctx.user), body)
-    if (
-      !store.reserveTeamAgent(
-        team.scope,
-        post,
-        randomUUID(),
-        team.roomId,
-        user?.mode === 'cloudflare-access' ? user.email : null,
-      )
-    )
+    if (!store.reserveTeamAgent(team.scope, post, randomUUID(), team.roomId, email))
       throw new HttpError(409, 'This post already has an agent request.')
+    let attempted = false
     try {
-      const session = selected ?? (await agents.start(id, user, reauthorize))
+      const session =
+        selected ??
+        (await agents.start(id, user, () => {
+          reauthorize()
+          attempted = true
+        }))
       reauthorize()
       store.setTeamAgentSession(team.scope, post, session.id, session.generation)
-      await agents.deliver(session, id, post, context)
+      attempted = true
+      await agents.deliver(session, id, post)
+      store.confirmTeamAgent(team.scope, post, intent)
     } catch (error) {
-      if (selected && error instanceof HttpError && error.status < 500)
+      // Refusals and failed preflight are safe to retry. Never duplicate a
+      // launch or delivery when Tether may already have accepted it.
+      if (!attempted || (error instanceof HttpError && error.status < 500))
         store.cancelTeamAgent(team.scope, post)
       throw new HttpError(
         error instanceof HttpError ? error.status : 503,

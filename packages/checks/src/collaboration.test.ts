@@ -446,6 +446,21 @@ it('reads Team chat via loopback GET with compact sanitized JSON and refuses wri
     await expect(teamRequest('site', args, env, request)).rejects.toThrow()
   await expect(teamRequest('../other', ['read'], env, request)).rejects.toThrow()
   expect(request).toHaveBeenCalledTimes(4)
+  request.mockResolvedValueOnce(Response.json({ ...payload, anchor: msgId }))
+  const agentEnv = { ...env, AICO_WIDGET_ID: 'aabb1234' }
+  const scoped = ['read', '--at', msgId, '--agent']
+  await expect(teamRequest('site', scoped, env, request)).rejects.toThrow()
+  await expect(teamRequest('site', ['read', '--agent'], agentEnv, request)).rejects.toThrow()
+  expect(await teamRequest('site', scoped, agentEnv, request)).toBe(0)
+  expect(request).toHaveBeenLastCalledWith(
+    new URL('http://127.0.0.1:4040/api/projects/site/team/agent-read'),
+    {
+      redirect: 'error',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ at: msgId, session: 'aabb1234' }),
+    },
+  )
 })
 
 it('posts a reply only from the addressed local session and takes its text from stdin', async () => {
@@ -475,7 +490,7 @@ it('posts a reply only from the addressed local session and takes its text from 
   ).rejects.toThrow()
   expect(request).not.toHaveBeenCalled()
   expect(input).not.toHaveBeenCalled()
-  expect(await teamRequest('site', ['reply', '--at', at], env, request, input)).toBe(0)
+  expect(await teamRequest('site', ['reply', '--at', at, '--agent'], env, request, input)).toBe(0)
   expect(request).toHaveBeenCalledWith(
     new URL('http://127.0.0.1:4040/api/projects/site/team/agent-reply'),
     {
