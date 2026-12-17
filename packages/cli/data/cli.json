@@ -149,6 +149,9 @@
         ["delivery", "preview, review and release project changes"],
         ["setup-assist", "view and answer private setup reports"],
         ["records", "list, save, share and sync project records"],
+        ["milestones", "private project milestones, dates, check-ins and readiness"],
+        ["roadmap", "view or edit the project roadmap and read linked plans"],
+        ["timeline", "page through the project's commit history by day"],
         ["team", "read project Team chat and coordinate shared work"],
         ["nightly", "the nightly full gate and live checks"],
         ["snapshots", "Btrfs work points of a project: take, list, restore"]

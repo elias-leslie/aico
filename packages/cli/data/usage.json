@@ -131,6 +131,31 @@
     "examples": ["st -P PROJECT setup-assist list", "st -P PROJECT setup-assist --help"]
   },
   {
+    "surface": "st.milestones",
+    "tier": "reference",
+    "cmd": "st milestones list | show ID | add < fields.json | edit ID < fields.json | dates ID --target DATE | complete|reopen|readiness|review ID",
+    "when": "manage the owner's private project timeline, check-ins and milestone readiness",
+    "precautions": [
+      "Use readiness for the saved assessment. Only review requests a new AI assessment. Pass --version VERSION to guard an edit against changes since your last read.",
+      "Only records share explicitly copies a milestone's title, target, confirmation and completion to shared project records."
+    ],
+    "examples": ["st -P PROJECT milestones list", "st -P PROJECT milestones --help"]
+  },
+  {
+    "surface": "st.roadmap",
+    "tier": "reference",
+    "cmd": "st roadmap show | plan PATH | add|edit|move|delete < fields.json",
+    "when": "read Now, Next and Later, open a linked plan or commit a roadmap change",
+    "examples": ["st -P PROJECT roadmap show", "st -P PROJECT roadmap --help"]
+  },
+  {
+    "surface": "st.timeline",
+    "tier": "reference",
+    "cmd": "st timeline list [--before SHA] [--limit COUNT]",
+    "when": "page through the project's commit history by day. For private target dates use milestones list",
+    "examples": ["st -P PROJECT timeline list --limit 10"]
+  },
+  {
     "surface": "st.records",
     "tier": "reference",
     "cmd": "st records list | sync | save|remove|share < record.json",
