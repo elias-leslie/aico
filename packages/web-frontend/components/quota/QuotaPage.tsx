@@ -27,6 +27,7 @@ import {
   windowGone,
 } from '@/lib/quota-usage'
 import { ago } from '@/lib/status'
+import { AutomaticAiPanel } from './AutomaticAiPanel'
 import styles from './QuotaPage.module.css'
 
 const POLL_MS = 60_000
@@ -46,6 +47,7 @@ export function QuotaPage() {
           <span className={styles.muted}>Read {ago(collectedMs, now)}</span>
         )}
       </header>
+      <AutomaticAiPanel />
       {query.isPending && (
         <>
           <p className={styles.muted} role="status">

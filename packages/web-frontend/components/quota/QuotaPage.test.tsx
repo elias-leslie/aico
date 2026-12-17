@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { UsageReport } from '@/lib/quota-usage'
 import { QuotaPage } from './QuotaPage'
 
+vi.mock('./AutomaticAiPanel', () => ({ AutomaticAiPanel: () => null }))
 const usage = vi.hoisted(() => ({ report: null as unknown }))
 vi.mock('@/lib/hooks/use-usage', () => ({
   useUsage: () => ({
