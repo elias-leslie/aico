@@ -159,6 +159,8 @@ export interface PeerMark {
 /** One remote host from `GET /v1/hosts` ("This computer" is implied, not listed). */
 export interface HostInfo {
   name: string
+  /** Independently administered collaborator hub, as registered in hosts.json. */
+  peerHub?: boolean
   /** The hostname last verified by Tether. */
   hostname?: string | null
   /** Local machine-sharing authorization only. Omitted from ordinary rosters. */
@@ -171,6 +173,7 @@ export interface HostInfo {
   stateDir?: string
   state: HostState
   since: number | null
+  /** Last successful session list over this link, persisted across hub restarts. */
   listedAt: number | null
   sessions: number
   error: string | null

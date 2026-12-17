@@ -52,7 +52,9 @@ export function preferredMachine(
   if (!order.length)
     return (
       local ??
-      (hosts.length === 1 && hosts[0].state !== 'identity_changed'
+      (!unlinked.length &&
+      hosts.length === 1 &&
+      hosts[0].state !== 'identity_changed'
         ? hosts[0].name
         : null)
     )

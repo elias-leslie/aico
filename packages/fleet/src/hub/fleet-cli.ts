@@ -1,10 +1,11 @@
 // Enrollment crosses the owner's existing Needs-you surface. Only public key
 // material is displayed or copied; root pins it after the exact ask is approved.
 import { spawn } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, readFileSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { aicoDataDir } from '@aico/shared/data-dir'
+import { writeFileDurable } from '@aico/shared/durable-file'
 import { runExec } from '../exec'
 import { hostsFilePath, loadHosts } from '../hosts'
 import { enrollmentCode, fingerprint, loadIdentity, machineName } from '../identity'
@@ -16,8 +17,8 @@ import {
   verifyRelease,
 } from '../releases'
 import { forgetLogin, pushToolLogins, receiveLogins, secretsDir, toolEnvironment } from '../secrets'
-import { readSettings } from '../settings'
-import { approvePin, type Pin, parsePins } from '../trust'
+import { fleetFile, readSettings } from '../settings'
+import { approvePin, type Pin, parsePins, readPins } from '../trust'
 import { runCommand } from './host-admin'
 import { probeLocalProviders } from './host-admin-probe'
 import type { HubPorts } from './types'
@@ -58,6 +59,65 @@ export function approvedEnrollment(pin: Pin, value: unknown): boolean {
     ask.question === enrollmentQuestion(pin) &&
     ask.body === enrollmentBody(pin)
   )
+}
+
+/** Stage only the receiving half. The name stays untrusted until the exact
+ * owner approval is recorded by root. No reverse host, login or sync entry. */
+function prepareManager(pin: Pin, socket: string): void {
+  if (!pin.manage) throw new Error('Use a management identity issued for this guest.')
+  const file = fleetFile(process.env)
+  const stat = lstatSync(file)
+  if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o022)
+    throw new Error('Check the owner and permissions of this guest’s Fleet configuration.')
+  const before = readFileSync(file, 'utf8')
+  const settings = readSettings(process.env, socket)
+  if (
+    settings?.machine !== pin.manage.guest ||
+    settings.mode === 'worker' ||
+    settings.listen.address !== '127.0.0.1'
+  )
+    throw new Error('Use a configured guest with a loopback Fleet listener.')
+  const peers = settings.peers.filter((p) => p.name === pin.name)
+  const current = readPins(settings.allowlist).find(
+    (p) => p.name === pin.name || p.publicKey === pin.publicKey,
+  )
+  if (
+    current &&
+    (!peers.length ||
+      current.name !== pin.name ||
+      current.publicKey !== pin.publicKey ||
+      current.manage?.guest !== pin.manage.guest)
+  )
+    throw new Error('This identity is already pinned. Check the existing machine link.')
+  const peer = peers[0]
+  if (peer) {
+    if (
+      peers.length !== 1 ||
+      !peer.wan ||
+      !peer.peerHub ||
+      peer.dial !== false ||
+      peer.personal ||
+      peer.databases?.length !== 0 ||
+      peer.tools?.length !== 0 ||
+      peer.syncUsers?.length
+    )
+      throw new Error('A different machine link already uses this name. Keep web sync separate.')
+    return
+  }
+  const next = JSON.parse(before)
+  next.peers.push({
+    name: pin.name,
+    endpoint: settings.listen, // Never dialed. Connections arrive at this listener.
+    wan: true,
+    peerHub: true,
+    dial: false,
+    personal: false,
+    databases: [],
+    tools: [],
+  })
+  if (readFileSync(file, 'utf8') !== before)
+    throw new Error('The Fleet configuration changed. Check it before enrolling.')
+  writeFileDurable(file, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
 }
 
 /** What `tether fleet` takes from the Tether that runs it. */
@@ -170,6 +230,9 @@ export async function runFleet(
       'Guest control: tether fleet identity collaborator --manage GUEST (--until-revoked | --expires-at UNIX_MS)',
     )
     io.out(
+      'On the guest: tether fleet enroll PUBLIC_FILE --prepare-manager stages a receive-only peer and asks for approval. Load the new peer at the next Tether start.',
+    )
+    io.out(
       'Also: push-logins MACHINE [TOOL] | login-status | tool TOOL -- COMMAND [ARGS] | sign-update RELEASE | push-update MACHINE RELEASE [INSTANCE]',
     )
     return command ? 0 : 2
@@ -224,7 +287,16 @@ export async function runFleet(
   if (command === 'enroll' || command === 'approve') {
     const path = rest[0]
     if (!path) throw new Error('Give the public enrollment file')
-    const [pin] = parsePins([JSON.parse(readFileSync(path, 'utf8'))])
+    // A private setup bundle can be selected by mistake. Never echo input
+    // fragments in a JSON parser error or pass the bundle to the ask.
+    const source = readFileSync(path, 'utf8')
+    let enrollment: unknown
+    try {
+      enrollment = JSON.parse(source)
+    } catch {
+      throw new Error('Expected a JSON file from tether fleet identity.')
+    }
+    const [pin] = parsePins([enrollment])
     if (!pin) throw new Error('Missing public enrollment identity')
     if (
       pin.manage &&
@@ -233,6 +305,11 @@ export async function runFleet(
     )
       throw new Error('This management request expired or belongs to a different guest.')
     if (command === 'enroll') {
+      if (rest.length > 1) {
+        if (rest.length !== 2 || rest[1] !== '--prepare-manager')
+          throw new Error('Usage: tether fleet enroll PUBLIC_FILE [--prepare-manager]')
+        prepareManager(pin, paths.socket)
+      }
       const answer = await ports.callSocket('POST', '/v1/asks', {
         question: enrollmentQuestion(pin),
         options: ['Approve', 'Reject'],

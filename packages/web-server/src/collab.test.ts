@@ -591,6 +591,50 @@ describe('Collab invites, permissions & peer onboarding', () => {
     ])
   })
 
+  it('never converts a manager pin or a control-only route to web sync on approval', async () => {
+    const created = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'guest@example.com', name: 'Guest', deviceSlug: 'mobile' }),
+    })
+    const { invite } = (await created.json()) as { invite: { id: string } }
+    verifiedEmail = 'guest@example.com'
+    const enrollment = await req(`/api/invites/${invite.id}/enroll`, {
+      method: 'POST',
+      body: JSON.stringify({ deviceSlug: 'mobile', publicKey: NATE_PUBKEY }),
+    })
+    expect(enrollment.status).toBe(200)
+    verifiedEmail = 'eliasleslie@gmail.com'
+    const name = 'collab-mobile'
+    const pin = {
+      name,
+      publicKey: NATE_PUBKEY,
+      role: 'collaborator',
+      manage: { guest: 'collab-kasadis-gem', expiresAt: null },
+    }
+    const peer = {
+      name,
+      peerHub: true,
+      wan: true,
+      dial: true,
+      personal: false,
+      databases: [],
+      tools: [],
+      endpoint: { address: '127.0.0.1', port: 17449 },
+    }
+    for (const pinned of [true, false]) {
+      const pins = JSON.stringify({ pins: pinned ? [pin] : [], usedAskIds: ['used'] })
+      const fleet = JSON.stringify({ peers: pinned ? [] : [peer] })
+      writeFileSync(allowlistPath, pins)
+      writeFileSync(fleetConfigPath, fleet)
+      const approval = await req(`/api/collab/invites/${invite.id}/approve`, { method: 'POST' })
+      expect(approval.ok).toBe(false)
+      expect(readFileSync(allowlistPath, 'utf8')).toBe(pins)
+      expect(readFileSync(fleetConfigPath, 'utf8')).toBe(fleet)
+    }
+    expect(upsertFleetWanPeer(fleetConfigPath, name, 'fleet.example.com').updated).toBe(false)
+    expect(JSON.parse(readFileSync(fleetConfigPath, 'utf8')).peers).toEqual([peer])
+  })
+
   it('refuses hub-name slug hijack, locks provisioned deviceSlug on /setup, and rejects re-enroll after paired', async () => {
     const created = (await (
       await req('/api/collab/invites', {

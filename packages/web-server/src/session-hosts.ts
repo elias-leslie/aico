@@ -97,11 +97,23 @@ export function sessionHosts(
     canAccessHost(user, null, localHostName) &&
     canInteract(null) &&
     (!roster.hostname || canInteract(roster.hostname))
-  const peers = roster.items.filter(
-    ({ name, hostname }) =>
-      canAccessHost(user, name, localHostName) && isPeer(name) && (!hostname || isPeer(hostname)),
-  )
-  return { hostname: localAllowed && localHostName ? localHostName : null, peers, isPeer }
+  const peers: Roster['items'] = []
+  const pending: string[] = []
+  for (const peer of roster.items) {
+    const { name, hostname, state } = peer
+    if (
+      !canAccessHost(user, name, localHostName) ||
+      !isPeer(name) ||
+      (hostname && !isPeer(hostname))
+    )
+      continue
+    // A registry entry and even a health reply can precede the first control
+    // sync. Tether retains listedAt after a disconnect or a hub restart.
+    if (peer.peerHub && peer.listedAt == null && (state === 'connecting' || state === 'offline'))
+      pending.push(name)
+    else peers.push(peer)
+  }
+  return { hostname: localAllowed && localHostName ? localHostName : null, peers, pending, isPeer }
 }
 
 export function registerSessionHostRoutes(
@@ -156,6 +168,7 @@ export function registerSessionHostRoutes(
       !owner && !work && Array.isArray(grants)
         ? grants.filter((name) => choices.isPeer(name) && !known.has(name.toLowerCase()))
         : []
+    if (!work) unlinked.push(...choices.pending)
     const names = new Map<string, string>()
     if (hostname) names.set(hostname.toLowerCase(), hostname)
     for (const { name } of items) names.set(name.toLowerCase(), name)

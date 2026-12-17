@@ -203,6 +203,19 @@ if (!/^collab-[a-z0-9][a-z0-9-]{0,24}$/.test(hub.name) || hub.name === bundle.pe
     !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(hub.fleetHostname) ||
     hub.fleetHostname.length > 253 || !/^[A-Za-z0-9+/]{59}=$/.test(hub.publicKey))
   throw new Error('Invalid inviting hub identity or hostname')
+// An empty database list may precede approval or survive revocation. A
+// sync-only invitation must not convert this route, even without a pin.
+const fs = require('node:fs')
+const fleet = require('node:path').join(require('node:os').homedir(), '.config/aico/fleet.json')
+if (fs.existsSync(fleet)) {
+  const current = JSON.parse(fs.readFileSync(fleet, 'utf8'))
+  if (current.machine && current.machine !== bundle.peerName)
+    throw new Error('The existing Fleet guest does not match this setup file.')
+  if (current.peers?.some(p => p.name === hub.name &&
+    (p.personal === true || (p.databases !== undefined &&
+      (!Array.isArray(p.databases) || !p.databases.includes('web'))))))
+    throw new Error('A separate machine link already uses this name. Leaving web sync off.')
+}
 console.log(hub.name, hub.publicKey, hub.fleetHostname)
 NODE
 )"
@@ -220,16 +233,19 @@ if (key.asymmetricKeyType !== 'ed25519' || key.export({ format: 'der', type: 'sp
   throw new Error('Expected an Ed25519 public key')
 const current = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { pins: [] }
 if (!Array.isArray(current.pins)) throw new Error('Invalid fleet pins')
-if (current.usedAskIds === undefined) current.usedAskIds = []
+const missingIds = current.usedAskIds === undefined
+if (missingIds) current.usedAskIds = []
 const pins = current.pins
 const idx = pins.findIndex(p => p.name === name)
 if (idx >= 0 && pins[idx].publicKey !== publicKey)
   throw new Error('Revoke the old key before enrolling a replacement')
 if (pins.some(p => p.name !== name && p.publicKey === publicKey))
   throw new Error('Duplicate fleet identity')
-const entry = { name, publicKey, role: 'collaborator' }
-if (idx >= 0) pins[idx] = entry
-else pins.push(entry)
+if (idx >= 0) {
+  if (pins[idx].manage !== undefined || pins[idx].role !== 'collaborator')
+    throw new Error('This key has a different role. It cannot be reused for web sync.')
+  if (!missingIds) process.exit(0)
+} else pins.push({ name, publicKey, role: 'collaborator' })
 const next = file + '.tmp-' + process.pid
 fs.writeFileSync(next, JSON.stringify(current, null, 2) + '\n', { mode: 0o644, flag: 'wx' })
 fs.renameSync(next, file)

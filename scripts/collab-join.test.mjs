@@ -344,6 +344,69 @@ it('preserves pins and used approvals across reruns and refuses a changed identi
   expect(read(pins)).toBe(previous)
 })
 
+it('cannot replace management with web sync, even before approval or after revocation', () => {
+  const { run, pins, bundle, config, guest } = fixture()
+  expect(run().status).toBe(0)
+  const fleet = join(config, 'fleet.json')
+  const hosts = join(guest, '.config/tether/hosts.json')
+  const granted = readJson(pins)
+  granted.pins[0].manage = { guest: bundle.peerName, expiresAt: null }
+  granted.usedAskIds = ['consumed']
+  writeFileSync(pins, JSON.stringify(granted))
+  const verifyNoChanges = () => {
+    const before = [pins, fleet, hosts].map(read)
+    const result = run()
+    expect(result.status).not.toBe(0)
+    expect(result.stderr).toContain('web sync')
+    expect(result.stdout).not.toContain('aico-peer:')
+    expect([pins, fleet, hosts].map(read)).toEqual(before)
+  }
+  verifyNoChanges()
+  const settings = readJson(fleet)
+  const manager = settings.peers[0]
+  delete manager.syncUsers
+  Object.assign(manager, { databases: [], tools: [], dial: false })
+  writeFileSync(fleet, JSON.stringify(settings))
+  writeFileSync(hosts, '[]')
+  verifyNoChanges()
+  writeFileSync(pins, JSON.stringify({ pins: [], usedAskIds: ['consumed'] }))
+  verifyNoChanges()
+})
+
+it('preserves a separate manager while updating an existing web sync peer', () => {
+  const { run, pins, bundle, config, guest } = fixture()
+  expect(run().status).toBe(0)
+  const fleet = join(config, 'fleet.json')
+  const settings = readJson(fleet)
+  const manager = {
+    name: 'manager',
+    endpoint: settings.listen,
+    peerHub: true,
+    personal: false,
+    wan: true,
+    dial: false,
+    databases: [],
+    tools: [],
+  }
+  settings.peers.push(manager)
+  writeFileSync(fleet, JSON.stringify(settings))
+  const granted = readJson(pins)
+  granted.pins.push({
+    name: manager.name,
+    role: 'collaborator',
+    publicKey: key(),
+    manage: { guest: bundle.peerName, expiresAt: null },
+  })
+  granted.usedAskIds = ['consumed']
+  writeFileSync(pins, JSON.stringify(granted))
+  expect(run().status).toBe(0)
+  expect(readJson(pins)).toEqual(granted)
+  expect(readJson(fleet).peers).toEqual(settings.peers)
+  expect(readJson(join(guest, '.config/tether/hosts.json')).map((h) => h.name)).toEqual([
+    bundle.remoteHub.name,
+  ])
+})
+
 it('never sends the bundle to a VM with host mounts or links a personal hub', () => {
   const { run, root, config, guest, pins, release, bundle } = fixture()
   expect(run({ MOUNTED: 'virtiofs' }).status).not.toBe(0)

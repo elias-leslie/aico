@@ -1013,7 +1013,24 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     ).toBe(422)
     const pane = { pane_type: 'project', pane_name: 'Mac', project_id: 'seeyousunday', host: mac }
     expect((await httpRequest(port, 'POST', '/api/panes', nate, pane)).status).toBe(403)
-    tether.hostRows.push({ name: mac, state: 'connected', ssh: 'private', sessions: 0 })
+    const guest = { name: mac, peerHub: true, ssh: 'private', sessions: 0 }
+    for (const state of ['connecting', 'offline']) {
+      // The health check can supply a hostname before the first control sync.
+      const pending = { ...guest, state, listedAt: null, hostname: mac }
+      tether.hostRows = [sleeping, pending]
+      expect((await httpRequest(port, 'GET', get, nate)).json).toEqual(expected)
+      expect((await httpRequest(port, 'GET', admin, owner)).json).toEqual(expected)
+      expect((await httpRequest(port, 'POST', '/api/panes', nate, pane)).status).toBe(403)
+      const known = { ...pending, listedAt: 123 }
+      tether.hostRows = [sleeping, known]
+      expect((await httpRequest(port, 'GET', get, nate)).json).toEqual({
+        ...expected,
+        unlinked: [],
+        items: [...expected.items, { name: mac, state }],
+      })
+    }
+    const connected = { ...guest, state: 'connected', listedAt: 456 }
+    tether.hostRows = [sleeping, connected]
     expect((await httpRequest(port, 'GET', get, nate)).json).toEqual({
       ...expected,
       unlinked: [],

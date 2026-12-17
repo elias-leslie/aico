@@ -508,6 +508,8 @@ function pinFleetPeer(
     const idx = pins.findIndex((p) => p.name === name)
     if (idx >= 0) {
       const existing = pins[idx]
+      if (existing.manage !== undefined)
+        return { pinned: false, note: 'The manager key cannot be reused for web sync.' }
       if (existing.publicKey !== publicKey || existing.role !== role)
         throw new Error('Verify the existing Fleet identity before replacing it.')
       // The root-owned allowlist may already have been updated by tether fleet approve.
@@ -686,6 +688,37 @@ function buildCloudflaredForwarder(
   }
 }
 
+// A manager can have a pending or revoked pin. Never restore web sync by
+// re-approving an invite for its deliberately restricted route.
+function readWebSyncConfig(fleetConfigPath: string, peerName: string) {
+  const doc: Record<string, unknown> = existsSync(fleetConfigPath)
+    ? JSON.parse(readFileSync(fleetConfigPath, 'utf8'))
+    : {}
+  if (
+    !doc ||
+    Array.isArray(doc) ||
+    typeof doc !== 'object' ||
+    (doc.peers !== undefined && !Array.isArray(doc.peers))
+  ) {
+    throw new Error('Invalid fleet configuration')
+  }
+  const peers = (doc.peers ?? []) as Record<string, unknown>[]
+  if (
+    peers.some(
+      (p) =>
+        p.name === peerName &&
+        (p.personal === true ||
+          (p.databases !== undefined &&
+            (!Array.isArray(p.databases) || !p.databases.includes('web')))),
+    )
+  )
+    throw new HttpError(
+      409,
+      'A separate machine link already uses this name. Web sync was left off.',
+    )
+  return { doc, peers }
+}
+
 export function upsertFleetWanPeer(
   fleetConfigPath: string,
   peerName: string,
@@ -693,18 +726,7 @@ export function upsertFleetWanPeer(
   peerDials = false,
 ): UpsertFleetWanPeerResult {
   try {
-    const doc: Record<string, unknown> = existsSync(fleetConfigPath)
-      ? JSON.parse(readFileSync(fleetConfigPath, 'utf8'))
-      : {}
-    if (
-      !doc ||
-      Array.isArray(doc) ||
-      typeof doc !== 'object' ||
-      (doc.peers !== undefined && !Array.isArray(doc.peers))
-    ) {
-      throw new Error('Invalid fleet configuration')
-    }
-    const peers = Array.isArray(doc.peers) ? [...(doc.peers as Record<string, unknown>[])] : []
+    const { doc, peers } = readWebSyncConfig(fleetConfigPath, peerName)
     const localPort = allocateWanForwarderPort(peers, peerName)
     const entry = {
       name: peerName,
@@ -1510,6 +1532,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(409, 'Collaborator has not enrolled a peer hub key yet')
       }
       const peerName = requirePeerName(row.enrolled_device)
+      readWebSyncConfig(fleetConfigPath, peerName)
       const pin = pinFleetPeer(allowlistPath, peerName, row.enrolled_public_key, 'collaborator')
       if (!pin.pinned) {
         throw new HttpError(500, pin.note)

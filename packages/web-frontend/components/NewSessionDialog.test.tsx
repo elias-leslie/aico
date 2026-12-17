@@ -669,6 +669,43 @@ describe('NewSessionDialog', () => {
     expect(hostState.saveOrder).not.toHaveBeenCalled()
   })
 
+  it('waits for the first link, then uses normal fallback if the linked guest goes offline', () => {
+    const mac = 'collab-nate-mbp'
+    const backup = { name: 'agent-work', state: 'powered_off', canWake: true }
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.unlinked = [mac]
+    hostState.hosts = [backup]
+    const onStart = vi.fn<Start>()
+    const dialog = () => (
+      <NewSessionDialog isOpen onClose={vi.fn()} onStart={onStart} />
+    )
+    const { rerender } = render(dialog())
+    const choice = (name: RegExp) => screen.getByRole('button', { name })
+    expect(choice(/agent-work Starts on demand/)).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    )
+    hostState.order = [mac, backup.name]
+    rerender(dialog())
+    expect(choice(/collab-nate-mbp Not linked/)).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(choice(/Pick a host/)).toBeDisabled()
+    hostState.unlinked = []
+    hostState.hosts = [{ name: mac, state: 'connected' }, backup]
+    rerender(dialog())
+    expect(choice(/^collab-nate-mbp$/)).toHaveAttribute('aria-pressed', 'true')
+    hostState.hosts = [{ name: mac, state: 'offline' }, backup]
+    rerender(dialog())
+    expect(choice(/agent-work Starts on demand/)).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
   it('requires a manual choice when no ranked machine can start, even with an available local host', () => {
     hostState.hosts = [
       { name: 'lab', state: 'offline', canWake: false },
