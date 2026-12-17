@@ -1093,6 +1093,14 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       ['GET', read(mac), undefined],
       ['GET', read(vm), undefined],
     ])
+    // A launch already has a target. Its progress checks need the roster
+    // and permissions but should make no additional machine probes.
+    expect((await httpRequest(port, 'GET', get + '&rank=0', multi)).json).toMatchObject({
+      order,
+      bestAvailable: true,
+      ranked: [],
+    })
+    expect(tether.callsOf('request')).toHaveLength(2)
     respond(vm, null)
     expect((await httpRequest(port, 'GET', get, multi)).json.ranked).toEqual([
       result(mac, false),

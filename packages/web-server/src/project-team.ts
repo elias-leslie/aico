@@ -610,12 +610,15 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return { messages, older }
   }
 
-  async function snapshot(ctx: RequestContext, knownRevision?: unknown) {
+  async function snapshot(
+    ctx: RequestContext,
+    before = room(ctx.params.id, ctx.user),
+    knownRevision?: unknown,
+  ) {
     const {
       user,
       params: { id },
     } = ctx
-    const before = room(id, user)
     // Team shows local session labels only. Never wait on a remote Fleet
     // inventory (or another project's sessions) to send a chat message.
     const sessions =
@@ -626,7 +629,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     if (team.roomId !== before.roomId) throw denied()
     deliver(team)
     const online = latest(team)
-    const owners = store.sessionOwners()
+    const owners = sessions.length ? store.sessionOwners() : undefined
     const members = [...team.names].map(([member, name]) => {
       const pulse = online.get(member)
       const visible = sessions.flatMap((session) => {
@@ -638,7 +641,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           !canAccessHost(user, session.host, hostName)
         )
           return []
-        const owner = owners.get(session.id)
+        const owner = owners?.get(session.id)
         if (
           !owner ||
           team.emails.get(owner.email.toLowerCase()) !== member ||
@@ -878,7 +881,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       else if (action === 'read')
         store.readTeamMessages(team.scope, team.me, team.viewer, stringList(body.ids))
       else throw new HttpError(422, 'Unknown team action.')
-      return snapshot(ctx, action === 'heartbeat' ? body.knownRevision : undefined)
+      return snapshot(ctx, team, action === 'heartbeat' ? body.knownRevision : undefined)
     },
     access,
   )

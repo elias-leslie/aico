@@ -202,7 +202,7 @@ export function registerSessionHostRoutes(
       ...items.filter((item) => item.state === 'connected').map((item) => item.name),
     ])
     const ranked =
-      bestAvailable && !orderUnavailable
+      bestAvailable && !orderUnavailable && (write || ctx.query.get('rank') !== '0')
         ? await rankMachines(
             tether,
             order.length ? order.filter((name) => online.has(name)) : [...online],

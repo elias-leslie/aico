@@ -86,11 +86,16 @@ export function useHosts(enabled = true, watch = false, account?: string) {
   const queryKey = scoped
     ? ['session-hosts', enabled ? account : null]
     : ['hosts']
+  // A start already has a fixed destination. Keep checking wake progress
+  // without polling every other machine for spare CPU and memory.
+  const roster = watch
+    ? '/api/session-hosts?placement=1&rank=0'
+    : '/api/session-hosts?placement=1'
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) =>
       apiFetch<HostRoster>(
-        scoped ? '/api/session-hosts?placement=1' : '/api/hosts',
+        scoped ? roster : '/api/hosts',
         { signal },
         'Couldn’t load hosts',
       ),

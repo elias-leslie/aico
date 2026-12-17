@@ -7,6 +7,22 @@ import { useHosts } from './use-hosts'
 
 vi.mock('../api-fetch', () => ({ apiFetch: vi.fn() }))
 
+it('watches a fixed launch without requesting fresh rankings', async () => {
+  const client = new QueryClient()
+  vi.mocked(apiFetch).mockResolvedValueOnce({ hostname: 'lab', items: [] })
+  const { result, unmount } = renderHook(() => useHosts(true, true, 'owner'), {
+    wrapper: ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children),
+  })
+  await waitFor(() => expect(result.current.hostname).toBe('lab'))
+  expect(vi.mocked(apiFetch).mock.calls.at(-1)?.[0]).toBe(
+    '/api/session-hosts?placement=1&rank=0',
+  )
+  unmount()
+  client.clear()
+  vi.mocked(apiFetch).mockClear()
+})
+
 it('waits for a fresh placement read when a mounted picker reopens', async () => {
   const client = new QueryClient()
   vi.mocked(apiFetch)
