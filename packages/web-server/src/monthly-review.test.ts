@@ -1,5 +1,9 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { ask } from '@aico/agent'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { AutomaticBillingPaused, withAutomaticBilling } from './automatic-ai'
 import { resolveTime } from './billing-reconciliation'
 import { type TimeEntryRow, WebStore } from './db'
 import {
@@ -105,6 +109,30 @@ it('invalidates the reviewed wording when a late session note arrives', async ()
     return { items: [answer(brief)] }
   })
   expect(read([row]).work[row.id].brief).toBe(brief)
+})
+
+it('retries deferred work and batches only changed evidence after an automatic attempt', async () => {
+  const { block, run } = sample()
+  const dir = mkdtempSync(join(tmpdir(), 'billing-changed-work-'))
+  onTestFinished(() => rmSync(dir, { recursive: true }))
+  const first = block(13, search)
+  const second = block(14, map)
+  const rows = [first.row, second.row]
+  const reviewer = vi.fn<WorkDrafter>(async () => ({ items: [] }))
+  const automatic = () => withAutomaticBilling('cedar', () => run(rows, reviewer), dir)
+  reviewer.mockRejectedValueOnce(new AutomaticBillingPaused())
+  await expect(automatic()).rejects.toBeInstanceOf(AutomaticBillingPaused)
+  await Promise.all([automatic(), automatic()])
+  expect(reviewer.mock.calls.map(([batch]) => batch.length)).toEqual([2, 2])
+  await automatic()
+  expect(reviewer).toHaveBeenCalledTimes(2)
+  second.addNote('Reviewed missing listings.')
+  await automatic()
+  expect(reviewer.mock.calls.at(-1)?.[0]).toEqual([
+    expect.arrayContaining([map, 'Reviewed missing listings.']),
+  ])
+  await run(rows, reviewer)
+  expect(reviewer.mock.calls.map(([batch]) => batch.length)).toEqual([2, 2, 1, 2])
 })
 
 it('reviews evidence from a later block covered by the same quarter without adding time', async () => {

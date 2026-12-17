@@ -5,6 +5,8 @@ import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
 import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
+import { inAutomaticBilling } from './automatic-ai'
+import { runBillingBatch } from './billing-attempt'
 import { type Agreement, agreement } from './billing-cycle'
 import { type Adjustment, allocation, type Flag } from './billing-reconciliation'
 import { DEFAULT_BILLING_ROUND_MIN, type TimeEntryRow, type WebStore } from './db'
@@ -404,62 +406,71 @@ export async function reviewMonthlyWork(
   let updated = 0
   async function run(checks: Check[], agent: WorkDrafter) {
     for (let offset = 0; offset < checks.length; offset += policy.journal.batchSize) {
-      const batch = checks.slice(offset, offset + policy.journal.batchSize)
-      const response = await agent(
-        batch.map((c) => c.lines),
-        project.rootPath ?? process.cwd(),
+      await runBillingBatch(
+        store,
+        checks.slice(offset, offset + policy.journal.batchSize),
+        (check) => check,
+        inAutomaticBilling(),
+        async (batch) => {
+          const response = await agent(
+            batch.map((c) => c.lines),
+            project.rootPath ?? process.cwd(),
+          )
+          const answers =
+            response && typeof response === 'object' && 'items' in response ? response.items : null
+          if (!Array.isArray(answers) || !store.billingEnabled(project.id)) return
+          for (const [index, check] of batch.entries()) {
+            const matches = answers.filter((a) => a?.index === index)
+            if (matches.length !== 1) continue
+            const answer = matches[0]
+            const copy = { title: check.heading ?? answer.title, description: answer.description }
+            if (!['outcome', 'support', 'uncertain', 'unrelated'].includes(answer.kind)) continue
+            const reason =
+              answer.kind === 'unrelated'
+                ? 'The evidence points to work outside this project.'
+                : answer.kind === 'uncertain'
+                  ? 'The activity conflicts with the proposed work description.'
+                  : check.fixed &&
+                      (copy.title !== check.fixed.title ||
+                        copy.description !== check.fixed.description)
+                    ? 'The saved description differs from the work the agent found.'
+                    : ''
+            // An agent may edit copy, never reverse an explicit time decision.
+            if (reason && check.confirmed) continue
+            if (!reason && !validWording(copy, rules)) continue
+            const source = response as { model?: string; reviewers?: Record<number, string> }
+            const reviewer = source.reviewers?.[index] ?? source.model
+            const decision: Decision = {
+              signature: check.signature,
+              reviewer: typeof reviewer === 'string' ? reviewer : 'session',
+              at: Date.now(),
+              ...(reason
+                ? {
+                    title: '',
+                    description: '',
+                    ...(answer.kind === 'uncertain' &&
+                    answer.recommendedMinutes > 0 &&
+                    validWording(copy, rules)
+                      ? { candidate: copy }
+                      : {}),
+                    ...(answer.kind === 'unrelated'
+                      ? { recommendedMinutes: 0 }
+                      : !check.fixed && Number.isInteger(answer.recommendedMinutes)
+                        ? { recommendedMinutes: answer.recommendedMinutes }
+                        : {}),
+                    reason:
+                      typeof answer.reason === 'string' && rules.safe(answer.reason)
+                        ? answer.reason
+                        : reason,
+                  }
+                : copy),
+            }
+            store.saveOwnerBilling(check.key, decision)
+            if (!check.heading) updated++
+          }
+        },
+        true,
       )
-      const answers =
-        response && typeof response === 'object' && 'items' in response ? response.items : null
-      if (!Array.isArray(answers) || !store.billingEnabled(project.id)) return
-      for (const [index, check] of batch.entries()) {
-        const matches = answers.filter((a) => a?.index === index)
-        if (matches.length !== 1) continue
-        const answer = matches[0]
-        const copy = { title: check.heading ?? answer.title, description: answer.description }
-        if (!['outcome', 'support', 'uncertain', 'unrelated'].includes(answer.kind)) continue
-        const reason =
-          answer.kind === 'unrelated'
-            ? 'The evidence points to work outside this project.'
-            : answer.kind === 'uncertain'
-              ? 'The activity conflicts with the proposed work description.'
-              : check.fixed &&
-                  (copy.title !== check.fixed.title || copy.description !== check.fixed.description)
-                ? 'The saved description differs from the work the agent found.'
-                : ''
-        // An agent may edit copy, never reverse an explicit time decision.
-        if (reason && check.confirmed) continue
-        if (!reason && !validWording(copy, rules)) continue
-        const source = response as { model?: string; reviewers?: Record<number, string> }
-        const reviewer = source.reviewers?.[index] ?? source.model
-        const decision: Decision = {
-          signature: check.signature,
-          reviewer: typeof reviewer === 'string' ? reviewer : 'session',
-          at: Date.now(),
-          ...(reason
-            ? {
-                title: '',
-                description: '',
-                ...(answer.kind === 'uncertain' &&
-                answer.recommendedMinutes > 0 &&
-                validWording(copy, rules)
-                  ? { candidate: copy }
-                  : {}),
-                ...(answer.kind === 'unrelated'
-                  ? { recommendedMinutes: 0 }
-                  : !check.fixed && Number.isInteger(answer.recommendedMinutes)
-                    ? { recommendedMinutes: answer.recommendedMinutes }
-                    : {}),
-                reason:
-                  typeof answer.reason === 'string' && rules.safe(answer.reason)
-                    ? answer.reason
-                    : reason,
-              }
-            : copy),
-        }
-        store.saveOwnerBilling(check.key, decision)
-        if (!check.heading) updated++
-      }
     }
   }
   const missing = items.filter((i) => !i.decision && !i.conflict)

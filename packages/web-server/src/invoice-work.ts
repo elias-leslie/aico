@@ -5,6 +5,8 @@ import { readingDay } from '@aico/shared/time'
 import { type Registry, readRoadmap } from '@aico/tasks'
 import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
+import { AutomaticBillingPaused, inAutomaticBilling } from './automatic-ai'
+import { billingAttempted, runBillingBatch } from './billing-attempt'
 import { agreement } from './billing-cycle'
 import { billingPrompt } from './billing-prompt'
 import type { TimeEntryRow, WebStore } from './db'
@@ -472,7 +474,7 @@ export function reviewFor(
         state === 'review' &&
         !stored?.manual &&
         evidence.length > 0 &&
-        store.ownerBilling('attempt:' + project + ':' + entry.id) !== JSON.stringify(attempt),
+        !billingAttempted(store, { key: project + ':' + entry.id, signature: attempt }),
     },
   }
 }
@@ -834,13 +836,24 @@ export type WorkDrafter = (evidence: readonly string[][], cwd: string) => Promis
 // judgment. Only unavailable reviewers and unusable replies need another route.
 export async function billingResponse<T>(
   stage: keyof typeof policy.reviewers,
-  input: { cwd: string; schema: unknown; question: string | (() => string) },
+  input: {
+    cwd: string
+    schema: unknown
+    question: string | (() => string)
+    usageSource?: 'billing'
+  },
   read: (value: unknown, model: string) => T | undefined,
   request: typeof ask = ask,
 ) {
   const health: ModelHealth[] = []
+  const automatic = input.usageSource === 'billing' && inAutomaticBilling()
+  const routes =
+    automatic && stage === 'summary'
+      ? [policy.automaticSummaryReviewer, ...policy.reviewers.summary]
+      : policy.reviewers[stage]
+  let attempted = false
   try {
-    for (const route of policy.reviewers[stage]) {
+    for (const route of routes) {
       if (route.model === 'local' || route.model.startsWith('local/')) continue
       const { outcome } = await request({
         ...input,
@@ -851,12 +864,14 @@ export async function billingResponse<T>(
         codexSubscription: true,
         health,
       })
+      if (outcome.kind !== 'refused' || outcome.reason === 'used_up') attempted = true
       if (
         outcome.kind === 'bad_input' ||
         outcome.kind === 'tool_denied' ||
         outcome.kind === 'model_refused' ||
         (outcome.kind === 'refused' &&
-          !['used_up', 'no_model', 'model_unknown'].includes(outcome.reason))
+          !['used_up', 'no_model', 'model_unknown'].includes(outcome.reason) &&
+          !(automatic && ['model_denied', 'provider_not_allowed'].includes(outcome.reason)))
       )
         break
       if (outcome.kind !== 'done') continue
@@ -865,10 +880,12 @@ export async function billingResponse<T>(
       const last = health.at(-1)
       if (last?.issue === null) last.issue = 'invalid'
     }
-    throw new HttpError(503, 'The work review could not finish. The draft is available.')
+  } catch (error) {
+    if (!(error instanceof AutomaticBillingPaused) || !attempted) throw error
   } finally {
     if (health.length) recordModelHealth(dataDir(process.env), health)
   }
+  throw new HttpError(503, 'The work review could not finish. The draft is available.')
 }
 
 export function validWording(copy: { title: string; description: string }, rules: TextPolicy) {
@@ -921,7 +938,12 @@ export async function writeOutcomes(
   try {
     await billingResponse(
       grouped === true ? 'summary' : 'entry',
-      { cwd, schema: grouped === 'review' ? reviewSchema : schema, question },
+      {
+        cwd,
+        schema: grouped === 'review' ? reviewSchema : schema,
+        question,
+        usageSource: 'billing',
+      },
       (value, model) => {
         const items = value && typeof value === 'object' && 'items' in value ? value.items : null
         if (!Array.isArray(items)) return
@@ -986,90 +1008,92 @@ export async function suggestBatch(
       return []
     return [{ entry, review }]
   })
-  let updated = 0
+  const updated: TimeEntryRow[] = []
   const size = candidates.some((c) => c.review.attempt !== c.review.key)
     ? policy.journal.batchSize
     : policy.batchSize
   for (let offset = 0; offset < candidates.length; offset += size) {
-    const batch = candidates
-      .slice(offset, offset + size)
-      .filter(
-        ({ entry, review }) =>
-          !automatic || reviewFor(store, entry, rules, prefs).view.autoEligible,
-      )
-    if (!batch.length) continue
-    // Claim before awaiting the reviewer. An ambiguous answer, a provider
-    // error or another open tab must not cause another automatic attempt.
-    for (const { entry, review } of batch) {
-      store.saveOwnerBilling('attempt:' + entry.project_id + ':' + entry.id, review.attempt)
-    }
-    const response = await drafter(
-      batch.map(({ review }) => review.view.evidence),
-      cwd,
+    await runBillingBatch(
+      store,
+      candidates.slice(offset, offset + size),
+      ({ entry, review }) => ({
+        key: entry.project_id + ':' + entry.id,
+        signature: review.attempt,
+      }),
+      automatic,
+      async (batch) => {
+        const response = await drafter(
+          batch.map(({ review }) => review.view.evidence),
+          cwd,
+        )
+        const items =
+          response && typeof response === 'object' && 'items' in response ? response.items : null
+        if (!Array.isArray(items))
+          throw new HttpError(502, 'Couldn’t read the suggested descriptions.')
+        for (const [index, { entry, review }] of batch.entries()) {
+          const matches = items.filter((v) => v?.index === index)
+          if (matches.length !== 1) continue
+          const result = matches[0]
+          const support =
+            review.launch &&
+            (result.kind === 'support' ||
+              (result.kind === 'outcome' &&
+                review.view.evidence.every((s) => s === 'Launch preparation')))
+          if (!support && result.kind !== 'outcome') continue
+          const title = support ? policy.launchTitle : result.title
+          const description = support ? policy.launchDescription : result.description
+          if (
+            typeof title !== 'string' ||
+            typeof description !== 'string' ||
+            (review.attempt !== review.key && !journalSafe(title + ' ' + description)) ||
+            title.length > 80 ||
+            description.length > 240 ||
+            !rules.safe(title) ||
+            !rules.clientCopy(title) ||
+            !rules.clientCopy(description) ||
+            !rules.safe(description)
+          )
+            continue
+          const live = store.getTimeEntry(entry.id)
+          if (
+            !live ||
+            live.project_id !== entry.project_id ||
+            store.getProjectSettings(entry.project_id)?.billing_enabled === false ||
+            reviewFor(store, live, rules, preferences(store, live.project_id)).view.revision !==
+              review.view.revision
+          )
+            continue
+          const record: Review = {
+            ...(review.sessionWork ? { sessionWork: review.sessionWork } : {}),
+            state: 'suggested',
+            title,
+            description,
+            reason: 'Check this suggestion against the work.',
+            entryKey: review.entryKey,
+            fingerprint: review.key,
+            manual: false,
+          }
+          store.saveInvoiceReview(entry.project_id, JSON.stringify(record), entry.id)
+          updated.push(live)
+        }
+      },
+      true,
     )
-    const items =
-      response && typeof response === 'object' && 'items' in response ? response.items : null
-    if (!Array.isArray(items)) throw new HttpError(502, 'Couldn’t read the suggested descriptions.')
-    for (const [index, { entry, review }] of batch.entries()) {
-      const matches = items.filter((v) => v?.index === index)
-      if (matches.length !== 1) continue
-      const result = matches[0]
-      const support =
-        review.launch &&
-        (result.kind === 'support' ||
-          (result.kind === 'outcome' &&
-            review.view.evidence.every((s) => s === 'Launch preparation')))
-      if (!support && result.kind !== 'outcome') continue
-      const title = support ? policy.launchTitle : result.title
-      const description = support ? policy.launchDescription : result.description
-      if (
-        typeof title !== 'string' ||
-        typeof description !== 'string' ||
-        (review.attempt !== review.key && !journalSafe(title + ' ' + description)) ||
-        title.length > 80 ||
-        description.length > 240 ||
-        !rules.safe(title) ||
-        !rules.clientCopy(title) ||
-        !rules.clientCopy(description) ||
-        !rules.safe(description)
-      )
-        continue
-      const live = store.getTimeEntry(entry.id)
-      if (
-        !live ||
-        live.project_id !== entry.project_id ||
-        store.getProjectSettings(entry.project_id)?.billing_enabled === false ||
-        reviewFor(store, live, rules, preferences(store, live.project_id)).view.revision !==
-          review.view.revision
-      )
-        continue
-      const record: Review = {
-        ...(review.sessionWork ? { sessionWork: review.sessionWork } : {}),
-        state: 'suggested',
-        title,
-        description,
-        reason: 'Check this suggestion against the work.',
-        entryKey: review.entryKey,
-        fingerprint: review.key,
-        manual: false,
-      }
-      store.saveInvoiceReview(entry.project_id, JSON.stringify(record), entry.id)
-      updated++
-    }
   }
-  if ((drafter === draft || grouper) && (updated || !automatic))
-    await groupSuggestions(store, entries, rules, prefs, cwd, grouper)
-  return { updated }
+  if ((drafter === draft || grouper) && (updated.length || !automatic))
+    await groupSuggestions(store, automatic ? updated : entries, rules, prefs, cwd, grouper)
+  return { updated: updated.length }
 }
 
-// The second pass sees the entire period, across suggestion batches. It only
-// proposes labels. Details remain individually reviewable and time stays out.
+// The second pass proposes labels across batches. Automatic runs group only
+// the new descriptions. Details remain individually reviewable and time stays out.
 type Grouper = (items: string[], cwd: string) => Promise<unknown>
 const proposeGroups: Grouper = async (items, cwd) => {
   const { result } = await billingResponse(
     'summary',
     {
       cwd,
+      usageSource: 'billing',
       schema: {
         type: 'object',
         required: ['groups'],
@@ -1210,30 +1234,39 @@ export async function summarizeGroups(
     return !prior || JSON.parse(prior)?.signature !== signature
   })
   if (!groups.length) return
-  const response = await summarize(
-    groups.map(({ title, rows }) => [title, ...rows.flatMap((r) => evidence.get(r.id) ?? [])]),
-    cwd,
+  await runBillingBatch(
+    store,
+    groups,
+    ({ groupId, signature }) => ({ key: briefId(project, groupId), signature }),
+    inAutomaticBilling(),
+    async (batch) => {
+      const response = await summarize(
+        batch.map(({ title, rows }) => [title, ...rows.flatMap((r) => evidence.get(r.id) ?? [])]),
+        cwd,
+      )
+      const items =
+        response && typeof response === 'object' && 'items' in response ? response.items : null
+      if (!Array.isArray(items) || !store.billingEnabled(project)) return
+      for (const [index, { groupId, title, signature, rows: members }] of batch.entries()) {
+        const matches = items.filter((i) => i?.index === index)
+        if (matches.length !== 1) continue
+        const support =
+          matches[0].kind === 'support' &&
+          policy.journal.topics.some((topic) => topic.launchSupport && topic.title === title) &&
+          members.every((row) => row.topic === title)
+        if (!support && matches[0].kind !== 'outcome') continue
+        const description = support ? policy.launchDescription : matches[0].description
+        if (
+          typeof description !== 'string' ||
+          description.length > policy.journal.sentenceLength ||
+          !rules.safe(description) ||
+          !rules.clientCopy(description) ||
+          !journalSafe(description)
+        )
+          continue
+        store.saveOwnerBilling(briefId(project, groupId), { signature, description })
+      }
+    },
+    true,
   )
-  const items =
-    response && typeof response === 'object' && 'items' in response ? response.items : null
-  if (!Array.isArray(items) || !store.billingEnabled(project)) return
-  for (const [index, { groupId, title, signature, rows: members }] of groups.entries()) {
-    const matches = items.filter((i) => i?.index === index)
-    if (matches.length !== 1) continue
-    const support =
-      matches[0].kind === 'support' &&
-      policy.journal.topics.some((topic) => topic.launchSupport && topic.title === title) &&
-      members.every((row) => row.topic === title)
-    if (!support && matches[0].kind !== 'outcome') continue
-    const description = support ? policy.launchDescription : matches[0].description
-    if (
-      typeof description !== 'string' ||
-      description.length > policy.journal.sentenceLength ||
-      !rules.safe(description) ||
-      !rules.clientCopy(description) ||
-      !journalSafe(description)
-    )
-      continue
-    store.saveOwnerBilling(briefId(project, groupId), { signature, description })
-  }
 }

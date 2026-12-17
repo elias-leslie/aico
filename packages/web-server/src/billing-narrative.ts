@@ -2,6 +2,8 @@ import { maskSecrets } from '@aico/shared/secrets'
 import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
 import type { InvoicePresentation } from '@aico/time'
+import { inAutomaticBilling } from './automatic-ai'
+import { runBillingBatch } from './billing-attempt'
 import { billingPrompt } from './billing-drafts'
 import { allocation } from './billing-reconciliation'
 import type { WebStore } from './db'
@@ -122,22 +124,32 @@ export async function reviewNarrative(
     roadmap?.overview,
     ...(roadmap?.now.map((item) => item.text) ?? []),
   ].filter((line): line is string => !!line && safe(line))
-  const response = await billingResponse(
-    'summary',
-    {
-      cwd: project.rootPath ?? process.cwd(),
-      schema,
-      question: prompt + '\n' + JSON.stringify({ ...evidence, roadmapContextOnly }),
+  await runBillingBatch(
+    store,
+    [{ key: input.key, signature: fingerprint([input.signature, instructions]) }],
+    (attempt) => attempt,
+    inAutomaticBilling(),
+    async () => {
+      const response = await billingResponse(
+        'summary',
+        {
+          cwd: project.rootPath ?? process.cwd(),
+          schema,
+          usageSource: 'billing',
+          question: prompt + '\n' + JSON.stringify({ ...evidence, roadmapContextOnly }),
+        },
+        (value) => read(value, supported),
+      )
+      // An edit or disabling billing while the agent was working voids the answer.
+      if (source(store, project.id, period, work)?.signature !== input.signature) return
+      store.saveOwnerBilling(input.key, {
+        instructions,
+        signature: input.signature,
+        at: Date.now(),
+        reviewer: response.model,
+        narrative: response.result,
+      } satisfies Signed)
     },
-    (value) => read(value, supported),
+    true,
   )
-  // An edit or disabling billing while the agent was working voids the answer.
-  if (source(store, project.id, period, work)?.signature !== input.signature) return
-  store.saveOwnerBilling(input.key, {
-    instructions,
-    signature: input.signature,
-    at: Date.now(),
-    reviewer: response.model,
-    narrative: response.result,
-  } satisfies Signed)
 }

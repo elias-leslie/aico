@@ -20,6 +20,7 @@ import {
   previewInvoice,
   refreshOffer,
   refreshPending,
+  suggestWork,
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
@@ -771,6 +772,12 @@ export function MonthlyBilling({
       setWorking(false)
     }
   }
+  const reviewWork = () =>
+    action(async () => {
+      await suggestWork(data.project_id, { from, to })
+      await preview.refetch()
+      return 'Work review finished.'
+    })
   const reviewControls: ReviewControls | undefined =
     data.is_owner && editorPreview?.workReview
       ? {
@@ -857,10 +864,10 @@ export function MonthlyBilling({
         hours(review.flaggedMinutes) +
         ' of flagged time.'
       : review?.pendingMinutes
-        ? 'Sending is on hold while AI checks ' +
+        ? 'Sending is on hold until you review ' +
           hours(review.pendingMinutes) +
           ' of work.'
-        : 'Sending is on hold until AI finishes reviewing the client summary.'
+        : 'Sending is on hold until you review the client summary.'
     : blocked
       ? 'Review missing updates or overlapping work in Activity before sending.'
       : editor === 'invoice' && needsApproval
@@ -1208,6 +1215,18 @@ export function MonthlyBilling({
                         review?.reconciled?.length ? (
                           <BillingReview {...reviewControls} />
                         ) : null)}
+                      {reviewControls &&
+                        (!!review?.pendingMinutes ||
+                          review?.narrativePending) && (
+                          <button
+                            type="button"
+                            className="lantern-btn small"
+                            disabled={working || reviewControls.disabled}
+                            onClick={() => void reviewWork()}
+                          >
+                            Review work
+                          </button>
+                        )}
                       {blocked && !reviewHold && (
                         <p role="alert">
                           Some records need attention before issue. Check

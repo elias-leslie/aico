@@ -57,6 +57,28 @@ function fixture() {
   })
 }
 
+it('opens and reuses a draft without AI when automatic review is disabled', async () => {
+  const input = fixture()(20)
+  const reviewer = vi.fn(input.reviewer)
+  const disabled = { ...input, reviewer, automaticReview: false }
+  const draft = await editDraft(disabled, { action: 'open' })
+  expect(draft.reviewed).toBe(false)
+  expect(await editDraft(disabled, { action: 'open' })).toEqual(draft)
+  expect(reviewer).not.toHaveBeenCalled()
+  expect((await editDraft(disabled, { action: 'review', draft })).reviewed).toBe(true)
+  expect(reviewer).toHaveBeenCalledTimes(1)
+})
+
+it('shares the review when two tabs open the same draft', async () => {
+  const input = fixture()(20)
+  const reviewer = vi.fn(input.reviewer)
+  const open = () => editDraft({ ...input, reviewer }, { action: 'open' })
+  const [first, second] = await Promise.all([open(), open()])
+  expect(first.reviewed).toBe(true)
+  expect(second).toEqual(first)
+  expect(reviewer).toHaveBeenCalledTimes(1)
+})
+
 it('refreshes untouched hours and retains owner text without carrying the old review forward', async () => {
   const at = fixture()
   const draft = await editDraft(at(20), { action: 'open' })
@@ -151,7 +173,10 @@ it('uses open project dates to ask a client without disclosing internal readines
 })
 
 const ask = vi.hoisted(() => vi.fn())
-vi.mock('@aico/agent', () => ({ ask }))
+vi.mock('@aico/agent', async (original) => ({
+  ...(await original<typeof import('@aico/agent')>()),
+  ask,
+}))
 vi.mock('./billing-prompt', () => ({ billingPrompt: (slug: string) => slug }))
 
 it('returns a proposed note without accepting changed amounts or a blank rewrite', async () => {

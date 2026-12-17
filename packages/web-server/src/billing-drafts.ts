@@ -2,6 +2,7 @@ import type { AskPort } from '@aico/notify'
 import { maskSecrets } from '@aico/shared/secrets'
 import { readRoadmap } from '@aico/tasks'
 import type { InvoiceRetainerSummary, InvoiceSnapshot } from '@aico/time'
+import { automaticBillingAvailable, withAutomaticBilling } from './automatic-ai'
 import { APPROVAL_LINK, requestCopy, requestDetails, requestedMinutes } from './billing-mail'
 import { date, hours, money } from './billing-pdf'
 import { billingPrompt } from './billing-prompt'
@@ -22,6 +23,7 @@ export async function cleanBillingNote(note: string, cwd: string) {
     'summary',
     {
       cwd,
+      usageSource: 'billing',
       question: billingPrompt('billing-note-cleanup') + '\n' + JSON.stringify({ note: text }),
       schema: {
         type: 'object',
@@ -110,6 +112,7 @@ const review: MailReviewer = (input, cwd) =>
     'summary',
     {
       cwd,
+      usageSource: 'billing',
       question: billingPrompt('billing-mail-review') + '\n' + maskSecrets(JSON.stringify(input)),
       schema: {
         type: 'object',
@@ -295,10 +298,38 @@ type DraftInput = {
   cwd: string | null
   approvedCents?: number
   reviewer?: MailReviewer
+  automaticReview?: boolean
+}
+
+const opening = new WeakMap<WebStore, Map<string, ReturnType<MailReviewer>>>()
+
+function reviewOnOpen(
+  store: WebStore,
+  key: string,
+  project: string,
+  reviewDraft: () => ReturnType<MailReviewer>,
+) {
+  const active = opening.get(store) ?? new Map<string, ReturnType<MailReviewer>>()
+  opening.set(store, active)
+  const current = active.get(key)
+  if (current) return current
+  const run = withAutomaticBilling(project, reviewDraft).finally(() => active.delete(key))
+  active.set(key, run)
+  return run
 }
 
 export async function editDraft(
-  { store, invoice, revision, kind, link, cwd, approvedCents = 0, reviewer = review }: DraftInput,
+  {
+    store,
+    invoice,
+    revision,
+    kind,
+    link,
+    cwd,
+    approvedCents = 0,
+    reviewer = review,
+    automaticReview = true,
+  }: DraftInput,
   body: Record<string, unknown>,
 ) {
   const cycle = invoice.presentation!.cycle!
@@ -382,7 +413,10 @@ export async function editDraft(
     action === 'discuss' ||
     action === 'refine' ||
     action === 'review' ||
-    (action === 'open' && (!existing || untouched))
+    (action === 'open' &&
+      (!existing || untouched) &&
+      automaticReview &&
+      automaticBillingAvailable())
   ) {
     const question = action === 'discuss' ? requiredString(body, 'question').trim() : ''
     if (action === 'discuss' && !question)
@@ -409,7 +443,17 @@ export async function editDraft(
       question,
       estimate: body.estimate === true,
     }
-    const ai = await reviewer(input, cwd ?? process.cwd()).catch((err: unknown) => {
+    const request = () => reviewer(input, cwd ?? process.cwd())
+    const feedback =
+      action === 'open'
+        ? reviewOnOpen(
+            store,
+            fingerprint([key, revision, baseline, link]),
+            invoice.project_id,
+            request,
+          )
+        : request()
+    const ai = await feedback.catch((err: unknown) => {
       if (action === 'open') return null
       throw err
     })
@@ -479,7 +523,17 @@ export async function editDraft(
     }
   }
   if (action === 'test') validate(draft, link)
-  if (readDraft(store, key)?.version !== before) throw changed()
+  const latest = readDraft(store, key)
+  if (latest?.version !== before) {
+    if (
+      action === 'open' &&
+      latest?.revision === revision &&
+      latest.link === link &&
+      latest.template === draft.template
+    )
+      return latest
+    throw changed()
+  }
   // Two requests can have identical text and balance, even after a decline.
   // A previous screen's send approval must never authorize the next one.
   draft.version = fingerprint({

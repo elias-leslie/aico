@@ -688,7 +688,7 @@ describe('Reviewing project time', () => {
       ],
     })
     fireEvent.click(button('Approve 45m with note'))
-    await dialog.findByText(/AI checks 0h 45m/)
+    await dialog.findByText(/review 0h 45m of work/)
     expect(writes).toHaveBeenLastCalledWith(
       '/api/time/projects/orchard/reconcile',
       {
@@ -1156,7 +1156,7 @@ describe('Reviewing project time', () => {
     expect(button('Issue invoice')).toBeEnabled()
   })
   it('shows the draft while the client summary still needs review after all hours are reviewed', async () => {
-    setupCycle(
+    const { writes } = setupCycle(
       { sender: primary, recipient: 'client@example.com' },
       {
         workReview: {
@@ -1171,13 +1171,23 @@ describe('Reviewing project time', () => {
     expect(
       await screen.findByText(/Client summary awaiting AI review/),
     ).toBeVisible()
+    expect(writes).not.toHaveBeenCalled()
+    fireEvent.click(button('Review work'))
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledWith(
+        '/api/time/projects/orchard/suggest-work',
+        {
+          from: '2027-12-12',
+          to: '2028-01-11',
+        },
+      ),
+    )
+    expect(await screen.findByText('Work review finished.')).toBeVisible()
     fireEvent.click(button('Request more hours'))
     expect(
       await screen.findByRole('button', { name: 'Approve & send' }),
     ).toBeDisabled()
-    expect(
-      screen.getByText(/AI finishes reviewing the client summary/),
-    ).toBeVisible()
+    expect(screen.getByText(/review the client summary/)).toBeVisible()
     expect(button('Send test to ' + primary)).toBeEnabled()
   })
   it('separates an emailed proposal from a recorded dollar approval and preserves a verbal note', async () => {

@@ -1,6 +1,7 @@
 {
   "retainerWarningFraction": 0.8,
   "overageRequest": { "remainingMinutes": 240, "requestMinutes": 0 },
+  "automaticSummaryReviewer": { "model": "gemini-4-carbon-low" },
   "reviewers": {
     "entry": [
       { "model": "gemini-4-carbon-low" },

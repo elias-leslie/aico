@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { withAutomaticBilling } from './automatic-ai'
 import { reviewNarrative, savedNarrative } from './billing-narrative'
 import { resolveTime } from './billing-reconciliation'
 import { WebStore } from './db'
@@ -12,7 +13,10 @@ const { ask, billingPrompt } = vi.hoisted(() => ({
   ask: vi.fn(),
   billingPrompt: vi.fn(() => 'Review fixture'),
 }))
-vi.mock('@aico/agent', () => ({ ask }))
+vi.mock('@aico/agent', async (original) => ({
+  ...(await original<typeof import('@aico/agent')>()),
+  ask,
+}))
 vi.mock('./billing-drafts', () => ({ billingPrompt }))
 
 const period = '2028-05-12'
@@ -131,6 +135,19 @@ it('rejects unsupported metrics and private copy, then accepts safe paragraphs w
   await run()
   expect(ask).toHaveBeenCalledTimes(3)
   expect(read()).toEqual({ progress: copy.progress, invoice: copy.invoice })
+})
+
+it('tries the lighter automatic reviewer first and skips a disabled route', async () => {
+  const { project, run, read } = fixture()
+  ask
+    .mockResolvedValueOnce({ outcome: { kind: 'refused', reason: 'model_denied' } })
+    .mockResolvedValueOnce(reply(copy))
+  await withAutomaticBilling(project.id, run, project.rootPath)
+  expect(ask.mock.calls.map(([request]) => [request.model, request.usageSource])).toEqual([
+    ['gemini-4-carbon-low', 'billing'],
+    ['codex/gpt-6.2-sol', 'billing'],
+  ])
+  expect(read()).toEqual(copy)
 })
 
 it('does not save a response after evidence changes or billing is disabled', async () => {

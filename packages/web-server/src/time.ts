@@ -54,6 +54,12 @@ import {
 } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import {
+  AutomaticBillingPaused,
+  automaticBillingAvailable,
+  inAutomaticBilling,
+  withAutomaticBilling,
+} from './automatic-ai'
+import {
   APPROVAL_FILE_BYTES,
   MAX_EXPENSE_CENTS,
   readApprovalFile,
@@ -1456,17 +1462,36 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     }
   }
 
-  const inReview = new Map<string, ReturnType<typeof reviewMonthlyWork>>()
+  async function automaticReview<T>(project: string, run: () => Promise<T>) {
+    if (deps.standby || !automaticBillingAvailable()) return
+    try {
+      return await withAutomaticBilling(project, run)
+    } catch (error) {
+      if (!(error instanceof AutomaticBillingPaused)) throw error
+    }
+  }
+
+  const inReview = new Map<
+    string,
+    { automatic: boolean; run: ReturnType<typeof reviewMonthlyWork> }
+  >()
   function checkCycle(
     project: ReturnType<typeof requireBillingProject>,
     owner: string,
     range: ReturnType<typeof billingCycle>,
     plan: NonNullable<ReturnType<typeof agreement>>,
     materializedAfter: number,
-  ) {
+  ): ReturnType<typeof reviewMonthlyWork> {
     const key = project.id + ':' + range.from
     const active = inReview.get(key)
-    if (active) return active
+    const automatic = inAutomaticBilling()
+    if (active) {
+      if (automatic || !active.automatic) return active.run
+      // An explicit request can finish work that an automatic run deferred.
+      return active.run
+        .catch(() => undefined)
+        .then(() => checkCycle(project, owner, range, plan, materializedAfter))
+    }
     const locked = invoiceEntryIds(project.id, project.name)
     const rows = deps.store
       .listTimeEntries({
@@ -1509,7 +1534,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         return result
       })
       .finally(() => inReview.delete(key))
-    inReview.set(key, run)
+    inReview.set(key, { automatic, run })
     return run
   }
 
@@ -2591,9 +2616,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
       const prefs = preferences(deps.store, project.id)
       const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
+      const automatic = !!rules && !deps.standby && automaticBillingAvailable()
       const reviews = rules
         ? draftReviews(deps.store, project, cycle ? allInRange : visibleEntries, rules, prefs)
         : null
+      if (!automatic && reviews) for (const { view } of reviews.values()) view.autoEligible = false
       let allocations: Adjustment[] = []
       const frozen = plan && cycle ? frozenMinutes(project, allInRange) : new Map<string, number>()
       if (plan && cycle && rules && reviews) {
@@ -2607,7 +2634,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         allocations = status.reconciled
         if (
           shouldRefresh &&
-          !deps.standby &&
+          automatic &&
           deps.schedule &&
           (status.pendingMinutes ||
             (!deps.draftWork &&
@@ -2615,9 +2642,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
               !savedNarrative(deps.store, project.id, cycle.from, work))) &&
           cycle.from >= plan.first
         )
-          void checkCycle(project, me.email, cycle, plan, materializedAfter).catch(() =>
-            console.warn('[aico-web] Monthly work review unavailable for', project.id),
-          )
+          void automaticReview(project.id, () =>
+            checkCycle(project, me.email, cycle, plan, materializedAfter),
+          ).catch(() => console.warn('[aico-web] Monthly work review unavailable for', project.id))
       }
       const formattedEntries = visibleEntries.map((entry) => ({
         ...formatEntry(
@@ -3577,54 +3604,60 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     async (ctx) => {
       const body = objectBody(await ctx.body())
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const automatic = body.automatic === true
       const range = normalizeDateRange(
         requiredString(body, 'from'),
         requiredString(body, 'to'),
         now(),
       )
-      const entries = deps.store.listTimeEntries({
-        projectId: project.id,
-        from: range.fromIso,
-        to: range.toIso,
-        billableOnly: true,
-      })
-      const locked = invoiceEntryIds(project.id, project.name)
-      const editable = entries.filter((e) => !locked.has(e.id))
-      await journal(project.id, currentUserIdentity(ctx.user, deps.users?.()).email)
-      const plan = agreement(deps.store, project.id)
-      if (plan) {
-        const range = billingCycle(plan, requiredString(body, 'from').slice(0, 10))
-        const me = currentUserIdentity(ctx.user, deps.users?.())
-        const materializedAfter = now()
-        await materializeProjectRange(
-          project,
-          range.fromIso,
-          range.toIso,
-          range.fromMs,
-          range.toMs,
-          new Map([[me.email, me.name]]),
-        )
-        return checkCycle(project, me.email, range, plan, materializedAfter)
-      }
-      const result = await suggestBatch(
-        deps.store,
-        editable,
-        publicTextPolicy(deps.registry, deps.store, project.id),
-        preferences(deps.store, project.id),
-        project.rootPath ?? process.cwd(),
-        deps.draftWork,
-        body.automatic === true,
-      )
-      if (!deps.draftWork && entries.length) {
-        await summarizeGroups(
+      const suggest = async () => {
+        const entries = deps.store.listTimeEntries({
+          projectId: project.id,
+          from: range.fromIso,
+          to: range.toIso,
+          billableOnly: true,
+        })
+        const locked = invoiceEntryIds(project.id, project.name)
+        const editable = entries.filter((e) => !locked.has(e.id))
+        await journal(project.id, currentUserIdentity(ctx.user, deps.users?.()).email)
+        const plan = agreement(deps.store, project.id)
+        if (plan) {
+          const range = billingCycle(plan, requiredString(body, 'from').slice(0, 10))
+          const me = currentUserIdentity(ctx.user, deps.users?.())
+          const materializedAfter = now()
+          await materializeProjectRange(
+            project,
+            range.fromIso,
+            range.toIso,
+            range.fromMs,
+            range.toMs,
+            new Map([[me.email, me.name]]),
+          )
+          return checkCycle(project, me.email, range, plan, materializedAfter)
+        }
+        const result = await suggestBatch(
           deps.store,
-          project.id,
           editable,
           publicTextPolicy(deps.registry, deps.store, project.id),
+          preferences(deps.store, project.id),
           project.rootPath ?? process.cwd(),
+          deps.draftWork,
+          automatic,
         )
+        if (!deps.draftWork && entries.length) {
+          await summarizeGroups(
+            deps.store,
+            project.id,
+            editable,
+            publicTextPolicy(deps.registry, deps.store, project.id),
+            project.rootPath ?? process.cwd(),
+          )
+        }
+        return result
       }
-      return result
+      return automatic
+        ? ((await automaticReview(project.id, suggest)) ?? { updated: 0 })
+        : suggest()
     },
     { ownerOnly: true },
   )
@@ -4456,7 +4489,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (deps.schedule) {
         const range = billingCycle(plan, requiredString(body, 'range_start'))
         const owner = currentUserIdentity(ctx.user, deps.users?.()).email
-        void checkCycle(project, owner, range, plan, now())
+        void automaticReview(project.id, () => checkCycle(project, owner, range, plan, now()))
           .then(() => queueDrafts(project.id, owner))
           .catch(() => console.warn('[aico-web] Monthly work review unavailable for', project.id))
       }
@@ -4811,6 +4844,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       kind,
       cwd: project.rootPath,
       reviewer: deps.mailReviewer,
+      automaticReview: !deps.standby,
       approvedCents: approvedExtra(invoice),
       link: kind === 'request' && !!deps.publicHost && !!delivery(deps.store, project.id).approver,
     }
@@ -4928,7 +4962,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         names,
       )
       try {
-        await checkCycle(project, owner, range, plan, materializedAfter)
+        await automaticReview(id, () => checkCycle(project, owner, range, plan, materializedAfter))
       } catch {
         console.warn('[aico-web] Monthly work review unavailable for', id)
       }

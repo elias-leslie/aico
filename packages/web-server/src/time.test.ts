@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { saveAutomaticAi } from '@aico/agent'
 import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -3021,6 +3022,71 @@ describe('grouped invoice descriptions', () => {
 })
 
 describe('Owner monthly billing', () => {
+  it('keeps time and explicit review available when automatic billing is off', async () => {
+    const dir = makeTempDir('billing-control-')
+    const now = () => Date.parse('2026-12-16T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const project = 'seeyousunday'
+    const reviewer = vi.fn(draftWork)
+    let tick!: (project: string, owner: string) => Promise<void>
+    const post = (path: string, body: unknown) =>
+      invoke(router, 'POST', base + path, { body, user: OWNER })
+    const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    vi.stubEnv('AICO_DATA_DIR', dir)
+    try {
+      saveAutomaticAi(dir, { billing: false })
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingRetainerCents: 300000,
+        billingRoundMin: 15,
+        billingClient: 'Client',
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+        schedule: (run) => {
+          tick = run
+        },
+      })
+      expect((await post('/agreement', { first: dates.range_start, dueDays: 14 })).status).toBe(200)
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2026-12-13T13:00:00Z',
+        raw_minutes: 12,
+        note: 'Reviewed options for visitors.',
+        use_note_for_review: true,
+      })
+      const before = store.listTimeEntries({ projectId: project })
+      expect(before).toHaveLength(1)
+      const list = await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      expect(list.body.entries).toMatchObject([{ review: { autoEligible: false } }])
+      const range = { from: dates.range_start, to: dates.range_end }
+      await tick(project, OWNER.email!)
+      expect((await post('/suggest-work', { ...range, automatic: true })).body).toEqual({
+        updated: 0,
+      })
+      expect(reviewer).not.toHaveBeenCalled()
+      expect((await post('/invoices/preview', dates)).body.workReview).toMatchObject({
+        pendingMinutes: 15,
+      })
+      expect((await post('/suggest-work', range)).body).toEqual({ updated: 1 })
+      expect(reviewer).toHaveBeenCalledTimes(1)
+      expect((await post('/invoices/preview', dates)).body.workReview).toMatchObject({
+        reviewedMinutes: 15,
+      })
+      expect(store.listTimeEntries({ projectId: project })).toEqual(before)
+      expect(store.listInvoices()).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+      store.close()
+    }
+  })
+
   const draftWork = async (inputs: readonly string[][]) => ({
     items: inputs.map((_, index) => ({
       index,
