@@ -237,6 +237,33 @@ it('includes the optional menu sources in the Mac bootstrap bundle', () => {
   execFileSync('bash', ['-n', join(checkout, 'native/lima-host/install-menu.sh')])
 })
 
+it('includes only valid selected-project preview presets in the signed guest release', () => {
+  const { pack, enable, team, current } = fixture()
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  const path = join(team, 'review-sites.json')
+  const site = { name: 'Preview', origin: 'https://preview.example.org', branch: 'review/landing' }
+  for (const projects of [
+    { site: [site], other: [site] },
+    { other: [site] },
+    { site: [{ ...site, origin: 'https://fixture:private@example.org' }] },
+    { site: [{ ...site, origin: 'https://preview.example.org?a=b' }] },
+    { site: [{ ...site, origin: 'https://preview.internal' }] },
+    { site: [{ ...site, name: 'Authorization: fixture-private' }] },
+    { site: [{ ...site, token: 'fixture-private' }] },
+  ]) {
+    put(path, JSON.stringify({ projects }))
+    const result = pack(1)
+    expect(result.state).toBe('Fault')
+    expect(result.detail).not.toContain('fixture-private')
+  }
+
+  const presets = { projects: { site: [site] } }
+  put(path, JSON.stringify(presets))
+  expect(pack(1).sha256).toMatch(/^[0-9a-f]{64}$/)
+  expect(enable().state).toBe('Current')
+  expect(json(join(current, 'team/review-sites.json'))).toEqual(presets)
+})
+
 it('signs a portable commit, switches the guest once, rolls back and disables the triggers', () => {
   const { run, pack, enable, home, channel, current, state, log, original, commit } = fixture()
   expect(run('status')).toMatchObject({ state: 'Disabled', enabled: false, mode: 'disabled' })

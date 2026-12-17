@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 from pathlib import Path
@@ -18,6 +19,11 @@ TEAM_SCRIPTS = {
     "scripts/collab-team.sh", "scripts/collab-adapters.sh",
     "scripts/collab-toolkit.json", "scripts/collab-toolkit.py",
 }
+REVIEW_SITES = Path("review-sites.json")
+REVIEW_ORIGIN = re.compile(r"https://([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?")
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+PRIVATE_DOMAIN = re.compile(r"(?:^|\.)(?:example|internal|invalid|lan|local|localhost|onion|test|home\.arpa)$")
+REVIEW_LABEL = re.compile(r"[\w ./(),&+'’–—-]+")
 ROOT_FILES = {
     "LICENSE", "NOTICE", "package-lock.json", "package.json", "project.identity.json",
     "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
@@ -168,6 +174,52 @@ def portable(name, raw):
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
 
 
+def review_json(path):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise ValueError()
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValueError("Use an owner-controlled regular JSON file for Team review sites.") from None
+
+
+def review_sites(path, context, *, packaged=False):
+    selected = review_json(context)
+    project = selected.get("project") if isinstance(selected, dict) else None
+    if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", project):
+        raise ValueError("Team review sites require a project from the reviewed Team context.")
+    data = review_json(path)
+    projects = data.get("projects") if isinstance(data, dict) and set(data) == {"projects"} else None
+    if not isinstance(projects, dict) or project not in projects or (packaged and set(projects) != {project}):
+        raise ValueError("Use review sites for the selected Team project.")
+    sites = projects[project]
+    if not isinstance(sites, list) or any(not isinstance(site, dict) for site in sites):
+        raise ValueError("Team review sites must be a list of entries for the selected project.")
+    for site in sites:
+        if not {"name", "origin"} <= site.keys() <= {"name", "origin", "branch"}:
+            raise ValueError("Team review sites require a name and origin, with an optional branch.")
+        origin = site["origin"]
+        match = REVIEW_ORIGIN.fullmatch(origin) if isinstance(origin, str) else None
+        if not match:
+            raise ValueError("Use public HTTPS origins without credentials or extra URL parts for Team review sites.")
+        host, port = match.groups()
+        if (len(host) > 253 or "." not in host or re.fullmatch(r"[0-9.]+", host) or PRIVATE_DOMAIN.search(host)
+                or not all(DNS_LABEL.fullmatch(part) for part in host.split("."))
+                or (port and (int(port) > 65535 or port == "443"))):
+            raise ValueError("Use public HTTPS origins without credentials or extra URL parts for Team review sites.")
+        labels = [site["name"], site["branch"]] if "branch" in site else [site["name"]]
+        for label in labels:
+            if (not isinstance(label, str) or label != label.strip() or not REVIEW_LABEL.fullmatch(label)
+                    or label.startswith("/") or re.search(r"(?:^|[\s/])\.env(?:\b|$)", label, re.IGNORECASE)):
+                raise ValueError("Use plain labels and branch names for Team review sites.")
+    return {"projects": {project: sites}}
+
+
+def review_sites_bytes(data):
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+
+
 def export(commit, root, team, *, bootstrap=False):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("A full reviewed Git commit is required.")
@@ -227,16 +279,20 @@ def export(commit, root, team, *, bootstrap=False):
         for path in team.rglob("*"):
             relative = path.relative_to(team)
             if (path.is_symlink() or not safe(relative) or
-                    (relative != Path("context.json") and relative.parts[0] != "toolkit")):
+                    (relative not in {Path("context.json"), REVIEW_SITES} and relative.parts[0] != "toolkit")):
                 raise ValueError("Remove links, local data and private files from the team export.")
-            if path.is_dir():
+            if path.is_dir() and relative != REVIEW_SITES:
                 continue
             if not path.is_file():
                 raise ValueError("Unsupported team file.")
             dest = root / "team" / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, dest)
-            dest.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+            if relative == REVIEW_SITES:
+                dest.write_bytes(review_sites_bytes(review_sites(path, team / "context.json", packaged=True)))
+                dest.chmod(0o644)
+            else:
+                shutil.copyfile(path, dest)
+                dest.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         if not (root / "team").is_dir():
             raise ValueError("Team export is empty.")
     # Display metadata only (never authenticity proof).
@@ -269,3 +325,21 @@ def archive(root, target):
             meta.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
             with path.open("rb") as stream:
                 dest.addfile(meta, stream)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Prepare the selected project's Team review sites.")
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--context", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        data = review_sites(args.source, args.context)
+        with args.out.open("xb") as output:
+            output.write(review_sites_bytes(data))
+    except ValueError as error:
+        parser.error(str(error))
+    except OSError:
+        parser.error("Could not write the Team review sites export.")

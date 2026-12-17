@@ -36,6 +36,27 @@ it('returns only the selected project’s current owner-configured sites', () =>
   expect(readTeamReviewSites('other', file)).toEqual([preview])
 })
 
+it('uses the signed guest preset only in the absence of local settings', () => {
+  const { directory, file, write } = fixture()
+  const bundle = join(directory, 'release-review-sites.json')
+  const writeBundle = (projects: unknown) =>
+    writeFileSync(bundle, JSON.stringify({ projects }), { mode: 0o644 })
+  writeBundle({ app: [live, preview], other: [live] })
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([])
+  writeBundle({ app: [live, preview] })
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([live, preview])
+  expect(readTeamReviewSites('other', file, bundle)).toEqual([])
+  write({ projects: { app: [preview] } })
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([preview])
+  write({ projects: {} })
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([])
+  writeFileSync(file, '{bad JSON')
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([])
+  rmSync(file)
+  writeBundle({ app: [{ ...preview, origin: 'https://preview.example.org?login=fixture' }] })
+  expect(readTeamReviewSites('app', file, bundle)).toEqual([])
+})
+
 it.each([
   'http://test.example.org',
   'https://test.example.org/',

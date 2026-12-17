@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +23,10 @@ beforeEach(() => {
   trace = join(root, 'trace')
   mkdirSync(join(root, 'packages/web-server/scripts'), { recursive: true })
   mkdirSync(join(root, 'scripts'))
+  copyFileSync(
+    fileURLToPath(new URL('./collab_release_pack.py', import.meta.url)),
+    join(root, 'scripts/collab_release_pack.py'),
+  )
   writeFileSync(
     join(root, 'packages/web-server/scripts/aico'),
     `#!/bin/bash
@@ -58,10 +70,10 @@ print(json.dumps({'id':'new','installed':os.getenv('TOOLKIT'),'changed':os.geten
 })
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
-function run(action, env = {}) {
+function run(action, env = {}, extra = []) {
   const args = [script, action, team, '--root', root]
   if (action === '--pack') args.push('--project', 'site')
-  return spawnSync('bash', args, {
+  return spawnSync('bash', [...args, ...extra], {
     env: {
       PATH: '/usr/bin:/bin',
       HOME: root,
@@ -80,6 +92,7 @@ function steps() {
 it('packs without reading a personal profile and preflights without changing the guest', () => {
   const packed = run('--pack')
   expect(packed.status, packed.stderr).toBe(0)
+  expect(existsSync(join(team, 'review-sites.json'))).toBe(false)
   expect(run('--pack').status).not.toBe(0)
   expect(run('--check').status).toBe(0)
   expect(steps()).toEqual([
@@ -93,6 +106,26 @@ it('packs without reading a personal profile and preflights without changing the
   expect(run('--apply').status).toBe(0)
   expect(steps().slice(-4)).toEqual(['adapters --apply', 'status', 'apply', 'tools apply'])
 })
+
+it('exports only the selected project from an explicitly supplied preview settings file', () => {
+  const file = join(root, 'review sites.json')
+  const sites = [
+    { name: 'Shared preview', origin: 'https://preview.example.org', branch: 'review/landing' },
+    { name: 'Personal preview', origin: 'https://personal.example.org' },
+    { name: 'Live', origin: 'https://www.example.org', branch: 'main' },
+  ]
+  writeFileSync(
+    file,
+    JSON.stringify({ projects: { site: sites, other: [{ private: 'irrelevant' }] } }),
+    { mode: 0o600 },
+  )
+  const result = run('--pack', {}, ['--review-sites', file])
+  expect(result.status, result.stderr).toBe(0)
+  expect(JSON.parse(readFileSync(join(team, 'review-sites.json'), 'utf8'))).toEqual({
+    projects: { site: sites },
+  })
+})
+
 it('restores only a changed team transaction if toolkit activation fails', () => {
   expect(run('--pack').status).toBe(0)
   expect(run('--apply', { FAIL_TOOLS: '1' }).status).not.toBe(0)

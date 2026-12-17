@@ -63,13 +63,16 @@ function site(value: unknown): ReviewSite {
 export function readTeamReviewSites(
   projectId: string,
   file = join(homedir(), '.config/aico/team-review-sites.json'),
+  bundledFile = join(homedir(), '.local/lib/aico/collab/current/team/review-sites.json'),
 ): ReviewSite[] {
   try {
-    const raw = configContents(file)
+    const local = configContents(file)
+    const raw = local ?? configContents(bundledFile)
     if (raw === undefined) return []
     const config = objectBody(JSON.parse(raw))
     if (Object.keys(config).length !== 1 || !Object.hasOwn(config, 'projects')) return []
     const projects = objectBody(config.projects)
+    if (local === undefined && Object.keys(projects).length !== 1) return []
     if (!Object.hasOwn(projects, projectId)) return []
     const sites = projects[projectId]
     return Array.isArray(sites) ? sites.map(site) : []
