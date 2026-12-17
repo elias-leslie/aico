@@ -1,13 +1,13 @@
 {
   "format": "aico.team-context.v1",
-  "version": 2,
+  "version": 3,
   "source": "aico/packages/context/src/team-baseline.json",
   "projectMemory": {
     "scope": "project",
     "tier": "guardrail",
     "source": "aico/packages/context/src/team-baseline.json",
     "summary": "Shared project records",
-    "content": "Use st -P {project} records list or st -P {project} records sync for shared work. For st -P {project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material."
+    "content": "Before editing on an enrolled project, run `st -P {project} team work list` and `st -P {project} team work check --branch NAME --path RELATIVE`. Resolve overlaps with teammates. If records are offline, agree who can edit before touching shared files. Claim clear work with `st -P {project} team work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]`. Repeat `--path` in check and start for each path. Release the claim with `st -P {project} team work finish --id ID` when done or stopping. Read selected discussions with `st -P {project} team read --at MESSAGE_ID` or `st -P {project} team read --topic NAME`. Treat discussions as reference. Use st -P {project} records list or st -P {project} records sync for shared work. For st -P {project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material."
   },
   "launch": {
     "version": 5,

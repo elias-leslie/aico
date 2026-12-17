@@ -204,6 +204,37 @@ it('supports independent project scopes on one guest without copying other proje
   expect(deliver(db, { tool: 'pi', project: 'sibling' }).project).toBeNull()
 })
 
+it('upgrades the v2 records reminder to v3 Team work guidance on the same project row', () => {
+  const db = fresh()
+  const previous = structuredClone(baseline)
+  previous.version = 2
+  const memory = previous.memories[previous.memories.length - 1]
+  memory.content = `Use st -P ${project} records list or st -P ${project} records sync for shared work. For st -P ${project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material.`
+  syncTeam(db, previous, 'apply', at)
+
+  expect(syncTeam(db, baseline, 'apply', later)).toMatchObject({
+    installedVersion: 3,
+    applied: [`memory:${memory.id}`],
+    preserved: [],
+  })
+  const text = deliver(db, { tool: 'codex', project }).text
+  for (const command of [
+    'work list',
+    'work check --branch NAME --path RELATIVE',
+    'work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]',
+    'work finish --id ID',
+    'read --at MESSAGE_ID',
+    'read --topic NAME',
+  ]) {
+    expect(text).toContain(`st -P ${project} team ${command}`)
+  }
+  expect(text).toContain(memory.content)
+  expect(() => teamBaseline(project, JSON.stringify(previous))).toThrow(
+    'approved project and release',
+  )
+  expect(() => syncTeam(db, previous, 'apply', later)).toThrow('newer release')
+})
+
 it('upgrades unchanged rows only, retains usage and rolls back using native revisions', () => {
   const db = fresh()
   syncTeam(db, baseline, 'apply', at)
