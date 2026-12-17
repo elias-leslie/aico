@@ -118,6 +118,13 @@ function agentRoom(members = team.members) {
     Response.json({
       sessions: [
         { id: 'aabb1234', generation: 'generation', name: 'Release helper' },
+        {
+          id: 'efefabcd',
+          generation: 'new-generation',
+          name: 'Research',
+          agent: 'Codex D98BB9',
+          agentRole: 'coordinator',
+        },
       ],
       canStart: true,
     }),
@@ -154,6 +161,11 @@ it('offers a project agent alongside people and asks only after target selection
   expect(input).toHaveValue('')
   expect(screen.getByText(/earlier messages in this discussion/i)).toBeVisible()
   await screen.findByRole('option', { name: 'Release helper' })
+  expect(
+    screen.getByRole('option', {
+      name: 'Coordinator · Codex #D98BB9 — Research',
+    }),
+  ).toBeInTheDocument()
   const picker = screen.getByRole('combobox', { name: 'Agent' })
   expect(picker).toHaveFocus()
   fireEvent.change(picker, { target: { value: 'aabb1234' } })

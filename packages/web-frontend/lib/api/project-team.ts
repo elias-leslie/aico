@@ -32,6 +32,8 @@ export interface TeamMessage {
   author: string
   name: string
   agent?: string
+  agentRole?: string
+  agentTarget?: { agent: string; agentRole: string }
   agentDelivery?: 'queued' | 'delivered' | 'read' | 'dropped' | 'unknown'
   agentWaiting?: 'busy' | 'input'
   text: string
@@ -87,7 +89,13 @@ export type TeamAction =
       notify: string[]
     })
 
-type TeamAgentSession = { id: string; name: string; generation: string }
+type TeamAgentSession = {
+  id: string
+  name: string
+  generation: string
+  agent?: string
+  agentRole?: string
+}
 export type TeamAgentTarget =
   | { kind: 'session'; id: string; generation: string }
   | { kind: 'fresh' }

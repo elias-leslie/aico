@@ -24,7 +24,9 @@ type Delivery = { id: string; sessionId: string; source: string; state: string; 
 type Badge = {
   agentDelivery: 'queued' | 'delivered' | 'dropped' | 'unknown' | 'read'
   agentWaiting?: 'busy' | 'input'
+  agentTarget?: TeamAgentIdentity
 }
+export type TeamAgentIdentity = { agent: string; agentRole: string }
 const LABEL = /[^\p{L}\p{N} ._()-]/gu
 const REPLY = /^\[Agent reply by ([\p{L}\p{N} ._()-]{1,80})\]$/mu
 
@@ -34,13 +36,15 @@ function teamAgentLabel(session: SessionDescriptor) {
   return maskSecrets(name).replace(LABEL, ' ').trim().slice(0, 80) || 'Agent'
 }
 
-export function teamAgentAttribution(session: SessionDescriptor, scope: string) {
+function teamAgentAttribution(session: SessionDescriptor, scope: string) {
   const tool = session.tool
     .replace(/[._-]+/g, ' ')
     .replace(/\b[a-z]/g, (letter) => letter.toUpperCase())
     .replace(LABEL, ' ')
     .trim()
-    .slice(0, 70)
+    // Fit the alias and the longest role inside the original 80-character proof label.
+    .slice(0, 80 - ' ABCDEF ()'.length - 24)
+    .trimEnd()
   const nickname = createHash('sha256')
     .update(JSON.stringify([scope, session.generation, session.id]))
     .digest('hex')
@@ -49,9 +53,34 @@ export function teamAgentAttribution(session: SessionDescriptor, scope: string) 
   return `${tool || 'Agent'} ${nickname}`
 }
 
-export function agentReplyText(text: string) {
+// Team is a wider audience than the session picker. A task title can be the
+// opening prompt. Share the project role and a stable, project-scoped alias.
+export function teamAgentIdentity(
+  session: SessionDescriptor & { workRole?: string | null },
+  scope: string,
+): TeamAgentIdentity {
+  const role = session.workRole
+  const agentRole = session.coordinator
+    ? 'coordinator'
+    : role && /^[a-z]{2,24}$/.test(role) && role !== 'other'
+      ? role
+      : 'agent'
+  return { agent: teamAgentAttribution(session, scope), agentRole }
+}
+
+export function teamAgentHeader({ agent, agentRole }: TeamAgentIdentity) {
+  return `[Agent reply by ${agent} (${agentRole})]`
+}
+
+export function agentReplyText(text: string): { text: string; agent?: string; agentRole?: string } {
   const match = REPLY.exec(text)
-  return match ? { agent: match[1], text: text.replace(match[0] + '\n', '') } : { text }
+  if (!match) return { text }
+  const named = /^(.+ [A-F0-9]{6}) \(([a-z]{2,24})\)$/.exec(match[1])
+  return {
+    agent: named?.[1] ?? match[1],
+    ...(named && { agentRole: named[2] }),
+    text: text.replace(match[0] + '\n', ''),
+  }
 }
 
 // Keep signed chat readable on old hubs. Only a hub-created proof makes a
@@ -150,12 +179,13 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
       const email = user?.mode === 'cloudflare-access' ? user.email : null
       const requests = store.teamAgentReceipts(scope, room, email, posts)
       const refs = new URLSearchParams()
-      for (const { message, session, delivery, readAt } of requests) {
+      for (const { message, session, delivery, readAt, target } of requests) {
+        const identity = target ? { agentTarget: JSON.parse(target) as TeamAgentIdentity } : {}
         if (readAt !== null) {
-          statuses.set(message, { agentDelivery: 'read' })
+          statuses.set(message, { ...identity, agentDelivery: 'read' })
           continue
         }
-        statuses.set(message, { agentDelivery: 'unknown' })
+        statuses.set(message, { ...identity, agentDelivery: 'unknown' })
         if (session && SESSION_ID.test(session) && (!delivery || DELIVERY_ID.test(delivery)))
           refs.append('ref', delivery ?? `${session}:team:${message}`)
       }
@@ -181,9 +211,10 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
             continue
           const { state, waiting } = item
           if (state === 'delivered' || state === 'dropped')
-            statuses.set(message, { agentDelivery: state })
+            statuses.set(message, { ...statuses.get(message), agentDelivery: state })
           if (state === 'queued')
             statuses.set(message, {
+              ...statuses.get(message),
               agentDelivery: state,
               ...(waiting === 'busy' || waiting === 'input' ? { agentWaiting: waiting } : {}),
             })
@@ -195,7 +226,7 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
       return statuses
     },
     canAct,
-    async choices(project: string, user?: RequestUser) {
+    async choices(project: string, scope: string, user?: RequestUser) {
       await requireLocalHost(user)
       const [sessions, supported, projects] = await tetherCall(() =>
         Promise.all([tether.listSessions({ localProject: project }), tools(), tether.projects()]),
@@ -212,6 +243,7 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
             id: session.id,
             generation: session.generation,
             name: teamAgentLabel(session),
+            ...teamAgentIdentity(session, scope),
           })),
         canStart: projects.some(({ id, root }) => id === project && !!root) && supported.length > 0,
       }

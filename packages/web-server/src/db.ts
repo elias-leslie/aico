@@ -1014,6 +1014,12 @@ export class WebStore {
             .get()
         )
           this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN read_at INTEGER')
+        if (
+          !this.db
+            .prepare("SELECT 1 FROM pragma_table_info('team_agent_requests') WHERE name = 'target'")
+            .get()
+        )
+          this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN target TEXT')
         // Local grants are outside the replicated schema. Keep existing grants Join-only.
         if (
           !this.db
@@ -2798,10 +2804,42 @@ export class WebStore {
     )
   }
 
-  setTeamAgentSession(scope: string, message: string, session: string, generation: string) {
+  setTeamAgentSession(
+    scope: string,
+    message: string,
+    session: string,
+    generation: string,
+    target: { agent: string; agentRole: string },
+  ) {
     this.db
-      .prepare('UPDATE team_agent_requests SET session=?,generation=? WHERE scope=? AND message=?')
-      .run(session, generation, scope, message)
+      .prepare(
+        'UPDATE team_agent_requests SET session=?,generation=?,target=? WHERE scope=? AND message=?',
+      )
+      .run(session, generation, JSON.stringify(target), scope, message)
+  }
+
+  // Only enrich the local display cache. Signed records, plain human chat
+  // and the role of an already attributed message must never change.
+  rememberTeamAgents(
+    scope: string,
+    origin: string | null,
+    agents: { session: string; generation: string; agent: string; agentRole: string }[],
+  ) {
+    if (!agents.length) return
+    this.transaction(() => {
+      const targets = this.db.prepare(`UPDATE team_agent_requests SET target=?
+        WHERE scope=? AND session=? AND generation=? AND target IS NULL`)
+      for (const { session, generation, agent, agentRole } of agents)
+        targets.run(JSON.stringify({ agent, agentRole }), scope, session, generation)
+      this.db
+        .prepare(`UPDATE team_messages AS m
+        SET data=json_set(m.data,'$.agentRole',json_extract(a.value,'$.agentRole'))
+        FROM json_each(?) AS a
+        WHERE m.scope=? AND json_extract(m.data,'$.origin') IS ?
+          AND json_extract(m.data,'$.agentRole') IS NULL
+          AND json_extract(m.data,'$.agent')=json_extract(a.value,'$.agent')`)
+        .run(JSON.stringify(agents), scope, origin)
+    })
   }
 
   confirmTeamAgent(scope: string, message: string, target: string, deliveryId: string) {
@@ -2816,7 +2854,7 @@ export class WebStore {
     return this.db
       .prepare(
         `SELECT message, CASE WHEN delivered_to IS NOT NULL THEN session END AS session,
-              delivery_id AS delivery, read_at AS readAt FROM team_agent_requests
+              delivery_id AS delivery, read_at AS readAt, target FROM team_agent_requests
        WHERE scope=? AND room=? AND email IS ? AND message IN (SELECT value FROM json_each(?))`,
       )
       .all(scope, room, email, JSON.stringify(messages)) as {
@@ -2824,6 +2862,7 @@ export class WebStore {
       session: string | null
       delivery: string | null
       readAt: number | null
+      target: string | null
     }[]
   }
 

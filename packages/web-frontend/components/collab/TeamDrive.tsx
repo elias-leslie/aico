@@ -6,6 +6,7 @@ import { ArrowUpRight, FolderOpen, X } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { type Team, teamHistory } from '@/lib/api/project-team'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
+import { senderName } from './TeamConversation'
 import styles from './TeamDrive.module.css'
 import { driveLink, driveLinks, validDriveName } from './TeamDriveLinks'
 import panel from './TeamReview.module.css'
@@ -25,7 +26,7 @@ function messageLinks(messages: Team['messages']) {
     .flatMap((message) =>
       driveLinks(message.text).map((link) => ({
         ...link,
-        author: message.name,
+        author: senderName(message),
       })),
     )
 }

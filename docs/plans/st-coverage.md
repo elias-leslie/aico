@@ -8,7 +8,7 @@ First address private project milestones, the roadmap and timeline. Use the same
 
 The primary and standby have the planning commands. The primary returned 13 milestones, a page of timeline commits and all three lanes of the SeeYouSunday roadmap. The standby accepted the milestone query independently. These reads do not establish identical private content on the two machines.
 
-Team needs a discoverable agent choice in the mention list, delivery separate from publication, a small context window and scoped search through the same discussion. Test missing permissions, older Tether versions, invisible history, queued and repeated reads, a draft in the receiving terminal, and a single dictated list as one post. Preserve existing agent and collaborator permissions.
+Both hubs serve Team agent choice through @, separate publication and delivery status, six preceding posts, discussion search and one numbered post for multiline dictation. An addressed read on the primary was confirmed. The author needs to see the chosen agent on the request and distinguish a person from an agent in every view. Keep the signed project role and stable alias on new replies. Match older verified local aliases to known sessions without publishing private titles or changing the signed record. Verify human, agent, quote, mobile, remote and ended-session views without sending test posts to people.
 
 ## Remaining coverage
 

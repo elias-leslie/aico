@@ -4,6 +4,29 @@ import type { TeamMessage } from '@/lib/api/project-team'
 import styles from './Team.module.css'
 import { teamReference } from './TeamTopics'
 
+// The room's signed agent label outlives the session. Older messages may
+// have a tool and discriminator but no role, or just a free-form label.
+export function agentByline(
+  agent: string,
+  role = 'agent',
+  projectName?: string,
+) {
+  const tag = / ([0-9A-F]{6})$/.exec(agent)
+  const tool = tag ? agent.slice(0, tag.index) : agent
+  const name = projectName
+    ? `${projectName} ${role}`
+    : role.charAt(0).toUpperCase() + role.slice(1)
+  const title = `${name} · ${tool}`
+  const suffix = tag ? `#${tag[1]}` : ''
+  return { title, suffix, label: suffix ? `${title} ${suffix}` : title }
+}
+
+export function senderName(message: TeamMessage, projectName?: string) {
+  if (!message.agent) return message.name
+  const byline = agentByline(message.agent, message.agentRole, projectName)
+  return `${byline.label} via ${message.name}`
+}
+
 export function TeamAvatar({
   name,
   id,
@@ -122,10 +145,12 @@ export function MessageText({ text }: { text: string }) {
 
 export function MessageActions({
   message,
+  sender,
   project,
   reply,
 }: {
   message: TeamMessage
+  sender: string
   project?: string
   reply?: (message: TeamMessage) => void
 }) {
@@ -152,7 +177,7 @@ export function MessageActions({
         <button
           type="button"
           title="Copy message"
-          aria-label={`Copy message from ${message.name}`}
+          aria-label={`Copy message from ${sender}`}
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(message.text)
@@ -169,7 +194,7 @@ export function MessageActions({
         <button
           type="button"
           title="Copy for agent"
-          aria-label={`Copy agent instructions for message from ${message.name}`}
+          aria-label={`Copy agent instructions for message from ${sender}`}
           onClick={async () => {
             try {
               await navigator.clipboard.writeText(reference)
@@ -186,7 +211,7 @@ export function MessageActions({
         <button
           type="button"
           title="Reply"
-          aria-label={`Reply to ${message.name}`}
+          aria-label={`Reply to ${sender}`}
           onClick={() => reply(message)}
         >
           <Reply size={16} />

@@ -466,6 +466,7 @@ export function TeamView({
                 </button>
               )}
               <TeamMessages
+                projectName={project.name}
                 key={local ? 'local' : 'current'}
                 local={local}
                 team={team}
@@ -561,6 +562,7 @@ export function TeamView({
                 </p>
               ) : team.canSend ? (
                 <TeamComposer
+                  projectName={project.name}
                   project={project.id}
                   team={team}
                   draft={draft}

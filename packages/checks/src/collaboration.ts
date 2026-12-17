@@ -370,6 +370,7 @@ interface TeamReadMessage {
   state: string
   text: string
   agent?: string
+  agentRole?: string
   files?: string[]
   remoteFileCount?: number
   mentions?: string[]
@@ -439,7 +440,12 @@ function sanitizeTeamRead(raw: unknown, project: string, at?: string, topic?: st
       state: row.state,
       text: row.text,
       ...(typeof row.agent === 'string' && /^[\p{L}\p{N} ._()-]{1,80}$/u.test(row.agent)
-        ? { agent: row.agent }
+        ? {
+            agent: row.agent,
+            ...(typeof row.agentRole === 'string' && /^[a-z]{2,24}$/.test(row.agentRole)
+              ? { agentRole: row.agentRole }
+              : {}),
+          }
         : {}),
       ...(files ? { files } : {}),
       ...(remoteFileCount ? { remoteFileCount } : {}),

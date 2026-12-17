@@ -4,7 +4,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, X } from 'lucide-react'
 import { type MouseEvent, useEffect, useRef, useState } from 'react'
 import { teamFileUrl } from '@/lib/api/project-team'
-import { MessageText } from './TeamConversation'
+import { MessageText, senderName } from './TeamConversation'
 import base from './TeamReview.module.css'
 import {
   captureDigest,
@@ -384,7 +384,8 @@ function CapturePane({
                 aria-pressed={item === selected}
                 onClick={() => choosePin(item)}
               >
-                {item.post.name} · {item.pin.x}% across, {item.pin.y}% down
+                {senderName(item.post)} · {item.pin.x}% across, {item.pin.y}%
+                down
               </button>
               {item === selected && <MessageText text={item.comment} />}
             </div>
@@ -631,7 +632,7 @@ export function TeamReviewCard({
                 >
                   {versions.map(({ post }, i) => (
                     <option value={post.id} key={post.id}>
-                      {i + 1} · {post.name} ·{' '}
+                      {i + 1} · {senderName(post)} ·{' '}
                       {new Date(post.at).toLocaleString()}
                     </option>
                   ))}

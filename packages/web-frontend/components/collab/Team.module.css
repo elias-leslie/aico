@@ -643,6 +643,10 @@
 .avatar[data-tone="me"] {
   --person: var(--lantern);
 }
+.avatar[data-tone="agent"] {
+  border-radius: 10px;
+  background: var(--helm-tint);
+}
 .avatar[data-tone="1"] {
   --person: var(--jade);
 }
@@ -706,6 +710,34 @@
 }
 .thread .messageBody {
   min-width: 0;
+}
+.agentName,
+.agentRequest {
+  color: color-mix(in srgb, var(--helm) 70%, var(--bone));
+}
+.agentName span {
+  color: var(--quiet);
+  font: 12px / 1.4 var(--font-mono);
+  white-space: nowrap;
+}
+.agentRequest {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-block: 5px;
+  padding-left: 8px;
+  border-left: 2px solid var(--helm);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.agentRequest > svg {
+  flex-shrink: 0;
+}
+.agentRequest > div {
+  display: flex;
+  gap: 1px 10px;
+  flex-wrap: wrap;
+  align-items: baseline;
 }
 .thread .agentDelivery {
   color: var(--lantern);

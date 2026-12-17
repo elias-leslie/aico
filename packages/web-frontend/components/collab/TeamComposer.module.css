@@ -102,6 +102,11 @@
   font-weight: 600;
 }
 
+.reply strong[data-agent="true"] {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .reply small,
 .pendingInfo small,
 .hints small {

@@ -3,6 +3,7 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
   ArrowDown,
+  Bot,
   Download,
   ExternalLink,
   FileText,
@@ -22,11 +23,13 @@ import {
 import { canOpenSideWindow } from '@/lib/utils/device'
 import styles from './Team.module.css'
 import {
+  agentByline,
   dayLabel,
   dayStamp,
   MessageActions,
   MessageText,
   SentAt,
+  senderName,
   TeamAvatar,
 } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
@@ -50,7 +53,13 @@ const delivery = {
   local: 'Sent',
 }
 
-function AgentDelivery({ message }: { message: TeamMessage }) {
+function AgentDelivery({
+  message,
+  recipient,
+}: {
+  message: TeamMessage
+  recipient?: string
+}) {
   const state = message.agentDelivery
   if (!state) return null
   const labels = {
@@ -74,13 +83,43 @@ function AgentDelivery({ message }: { message: TeamMessage }) {
     unknown: 'Aico couldn’t confirm whether this request reached the session.',
   }
   return (
-    <small
-      className={styles.agentDelivery}
-      data-state={state}
-      title={detail[state]}
-    >
-      {labels[state]}
-    </small>
+    <div className={styles.agentRequest}>
+      <Bot size={17} aria-hidden />
+      <div>
+        <strong>To {recipient || 'agent'}</strong>
+        <small
+          className={styles.agentDelivery}
+          data-state={state}
+          title={detail[state]}
+        >
+          {labels[state]}
+        </small>
+      </div>
+    </div>
+  )
+}
+
+function AgentAuthor({
+  message,
+  projectName,
+}: {
+  message: TeamMessage
+  projectName?: string
+}) {
+  if (!message.agent) return null
+  const { title, suffix } = agentByline(
+    message.agent,
+    message.agentRole,
+    projectName,
+  )
+  return (
+    <>
+      <strong className={styles.agentName}>
+        {title}
+        {suffix && <span> {suffix}</span>}
+      </strong>
+      <small>via {message.name}</small>
+    </>
   )
 }
 
@@ -340,6 +379,7 @@ function RemoteFiles({
  * at an older message must not clear other people's new messages. */
 export function TeamMessages({
   project,
+  projectName,
   local,
   team: all,
   topic,
@@ -362,6 +402,7 @@ export function TeamMessages({
   searching: boolean
   closeSearch: () => void
   project: string
+  projectName?: string
   local: boolean
   team: Team
   visible: boolean
@@ -445,8 +486,19 @@ export function TeamMessages({
       const text = driveText(message.text, 'href')
       const subject = splitTopic(text)
       const review = readReviewText(subject.text)
+      const target =
+        message.author === team.me &&
+        message.agentDelivery &&
+        message.agentTarget
       return {
         ...message,
+        byline: senderName(message, projectName),
+        recipient: target
+          ? agentByline(target.agent, target.agentRole, projectName).label
+          : undefined,
+        senderKey: message.agent
+          ? JSON.stringify([message.author, message.agent])
+          : message.author,
         text,
         subject,
         review,
@@ -454,7 +506,7 @@ export function TeamMessages({
       }
     })
     return { messages, olderCount: older.length }
-  }, [local, pages.data, recent])
+  }, [local, pages.data, recent, projectName, team.me])
   useEffect(() => {
     if (!local && pages.data && team.messages.length) {
       setScrollback((previous) => {
@@ -493,10 +545,14 @@ export function TeamMessages({
     return { versions, notes }
   }, [messages])
   const query = filter.toLocaleLowerCase().trim()
+  const agentSenders = new Map<string, string>()
+  if (searching)
+    for (const m of messages)
+      if (m.agent) agentSenders.set(m.senderKey, m.byline)
   const filtered = searching && !!(query || sender || category !== 'all')
   const shown = filtered
     ? messages.filter((m) => {
-        if (sender && sender !== m.author) return false
+        if (sender && sender !== m.senderKey) return false
         if (
           category === 'files' &&
           !(m.attachments.length || m.remoteFiles?.count || m.hasDrive)
@@ -505,9 +561,13 @@ export function TeamMessages({
         if (category === 'mentions' && !m.notified) return false
         return (
           !query ||
-          [m.name, m.text, ...m.attachments.map((file) => file.name)].some(
-            (value) => value.toLocaleLowerCase().includes(query),
-          )
+          [
+            m.byline,
+            m.agent ?? '',
+            m.recipient ?? '',
+            m.text,
+            ...m.attachments.map((file) => file.name),
+          ].some((value) => value.toLocaleLowerCase().includes(query))
         )
       })
     : messages
@@ -526,7 +586,7 @@ export function TeamMessages({
   const hasEarlier = pages.data ? pages.hasNextPage : !local && team.older
   const latest = messages.at(-1)
   const latestId = latest?.id
-  const latestMine = latest?.author === team.me
+  const latestMine = latest?.author === team.me && !latest.agent
   const anchor = useRef<{ height: number; top: number } | null>(null)
   useLayoutEffect(() => {
     const view = log.current
@@ -640,6 +700,11 @@ export function TeamMessages({
               {team.members.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name}
+                </option>
+              ))}
+              {[...agentSenders].map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
                 </option>
               ))}
             </select>
@@ -770,6 +835,9 @@ export function TeamMessages({
               !filtered &&
               !newDay &&
               !boundary &&
+              !message.agent &&
+              !message.agentDelivery &&
+              !prev?.agentDelivery &&
               message.author === prev?.author &&
               message.agent === prev.agent &&
               subject === prev.subject.topic &&
@@ -783,9 +851,7 @@ export function TeamMessages({
                 <article
                   data-grouped={joined}
                   aria-label={
-                    message.agent
-                      ? `${message.agent}, agent for ${message.name}`
-                      : message.name
+                    message.agent ? `Agent, ${message.byline}` : message.name
                   }
                   data-unread={
                     message.unread && !acknowledged.has(message.id)
@@ -793,7 +859,15 @@ export function TeamMessages({
                       : undefined
                   }
                 >
-                  {!joined ? (
+                  {message.agent ? (
+                    <span
+                      className={styles.avatar}
+                      data-tone="agent"
+                      aria-hidden="true"
+                    >
+                      <Bot size={21} />
+                    </span>
+                  ) : !joined ? (
                     <TeamAvatar
                       id={message.author}
                       name={message.name}
@@ -806,16 +880,20 @@ export function TeamMessages({
                   )}
                   <div className={styles.messageBody}>
                     <header>
-                      {!joined && (
-                        <strong data-mine={mine}>
-                          {message.name}
-                          {mine ? ' · You' : ''}
-                        </strong>
+                      {message.agent ? (
+                        <AgentAuthor
+                          message={message}
+                          projectName={projectName}
+                        />
+                      ) : (
+                        !joined && (
+                          <strong data-mine={mine}>
+                            {message.name}
+                            {mine ? ' · You' : ''}
+                          </strong>
+                        )
                       )}
                       {!joined && <SentAt at={message.at} />}
-                      {!joined && message.agent && (
-                        <small>Agent · {message.agent}</small>
-                      )}
                       {!joined && subject && !topic && !local && (
                         <button
                           type="button"
@@ -832,11 +910,14 @@ export function TeamMessages({
                           message.state === 'saved') && (
                           <small>{delivery[message.state]}</small>
                         )}
-                      {mine && message.agentDelivery && (
-                        <AgentDelivery message={message} />
-                      )}
                       {message.notified && <b>Mentioned you</b>}
                     </header>
+                    {mine && message.agentDelivery && (
+                      <AgentDelivery
+                        message={message}
+                        recipient={message.recipient}
+                      />
+                    )}
                     {text && <MessageText text={text} />}
                     {review && versions && (
                       <TeamReviewCard
@@ -896,6 +977,7 @@ export function TeamMessages({
                   </div>
                   <MessageActions
                     message={message}
+                    sender={message.byline}
                     reply={reply}
                     project={local ? undefined : project}
                   />

@@ -33,6 +33,7 @@ import {
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
 import styles from './TeamComposer.module.css'
+import { agentByline, senderName } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
 import { driveText, hasPrivateDriveLink } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
@@ -146,9 +147,9 @@ function truncate(text: string, limit: number) {
     : `${text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/u, '')}…`
 }
 
-function quoteReply(message: TeamMessage) {
+function quoteReply(message: TeamMessage, projectName?: string) {
   const name = truncate(
-    oneLine(message.name) || 'Teammate',
+    oneLine(senderName(message, projectName)) || 'Teammate',
     MAX_QUOTE_LENGTH - '> : …'.length,
   )
   const source =
@@ -265,8 +266,9 @@ function AgentPicker({
                 Previously selected agent
               </option>
             )}
-          {choices?.sessions.map(({ id, name }) => (
+          {choices?.sessions.map(({ id, name, agent, agentRole }) => (
             <option key={id} value={id}>
+              {agent && `${agentByline(agent, agentRole).label} — `}
               {name}
             </option>
           ))}
@@ -286,6 +288,7 @@ function AgentPicker({
 
 export function TeamComposer({
   project,
+  projectName,
   team,
   draft,
   save,
@@ -296,6 +299,7 @@ export function TeamComposer({
   topic,
 }: {
   project: string
+  projectName?: string
   team: Team
   draft: TeamDraft
   save: (draft: TeamDraft) => void
@@ -342,7 +346,7 @@ export function TeamComposer({
   const activeIndex = Math.min(optionIndex, suggestions.length - 1)
   const activeOptionId =
     activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined
-  const quoted = reply ? quoteReply(reply) : undefined
+  const quoted = reply ? quoteReply(reply, projectName) : undefined
   const prefix =
     (topic ? `[#${topic}]\n` : '') + (quoted ? `${quoted.line}\n\n` : '')
   const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
@@ -598,7 +602,9 @@ export function TeamComposer({
           <div className={styles.reply} id={replyId}>
             <Reply size={16} aria-hidden />
             <span>
-              <strong>Replying to {quoted.name}</strong>
+              <strong data-agent={!!reply?.agent}>
+                Replying to {quoted.name}
+              </strong>
               <small>{quoted.excerpt}</small>
             </span>
             {onCancelReply && (

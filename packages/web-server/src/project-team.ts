@@ -24,7 +24,8 @@ import {
   agentReplyText,
   signAgentReply,
   type TeamAgentTether,
-  teamAgentAttribution,
+  teamAgentHeader,
+  teamAgentIdentity,
   teamAgents,
   verifyAgentReply,
 } from './team-agents'
@@ -105,6 +106,7 @@ interface Pulse {
 interface Stored {
   text: string
   agent?: string
+  agentRole?: string
   notify: string[]
   files: string[]
   local: TeamFile[]
@@ -167,6 +169,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const peerReads = new Set<string>()
   const announcedTips = new Map<string, string>()
   const loaded = new Set<string>()
+  const attributed = new Set<string>()
   const events = new TeamEvents()
   const agents = deps.agentTether && teamAgents(deps.agentTether, store, hostName)
   let signingKey = deps.identity
@@ -581,7 +584,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     row: ReturnType<WebStore['teamMessages']>[number],
     desktopOpen = false,
   ) {
-    const { text, agent, notify, files, local, origin }: Stored = JSON.parse(row.data)
+    const { text, agent, agentRole, notify, files, local, origin }: Stored = JSON.parse(row.data)
     const device = [...(team.config?.devices.values() ?? [])].find((d) => d.id === origin)
     const url = active(device, now()) ? device.hubUrl : undefined
     const remoteFiles =
@@ -606,7 +609,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       at: row.at,
       state: row.state,
       text,
-      ...(agent ? { agent } : {}),
+      ...(agent ? { agent, agentRole } : {}),
       attachments,
       remoteFiles,
       unread: !!row.unread,
@@ -671,6 +674,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const team = room(id, user)
     if (team.roomId !== before.roomId) throw denied()
     deliver(team)
+    // Upgrade old aliases using the same project-local session list as presence.
+    // A terminal's name and opening prompt are private, even on the owner's hub.
+    if (sessions.length && !attributed.has(team.scope)) {
+      const origin = team.config?.devices.get(hostName)?.id
+      const matches = sessions
+        .filter((s) => s.projectId === id && !s.peer && !s.host && s.tool !== 'shell')
+        .map((s) => ({
+          session: s.id,
+          generation: s.generation,
+          ...teamAgentIdentity(s, team.scope),
+        }))
+      if (matches.length && (!team.config || origin)) {
+        store.rememberTeamAgents(team.scope, origin ?? null, matches)
+        attributed.add(team.scope)
+      }
+    }
     const online = latest(team)
     const owners = sessions.length ? store.sessionOwners() : undefined
     const members = [...team.names].map(([member, name]) => {
@@ -734,7 +753,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   }
 
   function readMessage(team: Room, row: TeamMessageView) {
-    const { text, agent, notify, files, local }: Stored = JSON.parse(row.data)
+    const { text, agent, agentRole, notify, files, local }: Stored = JSON.parse(row.data)
     const localNames = Array.isArray(local) ? local.map((item) => safeFileName(item.name)) : []
     const totalFiles = Array.isArray(files) ? files.length : 0
     const remoteFileCount = Math.max(0, totalFiles - localNames.length)
@@ -747,7 +766,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       time: new Date(row.at).toISOString(),
       state: row.state,
       text,
-      ...(agent ? { agent } : {}),
+      ...(agent ? { agent, agentRole } : {}),
       ...(localNames.length ? { files: localNames } : {}),
       ...(remoteFileCount ? { remoteFileCount } : {}),
       ...(mentions.length ? { mentions } : {}),
@@ -843,13 +862,27 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     text: string,
     topic: string,
   ) {
+    const identity = teamAgentIdentity(session, team.scope)
+    // A retry after promotion to coordinator (or an upgrade from a label
+    // without a role) must preserve the first signed attribution.
+    const prior = team.config ? store.projectMessageRecords(team.scope, id)[0]?.version : id
+    const row = prior ? store.teamMessage(team.scope, prior) : undefined
+    if (prior && row?.author === team.me && team.canSend) {
+      const saved: Stored = JSON.parse(row.data as string)
+      if (
+        saved.agent === identity.agent &&
+        saved.text === topic + text &&
+        (!team.config || saved.origin === team.config.devices.get(hostName)?.id)
+      )
+        return prior
+    }
     return send(
       team,
       user,
       {
         id,
         roomId: team.roomId,
-        text: `${topic}[Agent reply by ${teamAgentAttribution(session, team.scope)}]\n${text}`,
+        text: `${topic}${teamAgentHeader(identity)}\n${text}`,
       },
       true,
     )
@@ -899,7 +932,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     (ctx) => {
       const user = currentUser(ctx.user)
       const { team, agents } = requireAgents(ctx.params.id, user, ctx.query.get('roomId'))
-      return agents.choices(team.id, user)
+      return agents.choices(team.id, team.scope, user)
     },
     access,
   )
@@ -1090,7 +1123,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           attempted = true
         }))
       reauthorize()
-      store.setTeamAgentSession(team.scope, post, session.id, session.generation)
+      store.setTeamAgentSession(
+        team.scope,
+        post,
+        session.id,
+        session.generation,
+        teamAgentIdentity(session, team.scope),
+      )
       attempted = true
       const delivery = await agents.deliver(session, id, post)
       store.confirmTeamAgent(team.scope, post, intent, delivery)

@@ -17,7 +17,12 @@ import { signedRecord } from './project-record-format'
 import { registerProjectRecords } from './project-records'
 import { registerProjectTeam } from './project-team'
 import type { teamAgentCaller } from './team-agent-caller'
-import { signAgentReply, type TeamAgentTether, verifyAgentReply } from './team-agents'
+import {
+  signAgentReply,
+  type TeamAgentTether,
+  teamAgentIdentity,
+  verifyAgentReply,
+} from './team-agents'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 function account(name: string, role: RequestUser['role'], projects = ['app']): RequestUser {
@@ -153,7 +158,7 @@ function fixture(alphaMachine = 'alpha') {
       publicHost: 'example.test',
       notifier: { receive },
       teamPeers: () => [],
-      tether: { listSessions: async () => [] as SessionDescriptor[] },
+      tether: options.agentTether ?? { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
       agentCaller: options.agentCaller,
     })
@@ -310,9 +315,11 @@ it('tracks own asks with one receipt read per page, separating wait, delivery an
   }
   const posted = await alpha.request(ask)
   expect(posted.messages[0]).toMatchObject({ agentDelivery: 'queued', agentWaiting: 'input' })
+  expect(posted.messages[0].agentTarget).toEqual(teamAgentIdentity(session, ':hub:app'))
   expect(JSON.stringify(posted)).not.toMatch(/Private title|aabbccddeeff|aabb1234/)
   expect((await alpha.request(undefined, owner)).messages[0]).not.toHaveProperty('agentDelivery')
   expect((await alpha.request(undefined, editor)).messages[0]).not.toHaveProperty('agentDelivery')
+  expect((await alpha.request(undefined, editor)).messages[0]).not.toHaveProperty('agentTarget')
   const receipt = receipts.get(first)!
   receipt.waiting = 'busy'
   const heartbeat = (knownRevision: string) =>
@@ -333,6 +340,7 @@ it('tracks own asks with one receipt read per page, separating wait, delivery an
     endpoint + '/history?roomId=' + roomId,
   )
   expect(history.messages[0].agentWaiting).toBe('busy')
+  expect(history.messages[0].agentTarget).toEqual(posted.messages[0].agentTarget)
   receipt.state = 'delivered'
   expect((await heartbeat(busy.revision)).messages[0].agentDelivery).toBe('delivered')
   receipt.sessionId = 'deadbeef'
@@ -487,7 +495,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
       status: 'running',
       ...extra,
     }) as SessionDescriptor
-  const current = session('aabb1234', 'app')
+  const current = session('aabb1234', 'app', { coordinator: true })
   const unrelated = session('aabb1235', 'other')
   const privateAgent = session('aabb1236', 'app')
   const fresh = session('aabb1237', 'app', { name: null })
@@ -520,7 +528,15 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   const { roomId } = await alpha.request()
   const picker = `${endpoint}/agents?roomId=${roomId}`
   expect(await alpha.request(undefined, localOwner, 200, picker)).toEqual({
-    sessions: [{ id: current.id, generation: current.generation, name: 'Release helper' }],
+    sessions: [
+      {
+        id: current.id,
+        generation: current.generation,
+        name: 'Release helper',
+        agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/),
+        agentRole: 'coordinator',
+      },
+    ],
     canStart: true,
   })
   await alpha.request(undefined, editor, 403, picker)
@@ -617,6 +633,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   )
   alpha.advance(1)
   const sent = await alpha.request(reply, localOwner, 200, replyPath, 'POST')
+  current.coordinator = false
   expect(await alpha.request(reply, localOwner, 200, replyPath, 'POST')).toEqual(sent)
   await alpha.syncRecords()
   await beta.syncRecords()
@@ -624,6 +641,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     expect.objectContaining({
       id: sent.message,
       agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/),
+      agentRole: 'coordinator',
       author: 'alex',
       text: '[#Release plan]\n' + reply.text,
     }),
@@ -662,6 +680,59 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   alpha.configure({ members: {} })
   await alpha.request(readBody, localOwner, 403, readPath, 'POST')
   await alpha.request(reply, localOwner, 403, replyPath, 'POST')
+})
+
+it('retains the role of a locally verified legacy reply after the original session ends', async () => {
+  const session = {
+    id: 'aabb1234',
+    generation: 'one',
+    projectId: 'app',
+    tool: 'codex',
+    coordinator: true,
+    name: 'Private title',
+    status: 'running',
+  } as SessionDescriptor
+  const agentTether: TeamAgentTether = {
+    listSessions: vi.fn(async () => [session]),
+    getSession: vi.fn(),
+    projects: vi.fn(),
+    request: vi.fn(),
+    hostRoster: vi.fn(),
+  }
+  const { hub, devices } = fixture()
+  const alpha = await hub('alpha', { agentTether })
+  const scope = 'app:1234'
+  const identity = teamAgentIdentity(session, scope)
+  const origin = fingerprint(devices.alpha.publicKey)
+  for (const [index, data] of [
+    { agent: identity.agent, origin },
+    { agent: identity.agent, origin: 'other' },
+    { origin },
+    { agent: identity.agent, origin, agentRole: 'review' },
+  ].entries()) {
+    alpha.store.addTeamMessage(
+      scope,
+      {
+        id: randomUUID(),
+        at: 10 + index,
+        version: randomUUID(),
+        author: 'alex',
+        data: JSON.stringify({ text: 'Legacy', local: [], files: [], notify: [], ...data }),
+      },
+      [],
+    )
+  }
+  const snapshot = await alpha.request()
+  expect(snapshot.messages.map((m: { agentRole?: string }) => m.agentRole)).toEqual([
+    'coordinator',
+    undefined,
+    undefined,
+    'review',
+  ])
+  vi.mocked(agentTether.listSessions).mockResolvedValue([])
+  expect((await alpha.request(undefined, editor)).messages[0]).toMatchObject(identity)
+  expect((await alpha.read()).messages[0]).toMatchObject(identity)
+  expect(JSON.stringify(snapshot)).not.toContain('Private title')
 })
 
 it('treats copied agent labels and replayed proofs as ordinary synced chat text', () => {

@@ -1,5 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
 import { TeamActivity, TeamButton, TeamPresence } from './TeamPresence'
@@ -343,6 +350,73 @@ it('reuses idle room snapshots but still shows real presence and permission chan
   expect(after?.messages).toBe(before?.messages)
 })
 
+it.each(['me', 'alex'])(
+  'credits agents ahead of %s, including quotes and separate same-tool senders',
+  async (author) => {
+    const { open, team, actions } = fixture()
+    const name = author === 'me' ? 'Me' : 'Alex'
+    const human = {
+      ...team.messages[0],
+      author,
+      name,
+      id: 'human',
+      text: 'A human post',
+    }
+    const agent = { ...human, agent: 'Codex D98BB9', agentRole: 'coordinator' }
+    team.messages.push(
+      human,
+      { ...agent, id: 'one', text: 'First report' },
+      { ...agent, id: 'two', agent: 'Codex 1234AB', text: 'Second report' },
+      { ...human, id: 'old', agent: 'Codex 65E431', text: 'Older report' },
+      { ...human, id: 'last', text: 'Final word' },
+    )
+    await open()
+    const byline = `Community coordinator · Codex #D98BB9 via ${name}`
+    const first = screen.getByRole('article', { name: `Agent, ${byline}` })
+    expect(first).toHaveTextContent('First report')
+    expect(first).not.toHaveTextContent('· You')
+    expect(first.querySelector('[data-tone="agent"] svg')).toBeInTheDocument()
+    expect(first.querySelector('strong')).toHaveTextContent(
+      'Community coordinator · Codex #D98BB9',
+    )
+    expect(within(first).getByText(`via ${name}`)).toBeVisible()
+    expect(
+      screen.getByRole('article', { name: /Community agent · Codex #65E431/ }),
+    ).toHaveTextContent('Older report')
+    expect(
+      screen
+        .getByText('Final word')
+        .closest('article')
+        ?.querySelector('strong'),
+    ).toHaveTextContent(author === 'me' ? 'Me · You' : 'Alex')
+    fireEvent.click(
+      within(first).getByRole('button', { name: `Reply to ${byline}` }),
+    )
+    expect(screen.getByText(`Replying to ${byline}`)).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Message the team'), {
+      target: { value: 'I agree' },
+    })
+    fireEvent.click(screen.getByLabelText('Send message'))
+    await waitFor(() =>
+      expect(actions.find((a) => a.action === 'send')).toMatchObject({
+        text: `> ${byline}: First report\n\nI agree`,
+      }),
+    )
+    fireEvent.click(screen.getByLabelText('Find in conversation'))
+    const select = screen.getByLabelText('Filter by sender')
+    const option = within(select).getByRole<HTMLOptionElement>('option', {
+      name: /#1234AB/,
+    })
+    fireEvent.change(select, { target: { value: option.value } })
+    expect(screen.getByText('Second report')).toBeVisible()
+    expect(screen.queryByText('First report')).toBeNull()
+    expect(screen.queryByText('A human post')).toBeNull()
+    fireEvent.change(select, { target: { value: author } })
+    expect(screen.queryByText('Second report')).toBeNull()
+    expect(screen.getByText('A human post')).toBeVisible()
+  },
+)
+
 it('keeps the sender’s agent delivery separate from publication and follows heartbeat updates', async () => {
   const { open, team, client } = fixture()
   const other = team.messages[0]
@@ -358,6 +432,7 @@ it('keeps the sender’s agent delivery separate from publication and follows he
       ...mine,
       id: 'second',
       text: 'Check the design',
+      agentTarget: { agent: 'Codex D98BB9', agentRole: 'coordinator' },
       agentDelivery: 'queued',
       agentWaiting: 'busy',
     },
@@ -382,6 +457,10 @@ it('keeps the sender’s agent delivery separate from publication and follows he
     },
   )
   await open()
+  expect(
+    screen.getByText('To Community coordinator · Codex #D98BB9'),
+  ).toBeVisible()
+  expect(screen.getAllByText('To agent')).toHaveLength(3)
   expect(screen.getAllByText('Published')).toHaveLength(4)
   expect(screen.getAllByText('Queued for agent')).toHaveLength(2)
   expect(screen.getByTitle(/current turn/)).toBeVisible()
@@ -407,6 +486,9 @@ it('keeps the sender’s agent delivery separate from publication and follows he
     await client.invalidateQueries({ queryKey: ['project-team'] })
   })
   expect(await screen.findByText('Read by agent')).toBeVisible()
+  expect(
+    screen.getByText('To Community coordinator · Codex #D98BB9'),
+  ).toBeVisible()
   expect(screen.queryByText('Delivered to session')).toBeNull()
 })
 
