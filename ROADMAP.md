@@ -2,7 +2,7 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
-- Quiet agent browsers, private saved sign-ins and shared design review (plan: docs/plans/quiet-browsers.md)
+- Verify review access across two authorized hubs before expanding beyond shared captures (plan: docs/plans/quiet-browsers.md)
 - Collab Aico: enroll Nate’s Mac and the hosted guest, verify live project sync in both directions and activate private delivery with scoped logins (plan: docs/plans/collab-aico.md)
 - Family Shopping: model fallback, fault repair and Dadbot handoff (plan: docs/plans/family-shopping.md)
 - Notifications leftovers: home alarm, update ready and phone pairing can't get a Settings switch until the next Android release; the Proxmox sender's own alarms (when no Aico answers) reach the phone but aren't on the shared list
