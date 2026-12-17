@@ -65,6 +65,7 @@ export const NATIVE = new Set([
   'prompt',
   'models',
   'usage',
+  'routines',
   'app',
   'phones',
   'machines',
@@ -99,7 +100,7 @@ export const NATIVE = new Set([
   'grants',
   'elevate',
 ])
-const ROUTINE_VERBS = new Set(['context', 'jobs', 'routines', 'agent'])
+const AICO_ONLY = new Set(['context', 'jobs', 'agent'])
 /** Commands that answer `X sub --help` about that sub-command themselves. */
 const OWN_SUBCOMMAND_HELP = new Set([
   'logins',
@@ -183,14 +184,16 @@ function rootHelp(cli: Cli): string {
   } catch {}
   if (cli.name === 'st') {
     const commands =
-      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|logs|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
         .split('|')
         .filter((c) => listed(cli, c))
     return [
       `Usage: st <${commands.join('|')}> ...`,
       ...(tools.length ? [`Standalone tools: ${tools.join(', ')}.`] : []),
-      'st aico starts and ends agent sessions (st aico --help). st and aico are one tool: help that says aico X also works as st X.',
-      'Use st tools manifest --discover WORD for command details; aico --help for the grouped list.',
+      'Use st aico --help for agent sessions and remote machines.',
+      'Use st routines for scheduled work and aico jobs for the scheduler.' +
+        (tools.includes('jobs') ? ' The st jobs extension handles job applications.' : ''),
+      'Use st tools manifest --discover WORD for command details or aico --help for the grouped list.',
     ].join('\n')
   }
   const width = Math.max(...config.aicoHelp.flatMap((g) => g.commands.map(([c]) => c.length))) + 2
@@ -733,7 +736,8 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       cli.selectedEnv = { ...env, AICO_PROJECT_ID: projectId, ST_PROJECT_ID: projectId }
     cli.projectId = projectId
     cli.output = output
-    if (verb in config.removed && !(env.AICO_CLI_NAME === 'aico' && ROUTINE_VERBS.has(verb))) {
+    const aicoOnly = name === 'aico' && AICO_ONLY.has(verb)
+    if (verb in config.removed && !aicoOnly) {
       err(`${name} ${verb}: ${config.removed[verb as keyof typeof config.removed]}.`)
       return 2
     }
@@ -755,12 +759,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       if (verb === 'sessions' && rest[0] === 'send')
         return execute(['aico-hook', 'sessions', 'send', '--help'], env)
       if (verb === 'sessions' && rest[0] !== 'wait') return main(['sessions', '--help'], options)
-      if (
-        !OWN_SUBCOMMAND_HELP.has(verb) &&
-        (NATIVE.has(verb) ||
-          ALIASES[verb] ||
-          (env.AICO_CLI_NAME === 'aico' && ROUTINE_VERBS.has(verb)))
-      )
+      if (!OWN_SUBCOMMAND_HELP.has(verb) && (NATIVE.has(verb) || ALIASES[verb] || aicoOnly))
         return delegate([ALIASES[verb]?.[0] ?? verb, '--help'])
     }
     if (verb === 'tools') return await toolsCommand(cli, rest)
@@ -842,7 +841,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (verb === 'service') return await serviceCommand(cli, rest)
     if (verb === 'skills')
       return execute([join(root, 'native/service-tools/st-skills'), ...rest], cli.selectedEnv)
-    if (env.AICO_CLI_NAME === 'aico' && ROUTINE_VERBS.has(verb)) return delegate([verb, ...rest])
+    if (aicoOnly) return delegate([verb, ...rest])
     if (verb === 'projects')
       return delegate(
         ['projects', ...(rest.length ? rest : ['list'])].filter(

@@ -202,15 +202,47 @@ describe('CLI cutover', () => {
       expect(h.calls[0]?.argv.slice(1)).toEqual(sent)
     },
   )
-  it('routines add hands its --command line on whole, including a -h of its own', async () => {
-    const h = harness({ AICO_CLI_NAME: 'aico' })
-    const argv = ['routines', 'add', '--project', 'p', '--kind', 'k', '--command', 'df', '-h']
-    expect(await h.go(argv)).toBe(0)
-    expect(h.calls[0]?.argv.slice(1)).toEqual(argv)
-    // A --help before --command still asks about the command.
-    const asked = harness({ AICO_CLI_NAME: 'aico' })
-    expect(await asked.go(['routines', 'add', '--help', '--command', 'true'])).toBe(0)
-    expect(asked.calls[0]?.argv.slice(1)).toEqual(['routines', '--help'])
+  it.each(['st', 'aico'])(
+    '%s delegates routines with safe help and intact command arguments',
+    async (name) => {
+      const h = harness({ AICO_CLI_NAME: name })
+      const web = join(root, 'packages/web-server/scripts/aico')
+      for (const args of [
+        ['routines', 'list', '--json'],
+        ['routines', 'add', '--project', 'p', '--kind', 'k', '--command', 'df', '-h'],
+      ]) {
+        expect(await h.go(args)).toBe(0)
+        expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
+      }
+      for (const args of [
+        ['run', '--help'],
+        ['add', '--help', '--command', 'true'],
+      ]) {
+        expect(await h.go(['routines', ...args])).toBe(0)
+        expect(h.calls.at(-1)?.argv).toEqual([web, 'routines', '--help'])
+      }
+    },
+  )
+  it('finds remote machines and scheduled routines through passive ST help and discovery', async () => {
+    const h = harness({ HOME: temp() })
+    expect(await h.go(['--help'])).toBe(0)
+    expect(h.output[0]).toContain('|routines|')
+    expect(h.output[0]).toContain('aico jobs')
+    expect(h.output[0]).toContain('st jobs')
+    expect(await h.go(['aico', '--help'])).toBe(0)
+    expect(h.output.at(-1)).toContain('remote')
+    expect(await h.go(['aico', 'remote', '--help'])).toBe(0)
+    expect(h.output.at(-1)).toContain('st aico remote shell HOST')
+    expect(await h.go(['tools', 'manifest', '--discover', 'remote', '--format', 'json'])).toBe(0)
+    expect(JSON.parse(h.output.at(-1)!).tools).toContainEqual(
+      expect.objectContaining({
+        surface: 'st.aico.remote',
+        cmd: expect.stringContaining('st aico remote'),
+      }),
+    )
+    expect(await h.go(['tools', 'manifest', '--surface', 'st.routines'])).toBe(0)
+    expect(h.output.join('\n')).toContain('st routines list')
+    expect(h.calls).toEqual([])
   })
   it.each(['note', 'notes', 'share', 'files'])(
     '%s points at tether, acting on nothing',

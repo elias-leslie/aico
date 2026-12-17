@@ -72,6 +72,23 @@
     ]
   },
   {
+    "surface": "st.aico.remote",
+    "tier": "reference",
+    "cmd": "st aico remote list | status HOST | shell HOST [--project PROJECT] [--attach SESSION] | exec HOST -- COMMAND [ARG ...] | agent HOST REQUEST_ID PROMPT ... | reboot HOST",
+    "when": "inspect linked machines, open or resume a terminal, run a command, start an agent or reboot an idle guest",
+    "precautions": [
+      "Check the host's available actions with st aico remote status HOST. Use paths on that machine. Ctrl+] detaches a shell."
+    ],
+    "examples": ["st aico remote list", "st aico remote --help"]
+  },
+  {
+    "surface": "st.routines",
+    "tier": "reference",
+    "cmd": "st routines list [KIND] [--json] | log KIND | pause KIND | resume KIND | run KIND | add ... | edit KIND ... | remove KIND",
+    "when": "inspect scheduled work, view its last output or manage a routine through the Aico scheduler",
+    "examples": ["st routines list --json", "st routines --help"]
+  },
+  {
     "surface": "st.sessions.send",
     "tier": "reference",
     "cmd": "st sessions send TARGET 'question' [--fyi] [--source-key K] | st sessions confirm ID [--withdraw] | st sessions ack ID yes|no 'why'|eta:MIN",
