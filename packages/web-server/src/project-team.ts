@@ -871,10 +871,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           refreshRoom(team, true)
         }
         const updated = views.get(view)
-        if (prior?.active !== updated?.active || prior?.focus !== updated?.focus) {
-          events.notify(team.scope)
-          relay.publish(team.id)
-        }
+        const availabilityChanged = prior?.active !== updated?.active
+        if (availabilityChanged || prior?.focus !== updated?.focus) events.notify(team.scope)
+        if (availabilityChanged) relay.publish(team.id)
       } else if (action === 'send') send(team, ctx.user, body)
       else if (action === 'read')
         store.readTeamMessages(team.scope, team.me, team.viewer, stringList(body.ids))

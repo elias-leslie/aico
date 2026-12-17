@@ -15,7 +15,13 @@ import {
 } from './collab-state-sync'
 import type { ProjectRecordRow, WebStore } from './db'
 import { type RecordProject, repoKey } from './project-record-config'
-import { checkParents, decodeChange, MAX_DOCUMENT, verifyRecord } from './project-record-format'
+import {
+  type Change,
+  checkParents,
+  decodeChange,
+  MAX_DOCUMENT,
+  verifyRecord,
+} from './project-record-format'
 import { HttpError } from './tether'
 
 const hash = /^[a-f\d]{40}$/
@@ -416,11 +422,16 @@ async function readTip(
     }
   })
   if (rows.some((row) => row.state !== 'saved' && !observed.has(row.version))) throw blocked()
-  if (incoming.length) {
-    const versions = new Map(
-      [...observed.values()].map(({ version, document }) => [version, decodeChange(document)]),
-    )
-    for (const record of incoming) checkParents(decodeChange(record.document), versions)
+  // The tree and every known blob were checked above. Only decode the
+  // parent documents these new records actually reference.
+  const versions = new Map<string, Change>()
+  for (const record of incoming) {
+    const change = decodeChange(record.document)
+    for (const version of change.parents) {
+      const parent = observed.get(version)
+      if (parent && !versions.has(version)) versions.set(version, decodeChange(parent.document))
+    }
+    checkParents(change, versions)
   }
   return {
     incoming,
@@ -535,9 +546,9 @@ export async function syncProjectRecords(
       }
       // The checkpoint and incoming rows were committed together. Probe just
       // the outbox before loading any documents or transferring objects.
+      const unchanged = !preflight && store.projectCheckpoint(project.scope)?.tip === tip
       if (
-        !preflight &&
-        store.projectCheckpoint(project.scope)?.tip === tip &&
+        unchanged &&
         !store
           .syncHandle()
           .db.prepare("SELECT 1 FROM project_records WHERE scope=? AND state='saved' LIMIT 1")
@@ -547,7 +558,17 @@ export async function syncProjectRecords(
         store.acceptProjectRecords(project.scope, [], { tip, at: options.now() })
         return
       }
-      if (tip) {
+      // A local send commonly builds on our previous push. The remote
+      // still advertised that exact checkpoint. Repair a missing cache
+      // by fetching, and always verify the tree before building on it.
+      const cached =
+        tip &&
+        unchanged &&
+        (await local(['cat-file', '-e', tip + '^{tree}']).then(
+          () => true,
+          () => false,
+        ))
+      if (tip && !cached) {
         await git([
           'fetch',
           '--no-tags',

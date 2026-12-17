@@ -306,6 +306,8 @@ it('reconciles signed Git across two hubs on a hint without trusting the relay w
       expect.objectContaining({ id: 'ali', state: 'online', focus: null }),
     ),
   )
+  const previous = frames.length
+  await alpha.request({ action: 'heartbeat', active: true, focus: 'Revised private focus' }, editor)
   // A little more than one control ping should not flicker the peer to away.
   beta.advance(16000)
   expect((await beta.request()).members).toContainEqual(
@@ -320,6 +322,7 @@ it('reconciles signed Git across two hubs on a hint without trusting the relay w
   const last = frames.find((x) => JSON.parse(x).tip)
   expect(last).toBeTruthy()
   expect(frames.filter((x) => JSON.parse(x).tip)).toHaveLength(1)
+  expect(frames.slice(previous).filter((x) => !JSON.parse(x).tip)).toHaveLength(0)
   for (const ws of relay.clients) {
     ws.send(last!)
     ws.send(JSON.stringify({ ...JSON.parse(last!), tip: 'a'.repeat(40), seq: 123 }))

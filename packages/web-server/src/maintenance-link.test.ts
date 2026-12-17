@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -8,6 +8,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { AccessVerifier } from './access'
 import { Router } from './http'
 import {
+  browserHubs,
   EXCHANGE,
   exchange,
   type Intent,
@@ -25,6 +26,21 @@ const guest = 'collab-test'
 const host = `${guest}.example.test`
 const sibling = 'collab-other.example.test'
 const phone = 'phone.example.test'
+it('keeps valid private shortcuts when a different browser hub is malformed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aico-links-'))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }))
+  const path = join(root, 'bookmarks.json')
+  const accounts = [createHash('sha256').update('user@example.com').digest('hex').toUpperCase()]
+  const link = { host: guest, origin: 'https://' + host, project: 'example' }
+  writeFileSync(
+    path,
+    JSON.stringify([null, { ...link, accounts, origin: 'bad' }, { ...link, accounts }]),
+    { mode: 0o600 },
+  )
+  expect(browserHubs(path, 'USER@example.com')).toEqual([link])
+  expect(browserHubs(path, 'other@example.com')).toEqual([])
+})
+
 const now = 1_800_000_000_000
 const audience = { management: 'a'.repeat(64), browser: 'b'.repeat(64), phone: 'c'.repeat(64) }
 const accessKey = generateKeyPairSync('rsa', { modulusLength: 2048 })

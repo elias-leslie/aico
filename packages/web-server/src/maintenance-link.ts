@@ -106,9 +106,18 @@ export function browserHubs(path: string, email: string): Target[] {
     if (!existsSync(path)) return []
     const entries = JSON.parse(privateFile(path)) as (Target & { accounts: string[] })[]
     const id = createHash('sha256').update(email.trim().toLowerCase()).digest('hex')
-    return entries
-      .filter((row) => Array.isArray(row.accounts) && row.accounts.includes(id))
-      .map(target)
+    return entries.flatMap((row) => {
+      if (
+        !Array.isArray(row?.accounts) ||
+        !row.accounts.some((account) => typeof account === 'string' && account.toLowerCase() === id)
+      )
+        return []
+      try {
+        return [target(row)]
+      } catch {
+        return []
+      }
+    })
   } catch {
     // Unavailable bookmarks must not break local or Fleet launches.
     return []

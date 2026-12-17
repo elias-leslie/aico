@@ -7,11 +7,12 @@ import { objectBody, optionalString, type Router, requiredString } from './http'
 import { milestoneSummary, projectMilestones } from './project-milestones'
 import {
   active,
+  configContents,
   memberFor,
+  parseRecordProjects,
   type RecordProject,
   recordConfigPath,
   recordIdentity,
-  recordProjects,
   repoKey,
   signerFor,
 } from './project-record-config'
@@ -143,7 +144,19 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const git = { ...deps, now, secrets: deps.secrets ?? defaultSecretsProvider(process.env) }
   const path = deps.configPath ?? recordConfigPath()
   let identity = deps.identity
-  const projects = () => recordProjects(path, deps.allowLocalRepo)
+  let parsed: { raw: string | undefined; projects: Map<string, RecordProject> } | undefined
+  function projects() {
+    // Still check ownership, permissions and exact bytes on every read.
+    // Only reuse the parsed public keys. Expiry and access are checked live.
+    const raw = configContents(path)
+    if (parsed && raw === parsed.raw) return parsed.projects
+    const projects = parseRecordProjects(
+      raw === undefined ? { projects: {} } : JSON.parse(raw),
+      deps.allowLocalRepo,
+    )
+    parsed = { raw, projects }
+    return projects
+  }
   const faults = new Map<string, { state: 'off' | 'blocked'; detail: string }>()
   const running = new Map<string, Promise<void>>()
   const requested = new Set<string>()

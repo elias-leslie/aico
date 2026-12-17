@@ -447,6 +447,25 @@ it('recovers from a lost publish acknowledgment without a second commit or dupli
   expect(git(repo, 'rev-parse', ref)).toBe(pushed)
 })
 
+it('publishes from a verified local tip without another fetch and repairs a missing cache', async () => {
+  const { root, hub } = fixture()
+  const a = hub('alpha')
+  const b = hub('beta')
+  const cache = join(root, 'alpha/project-record-repos/app-1234')
+  await a.call(decision)
+  expect(await a.call(sync)).toMatchObject({ state: 'published' })
+  const marker = join(cache, 'FETCH_HEAD')
+  writeFileSync(marker, '')
+  await a.call(save('knowledge', { title: 'Terms', body: 'Start with a pilot.' }))
+  expect(await a.call(sync)).toMatchObject({ state: 'published' })
+  expect(readFileSync(marker, 'utf8')).toBe('')
+  rmSync(cache, { recursive: true })
+  await a.call(save('knowledge', { title: 'Scope', body: 'One project.' }))
+  expect(await a.call(sync)).toMatchObject({ state: 'published' })
+  expect(readFileSync(marker, 'utf8')).not.toBe('')
+  expect((await b.call(sync)).records).toHaveLength(3)
+})
+
 it('rejects forged content even when the filename matches its hash, detects rewind and retains the accepted local copy', async () => {
   const { hub, root, repo } = fixture()
   const a = hub('alpha')
