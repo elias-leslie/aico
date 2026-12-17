@@ -99,36 +99,6 @@ function target({ host, origin, project }: Target): Target {
   return { host, origin, project }
 }
 
-// Bookmarks only. Deliberately kept out of the maintenance targets, which
-// are used to send signed requests. No account identifiers leave this hub.
-export function browserHubs(path: string, email: string): Target[] {
-  try {
-    if (!existsSync(path)) return []
-    const entries = JSON.parse(privateFile(path)) as (Target & { accounts: string[] })[]
-    const id = createHash('sha256').update(email.trim().toLowerCase()).digest('hex')
-    const seen = new Set<string>()
-    return entries.flatMap((row) => {
-      if (
-        !Array.isArray(row?.accounts) ||
-        !row.accounts.some((account) => typeof account === 'string' && account.toLowerCase() === id)
-      )
-        return []
-      try {
-        const link = target(row)
-        const key = link.origin + '/' + link.project
-        if (seen.has(key)) return []
-        seen.add(key)
-        return [link]
-      } catch {
-        return []
-      }
-    })
-  } catch {
-    // Unavailable bookmarks must not break local or Fleet launches.
-    return []
-  }
-}
-
 export function readTargets(dir: string): Target[] {
   const path = join(dir, 'targets.json')
   if (!existsSync(path)) return []

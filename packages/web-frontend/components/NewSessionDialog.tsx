@@ -37,7 +37,6 @@ import {
 } from '@/lib/hooks/use-session-machines'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { AgentIcon, getAgentColor } from './AgentIcon'
-import { BrowserHubs, BrowserMachines } from './BrowserHubs'
 import { SessionHostOrder } from './SessionHostOrder'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
@@ -50,6 +49,8 @@ interface NewSessionDialogProps {
   onClose: () => void
   /** Preselected project: the open session's, else the project link's. */
   defaultProjectId?: string | null
+  /** My machines opens this picker on one specific host in shell mode. */
+  defaultShellHost?: string
   /** `mode` is an agent tool's slug, or `shell`; `host` a Tether peer, or
    * absent for this computer; `name` is the owner's own and `firstMessage`
    * what the agent is told first, when given. A rejection keeps the dialog
@@ -140,6 +141,7 @@ export function NewSessionDialog({
   isOpen,
   onClose,
   defaultProjectId,
+  defaultShellHost,
   onStart,
   recentAgentSlug,
   isMobile = false,
@@ -148,11 +150,15 @@ export function NewSessionDialog({
   const local = useProjectSettings()
   const [query, setQuery] = useState('')
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
-  const [kind, setKind] = useState<'agent' | 'shell'>('agent')
+  const [kind, setKind] = useState<'agent' | 'shell'>(
+    defaultShellHost ? 'shell' : 'agent',
+  )
   const [pickedToolSlug, setPickedToolSlug] = useState<string | null>(null)
   const [allModels, setAllModels] = useState(false)
   const [pickedModelId, setPickedModelId] = useState<string | null>(null)
-  const [pickedHost, setPickedHost] = useState<string | null>(null)
+  const [pickedHost, setPickedHost] = useState<string | null>(
+    defaultShellHost ?? null,
+  )
   const [name, setName] = useState('')
   const [firstMessage, setFirstMessage] = useState('')
   const [lastToolSlug, setLastToolSlug] = useLocalStorageState<string | null>(
@@ -195,8 +201,9 @@ export function NewSessionDialog({
     ? null
     : bestAvailable
       ? (recommendation?.host ?? null)
-      : preferredMachine(order, hosts, localName)
+      : preferredMachine(order, hosts, localName, roster.unlinked)
   const selectedName = pickedHost ?? automatic
+  const unlinked = selectedName && roster.unlinked.includes(selectedName)
   const selectedHost = hosts.find(
     (candidate) => candidate.name === selectedName,
   )
@@ -227,7 +234,7 @@ export function NewSessionDialog({
     isOpen && !!host && hostConnected,
   )
   const catalogue = host && hostConnected ? remoteTools : localTools
-  const { tools } = catalogue
+  const tools = unlinked ? [] : catalogue.tools
   const selectableTools = tools.filter(
     (t) => !hostConnected || t.launchable !== false,
   )
@@ -320,14 +327,6 @@ export function NewSessionDialog({
     projects.find((p) => p.enabled !== false)?.id ??
     null
   const project = visibleProjects.find((p) => p.id === projectId)
-  const hubProject = roster.browserOnly
-    ? (pickedProjectId ?? defaultProjectId)
-    : projectId
-  const hubs = creating
-    ? []
-    : roster.browserHubs.filter(
-        (hub) => !hubProject || hub.project === hubProject,
-      )
   const focusProject = (index: number) => {
     const target = visibleProjects[index]
     const row = results.current?.children[index] as
@@ -440,18 +439,6 @@ export function NewSessionDialog({
     host && project && canStart
       ? `${startLabel} on ${targetHostname}`
       : startLabel
-
-  // A roster refresh mustn't hide a draft if its machine disappears.
-  const hasDraft = !!(name || firstMessage || creating || startError)
-  if (isOpen && roster.browserOnly && !starting && !hasDraft)
-    return (
-      <BrowserMachines
-        title="New session"
-        hubs={hubs}
-        onClose={close}
-        refresh={() => void retryHosts()}
-      />
-    )
 
   return (
     <Dialog.Root
@@ -691,7 +678,6 @@ export function NewSessionDialog({
                 <div className="mr-[18px] mt-2 flex items-center justify-between gap-2">
                   <h3 className="lantern-sec ml-[18px]">Runs on</h3>
                   {usableRoster &&
-                    !roster.browserOnly &&
                     (machines.length > 1 ||
                       bestAvailable ||
                       order.length > 0 ||
@@ -787,10 +773,26 @@ export function NewSessionDialog({
                       Retry hosts
                     </button>
                   </Note>
-                ) : roster.browserOnly ? (
+                ) : unlinked ? (
                   <Note>
-                    No machine is available to start this session. Your draft
-                    stays here.{' '}
+                    {selectedName} isn’t linked yet.{' '}
+                    {localAllowed || hosts.length
+                      ? 'Choose another machine for this session or '
+                      : ''}
+                    <button
+                      type="button"
+                      className="underline"
+                      onClick={() => void retryHosts()}
+                    >
+                      {localAllowed || hosts.length
+                        ? 'refresh machines'
+                        : 'Refresh machines'}
+                    </button>
+                    .
+                  </Note>
+                ) : pickedHost && needsHost && !selectedHost ? (
+                  <Note>
+                    {pickedHost} is no longer listed. Pick a host to continue.{' '}
                     <button
                       type="button"
                       className="underline"
@@ -798,10 +800,6 @@ export function NewSessionDialog({
                     >
                       Refresh machines
                     </button>
-                  </Note>
-                ) : pickedHost && needsHost && !selectedHost ? (
-                  <Note>
-                    {pickedHost} is no longer listed. Pick a host to continue.
                   </Note>
                 ) : !localAllowed && !hosts.length ? (
                   <Note>
@@ -838,17 +836,12 @@ export function NewSessionDialog({
                     ) : !automatic ? (
                       'No preferred machine is available. Pick a machine for this session.'
                     ) : automatic !== order[0] ? (
-                      roster.opensSeparately(order[0]) ? (
-                        `${order[0]} opens separately. Using ${targetHostname} here.`
-                      ) : (
-                        `${order[0]} is unavailable. Using ${targetHostname}.`
-                      )
+                      `${order[0]} is unavailable. Using ${targetHostname}.`
                     ) : (
                       'First choice · Pick another machine for just this session.'
                     )}
                   </p>
                 ) : null}
-                <BrowserHubs hubs={hubs} className="mx-[18px] mt-3" />
               </div>
 
               <div className="flex-none pb-1">
@@ -999,6 +992,7 @@ export function NewSessionDialog({
                     </div>
                   )}
                   {kind === 'agent' &&
+                    !needsHost &&
                     (catalogue.isLoading ||
                       catalogue.isError ||
                       !tool ||
@@ -1043,8 +1037,7 @@ export function NewSessionDialog({
               </div>
             </div>
             <div className="session-details">
-              {(tool ||
-                (roster.browserOnly && kind === 'agent' && !!firstMessage)) && (
+              {(tool || (kind === 'agent' && !!firstMessage)) && (
                 <label className="flex min-w-0 items-start gap-2.5 text-xs">
                   <span
                     className="flex-none pt-2.5"

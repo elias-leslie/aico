@@ -7,7 +7,7 @@ import { HttpError } from '@aico/shared/http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CoordinationHandler } from './coordination'
 import { requestExec } from './exec'
-import { FLEET_PEER_HEADER, Fleet } from './fleet'
+import { collaboratorChannel, FLEET_PEER_HEADER, Fleet } from './fleet'
 import { loadIdentity } from './identity'
 import { LoginStore, labIdentity, loginMachine } from './logins'
 import { pushLoginGrants } from './logins-delivery'
@@ -1150,6 +1150,141 @@ describe('link Status before and after the first power reading', () => {
 })
 
 describe('collaborator fleet role isolation & authenticated sync forwarding', () => {
+  async function managedPair(expiresAt: number | null = null) {
+    const p = await pair(undefined, undefined, 'collab-device')
+    const guest: Pin = { name: p.a.name, publicKey: p.a.publicKey, role: 'collaborator' }
+    const manager: Pin = {
+      name: p.b.name,
+      publicKey: p.b.publicKey,
+      role: 'collaborator',
+      manage: { guest: p.a.name, expiresAt },
+    }
+    p.setPins([guest, manager])
+    for (const s of [p.sa, p.sb]) {
+      s.peers = s.peers.map((peer) => ({
+        ...peer,
+        peerHub: true,
+        wan: true,
+        dial: s === p.sb,
+        databases: [],
+        tools: [],
+      }))
+      await echo(s.controlSocket)
+    }
+    return { ...p, guest, manager }
+  }
+
+  it('grants only the matching loopback guest and only its control and exec channels', async () => {
+    const { sa, sb, manager, guest } = await managedPair()
+    const grant = (target: string) => collaboratorChannel(sa, manager, { type: 'control', target })
+    expect(grant('control')).toBe(true)
+    expect(collaboratorChannel(sa, manager, { type: 'terminal-view', target: 'exec' })).toBe(true)
+    for (const target of ['jobs', 'sync', 'forwards', 'tcp', 'exec', 'logins'])
+      expect(grant(target)).toBe(false)
+    for (const target of ['control', 'exec', 'jobs', 'sync', 'forwards', 'tcp'])
+      expect(
+        collaboratorChannel(sb, guest, {
+          type: target === 'exec' ? 'terminal-view' : 'control',
+          target,
+        }),
+      ).toBe(false)
+    const request = { type: 'control', target: 'control' } as const
+    for (const patch of [
+      { machine: 'collab-other' },
+      { listen: { address: '10.0.0.1', port: 7449 } },
+      { peers: [] },
+    ]) {
+      expect(collaboratorChannel({ ...sa, ...patch }, manager, request)).toBe(false)
+    }
+    for (const patch of [
+      { personal: true },
+      { wan: false },
+      { peerHub: false },
+      { databases: ['web'] as ['web'] },
+      { tools: ['cli'] },
+      { syncUsers: ['owner@example.com'] },
+    ]) {
+      expect(
+        collaboratorChannel(
+          { ...sa, peers: sa.peers.map((peer) => ({ ...peer, ...patch })) },
+          manager,
+          request,
+        ),
+      ).toBe(false)
+    }
+    expect(collaboratorChannel(sa, { ...manager, manage: undefined }, request)).toBe(false)
+    expect(
+      collaboratorChannel(
+        sa,
+        { ...manager, manage: { guest: guest.name, expiresAt: Date.now() - 1 } },
+        request,
+      ),
+    ).toBe(false)
+  })
+
+  it('carries one-way guest commands and closes an active control channel on revocation', async () => {
+    const p = await managedPair()
+    pushedLogins.mockClear()
+    await p.fa.start()
+    await p.fb.start()
+    await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+    const path = join(p.sb.peerRoot, p.a.name)
+    const reverse = join(p.sa.peerRoot, p.b.name)
+    const run = (root: string) =>
+      requestExec(
+        join(root, 'exec.sock'),
+        [process.execPath, '-e', "process.stdout.write('ok')"],
+        Buffer.alloc(0),
+      )
+    expect(await run(path)).toMatchObject({ code: 0, ended: true, stdout: 'ok' })
+    expect(await run(reverse)).toMatchObject({ ended: false, stdout: '' })
+    for (const root of [path, reverse]) {
+      for (const file of ['jobs', 'logins', 'sync', ...(root === reverse ? ['control'] : [])]) {
+        await new Promise<void>((resolve, reject) => {
+          const socket = createConnection(join(root, file + '.sock'))
+          socket.on('data', () => reject(new Error('Unexpected data from ' + file)))
+          socket.once('close', () => resolve())
+          socket.on('error', () => {})
+          socket.once('connect', () => socket.write('probe'))
+        })
+      }
+    }
+    expect(pushedLogins).not.toHaveBeenCalled()
+    const socket = createConnection(join(path, 'control.sock'))
+    const received = new Promise<string>((done, fail) => {
+      socket.once('data', (chunk) => done(chunk.toString()))
+      socket.once('error', fail)
+    })
+    socket.write('running')
+    expect(await received).toBe('running')
+    const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()))
+    p.setPins([p.guest, { ...p.manager, manage: undefined }])
+    await closed
+    expect(await run(path)).toMatchObject({ ended: false, stdout: '' })
+  })
+
+  it('expires idle control connections even if no periodic pin refresh is due', async () => {
+    const p = await managedPair()
+    p.sa.statusMs = 60000
+    const start = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+    try {
+      p.setPins([
+        p.guest,
+        { ...p.manager, manage: { guest: p.guest.name, expiresAt: start + 300 } },
+      ])
+      await p.fa.start()
+      await p.fb.start()
+      await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+      const path = join(p.sb.peerRoot, p.a.name, 'control.sock')
+      expect(await exchange(path, 'ready')).toBe('ready')
+      clock.mockReturnValue(start + 301)
+      await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(false))
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('blocks exec, control, jobs, logins, and forwards for collaborator peers while allowing authenticated sync', async () => {
     const p = await pair()
     pushedLogins.mockClear()

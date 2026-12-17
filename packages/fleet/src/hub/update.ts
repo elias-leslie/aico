@@ -22,7 +22,7 @@ import {
 } from '../releases'
 import { secretsDir } from '../secret-files'
 import { readSettings } from '../settings'
-import { readPins } from '../trust'
+import { effectivePeerRole, readPins } from '../trust'
 import { type RunResult, shellQuote } from './host-admin'
 import type { HubPorts, ReleaseIdentity } from './types'
 
@@ -397,10 +397,16 @@ export async function pushRelease(
   try {
     const settings = readSettings(process.env, '')
     const pins = settings ? readPins(settings.allowlist) : []
+    const recipient = pins.find((pin) => pin.name === target.entry.name)
+    if (
+      target.entry.peerHub ||
+      (settings && effectivePeerRole(recipient, settings) === 'collaborator')
+    )
+      return fail('An independent hub manages its own updates')
     if (
       !settings ||
       pins.find((pin) => pin.name === settings.machine)?.role !== 'full' ||
-      !pins.some((pin) => pin.name === target.entry.name)
+      !recipient
     )
       return fail('Only a full peer may update an approved machine')
     // A standby runs what it was given: without the signing key, sending is another host's job.

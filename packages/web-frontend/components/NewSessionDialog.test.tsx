@@ -528,87 +528,103 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
   })
 
-  it('keeps independent browser hubs separate from launch choices and filters by the chosen project', () => {
-    const hub = {
-      host: 'mac',
-      project: 'neri',
-      origin: 'https://mac.example.org',
-    }
-    hostState.browserHubs = [
-      hub,
-      { host: 'desk', project: 'aico', origin: 'https://desk.example.org' },
-    ]
-    hostState.unlinked = ['mac']
-    hostState.order = ['mac', 'davion-sidarli']
-    const { onStart } = renderDialog('neri')
-    const link = screen.getByRole('link')
-    expect(link).toHaveAttribute('href', hub.origin)
-    const machines = within(screen.getByRole('group', { name: 'Runs on' }))
-    expect(machines.queryByRole('button', { name: /mac/ })).toBeNull()
-    expect(machines.queryByRole('link')).toBeNull()
-    expect(screen.getByText(/mac opens separately/)).toBeVisible()
-    expect(
-      screen.getByRole('button', { name: /Start Claude Code in Neri/ }),
-    ).toBeEnabled()
-    fireEvent.click(screen.getByRole('radio', { name: /Aico/ }))
-    expect(screen.getByRole('link')).toHaveAttribute(
-      'href',
-      'https://desk.example.org',
-    )
-    expect(machines.queryByRole('button', { name: /mac/ })).toBeNull()
-    expect(onStart).not.toHaveBeenCalled()
-    expect(hostState.saveOrder).not.toHaveBeenCalled()
-  })
-
   it.each([false, true])(
-    'puts browser links first when no launch host exists (mobile %s)',
+    'uses the first linked VM for the normal agent flow, ignoring browser bookmarks (mobile %s)',
     (isMobile) => {
+      const mac = 'collab-nate-mbp'
+      const vm = 'collab-kasadis-gem'
       auth.isCollaborator = true
       hostState.hostname = null
-      hostState.unlinked = ['mac']
-      hostState.order = ['mac']
+      hostState.hosts = [
+        { name: vm, state: 'powered_off', canWake: true },
+        { name: mac, state: 'connected' },
+      ]
+      hostState.order = [mac, vm]
       hostState.browserHubs = [
-        { host: 'mac', project: 'neri', origin: 'https://mac.example.org' },
-        { host: 'desk', project: 'aico', origin: 'https://desk.example.org' },
+        { host: mac, project: 'neri', origin: 'https://mac.example.org' },
+      ]
+      hostProjects.lists[mac] = [
+        { id: 'neri', name: 'Neri', root_path: '/home/dev/neri' },
       ]
       const onStart = vi.fn<Start>()
-      const onClose = vi.fn()
       render(
         <NewSessionDialog
           isOpen
           isMobile={isMobile}
-          onClose={onClose}
+          onClose={vi.fn()}
           onStart={onStart}
           defaultProjectId="neri"
         />,
       )
-      expect(screen.getByRole('link')).toHaveAttribute(
-        'href',
-        'https://mac.example.org',
-      )
-      expect(screen.queryByRole('group', { name: 'Runs on' })).toBeNull()
-      expect(screen.queryByRole('button', { name: 'Pick a host' })).toBeNull()
-      fireEvent.click(screen.getByRole('button', { name: 'Done' }))
-      expect(onClose).toHaveBeenCalledOnce()
-      expect(onStart).not.toHaveBeenCalled()
-      expect(hostState.saveOrder).not.toHaveBeenCalled()
-    },
-  )
-
-  it.each(['loading', 'failed'])(
-    'hides cached browser hubs when host lookups are %s',
-    (state) => {
-      hostState.browserHubs = [
-        { host: 'mac', project: 'aico', origin: 'https://mac.example.org' },
-      ]
-      hostState.isLoading = state === 'loading'
-      hostState.isError = state === 'failed'
-      renderDialog('aico')
+      const machines = within(screen.getByRole('group', { name: 'Runs on' }))
+      const first = machines.getAllByRole('button')[0]
+      expect(first).toHaveAccessibleName(/collab-nate-mbp/)
+      expect(first).toHaveAttribute('aria-pressed', 'true')
       expect(screen.queryByRole('link')).toBeNull()
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: 'Start Claude Code in Neri on collab-nate-mbp',
+        }),
+      )
+      expect(onStart).toHaveBeenCalledExactlyOnceWith(
+        'neri',
+        '/home/dev/neri',
+        'claude-code',
+        mac,
+      )
     },
   )
 
-  it('shows the unlinked Mac and starts SeeYouSunday on the next wakeable VM without forwarding a local path', () => {
+  it('opens the normal picker for a requested shell, pins the host and waits for Start', () => {
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    hostState.order = ['davion-sidarli', 'lab']
+    const onStart = vi.fn<Start>()
+    render(
+      <NewSessionDialog
+        isOpen
+        onClose={vi.fn()}
+        onStart={onStart}
+        defaultShellHost="lab"
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Shell' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(screen.getByRole('button', { name: 'lab' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(onStart).not.toHaveBeenCalled()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start a shell in Neri on lab' }),
+    )
+    expect(onStart).toHaveBeenCalledExactlyOnceWith(
+      'neri',
+      '/home/u/neri',
+      'shell',
+      'lab',
+    )
+    expect(hostState.saveOrder).not.toHaveBeenCalled()
+  })
+
+  it('never substitutes a different host if Open shell loses access before the picker opens', () => {
+    hostState.order = ['davion-sidarli']
+    const onStart = vi.fn<Start>()
+    render(
+      <NewSessionDialog
+        isOpen
+        onClose={vi.fn()}
+        onStart={onStart}
+        defaultShellHost="lab"
+      />,
+    )
+    expect(screen.getByText(/lab is no longer listed/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it('keeps the unlinked Mac preferred until the user explicitly chooses the backup VM', () => {
     const mac = 'collab-nate-mbp'
     const vm = 'collab-kasadis-gem'
     projectState.projects = [
@@ -629,15 +645,16 @@ describe('NewSessionDialog', () => {
       machines.getByRole('button', { name: /collab-nate-mbp Not linked/ }),
     ).toBeDisabled()
     expect(
-      machines.getByRole('button', {
-        name: /collab-kasadis-gem Starts on demand/,
-      }),
+      machines.getByRole('button', { name: /collab-nate-mbp Not linked/ }),
     ).toHaveAttribute('aria-pressed', 'true')
-    expect(
-      screen.getByText(
-        /collab-nate-mbp is unavailable. Using collab-kasadis-gem/,
-      ),
-    ).toBeVisible()
+    const backup = machines.getByRole('button', {
+      name: /collab-kasadis-gem Starts on demand/,
+    })
+    expect(backup).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByText(/collab-nate-mbp isn’t linked yet/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    expect(onStart).not.toHaveBeenCalled()
+    fireEvent.click(backup)
     fireEvent.click(
       screen.getByRole('button', {
         name: 'Start Claude Code in SeeYouSunday on collab-kasadis-gem',
@@ -1109,7 +1126,7 @@ describe('NewSessionDialog', () => {
     )
   })
 
-  it('keeps a draft here if a refresh leaves only browser links', () => {
+  it('keeps a draft here if a refresh removes the last linked machine', () => {
     auth.isCollaborator = true
     hostState.hostname = null
     hostState.hosts = [{ name: 'lab', state: 'connected' }]
@@ -1132,10 +1149,7 @@ describe('NewSessionDialog', () => {
     hostState.hosts = []
     view.rerender(dialog())
     expect(screen.getByLabelText('First message')).toHaveValue('Stay on lab')
-    expect(screen.getByRole('link')).toHaveAttribute(
-      'href',
-      'https://mac.example.org',
-    )
+    expect(screen.queryByRole('link')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Refresh machines' }))
     expect(hostState.refetch).toHaveBeenCalledOnce()
     expect(onStart).not.toHaveBeenCalled()

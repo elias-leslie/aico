@@ -33,7 +33,8 @@ export class Connection {
   authenticated = false
   private hello = false
   private readonly blocked = new Set<string>()
-  private readonly peerKey: string
+  private readonly approvedPin: Pin
+  private expires?: NodeJS.Timeout
   private readonly decoder = new Decoder()
   private readonly channels = new Map<string, { type: ChannelKind; stream: Duplex }>()
 
@@ -51,7 +52,9 @@ export class Connection {
     )
       throw new Error('Peer key is not approved')
     this.peer = pin.name
-    this.peerKey = key
+    this.approvedPin = { ...pin, manage: pin.manage && { ...pin.manage } }
+    if (!this.approved()) throw new Error('Peer approval expired')
+    this.scheduleExpiry()
     const silence = setInterval(
       () => {
         if (Date.now() - this.lastSeen >= options.deadMs)
@@ -71,6 +74,7 @@ export class Connection {
     })
     socket.once('close', () => {
       clearInterval(silence)
+      clearTimeout(this.expires)
       for (const { stream } of this.channels.values())
         stream.destroy(new Error('Fleet link closed'))
       this.channels.clear()
@@ -93,13 +97,34 @@ export class Connection {
   }
 
   private approved(): boolean {
+    const grant = this.approvedPin.manage
+    if (grant?.expiresAt != null && Date.now() >= grant.expiresAt) return false
     try {
       return this.options
         .pins()
-        .some((pin) => pin.name === this.peer && pin.publicKey === this.peerKey)
+        .some(
+          (pin) =>
+            pin.name === this.peer &&
+            pin.publicKey === this.approvedPin.publicKey &&
+            pin.role === this.approvedPin.role &&
+            pin.manage?.guest === grant?.guest &&
+            pin.manage?.expiresAt === grant?.expiresAt,
+        )
     } catch {
       return false
     }
+  }
+
+  // Disconnect an idle view at expiry, including while the stream is backpressured.
+  private scheduleExpiry(): void {
+    const until = this.approvedPin.manage?.expiresAt
+    if (until == null) return
+    const remaining = until - Date.now()
+    if (remaining <= 0) {
+      this.socket.destroy(new Error('Guest management expired'))
+      return
+    }
+    this.expires = setTimeout(() => this.scheduleExpiry(), Math.min(remaining, 0x7fffffff)).unref()
   }
 
   recheck(): void {

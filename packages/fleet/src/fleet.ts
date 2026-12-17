@@ -30,7 +30,7 @@ import { guestPower, POWER_UNREAD_OFF, peerStatusRow, withHostPower } from './po
 import { type PveRequest, pveRequest } from './proxmox'
 import { pushToolLogins } from './secrets'
 import { type FleetSettings, localAddress, readSettings } from './settings'
-import { effectivePeerRole, FLEET_PEER_HEADER, type Pin, PinCache } from './trust'
+import { collabGuest, effectivePeerRole, FLEET_PEER_HEADER, type Pin, PinCache } from './trust'
 
 export { effectivePeerRole, FLEET_PEER_HEADER }
 
@@ -60,6 +60,30 @@ interface Forwarding {
 
 const FORWARDS_ASK_MS = 10_000
 const FORWARDS_BYTES = 4096
+
+/** A root-approved manager can use the guest's Tether and terminal, never the
+ * jobs, login, update or sync carriers. An empty sync list grants nothing by
+ * itself, including in the opposite direction on the principal. */
+export function collaboratorChannel(s: FleetSettings, pin: Pin, request: OpenChannel): boolean {
+  const peer = s.peers.find((entry) => entry.name === pin.name)
+  if (!pin.manage) return request.target === 'sync' && peer?.databases?.length !== 0
+  const { guest, expiresAt } = pin.manage
+  return (
+    pin.role === 'collaborator' &&
+    collabGuest.test(guest) &&
+    guest === s.machine &&
+    (expiresAt === null || expiresAt > Date.now()) &&
+    s.listen.address === '127.0.0.1' &&
+    peer?.wan === true &&
+    peer.peerHub === true &&
+    !peer.personal &&
+    peer.databases?.length === 0 &&
+    peer.tools?.length === 0 &&
+    !peer.syncUsers?.length &&
+    ((request.target === 'control' && request.type === 'control') ||
+      (request.target === 'exec' && request.type === 'terminal-view'))
+  )
+}
 
 function lastPower(
   reading: { at: number; value: ReadonlyMap<string, string> } | null | undefined,
@@ -353,6 +377,16 @@ export class Fleet {
       try {
         const connection = this.connections.get(name)
         if (!connection) throw new Error('Fleet peer is disconnected')
+        const peer = this.options.settings.peers.find((entry) => entry.name === name)
+        if (
+          peer?.wan &&
+          peer.peerHub &&
+          !peer.personal &&
+          peer.databases?.length === 0 &&
+          (this.pins().find((pin) => pin.name === name)?.manage ||
+            (target !== 'exec' && target !== 'control'))
+        )
+          return socket.destroy()
         const channel = connection.open({
           type: target === 'sync' ? 'sync' : argv ? 'terminal-view' : 'control',
           target: target === 'logins' ? 'jobs' : target,
@@ -413,7 +447,7 @@ export class Fleet {
           ? request.target === 'sync' ||
             request.target === 'forwards' ||
             (!hosted && (request.target === 'jobs' || request.target === 'tcp'))
-          : role === 'collaborator' && request.target === 'sync'
+          : role === 'collaborator' && !!pin && collaboratorChannel(s, pin, request)
     if (!pin || !role || !allowed) {
       channel.destroy(new Error('Peer role does not allow this action'))
       return

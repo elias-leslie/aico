@@ -13,6 +13,30 @@ export interface Pin {
   name: string
   publicKey: string
   role: FleetRole
+  /** The receiving guest grants this pinned machine session control as the guest user. */
+  manage?: { guest: string; expiresAt: number | null }
+}
+
+export const collabGuest = /^collab-[a-z0-9][a-z0-9-]{0,24}$/
+
+function management(value: unknown, role: FleetRole, name: string): Pin['manage'] {
+  if (value === undefined) return undefined
+  if (role !== 'collaborator' || !value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Invalid guest management grant')
+  const { guest, expiresAt } = value as Record<string, unknown>
+  if (
+    Object.keys(value).length !== 2 ||
+    typeof guest !== 'string' ||
+    guest === name ||
+    !collabGuest.test(guest) ||
+    (expiresAt !== null &&
+      (typeof expiresAt !== 'number' ||
+        !Number.isSafeInteger(expiresAt) ||
+        expiresAt <= 0 ||
+        !Number.isFinite(new Date(expiresAt).getTime())))
+  )
+    throw new Error('Invalid guest management grant')
+  return { guest, expiresAt }
 }
 
 export interface PeerRoleContext {
@@ -54,7 +78,7 @@ export function parsePins(value: unknown): Pin[] {
   const keys = new Set<string>()
   return value.map((entry: unknown) => {
     if (!entry || typeof entry !== 'object') throw new Error('Invalid fleet pin')
-    const { name, publicKey, role } = entry as Record<string, unknown>
+    const { name, publicKey, role, manage } = entry as Record<string, unknown>
     if (
       typeof name !== 'string' ||
       !validName(name) ||
@@ -71,7 +95,8 @@ export function parsePins(value: unknown): Pin[] {
     if (names.has(name) || keys.has(publicKey)) throw new Error('Duplicate fleet identity')
     names.add(name)
     keys.add(publicKey)
-    return { name, publicKey, role }
+    const grant = management(manage, role, name)
+    return { name, publicKey, role, ...(grant && { manage: grant }) }
   })
 }
 export function parseAllowlist(value: unknown): Allowlist {

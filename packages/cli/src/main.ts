@@ -20,6 +20,7 @@ import {
   passiveHelp,
 } from './extensions'
 import { HOST_STEWARD, notify } from './notify'
+import { remoteCommand } from './remote'
 
 export type Run = (argv: string[], env: NodeJS.ProcessEnv) => Promise<number>
 export const run: Run = (argv, env) =>
@@ -769,6 +770,12 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
         err,
       })
     if (verb === 'monitor') return await monitorCommand(cli, rest)
+    if (verb === 'aico' && rest[0] === 'remote')
+      return await remoteCommand(rest.slice(1), {
+        out,
+        project: explicitProject ? (projectId ?? undefined) : undefined,
+        create: (params) => main(['aico', 'create', ...params], options),
+      })
     if (verb === 'aico')
       return execute(['python3', join(root, config.rootHelper), ...rest], {
         ...cli.selectedEnv,

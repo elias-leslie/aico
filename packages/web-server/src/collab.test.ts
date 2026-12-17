@@ -1638,8 +1638,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           items: remote ? [{ name: host }] : [],
           work: [{ host, project, expiresAt: grant.expiresAt }],
         })
-        if (remote) expect(roster).toMatchObject({ browserHubs: [shortcut] })
-        else expect(roster).not.toHaveProperty('browserHubs')
+        expect(roster).not.toHaveProperty('browserHubs')
         const placementPath = `/v1/projects?placement=1${remote ? `&host=${host}` : ''}`
         tether.hostAnswers.set(`GET ${placementPath}`, {
           status: 200,

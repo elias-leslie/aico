@@ -1,6 +1,5 @@
 'use client'
 
-import { useMemo } from 'react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
   HOST_STATE_LABELS,
@@ -42,11 +41,13 @@ export function bestMachine(
   return match || (project ? undefined : ranked[0])
 }
 
-/** Use the first viable choice, never silently add another machine to the order. */
+/** An authorized but unlinked preference keeps its place until the user
+ * picks a different machine. It says nothing about the VM's power state. */
 export function preferredMachine(
   order: string[],
   hosts: HostRoster['items'],
-  local?: string,
+  local: string | undefined,
+  unlinked: string[],
 ) {
   if (!order.length)
     return (
@@ -57,7 +58,7 @@ export function preferredMachine(
     )
   return (
     order.find((name) => {
-      if (name === local) return true
+      if (name === local || unlinked.includes(name)) return true
       const peer = hosts.find((host) => host.name === name)
       return (
         peer?.state === 'connected' ||
@@ -67,24 +68,6 @@ export function preferredMachine(
       )
     }) ?? null
   )
-}
-
-function validHubs(hubs: HostRoster['browserHubs']) {
-  if (!Array.isArray(hubs)) return []
-  return hubs.filter((hub) => {
-    if (!hub?.project || !hub.host) return false
-    try {
-      const url = new URL(hub.origin)
-      return (
-        url.protocol === 'https:' &&
-        url.origin === hub.origin &&
-        !url.port &&
-        url.hostname.startsWith(hub.host + '.')
-      )
-    } catch {
-      return false
-    }
-  })
 }
 
 /** The picker and the sidebar always show the same personal launch destinations. */
@@ -99,32 +82,25 @@ export function useSessionMachines(open: boolean, starting = false) {
   )
   const usableRoster = identified && !roster.isError && !roster.isLoading
   const hosts = usableRoster ? roster.hosts : []
+  const unlinked = usableRoster ? roster.unlinked : []
   const localName = usableRoster ? roster.hostname : undefined
   const { guests } = useMachineGuests(false, open && owner && !!localName)
-  const browserHubs = useMemo(
-    () => (usableRoster ? validHubs(roster.browserHubs) : []),
-    [usableRoster, roster.browserHubs],
-  )
-  // Check the full roster before filtering links by project. Switching
-  // projects must never turn a browser bookmark into a launch candidate.
-  const opensSeparately = (name: string) =>
-    roster.unlinked.includes(name) &&
-    browserHubs.some((hub) => hub.host === name)
   const machines: SessionMachine[] = [
     ...(localName
       ? [{ name: localName, label: localName, state: 'connected' as const }]
       : []),
     ...hosts.map((item) => ({ ...item, label: item.hostname || item.name })),
-    ...(usableRoster
-      ? roster.unlinked
-          .filter((name) => !opensSeparately(name))
-          .map((name) => ({
-            name,
-            label: name,
-            state: 'unlinked' as const,
-          }))
-      : []),
+    ...unlinked.map((name) => ({
+      name,
+      label: name,
+      state: 'unlinked' as const,
+    })),
   ]
+  const ranks = new Map(roster.order.map((name, index) => [name, index]))
+  machines.sort(
+    (a, b) =>
+      (ranks.get(a.name) ?? ranks.size) - (ranks.get(b.name) ?? ranks.size),
+  )
   for (const machine of machines) {
     const guest =
       owner &&
@@ -142,10 +118,8 @@ export function useSessionMachines(open: boolean, starting = false) {
     owner,
     usableRoster,
     hosts,
+    unlinked,
     localName,
     machines,
-    browserHubs,
-    opensSeparately,
-    browserOnly: !localName && !hosts.length && browserHubs.length > 0,
   }
 }

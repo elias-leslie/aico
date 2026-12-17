@@ -4,6 +4,32 @@ import { enrollmentCode, fingerprint, publicKeyOf } from '../identity'
 import { approvedEnrollment, enrollmentBody, enrollmentQuestion, runFleet } from './fleet-cli'
 import { TEST_PORTS } from './testing'
 
+it('binds explicit management approval to the guest, manager, key and exact term', () => {
+  const pin = {
+    name: 'manager',
+    role: 'collaborator' as const,
+    publicKey: publicKeyOf(generateKeyPairSync('ed25519').publicKey),
+    manage: { guest: 'collab-device', expiresAt: null },
+  }
+  const ask = {
+    body: enrollmentBody(pin),
+    question: enrollmentQuestion(pin),
+    state: 'answered',
+    answer: 'Approve',
+  }
+  expect(ask.question).toContain('control sessions on collab-device until revoked')
+  expect(ask.body).toContain(fingerprint(pin.publicKey))
+  expect(approvedEnrollment(pin, ask)).toBe(true)
+  expect(approvedEnrollment({ ...pin, manage: undefined }, ask)).toBe(false)
+  expect(
+    approvedEnrollment({ ...pin, manage: { ...pin.manage, guest: 'collab-other' } }, ask),
+  ).toBe(false)
+  expect(
+    approvedEnrollment({ ...pin, manage: { ...pin.manage, expiresAt: Date.now() + 1000 } }, ask),
+  ).toBe(false)
+  expect(approvedEnrollment({ ...pin, name: 'another-manager' }, ask)).toBe(false)
+})
+
 it('requires the exact machine, short code and an answered Approve ask', () => {
   const pin = {
     name: 'peer',

@@ -9,15 +9,16 @@ import {
   Monitor,
   Plus,
   RefreshCw,
+  SquareTerminal,
 } from 'lucide-react'
 import { useState } from 'react'
+import { requestShell } from '@/lib/frame/new-session-request'
 import {
   bestMachine,
   machineStatus,
   preferredMachine,
   type useSessionMachines,
 } from '@/lib/hooks/use-session-machines'
-import { BrowserHubs, BrowserMachines } from './BrowserHubs'
 import { MachineSharing } from './MachineSharing'
 import { SheetTitleBar } from './SheetChrome'
 
@@ -57,7 +58,7 @@ export function SessionHostOrder({
     ? null
     : best
       ? bestMachine(roster.ranked, projectId)?.host
-      : preferredMachine(names, hosts, localName)
+      : preferredMachine(names, hosts, localName, roster.unlinked)
   const destination = machines.find((m) => m.name === preview)
   const close = () => {
     setDraft(null)
@@ -66,15 +67,6 @@ export function SessionHostOrder({
     setError('')
     onClose?.()
   }
-  if (onClose && roster.browserOnly)
-    return (
-      <BrowserMachines
-        title="My machines"
-        hubs={roster.browserHubs}
-        onClose={close}
-        refresh={() => void refetch()}
-      />
-    )
   const others = machines.filter((m) => !names.includes(m.name))
   const move = (index: number, offset: number) => {
     const next = [...names]
@@ -98,6 +90,10 @@ export function SessionHostOrder({
   function row(name: string, rank?: number) {
     const machine = machines.find((m) => m.name === name)
     const label = machine?.label ?? name
+    const canStart =
+      machine?.state === 'connected' ||
+      (machine?.canWake &&
+        (machine.state === 'powered_off' || machine.state === 'offline'))
     return (
       <li
         key={name}
@@ -130,14 +126,28 @@ export function SessionHostOrder({
                     machine.canWake &&
                     !machine.wake
                   ? 'Off · Starts on demand'
-                  : roster.opensSeparately(name)
-                    ? 'Opens separately'
-                    : machine
-                      ? machineStatus(machine)
-                      : 'No longer available'}
+                  : machine
+                    ? machineStatus(machine)
+                    : 'No longer available'}
               {machine?.detail && ` · ${machine.detail}`}
             </span>
           </span>
+          {onClose && canStart && (
+            <button
+              type="button"
+              className="inline-flex min-h-8 items-center gap-1.5 text-xs font-medium text-(--lantern) hover:underline disabled:opacity-50"
+              aria-label={`Open shell on ${label}`}
+              aria-haspopup="dialog"
+              disabled={saving || changed}
+              onClick={() => {
+                close()
+                requestShell(name)
+              }}
+            >
+              <SquareTerminal size={15} aria-hidden="true" />
+              Open shell
+            </button>
+          )}
         </span>
         {rank !== undefined ? (
           <>
@@ -205,7 +215,7 @@ export function SessionHostOrder({
             <Dialog.Description className="text-sm text-(--mist)">
               {best
                 ? 'Aico compares your preferred machines for each new session. Your order breaks ties and covers missing readings.'
-                : 'New sessions use the first available machine in your order. A VM only wakes when you start a session.'}
+                : 'Choose where new sessions run. A VM only wakes when you start a session.'}
             </Dialog.Description>
             {usableRoster && (
               <div className="mt-3">
@@ -241,7 +251,9 @@ export function SessionHostOrder({
                     ? 'After saving'
                     : best
                       ? 'Current match'
-                      : 'Next session'}
+                      : destination?.state === 'unlinked'
+                        ? 'First choice'
+                        : 'Next session'}
                 </p>
                 <p className="text-sm font-medium wrap-anywhere">
                   {isError
@@ -255,6 +267,11 @@ export function SessionHostOrder({
                             ? 'Choose a machine at launch'
                             : 'No machines available'))}
                 </p>
+                {destination?.state === 'unlinked' && (
+                  <p className="text-xs text-(--beacon)">
+                    Not linked yet. You can pick another machine in New session.
+                  </p>
+                )}
               </div>
               <button
                 type="button"
@@ -301,9 +318,6 @@ export function SessionHostOrder({
                     <h3 className="lantern-sec mt-4">Other machines</h3>
                     <ul>{others.map((m) => row(m.name))}</ul>
                   </>
-                )}
-                {onClose && (
-                  <BrowserHubs hubs={roster.browserHubs} className="mt-4" />
                 )}
               </>
             )}

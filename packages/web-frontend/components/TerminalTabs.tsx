@@ -102,8 +102,10 @@ export function TerminalTabs({
   useMarkActiveSeen(activeSessionId)
   // "New session here" on a quiet project opens the dialog on that project.
   const [requestedProject, setRequestedProject] = useState<string | null>(null)
-  useNewSessionRequests((id) => {
+  const [shellHost, setShellHost] = useState<string>()
+  useNewSessionRequests((id, host) => {
     setRequestedProject(id)
+    setShellHost(host)
     handleOpenTerminalManager()
   })
   // A sign-in session opened from Hosts ends: check that host's sign-in again.
@@ -255,13 +257,17 @@ export function TerminalTabs({
             isOpen={showTerminalManager}
             onClose={() => {
               setRequestedProject(null)
+              setShellHost(undefined)
               handleCloseTerminalManager()
             }}
+            defaultShellHost={shellHost}
             defaultProjectId={
-              requestedProject ??
-              sessions.find((session) => session.id === activeSessionId)
-                ?.project_id ??
-              projectId
+              shellHost
+                ? null
+                : (requestedProject ??
+                  sessions.find((session) => session.id === activeSessionId)
+                    ?.project_id ??
+                  projectId)
             }
             onStart={(projectId, rootPath, mode, host, name, firstMessage) =>
               handleNewTerminalForProject(

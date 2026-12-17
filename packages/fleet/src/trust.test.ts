@@ -13,6 +13,29 @@ it('requires an explicit approved role', () => {
   expect(parsePins([pin])).toEqual([pin])
   expect(() => parsePins([{ ...pin, role: undefined }])).toThrow('role')
 })
+it('binds guest management to an approved collaborator key and explicit expiry', () => {
+  const guest = 'collab-device'
+  const manager: Pin = { ...pin, role: 'collaborator', manage: { guest, expiresAt: null } }
+  const approved = addApprovedPin({ pins: [], usedAskIds: [] }, manager, 'new-ask')
+  expect(approved.pins).toEqual([manager])
+  const limited = { ...manager, manage: { guest, expiresAt: Date.now() + 1000 } }
+  expect(parsePins([limited])).toEqual([limited])
+  for (const manage of [
+    null,
+    {},
+    { guest },
+    { guest: 'workstation', expiresAt: null },
+    { guest, expiresAt: 'forever' },
+    { guest, expiresAt: 0 },
+    { guest, expiresAt: 1.5 },
+    { guest, expiresAt: 1e16 },
+    { guest, expiresAt: null, unknown: true },
+  ])
+    expect(() => parsePins([{ ...manager, manage }])).toThrow('grant')
+  for (const role of ['full', 'worker'])
+    expect(() => parsePins([{ ...manager, role }])).toThrow('grant')
+  expect(() => parsePins([{ ...manager, name: guest }])).toThrow('grant')
+})
 it('never reuses an approval after revocation or for a role change', () => {
   const approved = addApprovedPin({ pins: [], usedAskIds: [] }, pin, 'owner-yes')
   expect(() => addApprovedPin({ ...approved, pins: [] }, pin, 'owner-yes')).toThrow('already used')

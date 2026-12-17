@@ -189,7 +189,15 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
         onClick={() => setExpanded(!expanded)}
       >
         <Users size={17} aria-hidden="true" />
-        <span className="flex-1 font-medium">Session sharing</span>
+        <span className="flex-1 font-medium">
+          Session sharing
+          {!expanded && (
+            <span className="block text-xs font-normal text-(--mist)">
+              Let someone join or start sessions for a set time or until
+              revoked.
+            </span>
+          )}
+        </span>
         {!!grants.length && (
           <span className="status-chip">{grants.length} active</span>
         )}
@@ -201,7 +209,8 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
       </button>
       <div id={panel} hidden={!expanded}>
         <p className="mb-2 text-[13px] text-(--mist)">
-          Changes here take effect immediately.
+          Changes here take effect immediately. Each person shares their own
+          machines separately.
         </p>
         {sharing.isLoading && <p>Checking who can join…</p>}
         {sharing.isError && (
@@ -330,7 +339,7 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
             <p className="mt-2 text-(--mist)">
               {current.standby
                 ? 'Manage session sharing on the primary hub.'
-                : 'No eligible machines. A linked VM and a collaborator with access to its project are required.'}
+                : 'No new access to share here. Check project and machine permissions in Collaborators. For a separate Aico site, manage sharing there.'}
             </p>
           ))}
         {change.isError && (

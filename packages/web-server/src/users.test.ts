@@ -904,7 +904,7 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     }
   })
 
-  it('shows authorized browser shortcuts separately without granting placement or access', async () => {
+  it('ignores stale separate browser links when selecting a machine', async () => {
     vi.stubEnv('HOME', dir)
     try {
       const path = join(dir, '.config/aico/browser-hubs.json')
@@ -927,10 +927,7 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       tether.hostRows = []
       const before = (await httpRequest(port, 'GET', api, multi)).json
       save(link)
-      expect((await httpRequest(port, 'GET', api, multi)).json).toEqual({
-        ...before,
-        browserHubs: [link],
-      })
+      expect((await httpRequest(port, 'GET', api, multi)).json).toEqual(before)
       for (const headers of [nate, owner])
         expect((await httpRequest(port, 'GET', api, headers)).json.browserHubs).toBeUndefined()
       const hidden = async () =>

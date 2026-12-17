@@ -3,12 +3,14 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiFetch } from '@/lib/api-fetch'
+import { useNewSessionRequests } from '@/lib/frame/new-session-request'
 import { MyMachines } from './MyMachines'
 
 vi.mock('@/lib/api-fetch', () => ({ apiFetch: vi.fn() }))
@@ -53,68 +55,37 @@ const renderEditor = () => {
 const click = (name: string) =>
   fireEvent.click(screen.getByRole('button', { name }))
 
-it('opens only exact browser origins, keeping saved machine order and rechecking on refresh', async () => {
-  const hub = {
-    host: 'mac',
-    project: 'site',
-    origin: 'https://mac.example.org',
-  }
-  vi.mocked(apiFetch)
-    .mockResolvedValueOnce({
-      ...roster,
-      browserHubs: [
-        hub,
-        ...[
-          'javascript:alert(1)',
-          'http://mac.example.org',
-          'https://mac.example.org@other.example.org',
-          'https://other.example.org',
-          hub.origin + ':8080',
-          hub.origin + '/session',
-          hub.origin + '?project=site',
-          hub.origin + '#login',
-        ].map((origin) => ({ ...hub, origin })),
-      ],
-    })
-    .mockResolvedValueOnce(roster)
+it('keeps an unlinked first choice and never offers an old browser bookmark as a session target', async () => {
+  vi.mocked(apiFetch).mockResolvedValueOnce({
+    ...roster,
+    browserHubs: [
+      { host: 'mac', project: 'site', origin: 'https://mac.example.org' },
+    ],
+  })
   renderEditor()
-  const link = await screen.findByRole('link')
-  expect(link).toHaveAccessibleName(/mac.example.org site Opens in a new tab/)
-  expect(link).toHaveAttribute('href', hub.origin)
-  expect(link).toHaveAttribute('target', '_blank')
-  expect(link).toHaveAttribute('rel', 'noopener noreferrer')
-  expect(screen.getByText('Opens separately')).toBeVisible()
-  expect(screen.getByRole('status')).toHaveTextContent('guest')
-  expect(screen.getByRole('button', { name: 'Save order' })).toBeDisabled()
-  expect(apiFetch).toHaveBeenCalledTimes(1)
-  click('Refresh machines')
-  await screen.findByText('Not linked')
+  const status = await screen.findByRole('status')
+  await waitFor(() => expect(status).toHaveTextContent('mac'))
+  expect(status).toHaveTextContent('Not linked yet')
+  expect(status).not.toHaveTextContent('guest')
   expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Open shell on mac' })).toBeNull()
+  expect(
+    screen.getByRole('button', { name: 'Open shell on desk' }),
+  ).toBeEnabled()
+  expect(apiFetch).toHaveBeenCalledOnce()
 })
 
-it('shows only the browser link and refresh when there are no launch targets', async () => {
-  vi.mocked(apiFetch)
-    .mockResolvedValueOnce({
-      ...roster,
-      items: [],
-      order: ['mac'],
-      browserHubs: [
-        { host: 'mac', project: 'site', origin: 'https://mac.example.org' },
-      ],
-    })
-    .mockResolvedValueOnce(roster)
-  renderEditor()
-  expect(await screen.findByRole('link')).toHaveAttribute(
-    'href',
-    'https://mac.example.org',
+it('requests a shell on the selected host with no preference change or browser navigation', async () => {
+  vi.mocked(apiFetch).mockResolvedValueOnce(roster)
+  const onRequest = vi.fn()
+  renderHook(() => useNewSessionRequests(onRequest))
+  const close = renderEditor()
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Open shell on guest' }),
   )
-  expect(screen.queryByText('Best available')).toBeNull()
-  expect(screen.queryByText('Next session')).toBeNull()
-  expect(screen.queryByRole('button', { name: 'Save order' })).toBeNull()
-  click('Refresh machines')
-  expect(await screen.findByRole('status')).toHaveTextContent('guest')
-  expect(screen.queryByRole('link')).toBeNull()
-  expect(apiFetch).toHaveBeenCalledTimes(2)
+  expect(close).toHaveBeenCalledOnce()
+  expect(onRequest).toHaveBeenCalledExactlyOnceWith(null, 'guest')
+  expect(apiFetch).toHaveBeenCalledOnce()
 })
 
 it('opts in to Best available without replacing the existing order', async () => {
@@ -142,14 +113,14 @@ it('opts in to Best available without replacing the existing order', async () =>
   )
 })
 
-it('shows the real fallback, previews the draft, and saves only the chosen order on the current account', async () => {
+it('keeps the preferred machine, previews the draft, and saves only the chosen order on the current account', async () => {
   vi.mocked(apiFetch)
     .mockResolvedValueOnce(roster)
     .mockResolvedValueOnce({ ...roster, order: ['desk', 'guest'] })
   const close = renderEditor()
   expect(await screen.findByText('Not linked')).toBeVisible()
   expect(screen.getByText('Off · Starts on demand')).toBeVisible()
-  expect(screen.getByRole('status')).toHaveTextContent('guest')
+  expect(screen.getByRole('status')).toHaveTextContent('mac')
   click('Add desk to preferred order')
   click('Move desk up')
   click('Remove mac from preferred order')
@@ -207,7 +178,9 @@ it('refreshes live connection status without changing preferences or waking a VM
   await screen.findByText('Not linked')
   click('Refresh machines')
   await waitFor(() =>
-    expect(screen.getByRole('status')).toHaveTextContent('mac'),
+    expect(
+      screen.getByRole('button', { name: 'Open shell on mac' }),
+    ).toBeVisible(),
   )
   expect(screen.getByRole('button', { name: 'Save order' })).toBeDisabled()
   expect(vi.mocked(apiFetch).mock.calls.map(([url]) => url)).toEqual([

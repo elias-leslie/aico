@@ -56,6 +56,14 @@ const entry = {
 } as HostEntry
 const target = { entry, control: '/test/exec.sock', instance: 'default' }
 const id = '11111111-1111-1111-1111-111111111111'
+it('does not send an updater to a collaborator with a shell link', async () => {
+  mocks.pins.mockReturnValue([
+    { name: machine, role: 'full' },
+    { name: 'worker', role: 'collaborator' },
+  ])
+  expect((await pushRelease(release, target, PORTS)).output).toContain('independent')
+  expect(mocks.exec).not.toHaveBeenCalled()
+})
 function put(path: string, text: string, mode = 0o644) {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, text, { mode })

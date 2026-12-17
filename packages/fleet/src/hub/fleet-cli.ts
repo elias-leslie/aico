@@ -35,10 +35,17 @@ async function input(limit: number): Promise<string> {
 }
 
 export function enrollmentQuestion(pin: Pin): string {
+  if (pin.manage) {
+    const until =
+      pin.manage.expiresAt === null ? 'revoked' : new Date(pin.manage.expiresAt).toISOString()
+    return `Allow ${pin.name} to run commands and control sessions on ${pin.manage.guest} until ${until} (code ${enrollmentCode(pin.name, pin.publicKey)})?`
+  }
   return `Allow ${pin.name} to join Aico as ${pin.role} with key ${fingerprint(pin.publicKey)} (code ${enrollmentCode(pin.name, pin.publicKey)})?`
 }
 
 export function enrollmentBody(pin: Pin): string {
+  if (pin.manage)
+    return `This grants ${pin.name} the VM user's shell, files and signed-in tools across all projects on ${pin.manage.guest}. Removing the grant disconnects the link. Already started work may continue. Check key ${fingerprint(pin.publicKey)} before approving.`
   return `Role: ${pin.role}. Compare this machine’s code and full key fingerprint before approving.\nPublic key: ${pin.publicKey}`
 }
 
@@ -160,6 +167,9 @@ export async function runFleet(
       'Usage: tether fleet identity ROLE | enroll PUBLIC_FILE | approve PUBLIC_FILE ASK_ID ALLOWLIST | exec SOCKET -- COMMAND [ARGS]',
     )
     io.out(
+      'Guest control: tether fleet identity collaborator --manage GUEST (--until-revoked | --expires-at UNIX_MS)',
+    )
+    io.out(
       'Also: push-logins MACHINE [TOOL] | login-status | tool TOOL -- COMMAND [ARGS] | sign-update RELEASE | push-update MACHINE RELEASE [INSTANCE]',
     )
     return command ? 0 : 2
@@ -174,12 +184,38 @@ export async function runFleet(
     const role = rest[0]
     if (role !== 'full' && role !== 'worker' && role !== 'collaborator')
       throw new Error('Usage: tether fleet identity full|worker|collaborator')
+    let manage: Pin['manage']
+    if (rest.length > 1) {
+      const [, flag, guest, duration, ms] = rest
+      if (
+        role !== 'collaborator' ||
+        flag !== '--manage' ||
+        !guest ||
+        !(
+          (duration === '--until-revoked' && rest.length === 4) ||
+          (duration === '--expires-at' &&
+            rest.length === 5 &&
+            ms &&
+            /^\d+$/.test(ms) &&
+            Number(ms) > Date.now())
+        )
+      )
+        throw new Error(
+          'Usage: tether fleet identity collaborator --manage GUEST (--until-revoked | --expires-at UNIX_MS)',
+        )
+      manage = { guest, expiresAt: duration === '--until-revoked' ? null : Number(ms) }
+    }
     const identity = loadIdentity(aicoDataDir(), machineName(hostname()))
+    const pin = {
+      name: identity.name,
+      role,
+      publicKey: identity.publicKey,
+      ...(manage && { manage }),
+    }
+    parsePins([pin])
     io.out(
       JSON.stringify({
-        name: identity.name,
-        role,
-        publicKey: identity.publicKey,
+        ...pin,
         code: enrollmentCode(identity.name, identity.publicKey),
       }),
     )
@@ -190,6 +226,12 @@ export async function runFleet(
     if (!path) throw new Error('Give the public enrollment file')
     const [pin] = parsePins([JSON.parse(readFileSync(path, 'utf8'))])
     if (!pin) throw new Error('Missing public enrollment identity')
+    if (
+      pin.manage &&
+      (pin.manage.guest !== machineName(hostname()) ||
+        (pin.manage.expiresAt !== null && pin.manage.expiresAt <= Date.now()))
+    )
+      throw new Error('This management request expired or belongs to a different guest.')
     if (command === 'enroll') {
       const answer = await ports.callSocket('POST', '/v1/asks', {
         question: enrollmentQuestion(pin),
