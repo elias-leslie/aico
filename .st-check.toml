@@ -66,7 +66,7 @@ kind = "check"
 coverage = "full"
 quick = true
 quick_paths = ["scripts/collab*", "scripts/setup-assist*", "scripts/vitest.config.mjs", "scripts/install.sh", "docs/collab/lima-collab.yaml", "native/hook/install.sh"]
-argv = ["bash", "-ec", "python3 -B scripts/collab-toolkit.test.py && node_modules/.bin/vitest run --config scripts/vitest.config.mjs"]
+argv = ["bash", "-ec", "python3 -B scripts/collab-toolkit.test.py && python3 -B scripts/collab-clis.test.py && node_modules/.bin/vitest run --config scripts/vitest.config.mjs"]
 
 [[native.stages]]
 id = "tsc"

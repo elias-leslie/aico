@@ -25,6 +25,11 @@
       }
     }
   },
+  "guestClis": {
+    "codex": "@openai/codex@0.178.0",
+    "pi": "@earendil-works/pi-coding-agent@1.10.0",
+    "gemini": "@google/gemini-cli@0.74.0"
+  },
   "skills": [
     "codebase-design", "design-evidence-review", "diagnosing-bugs", "diagrams",
     "domain-modeling", "firecrawl", "improve-codebase-architecture", "orchestrate",
