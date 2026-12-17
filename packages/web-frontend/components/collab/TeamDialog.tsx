@@ -23,6 +23,7 @@ import {
 import { TeamAvatar } from './TeamConversation'
 import { TeamMessages } from './TeamMessages'
 import { TeamReview } from './TeamReview'
+import type { ReviewVersion } from './TeamReviewData'
 import { splitTopic, TeamTopics, validTopic } from './TeamTopics'
 import { TeamWork } from './TeamWork'
 import { extractClipboardFiles } from './team-clipboard'
@@ -241,9 +242,14 @@ export function TeamView({
   const [hidePeople, setHidePeople] = useState(false)
   const hasDraft =
     Object.values(drafts).some(
-      (d) => d.text || d.files.length || d.notify.length || d.sending,
+      (d) =>
+        d.text || d.files.length || d.notify.length || d.sending || d.reviewPin,
     ) || Object.values(replies).some(Boolean)
   const draft = drafts[draftKey] ?? emptyDraft
+  const [revising, setRevising] = useState<{
+    key: string
+    version: ReviewVersion
+  }>()
   const save = (next: TeamDraft) =>
     setDrafts((current) => ({ ...current, [draftKey]: next }))
   const online = team?.members
@@ -400,6 +406,34 @@ export function TeamView({
                     <TeamReview
                       project={project.id}
                       roomId={team.roomId}
+                      revise={
+                        revising?.key === draftKey
+                          ? revising.version
+                          : undefined
+                      }
+                      clearRevision={() => setRevising(undefined)}
+                      attachmentCount={draft.files.length}
+                      maxFileBytes={team.maxFileBytes}
+                      addReview={
+                        !draft.review
+                          ? (review, files) => {
+                              save({
+                                ...draft,
+                                review,
+                                files: [
+                                  ...draft.files,
+                                  ...files.map((file, index) => ({
+                                    file,
+                                    key: review.captures[index].key,
+                                  })),
+                                ],
+                                attempt: undefined,
+                                error: undefined,
+                              })
+                              composerRef.current?.focus()
+                            }
+                          : undefined
+                      }
                       add={(text) => {
                         save({
                           ...draft,
@@ -442,6 +476,54 @@ export function TeamView({
                 choose={choose}
                 searching={searching}
                 closeSearch={() => setSearching(false)}
+                reviewDraft={(subject) => {
+                  const target =
+                    drafts[JSON.stringify([project.id, roomId, subject])]
+                  return {
+                    capture: !target?.sending && !target?.review,
+                    pin: !target?.sending && !target?.reviewPin,
+                  }
+                }}
+                revise={
+                  canPaste
+                    ? (version, subject) => {
+                        setRevising({
+                          key: JSON.stringify([project.id, roomId, subject]),
+                          version,
+                        })
+                        if (subject !== topic) choose(subject)
+                      }
+                    : undefined
+                }
+                addPin={
+                  canPaste
+                    ? (pin, comment, subject) => {
+                        const target = JSON.stringify([
+                          project.id,
+                          roomId,
+                          subject,
+                        ])
+                        setDrafts((old) => {
+                          const previous = old[target] ?? emptyDraft
+                          if (previous.sending || previous.reviewPin) return old
+                          return {
+                            ...old,
+                            [target]: {
+                              ...previous,
+                              text: [previous.text.trimEnd(), comment.trim()]
+                                .filter(Boolean)
+                                .join('\n\n'),
+                              reviewPin: pin,
+                              attempt: undefined,
+                              error: undefined,
+                            },
+                          }
+                        })
+                        if (subject !== topic) choose(subject)
+                        else composerRef.current?.focus()
+                      }
+                    : undefined
+                }
                 reply={
                   team.canSend && !local
                     ? (target) => {

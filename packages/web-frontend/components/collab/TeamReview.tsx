@@ -7,74 +7,18 @@ import { ArrowUpRight, Link2, X } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
 import styles from './TeamReview.module.css'
-
-interface ReviewSite {
-  name: string
-  origin: string
-  branch?: string
-}
-
-const manual = 'manual'
-const dnsLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-const privateName =
-  /(?:^|\.)(?:example|internal|invalid|lan|local|localhost|onion|test|home\.arpa)$/
-const controls = /[\p{Cc}\p{Cf}\u2028\u2029]/u
-
-function publicHttps(url: URL) {
-  return (
-    url.protocol === 'https:' &&
-    !url.username &&
-    !url.password &&
-    url.hostname.includes('.') &&
-    !/^[\d.]+$/.test(url.hostname) &&
-    !privateName.test(url.hostname) &&
-    url.hostname.split('.').every((label) => dnsLabel.test(label))
-  )
-}
-
-function safePath(path: string) {
-  if (!path.startsWith('/') || path.startsWith('//') || /[\s?#\\]/u.test(path))
-    return false
-  try {
-    const decoded = decodeURIComponent(path)
-    return (
-      !decoded.startsWith('//') &&
-      !controls.test(decoded) &&
-      !/[?#\\]/.test(decoded) &&
-      !decoded.split('/').some((part) => part === '.' || part === '..') &&
-      maskKnownSecrets(decoded) === decoded
-    )
-  } catch {
-    return false
-  }
-}
-
-function pageUrl(address: string, source: string) {
-  const input = address.trim()
-  const match = /^https:\/\/[^/?#\s\\]+(\/[^?#]*)?$/i.exec(input)
-  const path =
-    source === manual ? (match ? (match[1] ?? '/') : '') : input || '/'
-  if (!safePath(path)) return null
-  const href = source === manual ? input : source + path
-  if (
-    controls.test(href) ||
-    maskKnownSecrets(href) !== href ||
-    !URL.canParse(href)
-  )
-    return null
-  const url = new URL(href)
-  return publicHttps(url) && !url.search && !url.hash ? url : null
-}
-
-function safeLabel(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    !!value.trim() &&
-    !controls.test(value) &&
-    !/[<>]|:\/\//.test(value) &&
-    maskKnownSecrets(value) === value
-  )
-}
+import {
+  type ReviewSite,
+  TeamReviewCaptureFields,
+} from './TeamReviewCaptureFields'
+import {
+  type CaptureDraft,
+  manual,
+  pageUrl,
+  publicHttps,
+  type ReviewVersion,
+  safeLabel,
+} from './TeamReviewData'
 
 function validSites(raw: ReviewSite[]) {
   const found = new Map<string, ReviewSite>()
@@ -103,11 +47,12 @@ function ReviewFields({
   project,
   roomId,
   add,
-}: {
-  project: string
-  roomId: string
-  add: (text: string) => void
-}) {
+  addReview,
+  attachmentCount,
+  maxFileBytes,
+  revise,
+}: TeamReviewProps) {
+  const [captures, setCaptures] = useState(!!revise)
   const pageErrorId = useId()
   const commitErrorId = useId()
   const [selected, setSelected] = useState<string | null>(null)
@@ -182,153 +127,202 @@ function ReviewFields({
           </button>
         </div>
       )}
-      <div className={styles.fields}>
-        {configured.length > 0 && (
-          <label>
-            Preview site
-            <select
-              value={source}
-              onChange={(event) => setSelected(event.target.value)}
-            >
-              {configured.map(({ origin, name }) => (
-                <option value={origin} key={origin}>
-                  {name}
-                </option>
-              ))}
-              <option value={manual}>Paste a link</option>
-            </select>
-          </label>
-        )}
-        <label>
-          {pasteLink ? 'Preview URL' : 'Page path'}
-          <input
-            type="text"
-            inputMode="url"
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder={pasteLink ? 'https://preview.example.org/about' : '/'}
-            value={input}
-            aria-invalid={pageError}
-            aria-describedby={pageError ? pageErrorId : undefined}
-            onChange={(event) => {
-              setSelected(source)
-              const value = event.target.value
-              if (pasteLink) setAddress(value)
-              else if (/^https:\/\//i.test(value.trim())) {
-                setAddress(value)
-                setSelected(manual)
-              } else setPath(value)
-            }}
-          />
-          {pageError && (
-            <span className={styles.error} id={pageErrorId}>
-              {pasteLink
-                ? 'Use a public HTTPS link with only the page address.'
-                : 'Use a page path such as /about.'}
-            </span>
-          )}
-        </label>
-        <label>
-          Commit SHA <span className={styles.note}>(optional)</span>
-          <input
-            type="text"
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
-            value={commit}
-            aria-invalid={commitError}
-            aria-describedby={commitError ? commitErrorId : undefined}
-            onChange={(event) => setCommit(event.target.value)}
-          />
-          {commitError && (
-            <span className={styles.error} id={commitErrorId}>
-              Enter a commit SHA or leave this blank.
-            </span>
-          )}
-        </label>
-      </div>
-      {page && (
-        <div className={styles.reviewLinks}>
-          <a
-            className={styles.primary}
-            href={page.href}
-            target="_blank"
-            rel="noopener noreferrer"
+      {addReview && !revise && (
+        <div className={styles.mode} role="group" aria-label="Preview format">
+          <button
+            type="button"
+            className="lantern-btn small ghost"
+            aria-pressed={!captures}
+            onClick={() => setCaptures(false)}
           >
-            <span>Open preview</span>
-            <ArrowUpRight size={15} aria-hidden />
-            <small>{page.host + page.pathname}</small>
-          </a>
-          {others.length > 0 && (
-            <fieldset className={styles.comparisons}>
-              <legend>Compare the same page</legend>
-              {others.map(({ name, origin, branch }) => (
-                <div className={styles.comparison} key={origin}>
-                  <a
-                    href={origin + page.pathname}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <span>{name}</span>
-                    <ArrowUpRight size={13} aria-hidden />
-                    {branch && <small>{branch}</small>}
-                  </a>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={included.includes(origin)}
-                      onChange={(event) => {
-                        const checked = event.target.checked
-                        setIncluded((current) =>
-                          checked
-                            ? [...current, origin]
-                            : current.filter((item) => item !== origin),
-                        )
-                      }}
-                      aria-label={`Include ${name} in draft`}
-                    />
-                    Include
-                  </label>
-                </div>
-              ))}
-            </fieldset>
-          )}
+            Share links
+          </button>
+          <button
+            type="button"
+            className="lantern-btn small ghost"
+            aria-pressed={captures}
+            onClick={() => setCaptures(true)}
+          >
+            Review captures
+          </button>
         </div>
       )}
-      {tooLong && (
-        <p className={styles.error} role="status">
-          This is too long for one message. Try including fewer links.
-        </p>
+      {captures &&
+        addReview &&
+        (sites.isFetched ? (
+          <TeamReviewCaptureFields
+            configured={configured}
+            revise={revise}
+            attachmentCount={attachmentCount ?? 0}
+            maxFileBytes={maxFileBytes}
+            add={addReview}
+          />
+        ) : null)}
+      {!captures && (
+        <>
+          <div className={styles.fields}>
+            {configured.length > 0 && (
+              <label>
+                Preview site
+                <select
+                  value={source}
+                  onChange={(event) => setSelected(event.target.value)}
+                >
+                  {configured.map(({ origin, name }) => (
+                    <option value={origin} key={origin}>
+                      {name}
+                    </option>
+                  ))}
+                  <option value={manual}>Paste a link</option>
+                </select>
+              </label>
+            )}
+            <label>
+              {pasteLink ? 'Preview URL' : 'Page path'}
+              <input
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={
+                  pasteLink ? 'https://preview.example.org/about' : '/'
+                }
+                value={input}
+                aria-invalid={pageError}
+                aria-describedby={pageError ? pageErrorId : undefined}
+                onChange={(event) => {
+                  setSelected(source)
+                  const value = event.target.value
+                  if (pasteLink) setAddress(value)
+                  else if (/^https:\/\//i.test(value.trim())) {
+                    setAddress(value)
+                    setSelected(manual)
+                  } else setPath(value)
+                }}
+              />
+              {pageError && (
+                <span className={styles.error} id={pageErrorId}>
+                  {pasteLink
+                    ? 'Use a public HTTPS link with only the page address.'
+                    : 'Use a page path such as /about.'}
+                </span>
+              )}
+            </label>
+            <label>
+              Commit SHA <span className={styles.note}>(optional)</span>
+              <input
+                type="text"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                value={commit}
+                aria-invalid={commitError}
+                aria-describedby={commitError ? commitErrorId : undefined}
+                onChange={(event) => setCommit(event.target.value)}
+              />
+              {commitError && (
+                <span className={styles.error} id={commitErrorId}>
+                  Enter a commit SHA or leave this blank.
+                </span>
+              )}
+            </label>
+          </div>
+          {page && (
+            <div className={styles.reviewLinks}>
+              <a
+                className={styles.primary}
+                href={page.href}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span>Open preview</span>
+                <ArrowUpRight size={15} aria-hidden />
+                <small>{page.host + page.pathname}</small>
+              </a>
+              {others.length > 0 && (
+                <fieldset className={styles.comparisons}>
+                  <legend>Compare the same page</legend>
+                  {others.map(({ name, origin, branch }) => (
+                    <div className={styles.comparison} key={origin}>
+                      <a
+                        href={origin + page.pathname}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <span>{name}</span>
+                        <ArrowUpRight size={13} aria-hidden />
+                        {branch && <small>{branch}</small>}
+                      </a>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={included.includes(origin)}
+                          onChange={(event) => {
+                            const checked = event.target.checked
+                            setIncluded((current) =>
+                              checked
+                                ? [...current, origin]
+                                : current.filter((item) => item !== origin),
+                            )
+                          }}
+                          aria-label={`Include ${name} in draft`}
+                        />
+                        Include
+                      </label>
+                    </div>
+                  ))}
+                </fieldset>
+              )}
+            </div>
+          )}
+          {tooLong && (
+            <p className={styles.error} role="status">
+              This is too long for one message. Try including fewer links.
+            </p>
+          )}
+          <div className={styles.actions}>
+            <button
+              className="lantern-btn primary"
+              type="button"
+              disabled={!text || tooLong}
+              onClick={() => add(text)}
+            >
+              Add to draft
+            </button>
+          </div>
+        </>
       )}
-      <div className={styles.actions}>
-        <button
-          className="lantern-btn primary"
-          type="button"
-          disabled={!text || tooLong}
-          onClick={() => add(text)}
-        >
-          Add to draft
-        </button>
-      </div>
     </>
   )
 }
 
-export function TeamReview({
-  project,
-  roomId,
-  add,
-}: {
+interface TeamReviewProps {
   project: string
   roomId: string
   add: (text: string) => void
-}) {
+  addReview?: (draft: CaptureDraft, files: File[]) => void
+  attachmentCount?: number
+  maxFileBytes?: number
+  revise?: ReviewVersion
+  clearRevision?: () => void
+}
+
+export function TeamReview(props: TeamReviewProps) {
+  const { project, roomId, add, addReview, revise, clearRevision } = props
   const [open, setOpen] = useState(false)
   const added = useRef(false)
 
+  const close = () => {
+    setOpen(false)
+    clearRevision?.()
+  }
+
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root
+      open={open || !!revise}
+      onOpenChange={(value) => (value ? setOpen(true) : close())}
+    >
       <Dialog.Trigger asChild>
         <button
           className={`lantern-btn small ghost ${styles.trigger}`}
@@ -351,7 +345,9 @@ export function TeamReview({
           }}
         >
           <header className={styles.header}>
-            <Dialog.Title>Share preview</Dialog.Title>
+            <Dialog.Title>
+              {revise ? 'Add review revision' : 'Share preview'}
+            </Dialog.Title>
             <Dialog.Close
               className="lantern-icon-btn"
               aria-label="Close share preview"
@@ -360,12 +356,19 @@ export function TeamReview({
             </Dialog.Close>
           </header>
           <ReviewFields
-            key={JSON.stringify([project, roomId])}
-            project={project}
-            roomId={roomId}
+            key={JSON.stringify([project, roomId, revise?.id])}
+            {...props}
+            addReview={
+              addReview &&
+              ((draft, files) => {
+                added.current = true
+                close()
+                addReview(draft, files)
+              })
+            }
             add={(text) => {
               added.current = true
-              setOpen(false)
+              close()
               add(text)
             }}
           />

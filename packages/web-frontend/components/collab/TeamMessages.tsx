@@ -32,6 +32,14 @@ import {
 import { TeamDrive } from './TeamDrive'
 import { driveLinks, driveText } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
+import {
+  type ReviewPin,
+  type ReviewVersion,
+  readReviewText,
+  type SharedPin,
+  type SharedReview,
+} from './TeamReviewData'
+import { TeamReviewCard } from './TeamReviewViewer'
 import { splitTopic } from './TeamTopics'
 import { formatFileSize, isPreviewableImageType } from './team-clipboard'
 
@@ -305,10 +313,16 @@ export function TeamMessages({
   visible,
   read,
   reply,
+  addPin,
+  revise,
+  reviewDraft,
   searching,
   closeSearch,
 }: {
   reply?: (message: TeamMessage) => void
+  addPin?: (pin: ReviewPin, comment: string, subject: string) => void
+  revise?: (version: ReviewVersion, subject: string) => void
+  reviewDraft?: (subject: string) => { capture: boolean; pin: boolean }
   topic: string
   choose: (name: string) => void
   searching: boolean
@@ -396,11 +410,13 @@ export function TeamMessages({
     const messages = (local ? older : [...older, ...recent]).map((message) => {
       const text = driveText(message.text, 'href')
       const subject = splitTopic(text)
+      const review = readReviewText(subject.text)
       return {
         ...message,
         text,
         subject,
-        hasDrive: driveLinks(subject.text).length > 0,
+        review,
+        hasDrive: driveLinks(review.prose).length > 0,
       }
     })
     return { messages, olderCount: older.length }
@@ -419,6 +435,29 @@ export function TeamMessages({
       })
     } else setScrollback((previous) => (previous.length ? [] : previous))
   }, [pages.data, team.messages, local])
+  const reviews = useMemo(() => {
+    const versions = new Map<string, SharedReview[]>()
+    const notes = new Map<string, SharedPin[]>()
+    for (const message of messages) {
+      const subject = message.subject.topic
+      const { version, pins, prose } = message.review
+      if (version) {
+        const key = JSON.stringify([subject, version.id])
+        const list = versions.get(key) ?? []
+        list.push({ post: message, version })
+        versions.set(key, list)
+      }
+      if (pins.length) {
+        const key = subject
+        const list = notes.get(key) ?? []
+        list.push(
+          ...pins.map((pin) => ({ post: message, pin, comment: prose })),
+        )
+        notes.set(key, list)
+      }
+    }
+    return { versions, notes }
+  }, [messages])
   const query = filter.toLocaleLowerCase().trim()
   const filtered = searching && !!(query || sender || category !== 'all')
   const shown = filtered
@@ -666,7 +705,30 @@ export function TeamMessages({
           )}
           {shown.map((message, index) => {
             const mine = message.author === team.me
-            const { topic: subject, text } = message.subject
+            const { topic: subject } = message.subject
+            const { prose: text, version, pins } = message.review
+            const versions =
+              version &&
+              reviews.versions.get(JSON.stringify([subject, version.id]))
+            const review = versions?.find(({ post }) => post.id === message.id)
+            const available = review ? reviewDraft?.(subject) : undefined
+            const reviewedFiles = new Set(
+              version?.captures.map(({ file }) => file),
+            )
+            const attachments = message.attachments.filter(
+              ({ id }) => !reviewedFiles.has(id),
+            )
+            const remoteUrls = message.remoteFiles?.urls.filter(
+              (href) =>
+                ![...reviewedFiles].some((file) => href.endsWith(`/${file}`)),
+            )
+            const remoteFiles = message.remoteFiles &&
+              remoteUrls && {
+                count:
+                  message.remoteFiles.count -
+                  (message.remoteFiles.urls.length - remoteUrls.length),
+                urls: remoteUrls,
+              }
             const prev = shown[index - 1]
             const newDay = !prev || dayStamp(prev.at) !== dayStamp(message.at)
             const boundary = marker === message.id
@@ -730,6 +792,36 @@ export function TeamMessages({
                       {message.notified && <b>Mentioned you</b>}
                     </header>
                     {text && <MessageText text={text} />}
+                    {review && versions && (
+                      <TeamReviewCard
+                        project={project}
+                        review={review}
+                        versions={versions}
+                        notes={reviews.notes.get(subject) ?? []}
+                        revise={
+                          available?.capture && revise
+                            ? (next) => revise(next, subject)
+                            : undefined
+                        }
+                        addPin={
+                          available?.pin && addPin
+                            ? (point, comment) =>
+                                addPin(point, comment, subject)
+                            : undefined
+                        }
+                      />
+                    )}
+                    {pins.length > 0 && (
+                      <small>
+                        Review pin ·{' '}
+                        {pins
+                          .map(
+                            ({ slot, x, y }) =>
+                              `Capture ${slot ? 'B' : 'A'}, ${x}% across, ${y}% down`,
+                          )
+                          .join(' · ')}
+                      </small>
+                    )}
                     {message.hasDrive && <small>Drive access required</small>}
                     {mine && message.mentions?.length > 0 && (
                       <small>
@@ -740,10 +832,10 @@ export function TeamMessages({
                           .join(', ')}
                       </small>
                     )}
-                    {team.remote && message.attachments.length > 0 && (
+                    {team.remote && attachments.length > 0 && (
                       <small>Files on this hub only</small>
                     )}
-                    {message.attachments.map((item) => (
+                    {attachments.map((item) => (
                       <FileTile
                         key={item.id}
                         item={item}
@@ -752,8 +844,8 @@ export function TeamMessages({
                         onPreview={setLightbox}
                       />
                     ))}
-                    {message.remoteFiles && message.remoteFiles.count > 0 && (
-                      <RemoteFiles files={message.remoteFiles} />
+                    {remoteFiles && remoteFiles.count > 0 && (
+                      <RemoteFiles files={remoteFiles} />
                     )}
                   </div>
                   <MessageActions

@@ -195,3 +195,39 @@
 .comparison input[type="checkbox"] {
   min-height: auto;
 }
+
+.mode,
+.dimensions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mode button[aria-pressed="true"] {
+  color: var(--beacon);
+  border-color: var(--beacon);
+}
+
+.dimensions > * {
+  flex: 1 1 130px;
+}
+
+.captureFields {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 7px;
+}
+
+.captureFields small,
+.captureFields summary {
+  color: var(--mist);
+}
+
+.captureFields summary {
+  display: list-item;
+  cursor: pointer;
+}

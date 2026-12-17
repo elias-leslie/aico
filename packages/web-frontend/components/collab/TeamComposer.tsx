@@ -25,6 +25,12 @@ import { TeamDrive } from './TeamDrive'
 import { driveText, hasPrivateDriveLink } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
 import {
+  type CaptureDraft,
+  type ReviewPin,
+  reviewComment,
+  reviewMessage,
+} from './TeamReviewData'
+import {
   extractClipboardFiles,
   formatFileSize,
   isPreviewableImageType,
@@ -40,6 +46,8 @@ export interface TeamDraft {
   text: string
   files: PendingFile[]
   notify: string[]
+  review?: CaptureDraft
+  reviewPin?: ReviewPin
   attempt?: string
   attemptPrefix?: string
   sending?: boolean
@@ -225,7 +233,23 @@ export function TeamComposer({
     (topic ? `[#${topic}]\n` : '') + (quoted ? `${quoted.line}\n\n` : '')
   const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
   const text = draft.text.trim()
-  const wire = driveText(prefix + text, 'wire')
+  const review = draft.review
+  const reviewFiles = new Set(review?.captures.map(({ key }) => key))
+  const messageWire = (ids: string[] = []) => {
+    const body = [
+      text,
+      draft.reviewPin && reviewComment(draft.reviewPin),
+      review &&
+        reviewMessage(
+          review,
+          new Map(draft.files.map(({ key }, i) => [key, ids[i]])),
+        ),
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    return driveText(prefix + body, 'wire')
+  }
+  const wire = messageWire()
   const privateLink = hasPrivateDriveLink(wire)
   const textTooLong = wire.length > MAX_MESSAGE_LENGTH
   const uploaded = draft.files.filter((entry) => entry.uploaded).length
@@ -367,7 +391,7 @@ export function TeamComposer({
         action: 'send',
         roomId: team.roomId,
         id: attempt,
-        text: wire,
+        text: messageWire(attachments),
         attachments,
         notify,
       })
@@ -449,6 +473,51 @@ export function TeamComposer({
             )}
           </div>
         )}
+        {draft.reviewPin && (
+          <div className={styles.reply}>
+            <span>
+              <strong>Review comment</strong>
+              <small>
+                Capture {draft.reviewPin.slot === 0 ? 'A' : 'B'} ·{' '}
+                {draft.reviewPin.x}% across, {draft.reviewPin.y}% down
+              </small>
+            </span>
+            <button
+              type="button"
+              aria-label="Remove review pin"
+              className="lantern-icon-btn compact"
+              disabled={locked}
+              onClick={() => edit({ reviewPin: undefined })}
+            >
+              <X size={15} aria-hidden />
+            </button>
+          </div>
+        )}
+        {review && (
+          <div className={styles.reply}>
+            <span>
+              <strong>Design review</strong>
+              <small>
+                {review.captures.map(({ name }) => name).join(' and ')} ·{' '}
+                {review.width} × {review.height} CSS px
+              </small>
+            </span>
+            <button
+              type="button"
+              aria-label="Remove design review"
+              className="lantern-icon-btn compact"
+              disabled={locked}
+              onClick={() =>
+                edit({
+                  review: undefined,
+                  files: draft.files.filter(({ key }) => !reviewFiles.has(key)),
+                })
+              }
+            >
+              <X size={15} aria-hidden />
+            </button>
+          </div>
+        )}
         {draft.files.length > 0 && (
           <ul aria-label="Attached files" className={styles.pending}>
             {draft.files.map(({ file, key, uploaded }, i) => (
@@ -460,17 +529,19 @@ export function TeamComposer({
                     {uploaded ? 'On this hub' : formatFileSize(file.size)}
                   </small>
                 </div>
-                <button
-                  type="button"
-                  aria-label={`Remove ${file.name}`}
-                  className="lantern-icon-btn compact"
-                  disabled={locked}
-                  onClick={() =>
-                    edit({ files: draft.files.filter((_, j) => i !== j) })
-                  }
-                >
-                  <X size={14} aria-hidden />
-                </button>
+                {!reviewFiles.has(key) && (
+                  <button
+                    type="button"
+                    aria-label={`Remove ${file.name}`}
+                    className="lantern-icon-btn compact"
+                    disabled={locked}
+                    onClick={() =>
+                      edit({ files: draft.files.filter((_, j) => i !== j) })
+                    }
+                  >
+                    <X size={14} aria-hidden />
+                  </button>
+                )}
               </li>
             ))}
           </ul>

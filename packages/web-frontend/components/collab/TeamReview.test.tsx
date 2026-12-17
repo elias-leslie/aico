@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { TeamReview } from './TeamReview'
+import * as reviewData from './TeamReviewData'
 
 const configured = [
   {
@@ -18,8 +19,9 @@ const response = (data: unknown, status = 200) =>
     headers: { 'Content-Type': 'application/json' },
   })
 
-function setup() {
+function setup(captureMode = false) {
   const add = vi.fn()
+  const addReview = vi.fn()
   const request = vi.fn<typeof fetch>()
   vi.stubGlobal('fetch', request)
   onTestFinished(() => {
@@ -30,12 +32,18 @@ function setup() {
   })
   const element = (roomId: string) => (
     <QueryClientProvider client={query}>
-      <TeamReview project="test project" roomId={roomId} add={add} />
+      <TeamReview
+        project="test project"
+        roomId={roomId}
+        add={add}
+        addReview={captureMode ? addReview : undefined}
+      />
     </QueryClientProvider>
   )
   const view = render(element('room/one'))
   return {
     add,
+    addReview,
     request,
     view,
     switchRoom: () => view.rerender(element('room/two')),
@@ -202,4 +210,61 @@ it('offers a retry on a failed lookup while keeping manual entry usable', async 
   expect(screen.getByRole('textbox', { name: 'Preview URL' })).toHaveValue(
     'https://example.org/about',
   )
+})
+
+it('drafts matched captures with individual revisions and keeps preview addresses free of tokens', async () => {
+  const { addReview, request, open } = setup(true)
+  vi.spyOn(reviewData, 'captureDigest').mockResolvedValue('a1'.repeat(32))
+  onTestFinished(() => {
+    vi.restoreAllMocks()
+  })
+  request.mockImplementation(async () => response({ sites: configured }))
+  open()
+  await screen.findByRole('combobox', { name: 'Preview site' })
+  fireEvent.click(screen.getByRole('button', { name: 'Review captures' }))
+  fireEvent.change(screen.getByLabelText('Viewport width (px)'), {
+    target: { value: '390' },
+  })
+  fireEvent.change(screen.getByLabelText('Viewport height (px)'), {
+    target: { value: '844' },
+  })
+  fireEvent.change(screen.getByRole('combobox', { name: 'Captures' }), {
+    target: { value: 'two' },
+  })
+  fireEvent.change(screen.getByLabelText('Page path'), {
+    target: { value: '/about?access=fixture' },
+  })
+  const [fileA, fileB] = screen.getAllByLabelText('Screenshot')
+  const first = new File(['png-a'], 'a.png', { type: 'image/png' })
+  const second = new File(['png-b'], 'b.png', { type: 'image/png' })
+  fireEvent.change(fileA, { target: { files: [first] } })
+  fireEvent.change(fileB, { target: { files: [second] } })
+  const add = screen.getByRole('button', { name: 'Add review to draft' })
+  expect(add).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('Page path'), {
+    target: { value: '/about' },
+  })
+  const [commitA, commitB] = screen.getAllByLabelText(/Reported commit/)
+  fireEvent.change(commitA, { target: { value: 'ab1234' } })
+  fireEvent.change(commitB, { target: { value: 'ab5678' } })
+  fireEvent.click(add)
+  await waitFor(() => expect(addReview).toHaveBeenCalledOnce())
+  expect(addReview).toHaveBeenCalledWith(
+    expect.objectContaining({
+      width: 390,
+      height: 844,
+      captures: [
+        expect.objectContaining({
+          page: 'https://review.example.org/about',
+          commit: 'ab1234',
+        }),
+        expect.objectContaining({
+          page: 'https://elias.example.org/about',
+          commit: 'ab5678',
+        }),
+      ],
+    }),
+    [first, second],
+  )
+  expect(request).toHaveBeenCalledTimes(1)
 })

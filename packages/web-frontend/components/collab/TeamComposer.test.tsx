@@ -14,6 +14,7 @@ import type {
   TeamMessage,
 } from '@/lib/api/project-team'
 import { emptyDraft, TeamComposer, type TeamDraft } from './TeamComposer'
+import { readReviewText } from './TeamReviewData'
 
 const member = (id: string, name: string): TeamMember => ({
   id,
@@ -388,4 +389,65 @@ it('directs oversized files to Drive before reading or sending them', () => {
   expect(screen.queryByText('design.pdf')).toBeNull()
   expect(screen.getByLabelText('Send message')).toBeDisabled()
   expect(send).not.toHaveBeenCalled()
+})
+
+it('uses the uploaded Team attachment ID in the review and preserves it across a send retry', async () => {
+  const uploaded = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+  const key = 'bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
+  const digest = 'a1'.repeat(32)
+  const send = vi
+    .fn<(body: Send) => Promise<void>>()
+    .mockRejectedValueOnce(new Error('Disconnected'))
+    .mockResolvedValueOnce(undefined)
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+    new Response(
+      JSON.stringify({
+        id: uploaded,
+        name: 'events.png',
+        type: 'image/png',
+        size: 3,
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    ),
+  )
+  vi.stubGlobal('fetch', fetch)
+  onTestFinished(() => {
+    vi.unstubAllGlobals()
+  })
+  setup({
+    send,
+    initial: {
+      ...emptyDraft,
+      files: [
+        { key, file: new File(['png'], 'events.png', { type: 'image/png' }) },
+      ],
+      review: {
+        id: 'cccccccc-cccc-4ccc-accc-cccccccccccc',
+        width: 390,
+        height: 844,
+        captures: [
+          {
+            key,
+            digest,
+            name: 'Review',
+            page: 'https://review.example.org/events',
+          },
+        ],
+      },
+    },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+  await screen.findByRole('alert')
+  const first = send.mock.calls[0][0]
+  expect(first.attachments).toEqual([uploaded])
+  expect(readReviewText(first.text).version?.captures).toMatchObject([
+    { file: uploaded, digest },
+  ])
+  expect(first.text).not.toContain(key)
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(2))
+  expect(send.mock.calls[1][0]).toEqual(first)
+  expect(
+    fetch.mock.calls.filter(([url]) => String(url).includes('/files?')),
+  ).toHaveLength(1)
 })

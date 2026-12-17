@@ -1,0 +1,184 @@
+.viewer {
+  width: min(1120px, calc(100vw - 32px));
+}
+
+.viewer h2 {
+  overflow-wrap: anywhere;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.controls small,
+.identity small,
+.hint,
+.missing {
+  color: var(--mist);
+}
+
+.controls label,
+.controls select {
+  max-width: 100%;
+}
+
+.viewer :is(select, textarea) {
+  box-sizing: border-box;
+  color: var(--bone);
+  background: var(--paper);
+  border: 1px solid var(--frame-edge);
+  border-radius: 7px;
+  padding: 5px;
+  font: inherit;
+}
+
+.viewer :is(a, select, textarea, button, input):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
+.panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.panes[data-split="true"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.pane {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 8px;
+}
+
+.identity {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.identity div,
+.pin {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.identity small {
+  display: block;
+}
+
+.identity a,
+.missing a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--beacon);
+  min-height: 32px;
+}
+
+.scroll {
+  max-height: 54dvh;
+  padding: 3px;
+  overflow: auto;
+  background: var(--paper);
+  scrollbar-gutter: stable both-edges;
+  overscroll-behavior: contain;
+}
+
+.media {
+  position: relative;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+.target {
+  display: block;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  cursor: crosshair;
+}
+
+.media img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.marker {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: 2px solid #fff;
+  border-radius: 100%;
+  background: #246bef;
+  box-shadow: 0 0 0 2px #152036;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.marker[data-new="true"] {
+  background: #f7353c;
+}
+
+.missing,
+.point,
+.pins {
+  margin-block: 8px;
+  padding: 8px;
+  background: var(--paper);
+  border-radius: 7px;
+}
+
+.missing p,
+.hint {
+  margin-block: 0 6px;
+}
+
+.missing label,
+.point label {
+  display: block;
+}
+
+.missing input,
+.point textarea {
+  display: block;
+  width: 100%;
+  margin: 4px 0 8px;
+}
+
+.pin button,
+.viewer small {
+  white-space: normal;
+}
+
+.pin button[aria-pressed="true"] {
+  color: var(--beacon);
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .viewer {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    padding: 10px;
+  }
+
+  .viewer :is(button:not(.target), a, input, select) {
+    min-height: 44px;
+  }
+
+  .viewer :is(select, textarea) {
+    font-size: 16px;
+  }
+}
