@@ -243,3 +243,29 @@ it('rejects a replacement file and retains the approved source link', async () =
   expect(await screen.findByRole('img')).toBeVisible()
   expect(request).toHaveBeenCalledTimes(2)
 })
+
+it('preserves a pin on a signed Team post across hubs without accepting malformed references', () => {
+  const pin = {
+    message: 'a3'.repeat(32),
+    slot: 1 as const,
+    digest: digestB,
+    x: 28,
+    y: 46,
+  }
+  const text = reviewData.reviewComment(pin)
+  expect(reviewData.readReviewText(text)).toMatchObject({
+    prose: '',
+    pins: [pin],
+  })
+  for (const message of [
+    pin.message.slice(1),
+    pin.message + '0',
+    'z'.repeat(64),
+  ]) {
+    const invalid = reviewData.reviewComment({ ...pin, message })
+    expect(reviewData.readReviewText(invalid)).toMatchObject({
+      prose: invalid,
+      pins: [],
+    })
+  }
+})

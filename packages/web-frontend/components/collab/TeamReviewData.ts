@@ -206,7 +206,8 @@ function readPin(raw: unknown): ReviewPin | null {
   if (!point) return null
   const { message, slot, digest, x, y } = point
   if (
-    !matches(message, uuid) ||
+    // Local posts are UUIDs. Signed records use the version digest as the post ID.
+    (!matches(message, uuid) && !matches(message, sha256)) ||
     !integer(slot, 0, 1) ||
     !matches(digest, sha256) ||
     !integer(x, 0, 100) ||
