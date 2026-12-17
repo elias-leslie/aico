@@ -1,6 +1,7 @@
 'use client'
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { apiFetch } from '../api-fetch'
 import type { ProjectSetting } from './use-project-settings'
 
@@ -108,13 +109,32 @@ export function useHosts(enabled = true, watch = false, account?: string) {
           ? HOSTS_REFRESH_MS
           : false,
   })
+  // Keep the launch target visible on the same query through wake polls. If
+  // the picker stays open after a start, replace any in-flight lightweight
+  // poll with a full read. Never merge old rankings into a newer roster.
+  const watching = useRef<string | undefined>(undefined)
+  const { refetch } = query
+  useEffect(() => {
+    if (
+      enabled &&
+      !watch &&
+      account !== undefined &&
+      watching.current === account
+    )
+      void refetch()
+    watching.current = enabled && watch ? account : undefined
+  }, [enabled, watch, account, refetch])
+  const isLoading =
+    query.isLoading ||
+    (scoped && query.isFetching && !query.isFetchedAfterMount)
   return {
     hostname: query.data?.hostname ?? undefined,
     hosts: query.data?.items ?? [],
     order: query.data?.order ?? [],
     orderUnavailable: query.data?.orderUnavailable === true,
     bestAvailable: query.data?.bestAvailable === true,
-    ranked: query.data?.ranked ?? [],
+    ranked:
+      watch || isLoading || query.isError ? [] : (query.data?.ranked ?? []),
     unlinked: query.data?.unlinked ?? [],
     browserHubs: query.data?.browserHubs ?? [],
     work: query.data?.work,
@@ -134,11 +154,9 @@ export function useHosts(enabled = true, watch = false, account?: string) {
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, updated)
     },
-    isLoading:
-      query.isLoading ||
-      (scoped && query.isFetching && !query.isFetchedAfterMount),
+    isLoading,
     isError: query.isError,
-    refetch: query.refetch,
+    refetch,
   }
 }
 
