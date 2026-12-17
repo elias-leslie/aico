@@ -6,6 +6,7 @@ import { maskKnownSecrets } from '@aico/shared/secrets'
 import { objectBody } from './http'
 import { configContents } from './project-record-config'
 import { plainText } from './project-record-format'
+import { guestPreset } from './team-presets'
 
 interface ReviewSite {
   name: string
@@ -63,11 +64,11 @@ function site(value: unknown): ReviewSite {
 export function readTeamReviewSites(
   projectId: string,
   file = join(homedir(), '.config/aico/team-review-sites.json'),
-  bundledFile = join(homedir(), '.local/lib/aico/ops/team/review-sites.json'),
+  bundledFile?: string,
 ): ReviewSite[] {
   try {
     const local = configContents(file)
-    const raw = local ?? configContents(bundledFile)
+    const raw = local ?? (bundledFile ? configContents(bundledFile) : guestPreset('review-sites'))
     if (raw === undefined) return []
     const config = objectBody(JSON.parse(raw))
     if (Object.keys(config).length !== 1 || !Object.hasOwn(config, 'projects')) return []

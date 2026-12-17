@@ -5,6 +5,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import { active, configContents, type RecordProject } from './project-record-config'
+import { guestPreset } from './team-presets'
 
 type RelayMembers = [string, boolean][]
 type Local = {
@@ -50,11 +51,7 @@ function endpoints(file?: string) {
   const result = new Map<string, { origin: string; repoId: number }>()
   try {
     const local = configContents(file ?? join(homedir(), '.config/aico/team-relay.json'))
-    const raw =
-      local ??
-      (!file
-        ? configContents(join(homedir(), '.local/lib/aico/ops/team/team-relay.json'))
-        : undefined)
+    const raw = local ?? (!file ? guestPreset('team-relay') : undefined)
     if (raw) {
       const projects = JSON.parse(raw).projects
       if (!local && Object.keys(projects).length !== 1) return result

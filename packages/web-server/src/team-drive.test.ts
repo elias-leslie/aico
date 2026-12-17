@@ -8,6 +8,8 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { Router } from './http'
 import { plainText, recordData } from './project-record-format'
 import { readTeamDriveFolder, registerTeamDrive } from './team-drive'
+import { guestPreset } from './team-presets'
+import { readTeamReviewSites } from './team-review-sites'
 import { HttpError } from './tether'
 
 function fixture() {
@@ -55,6 +57,46 @@ it('exposes only the configured project folder after checking the current audien
   expect(await (await read('/app/team/drive?roomId=room')).json()).toEqual({
     folderId: '1folder-C',
   })
+})
+
+it('refreshes hosted presets without changing a release or overriding local settings', () => {
+  const { home, write } = fixture()
+  vi.stubEnv('HOME', home)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
+  const root = join(home, '.local/lib/aico/ops')
+  mkdirSync(join(root, 'team'), { recursive: true })
+  const save = (file: string, data: unknown) =>
+    writeFileSync(join(root, file), JSON.stringify(data), { mode: 0o600 })
+  const folder = (folderId: string) => ({ projects: { app: { folderId } } })
+  save('team/context.json', { project: 'app' })
+  save('team/team-drive.json', folder('original'))
+  expect(readTeamDriveFolder('app')).toBe('original')
+  const sites = [{ name: 'Preview', origin: 'https://preview.example.org' }]
+  const relay = { projects: { app: { origin: 'https://relay.example.org', repoId: 75 } } }
+  const presets = {
+    'team-drive': folder('updated'),
+    'review-sites': { projects: { app: sites } },
+    'team-relay': relay,
+  }
+  const deliver = (p: object, project = 'app') => save('.hosted-team.json', { project, presets: p })
+  deliver(presets)
+  expect(readTeamDriveFolder('app')).toBe('updated')
+  expect(readTeamReviewSites('app')).toEqual(sites)
+  expect(guestPreset('team-relay')).toBe(JSON.stringify(relay))
+  deliver({})
+  expect(readTeamDriveFolder('app')).toBeNull()
+  deliver(presets, 'other')
+  expect(readTeamDriveFolder('app')).toBeNull()
+  deliver({ 'team-drive': { projects: { other: { folderId: 'private' } } } })
+  expect(readTeamDriveFolder('other')).toBeNull()
+  deliver(presets)
+  write({ app: { folderId: 'local' } })
+  expect(readTeamDriveFolder('app')).toBe('local')
+  chmodSync(join(root, '.hosted-team.json'), 0o666)
+  expect(readTeamReviewSites('app')).toEqual([])
+  expect(readTeamDriveFolder('app')).toBe('local')
 })
 
 it('fails closed on missing, malformed, writable, linked or secret-looking folder settings', () => {

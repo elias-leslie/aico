@@ -1752,6 +1752,23 @@ export function pruneReleases(deps: DeployDeps, current: string, cfg: DeployConf
     rmSync(path, { recursive: true, force: true })
     deps.out(`[deploy] removed release ${name.slice(0, 12)}`)
   }
+  // Fleet builders share the deploy lock. Once their corresponding
+  // release is gone, these portable npm trees can never be selected again.
+  const cache = join(deps.releasesDir, '.collab-builds')
+  if (!lstatSync(cache, { throwIfNoEntry: false })?.isDirectory()) return
+  for (const entry of readdirSync(cache, { withFileTypes: true })) {
+    const sha = /^([a-f0-9]{40})-[a-f0-9]{64}$/.exec(entry.name)?.[1]
+    if (!sha || !entry.isDirectory() || existsSync(join(deps.releasesDir, sha))) continue
+    const path = join(cache, entry.name)
+    if (
+      live.includes(path) ||
+      units.includes(path) ||
+      !existsSync(join(path, 'team/toolkit/manifest.json'))
+    )
+      continue
+    rmSync(path, { recursive: true, force: true })
+    deps.out(`[deploy] removed portable build for ${sha.slice(0, 12)}`)
+  }
 }
 
 /**

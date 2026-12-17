@@ -1380,6 +1380,24 @@ describe('deploy', () => {
     expect(left).toEqual([names[0], names[2], names[3], names[4]])
   })
 
+  it('prunes only unused portable caches after their matching release is gone', () => {
+    const { deps } = setup()
+    const cache = join(deps.releasesDir, '.collab-builds')
+    const build = (prefix: string) => join(cache, prefix.repeat(40) + '-' + 'a'.repeat(64))
+    const current = join(deps.releasesDir, '1'.repeat(40))
+    mkdirSync(current, { recursive: true })
+    for (const prefix of ['1', '2', '3', 'x']) {
+      const path = join(build(prefix), 'team/toolkit')
+      mkdirSync(path, { recursive: true })
+      writeFileSync(join(path, 'manifest.json'), '{}')
+    }
+    symlinkSync(build('1'), build('4'))
+    deps.processPaths = () => [join(build('3'), 'packages/jobs')]
+    pruneReleases(deps, current)
+    expect(existsSync(build('2'))).toBe(false)
+    for (const prefix of ['1', '3', '4', 'x']) expect(existsSync(build(prefix))).toBe(true)
+  })
+
   it('keeps a release a live process runs from (cwd, exe or command line)', () => {
     const { deps } = setup()
     const names = ['1', '2', '3', '4', '5', '6'].map((c) => c.repeat(40))

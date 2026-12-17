@@ -7,6 +7,8 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -539,15 +541,14 @@ chmod +x "$HOME/.local/lib/aico/hook/releases/$AICO_HOOK_REL/aico-hook"
     `#!/bin/sh
 set -eu
 if [ "$1 $2" = "fleet push-update" ]; then echo "ok"; exit 0; fi
+[ "$1 $2 $3 $4" = "fleet exec ${socket} --" ] || exit 90
 shift 4
 if [ "$1" = "true" ]; then exit 0; fi
-case "$3" in
-  *readlink*) echo "0000000000000000000000000000000000000000" ;;
-  *) HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec bash -c "$3" ;;
-esac
+HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
 `,
     { mode: 0o755 },
   )
+  writeFileSync(join(bin, 'hostname'), '#!/bin/sh\necho collab-kasadis-gem\n', { mode: 0o755 })
 
   const run = (project: string) =>
     spawnSync(
@@ -578,8 +579,96 @@ esac
     if (!cache) throw new Error('Missing guest build in deployment call')
     return cache
   }
-  return { build, run, config, log }
+  return { build, run, config, log, peerHome, workDir, sha }
 }
+
+function currentGuest() {
+  const guest = autoGuest(true)
+  const { peerHome, sha, workDir } = guest
+  const release = join(peerHome, '.local/lib/aico/releases', sha)
+  const ops = join(peerHome, '.local/lib/aico/ops')
+  const context = join(release, 'team/context.json')
+  const overlay = join(release, '.hosted-team.json')
+  mkdirSync(join(release, 'team'), { recursive: true })
+  symlinkSync(release, ops)
+  writeFileSync(context, '{"project":"site"}')
+  // A settings-only refresh needs neither a toolkit export nor a build.
+  rmSync(join(workDir, 'collab-toolkit.py'))
+  rmSync(join(workDir, 'collab-bundle.py'))
+  return { ...guest, ops, release, context, overlay }
+}
+
+it('refreshes and removes only the current guest project’s presets over Fleet without a rebuild', () => {
+  const { run, config, peerHome, release, overlay, log } = currentGuest()
+  const save = (name: string, projects: object) =>
+    writeFileSync(join(config, name), JSON.stringify({ projects }), { mode: 0o600 })
+  const refresh = () => {
+    const result = run('site')
+    expect(result.status, result.stderr).toBe(0)
+    expect(statSync(overlay).mode & 0o777).toBe(0o600)
+    return JSON.parse(readFileSync(overlay, 'utf8'))
+  }
+  const folder = { folderId: '1project-A' }
+  const relay = { origin: 'https://relay.example.org', repoId: 123 }
+  const sites = [{ name: 'Preview', origin: 'https://preview.example.org' }]
+  const bundled = join(release, 'team/team-drive.json')
+  const override = join(peerHome, '.config/aico/team-drive.json')
+  mkdirSync(join(override, '..'), { recursive: true })
+  writeFileSync(bundled, 'bundled')
+  writeFileSync(override, 'operator')
+  save('team-drive.json', { site: folder, other: { folderId: 'private' } })
+  save('team-relay.json', { site: relay })
+  save('team-review-sites.json', { site: sites })
+  expect(refresh()).toEqual({
+    project: 'site',
+    presets: {
+      'team-drive': { projects: { site: folder } },
+      'team-relay': { projects: { site: relay } },
+      'review-sites': { projects: { site: sites } },
+    },
+  })
+  const inode = statSync(overlay).ino
+  refresh()
+  expect(statSync(overlay).ino).toBe(inode)
+  save('team-drive.json', { other: folder })
+  rmSync(join(config, 'team-review-sites.json'))
+  const changed = { ...relay, repoId: 456 }
+  save('team-relay.json', { site: changed })
+  expect(refresh()).toEqual({
+    project: 'site',
+    presets: { 'team-relay': { projects: { site: changed } } },
+  })
+  expect(statSync(overlay).ino).not.toBe(inode)
+  const before = readFileSync(overlay, 'utf8')
+  save('team-relay.json', { site: { ...changed, extra: 'fixture-private' } })
+  const invalid = run('site')
+  expect(invalid.status).not.toBe(0)
+  expect(invalid.stderr + invalid.stdout).not.toContain('fixture-private')
+  expect(readFileSync(overlay, 'utf8')).toBe(before)
+  rmSync(join(config, 'team-relay.json'))
+  expect(refresh()).toEqual({ project: 'site', presets: {} })
+  expect(readFileSync(bundled, 'utf8')).toBe('bundled')
+  expect(readFileSync(override, 'utf8')).toBe('operator')
+  expect(existsSync(log)).toBe(false)
+})
+
+it('refuses a different project, a linked destination or a lookalike guest release', () => {
+  const { run, overlay, context, peerHome, ops, sha } = currentGuest()
+  expect(run('other').status).not.toBe(0)
+  expect(existsSync(overlay)).toBe(false)
+  symlinkSync(context, overlay)
+  expect(run('site').status).not.toBe(0)
+  expect(readFileSync(context, 'utf8')).toBe('{"project":"site"}')
+  rmSync(overlay)
+  const alternate = join(peerHome, 'other', sha)
+  mkdirSync(join(alternate, 'team'), { recursive: true })
+  writeFileSync(join(alternate, 'team/context.json'), '{"project":"site"}')
+  rmSync(ops)
+  symlinkSync(alternate, ops)
+  expect(run('site').status).not.toBe(0)
+  expect(existsSync(overlay)).toBe(false)
+  expect(existsSync(join(alternate, '.hosted-team.json'))).toBe(false)
+})
 
 it('runs installed packers with the registered source checkout when the job has no Git tree', () => {
   const { build } = autoGuest(true)

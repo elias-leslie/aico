@@ -3,17 +3,14 @@ import { join } from 'node:path'
 import { maskKnownSecrets } from '@aico/shared/secrets'
 import { objectBody, type RequestContext, type Router } from './http'
 import { configContents } from './project-record-config'
+import { guestPreset } from './team-presets'
 
 // Only a pointer to an existing project folder. Opening it, browsing files
 // and uploading all use the member's own Google session and Drive permissions.
 export function readTeamDriveFolder(project: string, file?: string): string | null {
   try {
     const local = configContents(file ?? join(homedir(), '.config/aico/team-drive.json'))
-    const raw =
-      local ??
-      (!file
-        ? configContents(join(homedir(), '.local/lib/aico/ops/team/team-drive.json'))
-        : undefined)
+    const raw = local ?? (!file ? guestPreset('team-drive') : undefined)
     if (!raw) return null
     const root = objectBody(JSON.parse(raw))
     if (Object.keys(root).length !== 1 || !Object.hasOwn(root, 'projects')) return null

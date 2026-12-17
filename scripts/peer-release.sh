@@ -243,6 +243,82 @@ is_complete_collab_cache() {
   [ -n "$hook_id" ] && [ -x "$dir/.home/.local/lib/aico/hook/releases/$hook_id/aico-hook" ]
 }
 
+TEAM_PROJECT="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
+select_team_presets() {
+  local name file selected
+  local -n output="$1"
+  # Only these optional service settings can travel. The Team exporter
+  # validates and selects one project again before writing the guest files.
+  for name in review-sites team-drive team-relay; do
+    file="$HOME/.config/aico/$name.json"
+    if [[ $name == review-sites ]]; then file="$HOME/.config/aico/team-review-sites.json"; fi
+    [[ -e $file || -L $file ]] || continue
+    if [[ ! -f $file || -L $file || ! -O $file ]] ||
+      ! selected=$(jq -r --arg id "$TEAM_PROJECT" '.projects | select(type == "object") | has($id)' "$file" 2>/dev/null) ||
+      [[ $selected != true && $selected != false ]]; then
+      echo "peer-release: check the owner-controlled $name settings." >&2
+      return 1
+    fi
+    if [[ $selected == true ]]; then output+=("--$name" "$file"); fi
+  done
+}
+
+# Refresh only public project settings between code deployments. A missing
+# preset removes a prior default, even if the original bundle still has it.
+prepare_hosted_team() {
+  local work="$1" i kind
+  local presets=() files=()
+  select_team_presets presets
+  jq -n --arg project "$TEAM_PROJECT" '{project: $project}' >"$work/context.json"
+  chmod 600 "$work/context.json"
+  for ((i=0; i<${#presets[@]}; i+=2)); do
+    kind=${presets[i]#--}
+    python3 "$HERE/collab_release_pack.py" --kind "$kind" --source "${presets[i+1]}" \
+      --context "$work/context.json" --out "$work/$kind.json"
+    files+=(--slurpfile "$kind" "$work/$kind.json")
+  done
+  jq -cS "${files[@]}" '. + {presets: ($ARGS.named | map_values(.[0]))}' "$work/context.json" >"$work/overlay"
+}
+
+# Check the destination before sending even the public settings. Recheck on
+# write. The only path we replace is a generated file outside the signed team/.
+hosted_team() {
+  [[ $FLEET_SOCKET == /*/"$MACHINE"/exec.sock ]] || return 1
+  "$TETHER" fleet exec "$FLEET_SOCKET" -- python3 -I -c '
+import hashlib, json, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+machine, sha, project, digest, action = sys.argv[1:]
+base = Path.home() / ".local/lib/aico"
+release = base / "releases" / sha
+context = release / "team/context.json"
+dest = release / ".hosted-team.json"
+if (subprocess.check_output(["hostname", "-s"], text=True).strip() != machine
+        or release.resolve(strict=True) != release or (base / "ops").resolve(strict=True) != release
+        or context.resolve(strict=True) != context or not context.is_file()
+        or json.loads(context.read_bytes()).get("project") != project):
+    sys.exit("Check the hosted machine, active release and Team project.")
+if dest.is_symlink() or (dest.exists() and (not dest.is_file() or dest.stat().st_uid != os.getuid())):
+    sys.exit("Check the hosted Team settings file.")
+if action == "check":
+    current = (dest.exists() and stat.S_IMODE(dest.stat().st_mode) == 0o600
+               and hashlib.sha256(dest.read_bytes()).hexdigest() == digest)
+    print("current" if current else "update")
+    sys.exit(0)
+data = sys.stdin.buffer.read()
+if hashlib.sha256(data).hexdigest() != digest:
+    sys.exit("Incomplete hosted Team settings.")
+with tempfile.NamedTemporaryFile(dir=release, delete=False) as out:
+    try:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(data)
+        out.flush()
+        os.fsync(out.fileno())
+        os.replace(out.name, dest)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
+' "$MACHINE" "$want" "$TEAM_PROJECT" "$1" "$2"
+}
+
 prepare_collab_build() {
   # This function runs in a command substitution. A failed Team check must
   # stop the build even when the parent shell does not inherit errexit.
@@ -263,24 +339,10 @@ prepare_collab_build() {
       jq -er 'select(.id == "aico") | .root_path | select(type == "string" and startswith("/"))')
     [[ -e $repo_root/.git ]] || { echo "peer-release: missing registered Aico checkout" >&2; return 1; }
   fi
-  local team_project="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
-  local work="$target_dir" name file selected digest
+  local work="$target_dir" digest
   local presets=()
-  # Only these optional service settings can travel. The Team exporter
-  # validates and selects one project again before writing the guest files.
-  for name in review-sites team-drive team-relay; do
-    file="$HOME/.config/aico/$name.json"
-    if [[ $name == review-sites ]]; then file="$HOME/.config/aico/team-review-sites.json"; fi
-    [[ -e $file || -L $file ]] || continue
-    if [[ ! -f $file || -L $file || ! -O $file ]] ||
-      ! selected=$(jq -r --arg id "$team_project" '.projects | select(type == "object") | has($id)' "$file" 2>/dev/null) ||
-      [[ $selected != true && $selected != false ]]; then
-      echo "peer-release: check the owner-controlled $name settings." >&2
-      return 1
-    fi
-    if [[ $selected == true ]]; then presets+=("--$name" "$file"); fi
-  done
-  AICO_REPO_ROOT="$repo_root" bash "$HERE/collab-team.sh" --pack "$work/team" --root "$pack_root" --project "$team_project" "${presets[@]}" >&2
+  select_team_presets presets
+  AICO_REPO_ROOT="$repo_root" bash "$HERE/collab-team.sh" --pack "$work/team" --root "$pack_root" --project "$TEAM_PROJECT" "${presets[@]}" >&2
   # Hash the exact export, never the operator's multi-project files. The
   # context includes the project ID and the toolkit manifest covers its files.
   digest=$(cd "$work/team" && sha256sum -- *.json toolkit/manifest.json | sha256sum)
@@ -339,6 +401,23 @@ if [ "$have" != "$want" ]; then
     }
   fi
   release="now runs ${want:0:8} (was ${have:0:8})"
+elif [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
+  COLLAB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aico-hosted-team.XXXXXX")"
+  prepare_hosted_team "$COLLAB_TMP"
+  digest=$(sha256sum "$COLLAB_TMP/overlay")
+  state=$(hosted_team "${digest%% *}" check) || {
+    stop_if_away
+    say_exit "Could not check Team settings on $MACHINE." 1
+  }
+  if [[ $state == update ]]; then
+    hosted_team "${digest%% *}" write <"$COLLAB_TMP/overlay" || {
+      stop_if_away
+      say_exit "Could not update Team settings on $MACHINE." 1
+    }
+    release="$release. Updated Team settings"
+  elif [[ $state != current ]]; then
+    say_exit "Could not verify Team settings on $MACHINE." 1
+  fi
 fi
 
 tether="$("$TETHER" fleet push-update "$MACHINE" "$TETHER_LIB" 2>&1 | tail -n 1)" || {
