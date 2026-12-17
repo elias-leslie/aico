@@ -35,3 +35,33 @@ Start from the accepted Aico commit and accepted tool sources. Pack the reviewed
 For an approved release, use `st collab-release pack --commit FULL_SHA --team NEW_DIR --sequence N --signing-key KEY_PATH --out OUT`. Use a strictly increasing sequence for every update, including toolkit-only changes. Publish the manifest and its named archive together as one stable release on the private channel. Keep signing material out of GitHub, kits and shared devices. Verify the downloaded manifest, signature, size and hash independently. A local commit or a Git push to a tool project does not publish a release.
 
 Verify enrollment using an authorized account on each machine. Compare device fingerprints over an existing trusted channel. Exercise offline edits in both directions, a conflict, a mention and an authenticated download. Check that an unrelated project stays hidden. Test one update with an open session, then a clean activation and rollback. Test deployment against a private sample only when authorized. The public site has its own release decision.
+
+## One project, separate workspaces
+
+Open Team once on desktop or web to get a reusable window alongside the current agent. Small screens and blocked pop-ups use the inline view. In **All messages**, choose a discussion or start one by name. Sending the first message makes the discussion visible to everyone in the room. Drafts, intended recipients, replies and attachments stay separate while switching discussions. **Copy link** uses the shared HTTPS hub where configured. A link never adds a member.
+
+Use **Preview** for a design review. Choose a page on one site, include matching paths on the other sites and optionally enter the revision under discussion. The reported commit is context supplied by the sender. A branch preview can change while the link stays the same. Keep the protected preview and Team side by side. Only a participant with independent access can open a preview or view a running agent session.
+
+**Copy for agent** points a chosen agent to a named discussion or a message. The agent reads a bounded excerpt in its own project, without marking the conversation read or automatically acting on messages. A message reference can include nearby messages from the project room. Conversations, work notes and attachments grant no access to a terminal or private session.
+
+### Coordinating changes
+
+Open **Work** to see active work across all discussions, including work started by agents. Add a meaningful title, branch and repository paths. A folder covers descendants. A shared branch alone is a warning. Finish your entry when done. Conflicted versions remain visible for reconciliation in Shared records.
+
+The agent commands are available outside Team. For example, in a project named site the following commands inspect the selected discussion, check the current work list and claim a file.
+
+```sh
+st -P site team read --topic "Welcome page"
+st -P site team work list
+st -P site team work check --branch preview/design --path web/welcome.tsx
+st -P site team work start --title "Adjust welcome heading" --topic "Welcome page" --branch preview/design --path web/welcome.tsx
+st -P site team work finish --id ID
+```
+
+List reports a local snapshot. Check syncs before comparing paths. Start checks before and after saving so it can report a simultaneous claim and the new ID even if the exchange fails. These are advisory records across independently available machines. Resolve overlaps with the other editor, keep offline work on a separate branch and check again before sharing. Use the returned ID to finish only your own active entry.
+
+## VM support and update boundaries
+
+The guest owner can share a running session or enable ongoing access to the Ubuntu environment with the Join controls. A separate maintenance grant on Collaborators can cover status, selected coding tools and signed updates. Each scope can be off, require an approval or stay enabled until revoked. A signed profile and a working protected route must be in place first. Installing Aico alone leaves access off. The guest keeps local controls and their own provider logins.
+
+A manual guest can select **Install when idle** for a verified release. The request applies to that exact release and can be canceled. The Mac menu controls Lima and changes CPU, memory and disk capacity while Ubuntu is stopped. The menu and Setup Assist helper are installed on macOS separately from an Ubuntu update. Confirm both versions on the guest before reporting completion.

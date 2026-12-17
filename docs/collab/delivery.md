@@ -90,7 +90,7 @@ These checks used clean local copies of the actual commits. No site, remote or p
 | --- | --- | --- |
 | `preview/nate` at `10f1943` | Pinned workflow's Node tests, `web/preview/build.mjs` and `web/preview/verify.mjs` | 6 tests passed. Both steps reported the same 25 files and SHA-256. |
 | `preview/elias` at `1723943` | In `web/`, frozen pnpm install with scripts disabled, `tsx --test tests/preview.test.mjs`, `build:preview`, `verify:preview` | 3 tests passed. Aico independently matched the SHA-256 of all 62 files. |
-| Isolated review candidate | The same commit and commands under the `preview/review` branch name in a disposable checkout | 3 tests passed. The 62-file digest matched the review build. The actual branch still points at `93eb12c`, which lacks the preview scripts. Only an approved change to that branch can supply its release candidate. |
+| Isolated review candidate | The same commit and commands under the `preview/review` branch name in a disposable checkout | 3 tests passed. The 62-file digest matched the review build. The private `preview/review` branch was subsequently fast-forwarded to `1723943`. The protected review hostname serves the access check until the private executor has Worker read and edit credentials and a verified build is deployed. |
 | `main` at `93eb12c` | In `coming-soon/`, `npm ci --ignore-scripts` and `node --test tests/*.test.js` | 7 tests passed. The current Vercel site depends on server-side form handling and private storage. A static Worker upload cannot replace it. |
 
 ## Optional protected production workflow
