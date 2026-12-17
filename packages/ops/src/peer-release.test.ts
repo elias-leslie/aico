@@ -449,7 +449,7 @@ it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json 
   expect(JSON.parse(stripped)).toEqual({ jobs: [] })
 })
 
-function autoGuest() {
+function autoGuest(installed = false) {
   const dir = mkdtempSync(join(tmpdir(), 'peer-cache-'))
   dirs.push(dir)
   const sha = 'f'.repeat(40)
@@ -480,27 +480,38 @@ function autoGuest() {
     mkdirSync(join(dir, rel, '..'), { recursive: true })
     writeFileSync(join(dir, rel), readFileSync(new URL(`../../../${rel}`, import.meta.url)))
   }
+  const checkout = join(dir, 'projects/aico')
+  mkdirSync(join(checkout, '.git'), { recursive: true })
   mkdirSync(join(dir, 'packages/web-server/scripts'), { recursive: true })
   writeFileSync(
     join(dir, 'packages/web-server/scripts/aico'),
-    '#!/bin/sh\nif [ "$3" = export ]; then printf \'{"project":"%s"}\\n\' "$5"; fi\n',
+    `#!/bin/sh
+if [ "$*" = "projects show aico" ]; then echo '{"id":"aico","root_path":"${checkout}"}'; fi
+if [ "$3" = export ]; then printf '{"project":"%s"}\\n' "$5"; fi
+`,
     { mode: 0o755 },
   )
   writeFileSync(
     join(workDir, 'collab-toolkit.py'),
-    'import pathlib,sys\np=pathlib.Path(sys.argv[-1]); p.mkdir(); (p/"manifest.json").write_text("{}")\n',
+    `import os,pathlib,sys
+assert os.environ["AICO_REPO_ROOT"] == "${installed ? checkout : dir}"
+p=pathlib.Path(sys.argv[-1]); p.mkdir(); (p/"manifest.json").write_text("{}")
+`,
   )
   writeFileSync(
     join(workDir, 'collab-bundle.py'),
     `#!/usr/bin/env python3
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
+assert Path.cwd() == Path("${installed ? checkout : dir}")
 out = Path(sys.argv[sys.argv.index("--out") + 1])
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / "src"
     shutil.copytree(sys.argv[sys.argv.index("--team") + 1], src / "team")
     for rel, body in [
         ("scripts/install.sh", """#!/bin/sh
+mkdir -p node_modules
+for app in cli ops jobs; do mkdir -p packages/$app/dist; touch packages/$app/dist/aico-$app.mjs; done
 mkdir -p packages/web-server/dist packages/web-frontend/out
 touch packages/web-server/dist/aico-web.mjs packages/web-server/dist/aico-web-cli.mjs packages/web-server/dist/aico-caretaker.mjs packages/web-frontend/out/index.html
 """),
@@ -554,7 +565,7 @@ esac
           HOME: dir,
           PATH: `${bin}:/usr/bin:/bin`,
           AICO_RELEASES_DIR: releases,
-          AICO_REPO_ROOT: dir,
+          AICO_REPO_ROOT: installed ? undefined : dir,
           AICO_COLLAB_TEAM_PROJECT: project,
           TETHER_BIN: join(bin, 'tether'),
         },
@@ -570,6 +581,11 @@ esac
   return { build, run, config, log }
 }
 
+it('runs installed packers with the registered source checkout when the job has no Git tree', () => {
+  const { build } = autoGuest(true)
+  expect(existsSync(join(build('site'), 'team/toolkit/manifest.json'))).toBe(true)
+})
+
 it('rebuilds and replaces an incomplete cached collab build missing CLI bundles or portable hook', () => {
   const { build, log } = autoGuest()
   const cached = build('site')
@@ -579,6 +595,9 @@ it('rebuilds and replaces an incomplete cached collab build missing CLI bundles 
   expect(build('site')).toBe(cached)
   expect(existsSync(join(cached, 'packages/web-server/dist/aico-web-cli.mjs'))).toBe(true)
   expect(existsSync(join(cached, 'packages/web-server/dist/aico-caretaker.mjs'))).toBe(true)
+  rmSync(join(cached, 'packages/ops/dist/aico-ops.mjs'))
+  expect(build('site')).toBe(cached)
+  expect(existsSync(join(cached, 'packages/ops/dist/aico-ops.mjs'))).toBe(true)
   const hookId = execFileSync('git', ['-C', cached, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim()

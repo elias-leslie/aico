@@ -229,6 +229,10 @@ have="$(remote_sh 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')" || {
 is_complete_collab_cache() {
   local dir="$1" hook_id
   [ -d "$dir/.git" ] &&
+    [ -d "$dir/node_modules" ] &&
+    [ -f "$dir/packages/cli/dist/aico-cli.mjs" ] &&
+    [ -f "$dir/packages/ops/dist/aico-ops.mjs" ] &&
+    [ -f "$dir/packages/jobs/dist/aico-jobs.mjs" ] &&
     [ -f "$dir/packages/web-server/dist/aico-web.mjs" ] &&
     [ -f "$dir/packages/web-server/dist/aico-web-cli.mjs" ] &&
     [ -f "$dir/packages/web-server/dist/aico-caretaker.mjs" ] &&
@@ -248,7 +252,17 @@ prepare_collab_build() {
     printf '%s\n' "$COLLAB_DIR"
     return 0
   fi
-  local repo_root="${AICO_REPO_ROOT:-$(cd "$HERE/.." && pwd)}"
+  # Scheduled jobs run from an installed release, without Git or sibling
+  # checkouts. Keep executing the release's packers and read only accepted
+  # source objects from the registered checkout.
+  local pack_root repo_root
+  pack_root="$(cd "$HERE/.." && pwd -P)"
+  repo_root="${AICO_REPO_ROOT:-$pack_root}"
+  if [[ -z ${AICO_REPO_ROOT:-} && ! -e $pack_root/.git ]]; then
+    repo_root=$("$pack_root/packages/web-server/scripts/aico" projects show aico |
+      jq -er 'select(.id == "aico") | .root_path | select(type == "string" and startswith("/"))')
+    [[ -e $repo_root/.git ]] || { echo "peer-release: missing registered Aico checkout" >&2; return 1; }
+  fi
   local team_project="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
   local work="$target_dir" name file selected digest
   local presets=()
@@ -266,7 +280,7 @@ prepare_collab_build() {
     fi
     if [[ $selected == true ]]; then presets+=("--$name" "$file"); fi
   done
-  bash "$HERE/collab-team.sh" --pack "$work/team" --root "$repo_root" --project "$team_project" "${presets[@]}" >&2
+  AICO_REPO_ROOT="$repo_root" bash "$HERE/collab-team.sh" --pack "$work/team" --root "$pack_root" --project "$team_project" "${presets[@]}" >&2
   # Hash the exact export, never the operator's multi-project files. The
   # context includes the project ID and the toolkit manifest covers its files.
   digest=$(cd "$work/team" && sha256sum -- *.json toolkit/manifest.json | sha256sum)

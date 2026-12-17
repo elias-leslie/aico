@@ -224,7 +224,7 @@ def inventory(root):
 
 def pack(out):
     policy = json.loads(SCRIPT.with_suffix(".json").read_bytes())
-    repos = SCRIPT.parents[2]
+    repos = Path(os.environ.get("AICO_REPO_ROOT") or SCRIPT.parents[1]).resolve().parent
     services = Path(os.environ.get("SUMMITFLOW_SERVICE_STATE_ROOT", HOME / ".summitflow/services")) / "projects"
     require(not out.is_symlink() and (not out.exists() or (out.is_dir() and not any(out.iterdir()))),
             "Choose a new or empty toolkit output directory.")
