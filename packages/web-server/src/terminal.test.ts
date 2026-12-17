@@ -877,11 +877,11 @@ describe('shared machine terminal', () => {
     return { session, view }
   }
 
-  const expiringGuest = () => {
+  const expiringGuest = (lifetimeMs = 10_000) => {
     vi.spyOn(access, 'verify').mockImplementation(async () => ({
       ok: true,
       identity: { email, viaCloudflare: true },
-      expiresAt: Date.now() + 10_000,
+      expiresAt: Date.now() + lifetimeMs,
     }))
   }
 
@@ -918,6 +918,20 @@ describe('shared machine terminal', () => {
     renewed.ws.send(ctrl({ probe: true }))
     await renewed.next((frame) => frame.pong === true)
     expect(links[1].written).toEqual(['after refresh'])
+  })
+
+  it('re-arms an early expiry wake without timing out the outstanding ping', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    expiringGuest(30_001)
+    const { view } = await join()
+    await view.next((frame) => frame.pong === true)
+    // Keep the pong in flight while the expiry timer wakes a millisecond early.
+    vi.advanceTimersByTime(30_000)
+    vi.setSystemTime(Date.now() - 1)
+    vi.advanceTimersByTime(2)
+    const closed = await view.closed
+    expect(closed.code).toBe(4003)
+    expect(JSON.parse(closed.reason).error).toBe('permissions_changed')
   })
 
   it('does not attach after the verified identity expires while waiting for Tether', async () => {

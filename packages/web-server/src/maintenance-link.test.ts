@@ -34,7 +34,13 @@ it('keeps valid private shortcuts when a different browser hub is malformed', ()
   const link = { host: guest, origin: 'https://' + host, project: 'example' }
   writeFileSync(
     path,
-    JSON.stringify([null, { ...link, accounts, origin: 'bad' }, { ...link, accounts }]),
+    JSON.stringify([
+      null,
+      { ...link, accounts, origin: 'bad' },
+      { ...link, accounts: [] },
+      { ...link, accounts },
+      { ...link, accounts },
+    ]),
     { mode: 0o600 },
   )
   expect(browserHubs(path, 'USER@example.com')).toEqual([link])

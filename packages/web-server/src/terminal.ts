@@ -509,6 +509,8 @@ export class TerminalHub {
         expiresAt === null ? HEARTBEAT_MS : Math.min(HEARTBEAT_MS, expiresAt - Date.now())
       beat = setTimeout(() => {
         if (!validSocket()) return
+        // An early expiry wake isn't a full heartbeat interval to answer the last ping.
+        if (delay < HEARTBEAT_MS) return scheduleBeat()
         if (!alive) return ws.terminate()
         alive = false
         ws.ping()

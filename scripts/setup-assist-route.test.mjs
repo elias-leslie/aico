@@ -246,6 +246,23 @@ it('binds the inspected offer to each account and its complete permissions until
   expect(review(swapped).grants).not.toBe(initial.grants)
 })
 
+it('reports the effective project access when the collaborator can only watch', () => {
+  const { p } = fixture()
+  const permissions = {
+    projects: [p.project],
+    interactiveTerminals: false,
+    yourSessions: 'hidden',
+    yourSessionsByProject: { [p.project]: 'join' },
+  }
+  const users = [{ role: 'collaborator', email: 'friend@example.com', permissions }]
+  const access = () => guestAccess(p, { users, machineGrants: [] })[0]
+  expect(access()).toMatchObject({ launch: false, sessions: 'watch' })
+  permissions.interactiveTerminals = true
+  expect(access()).toMatchObject({ launch: true, sessions: 'join' })
+  permissions.yourSessionsByProject = {}
+  expect(access().sessions).toBe('hidden')
+})
+
 it('includes standing Work and timed Join in local review and rejects a stale approval after another inspection', async () => {
   const { p, offer } = fixture()
   const settings = { runtime: { backend_port: p.port }, hosts: { browser_frontend: 'localhost' } }

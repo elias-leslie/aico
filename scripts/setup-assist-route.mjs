@@ -266,12 +266,12 @@ export function guestAccess(p, overview) {
         .filter((g) => g.email === email.toLowerCase())
         .map(({ project, scope, expiresAt }) => ({ project, scope, expiresAt }))
       const projectGrants = machine.filter((g) => g.project === p.project)
+      const visibility = r.yourSessionsByProject?.[p.project] ?? r.yourSessions
+      const effective = visibility === 'join' && !r.interactiveTerminals ? 'watch' : visibility
       return {
         projects: r.projects === 'all' ? 'all' : r.projects.length,
         launch: r.interactiveTerminals || projectGrants.some((g) => g.scope === 'work'),
-        sessions: projectGrants.length
-          ? 'join'
-          : (r.yourSessionsByProject?.[p.project] ?? r.yourSessions),
+        sessions: projectGrants.length ? 'join' : effective,
         machine,
       }
     })
