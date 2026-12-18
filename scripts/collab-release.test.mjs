@@ -30,7 +30,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function fixture(omitBundle = '', reviewed = '') {
+function fixture(omitBundle = '', reviewed = '', hasImporter = Boolean(reviewed)) {
   const dir = mkdtempSync(join(tmpdir(), 'release-'))
   roots.push(dir)
   const home = join(dir, 'guest')
@@ -108,8 +108,9 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
   src('package.json', '{}')
   src('package-lock.json', '{"packages":{}}')
   src('scripts/collab-release.py', read(updater))
-  if (reviewed) {
+  if (hasImporter)
     src('scripts/collab_primer.py', read(join(import.meta.dirname, 'collab_primer.py')))
+  if (reviewed) {
     src(
       'docs/desktop-recovery/approved.json',
       JSON.stringify({
@@ -235,6 +236,34 @@ const primer = (text) =>
     sha256: createHash('sha256').update(text).digest('hex'),
     text,
   }) + '\n'
+
+it('skips a pre-importer commit before reading its pinned project but rejects invalid revisions', () => {
+  const { pack, team, repo, commit, env } = fixture('', 'Public summary', false)
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  const importer = join(import.meta.dirname, 'collab_primer.py')
+  put(join(repo, 'scripts/collab_primer.py'), read(importer))
+  const prepare = (revision) =>
+    spawnSync('python3', ['-I', importer, '--pack', team, repo, revision], { env })
+  const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+  }).trim()
+  for (const revision of [tree, 'f'.repeat(40), 'malformed']) {
+    expect(prepare(revision).status).not.toBe(0)
+  }
+  expect(prepare(commit).status).toBe(0)
+  expect(existsSync(join(team, 'primer.json'))).toBe(false)
+  expect(pack(12).sha256).toMatch(/^[0-9a-f]{64}$/)
+  put(join(team, 'primer.json'), primer('Public summary'))
+  expect(pack(12).state).toBe('Fault')
+})
+
+it('rejects a primer-aware release missing its approval file', () => {
+  const { pack, team } = fixture('', '', true)
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  expect(pack(13).state).toBe('Fault')
+})
 
 it('requires the exact public primer pinned in the signed source commit', () => {
   const { pack, team, repo, enable, current } = fixture('', 'Public summary')

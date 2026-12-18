@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 POLICY = "docs/desktop-recovery/approved.json"
+IMPORTER = "scripts/collab_primer.py"
 LIMIT = 64 * 1024
 
 
@@ -45,33 +46,45 @@ def encode(project, body, sha):
     return (json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
+def blob(git, rev, name):
+    row = git("ls-tree", rev, "--", name)
+    require(row.startswith(b"100644 blob "))
+    oid = row.split()[2].decode()
+    require(int(git("cat-file", "-s", oid)) <= LIMIT)
+    return git("cat-file", "blob", oid)
+
+
+def release_pin(git, commit, project):
+    # Desktop handoffs predate guest primer support. Only the selected Git
+    # tree counts, even if a newer installer is running from the checkout.
+    importer = git("ls-tree", commit, "--", IMPORTER)
+    if not importer:
+        return None
+    require(importer.startswith((b"100644 blob ", b"100755 blob ")))
+    return pin(json.loads(blob(git, commit, POLICY)), project)
+
+
+def checkout(root):
+    require(root.resolve() == root and (root / ".git").exists() and not (root / ".git").is_symlink())
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_REPLACE_OBJECTS": "1"}
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, env=env, stderr=subprocess.DEVNULL)
+
+    return git
+
+
 def pack(team, project, repo, revision):
-    def blob(root, spec):
-        require(root.resolve() == root and (root / ".git").exists() and not (root / ".git").is_symlink())
-        env = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull,
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_REPLACE_OBJECTS": "1"}
-
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=root, env=env, stderr=subprocess.DEVNULL)
-
-        rev, name = spec.split(":", 1)
-        row = git("ls-tree", rev, "--", name)
-        if not row and name == POLICY:
-            return None
-        require(row.startswith(b"100644 blob "))
-        oid = row.split()[2].decode()
-        require(int(git("cat-file", "-s", oid)) <= LIMIT)
-        return git("cat-file", "blob", oid)
-
     require(re.fullmatch("HEAD|[0-9a-f]{40}", revision))
-    policy = blob(repo, revision + ":" + POLICY)
-    if policy is None:
-        return
-    sha = pin(json.loads(policy), project)
+    git = checkout(repo)
+    commit = git("rev-parse", "--verify", revision).strip().decode()
+    require(git("cat-file", "-t", commit).strip() == b"commit")
+    sha = release_pin(git, commit, project)
     if sha:
         # Like the Team toolkit, read a sibling Git object, never a working
         # tree file or the publisher's private overview fallback.
-        data = encode(project, blob(repo.parent / project, "HEAD:docs/PROJECT-PRIMER.md"), sha)
+        data = encode(project, blob(checkout(repo.parent / project), "HEAD", "docs/PROJECT-PRIMER.md"), sha)
         with (team / "primer.json").open("xb") as output:
             os.fchmod(output.fileno(), 0o600)
             output.write(data)

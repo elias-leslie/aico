@@ -681,12 +681,15 @@ it('packs the selected release’s reviewed primer from the real checkout, inclu
   const sha256 = createHash('sha256').update(text).digest('hex')
   commit('site', 'docs/PROJECT-PRIMER.md', text)
   const policy = 'docs/desktop-recovery/approved.json'
-  const accepted = commit(
+  const legacy = commit(
     'aico',
     policy,
     JSON.stringify({ project: 'site', files: { 'PROJECT-PRIMER.md': sha256 } }),
   )
+  const accepted = commit('aico', 'scripts/collab_primer.py', 'importer')
   commit('aico', policy, '{}')
+  writeFileSync(join(base, 'releases/.accepted'), legacy)
+  expect(existsSync(join(build('site'), 'team/primer.json'))).toBe(false)
   writeFileSync(join(base, 'releases/.accepted'), accepted)
   const cache = build('site')
   for (const dir of [cache, join(peerHome, '.local/lib/aico/releases', accepted)]) {

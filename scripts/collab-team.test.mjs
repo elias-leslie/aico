@@ -115,6 +115,8 @@ function reviewedPrimer(text, project = 'site') {
     git('add', '.')
     git('-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '-qm', 'fixture')
   }
+  mkdirSync(join(checkout, 'scripts'), { recursive: true })
+  copyFileSync(join(root, 'scripts/collab_primer.py'), join(checkout, 'scripts/collab_primer.py'))
   commit(
     checkout,
     'docs/desktop-recovery/approved.json',
