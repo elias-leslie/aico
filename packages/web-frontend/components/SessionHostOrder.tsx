@@ -13,6 +13,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import { requestShell } from '@/lib/frame/new-session-request'
+import { useLinkedReleases } from '@/lib/hooks/use-aico-release'
 import {
   bestMachine,
   machineStatus,
@@ -20,6 +21,7 @@ import {
   type useSessionMachines,
 } from '@/lib/hooks/use-session-machines'
 import { MachineSharing } from './MachineSharing'
+import { MachineHealthDetails } from './machines/MachineHealthDetails'
 import { SheetTitleBar } from './SheetChrome'
 
 export function SessionHostOrder({
@@ -45,6 +47,8 @@ export function SessionHostOrder({
     isError,
     refetch,
   } = roster
+  const showReports = !!onClose && roster.owner
+  const linked = useLinkedReleases(showReports)
   const [draft, setDraft] = useState<string[] | null>(null)
   const [auto, setAuto] = useState<boolean | null>(null)
   const [editing, setEditing] = useState(false)
@@ -90,6 +94,9 @@ export function SessionHostOrder({
   function row(name: string, rank?: number) {
     const machine = machines.find((m) => m.name === name)
     const label = machine?.label ?? name
+    const local = name === localName
+    const peer = linked.peers.find((p) => p.name === name)
+    const health = local ? linked.local?.health : peer?.health
     const canStart =
       machine?.state === 'connected' ||
       (machine?.canWake &&
@@ -97,7 +104,7 @@ export function SessionHostOrder({
     return (
       <li
         key={name}
-        className="flex items-center gap-1 border-b border-(--paper-veil) py-1.5"
+        className="flex flex-wrap items-center gap-1 border-b border-(--paper-veil) py-1.5"
       >
         {rank !== undefined && (
           <span className="w-6 text-center text-sm font-semibold text-(--lantern) tabular-nums">
@@ -190,6 +197,18 @@ export function SessionHostOrder({
             <Plus size={16} /> Add
           </button>
         )}
+        {showReports &&
+          !linked.unavailable &&
+          (health ||
+            peer?.kind === 'collaborator-vm' ||
+            peer?.kind === 'hosted-guest') && (
+            <MachineHealthDetails
+              health={health}
+              name={label}
+              local={local}
+              offline={!local && !peer?.online}
+            />
+          )}
       </li>
     )
   }
@@ -277,7 +296,10 @@ export function SessionHostOrder({
                 type="button"
                 aria-label="Refresh machines"
                 className="lantern-icon-btn"
-                onClick={() => void refetch()}
+                onClick={() => {
+                  void refetch()
+                  if (showReports) void linked.refresh()
+                }}
               >
                 <RefreshCw size={16} />
               </button>

@@ -17,6 +17,7 @@ import {
   shortCommit,
 } from '@/lib/api/aico-release'
 import { useAicoRelease, useLinkedReleases } from '@/lib/hooks/use-aico-release'
+import { MachineHealthDetails } from '../machines/MachineHealthDetails'
 import styles from './AicoReleasePanel.module.css'
 
 export interface AicoReleasePanelProps {
@@ -599,6 +600,13 @@ export function AicoReleasePanel({
         </div>
       )}
 
+      {!linked.unavailable && linked.local?.health && (
+        <MachineHealthDetails
+          name={linked.local.name}
+          local
+          health={linked.local.health}
+        />
+      )}
       {!linked.unavailable && linked.peers.length > 0 && (
         <div className={styles.peersSection} data-testid="linked-installs">
           <h4 className="lantern-sec">
@@ -677,11 +685,20 @@ export function AicoReleasePanel({
                         data-testid={`linked-peer-note-${peer.name}`}
                       >
                         {peer.kind === 'collaborator-vm'
-                          ? 'Updated on collaborator’s Mac'
+                          ? 'Managed on that machine'
                           : 'Managed separately'}
                       </span>
                     ) : null}
                   </div>
+                  {(peer.health ||
+                    peer.kind === 'collaborator-vm' ||
+                    peer.kind === 'hosted-guest') && (
+                    <MachineHealthDetails
+                      name={peer.name}
+                      health={peer.health}
+                      offline={!peer.online}
+                    />
+                  )}
                 </li>
               )
             })}

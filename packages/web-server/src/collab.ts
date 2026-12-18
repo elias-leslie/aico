@@ -25,6 +25,7 @@ import {
   collabReleaseStatusWithLiveOp,
   dispatchCollabReleaseOp,
   dispatchPeerReleaseUpdate,
+  type LinkedPeersResponse,
   listLinkedPeerReleases,
   type SyncPeerLike,
   type SystemdRunner,
@@ -103,6 +104,7 @@ export interface HubFleetIdentity {
 
 export interface CollabRouteOptions {
   readGuestTools?: () => Promise<string[]>
+  addReports?: (linked: LinkedPeersResponse) => void
   store: WebStore
   users: UserDirectory
   usersFile: string
@@ -1142,7 +1144,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         readReleaseStatus(false),
         readTetherHosts(),
       ])
-      return listLinkedPeerReleases(localStatus, {
+      const linked = listLinkedPeerReleases(localStatus, {
         home,
         hostName,
         standby: options.standby,
@@ -1153,6 +1155,8 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         tetherHosts,
         syncPeers: options.syncLoop?.status() ?? [],
       })
+      options.addReports?.(linked)
+      return linked
     },
     { ownerOnly: true },
   )

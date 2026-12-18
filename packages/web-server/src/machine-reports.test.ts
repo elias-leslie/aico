@@ -1,0 +1,168 @@
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
+import { expect, it, onTestFinished } from 'vitest'
+import { WebStore } from './db'
+import { MachineReports } from './machine-reports'
+import { projectConfig } from './project-record-config'
+
+const write = (path: string, data: unknown) => {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, JSON.stringify(data), { mode: 0o600 })
+}
+
+function fixture() {
+  const root = mkdtempSync(join(tmpdir(), 'aico-reports-'))
+  let clock = 123456789
+  const guest = generateKeyPairSync('ed25519')
+  const hub = generateKeyPairSync('ed25519')
+  const cfg = projectConfig(
+    'app',
+    {
+      repoUrl: 'https://github.com/test/app.git',
+      repoId: 1234,
+      patLoginName: 'test',
+      owner: 'alice',
+      members: {},
+      devices: {
+        guest: { role: 'editor', authors: ['bob'], publicKey: publicKeyOf(guest.publicKey) },
+        hub: { role: 'editor', authors: ['alice'], publicKey: publicKeyOf(hub.publicKey) },
+      },
+    },
+    false,
+  )
+  const pin = fingerprint(publicKeyOf(guest.publicKey))
+  const recipient = cfg.devices.get('hub')!
+  const db = new WebStore(join(root, 'web.db'), { hostName: 'guest' })
+  onTestFinished(() => {
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  })
+  const make = (hostName: string) =>
+    new MachineReports({
+      dataDir: join(root, hostName),
+      home: root,
+      path: '',
+      store: db,
+      hostName,
+      now: () => clock,
+      release: () => ({
+        snapshot: {
+          commit: 'a'.repeat(40),
+          sequence: 11,
+          teamVersion: 3,
+          state: 'Current',
+          mode: 'manual',
+        },
+        toolkit: true,
+      }),
+    })
+  const sender = make('guest')
+  const receive = () => make('hub')
+  const policy = join(root, '.config/aico/project-protection/app.json')
+  const status = join(root, 'guest/project-protection/app/status.json')
+  const configure = (to = recipient.id) =>
+    write(policy, { reportTo: { repoId: cfg.repoId, recipient: to } })
+  const send = () => sender.outgoing(cfg, recipient, () => guest.privateKey)
+  return {
+    cfg,
+    root,
+    pin,
+    configure,
+    send,
+    receive,
+    status,
+    advance: (by: number) => {
+      clock += by
+    },
+  }
+}
+
+it('sends only to an enrolled recipient and persists a bounded signed receipt, never personal skill data', () => {
+  const f = fixture()
+  expect(f.send()).toBeUndefined()
+  f.configure('b'.repeat(64))
+  expect(f.send()).toBeUndefined()
+  f.configure()
+  const canon = join(f.root, '.local/share/aico/collab-toolkit/current/agent-skills/skills/example')
+  write(join(canon, 'SKILL.md'), 'private text')
+  const dir = join(f.root, '.codex/skills')
+  write(join(dir, 'personal', 'SKILL.md'), 'private text')
+  symlinkSync(canon, join(dir, 'example'))
+  mkdirSync(join(f.root, '.local/bin'), { recursive: true })
+  symlinkSync(process.execPath, join(f.root, '.local', 'bin', 'codex'))
+  write(f.status, {
+    schema: 1,
+    project: 'app',
+    state: 'protected',
+    pending: 0,
+    capturedAt: 1,
+    uploadedAt: 1,
+    verifiedAt: null,
+    extra: 'private text',
+  })
+  const packet = f.send()!
+  expect(packet.report).toMatchObject({
+    skills: { codex: 1 },
+    agents: ['codex'],
+    projects: [{ project: 'app', pending: 0, backup: { uploadedAt: 1 } }],
+  })
+  expect(JSON.stringify(packet)).not.toMatch(/private text|personal|example|aico-reports-/)
+  expect(f.receive().receipt(f.cfg, 'guest', f.pin, packet)).toEqual(packet.report)
+  f.advance(86400000)
+  expect(f.receive().receipt(f.cfg, 'guest', f.pin)).toEqual(packet.report)
+  expect(f.receive().receipt(f.cfg, 'guest', 'c'.repeat(64))).toBeUndefined()
+  f.cfg.devices.get('guest')!.expiresAt = 100
+  expect(f.receive().receipt(f.cfg, 'guest', f.pin)).toBeUndefined()
+})
+
+it('rejects stale, forged, replayed and unrelated reports and cannot infer recovery from staging', () => {
+  const f = fixture()
+  f.configure()
+  const read = (packet: unknown) => f.receive().receipt(f.cfg, 'guest', f.pin, packet)
+  write(f.status, {
+    schema: 1,
+    project: 'app',
+    state: 'protected',
+    pending: 0,
+    capturedAt: 1,
+    uploadedAt: null,
+    verifiedAt: null,
+  })
+  const first = f.send()!
+  expect(first.report.projects[0].backup).toBeNull()
+  expect(read({ ...first, report: { ...first.report, toolkit: false } })).toBeUndefined()
+  expect(read({ ...first, report: { ...first.report, private: 'field' } })).toBeUndefined()
+  expect(
+    f.receive().receipt({ ...f.cfg, scope: 'app:1235' }, 'guest', f.pin, first),
+  ).toBeUndefined()
+  f.advance(60001)
+  expect(read(first)).toBeUndefined()
+  write(f.status, {
+    schema: 1,
+    project: 'app',
+    state: 'local',
+    pending: 1,
+    capturedAt: 2,
+    uploadedAt: null,
+    verifiedAt: null,
+  })
+  const second = f.send()!
+  expect(read(second)?.projects[0].backup?.state).toBe('local')
+  f.advance(1)
+  const last = f.send()!
+  expect(read(last)).toEqual(last.report)
+  expect(read(second)).toEqual(last.report)
+  write(f.status, {
+    schema: 1,
+    project: 'other',
+    state: 'protected',
+    pending: 0,
+    capturedAt: 2,
+    uploadedAt: 2,
+    verifiedAt: null,
+  })
+  expect(f.send()?.report.projects[0].backup).toBeNull()
+})

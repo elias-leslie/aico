@@ -1,0 +1,74 @@
+import type { MachineHealth } from '@aico/shared/backup-targets'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { expect, it } from 'vitest'
+import type { PeerReleaseSnapshot } from '@/lib/api/aico-release'
+import { MachineHealthDetails } from './MachineHealthDetails'
+
+const health: MachineHealth<PeerReleaseSnapshot> = {
+  observedAt: 1731234567890,
+  release: {
+    sequence: 9,
+    commit: null,
+    available: '11-aaaaaaaaaaaa',
+    teamVersion: 3,
+    mode: 'manual',
+    state: 'Deferred',
+  },
+  agents: ['codex', 'gemini'],
+  skills: { codex: 23, gemini: 0 },
+  toolkit: true,
+  platform: 'lima',
+  projects: [
+    {
+      project: 'app',
+      observedAt: 1731234567890,
+      lastSyncAt: 1731234567800,
+      pending: 2,
+      lastPublishedAt: null,
+      lastReceivedAt: null,
+      backup: null,
+    },
+  ],
+}
+
+it('keeps project sync, staging, independent recovery, and tool discovery separate', () => {
+  const { rerender } = render(
+    <MachineHealthDetails name="guest" health={health} local />,
+  )
+  const item = screen.getByText('Project backup unconfirmed')
+  expect(item.closest('details')?.open).toBe(false)
+  fireEvent.click(item)
+  expect(item.closest('details')?.open).toBe(true)
+  expect(screen.getByText(/2 unpublished/)).toBeVisible()
+  expect(screen.getByText(/Time Machine/)).toBeVisible()
+  expect(screen.getByText(/Codex 23, Gemini CLI 0/)).toBeVisible()
+  expect(screen.getByText(/Aico 9 · Offered 11/)).toBeVisible()
+  rerender(
+    <MachineHealthDetails
+      name="guest"
+      offline
+      health={{
+        ...health,
+        projects: [
+          {
+            ...health.projects[0],
+            backup: {
+              capturedAt: 1731234567000,
+              pending: 0,
+              state: 'local',
+              uploadedAt: null,
+              verifiedAt: null,
+            },
+          },
+        ],
+      }}
+    />,
+  )
+  expect(screen.getByText('Last backup and sync report')).toBeVisible()
+  expect(screen.getByText(/Offline · Last report/)).toBeVisible()
+  expect(screen.queryByText(/Time Machine/)).toBeNull()
+  expect(screen.getByText('Stored locally')).toBeVisible()
+  expect(screen.getByText('Unconfirmed')).toBeVisible()
+  rerender(<MachineHealthDetails name="guest" />)
+  expect(screen.getByText('No backup or sync report yet')).toBeVisible()
+})

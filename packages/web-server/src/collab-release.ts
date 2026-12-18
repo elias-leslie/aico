@@ -15,6 +15,7 @@ import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { contextDbPath } from '@aico/context'
+import type { MachineHealth } from '@aico/shared/backup-targets'
 import { openPrivateDb } from '@aico/store'
 import { HttpError } from './tether'
 import { PERSONAL_WORKSTATION_HOSTS } from './users'
@@ -116,6 +117,7 @@ export interface LinkedPeerOp {
 }
 
 export interface LinkedPeerRelease {
+  health?: MachineHealth<PeerReleaseSnapshot>
   name: string
   hostname: string | null
   kind: 'workstation' | 'standby' | 'hosted-guest' | 'collaborator-vm' | 'worker'
@@ -139,6 +141,7 @@ export interface LinkedPeerRelease {
 
 export interface LinkedPeersResponse {
   local: {
+    health?: MachineHealth<PeerReleaseSnapshot>
     name: string
     commit: string | null
     sequence: number | null

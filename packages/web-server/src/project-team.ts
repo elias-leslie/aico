@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
+import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import {
@@ -14,10 +15,12 @@ import {
   type Router,
   requiredString,
 } from './http'
+import type { MachineReports, Report } from './machine-reports'
 import type { NoticeSink } from './notice'
 import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
+import { cursorHost } from './sync/peer'
 import type { Sync } from './sync/start'
 import { teamAgentCaller } from './team-agent-caller'
 import {
@@ -70,6 +73,7 @@ interface Deps {
   agentTether?: TeamAgentTether
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
+  reports?: MachineReports
   now?: () => number
   heartbeatMs?: number
   refreshMs?: number
@@ -365,6 +369,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (change !== 'unchanged') deliver(team, true)
       if (change === 'published' || change === 'received') events.notify(team.scope)
       if (change === 'published') relay.publish(id)
+      // Reuse the project sync cadence even when no Team tab is open.
+      if (deps.reports && change !== 'saved') refreshRoom(team, false)
     } catch {
       /* Revoked rooms cannot receive messages. */
     }
@@ -499,6 +505,20 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             !Array.isArray(packet.members)
           )
             return
+          if (
+            packet.inventory &&
+            current.config &&
+            deps.reports &&
+            deps
+              .teamPeers(current.id, current.config.repoId)
+              .some((p) => p.name === name && p.pin === pin)
+          ) {
+            try {
+              deps.reports.receipt(current.config, name, pin, packet.inventory)
+            } catch {
+              /* A report must never interrupt Team presence. */
+            }
+          }
           const views = pulses(current)
           for (const [id, pulse] of views)
             if (pulse.peer === name && id.startsWith('peer:')) views.delete(id)
@@ -532,7 +552,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     if (!team.config || team.config.repoId !== repo || !active(peer, now()) || peer.id !== pin)
       throw denied()
     const allowed = team.config.devices.get(hostName)?.authors ?? []
+    const inventory = deps.reports?.outgoing(team.config, peer, () => {
+      signingKey ??= recordIdentity(deps.dataDir, hostName).key
+      return signingKey
+    })
     return {
+      ...(inventory ? { inventory } : {}),
       members: [...latest(team, true).values()]
         .filter((p) => allowed.includes(p.author))
         .map(({ author, active, focus }) => ({ author, active, focus })),
@@ -1295,6 +1320,45 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   )
   return {
     presence,
+    addReports(linked: LinkedPeersResponse) {
+      if (!deps.reports) return
+      try {
+        const resolve = records.directory()
+        const remote = new Map<string, Report>()
+        const projects: { id: string; config?: RecordProject }[] = []
+        for (const { id, archived, retired_at } of registry.list()) {
+          if (archived || retired_at != null) continue
+          try {
+            const cfg = resolve(id)?.project
+            projects.push({ id, config: cfg })
+            if (!cfg) continue
+            for (const { name, pin } of deps.teamPeers(id, cfg.repoId)) {
+              const report = deps.reports.receipt(cfg, name, pin)
+              if (!report) continue
+              const previous = remote.get(name)
+              remote.set(
+                name,
+                previous
+                  ? {
+                      ...(previous.observedAt > report.observedAt ? previous : report),
+                      projects: [...previous.projects, ...report.projects],
+                    }
+                  : report,
+              )
+            }
+          } catch {
+            /* Skip projects whose identity or grants cannot be verified. */
+          }
+        }
+        linked.local.health = deps.reports.local(projects)
+        for (const peer of linked.peers) {
+          const report = remote.get(cursorHost(peer.name))
+          if (report && peer.hostState !== 'identity_changed') peer.health = report
+        }
+      } catch {
+        /* Keep the owner’s release controls usable if inventory is unavailable. */
+      }
+    },
     start: () => relay.start(),
     stop() {
       relay.stop()

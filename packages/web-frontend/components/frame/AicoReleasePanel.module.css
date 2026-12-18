@@ -326,6 +326,7 @@
 
 .peerRow {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 8px 10px;
@@ -335,7 +336,6 @@
 }
 
 .peerOff {
-  opacity: 0.72;
   background: rgb(var(--glass-rgb) / 0.03);
 }
 

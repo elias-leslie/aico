@@ -560,7 +560,7 @@ describe('AicoReleasePanel', () => {
     ).toBeNull()
     expect(
       within(nateRow).getByTestId('linked-peer-note-collab-nate-mbp'),
-    ).toHaveTextContent('Updated on collaborator’s Mac')
+    ).toHaveTextContent('Managed on that machine')
 
     // Legacy fa6413c5 peer without release metadata -> Version unknown + Unknown chip
     const legacyRow = within(list).getByTestId('linked-peer-collab-legacy-mac')

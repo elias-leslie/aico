@@ -1,0 +1,57 @@
+.report,
+.missing {
+  min-width: 0;
+  flex: 1 0 100%;
+  color: var(--mist);
+  font: 400 13px / 1.45 var(--font-ui);
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.report summary {
+  color: var(--lantern);
+  font-weight: 500;
+  padding: 6px 0;
+  cursor: pointer;
+}
+.report summary:hover {
+  text-decoration: underline;
+}
+.report summary:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+.content {
+  display: grid;
+  gap: 10px;
+  padding: 4px 0 8px;
+}
+.content p,
+.content dd,
+.content dl {
+  margin: 0;
+}
+.content h5 {
+  color: var(--bone);
+  font-size: inherit;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+.content section {
+  padding-top: 8px;
+  border-top: 1px solid var(--paper-veil);
+}
+.content dl {
+  display: grid;
+  gap: 3px 8px;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+}
+.content dd {
+  color: var(--bone);
+  font-variant-numeric: tabular-nums;
+}
+@media (pointer: coarse) {
+  .report summary {
+    padding-block: 12px;
+  }
+}

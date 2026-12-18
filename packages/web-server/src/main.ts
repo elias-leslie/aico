@@ -3,6 +3,7 @@
 // (`tsession`, `tclaude`, `tcodex`) the same bundle is the terminal CLI.
 
 import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import {
@@ -55,6 +56,7 @@ import { ExtractWorker } from './extract-worker'
 import { registerGrantRoutes, syncPhoneApprovals } from './grants'
 import { hubMachines } from './hub-machines'
 import { registerLoginRoutes } from './logins'
+import { MachineReports } from './machine-reports'
 import { MachinesService, registerMachineRoutes } from './machines'
 import { registerMail } from './mail'
 import { registerMemoryRoutes } from './memory-routes'
@@ -353,20 +355,20 @@ function serve(): void {
   })
   const standby = primaryUrl(process.env, 0) !== null
   const RELEASE_SNAPSHOT_TTL_MS = 15_000
-  let cachedReleaseSnapshot: { at: number; value: PeerReleaseSnapshot } | null = null
+  let cachedReleaseSnapshot: { at: number; value: PeerReleaseSnapshot; toolkit: boolean } | null =
+    null
   const readReleaseSnapshot = (): PeerReleaseSnapshot => {
     const nowMs = Date.now()
     if (cachedReleaseSnapshot && nowMs - cachedReleaseSnapshot.at < RELEASE_SNAPSHOT_TTL_MS) {
       return cachedReleaseSnapshot.value
     }
-    const value = toPeerReleaseSnapshot(
-      collabReleaseStatus(undefined, {
-        hostName: config.hostName,
-        standby,
-        dataDir: config.dataDir,
-      }),
-    )
-    cachedReleaseSnapshot = { at: nowMs, value }
+    const status = collabReleaseStatus(undefined, {
+      hostName: config.hostName,
+      standby,
+      dataDir: config.dataDir,
+    })
+    const value = toPeerReleaseSnapshot(status)
+    cachedReleaseSnapshot = { at: nowMs, value, toolkit: !!status.team?.toolkitHash }
     return value
   }
   const sync = startSync({
@@ -522,6 +524,17 @@ function serve(): void {
     publicHost: config.publicHost,
     notifier: notify.notifier,
     teamPeers: sync.teamPeers,
+    reports: new MachineReports({
+      home: homedir(),
+      dataDir: config.dataDir,
+      hostName: config.hostName,
+      store,
+      now: Date.now,
+      release: () => ({
+        snapshot: readReleaseSnapshot(),
+        toolkit: cachedReleaseSnapshot?.toolkit ?? false,
+      }),
+    }),
   })
   const collabStateSync = new CollabStateSync({
     reservedRepo: projectRecords.reservedRepo,
@@ -715,6 +728,7 @@ function serve(): void {
     hostsFile: config.sync.hostsFile,
     tether,
     syncLoop: sync.loop,
+    addReports: team.addReports,
     collabStateSync,
     readHubIdentity,
     onReleaseChanged: () => {

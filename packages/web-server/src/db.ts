@@ -2673,6 +2673,24 @@ export class WebStore {
       .all(scope) as unknown as ProjectRecordRow[]
   }
 
+  // Record timestamps are the signed change times, not transfer receipts.
+  // Keep documents and author information out of machine reports.
+  projectRecordActivity(scope: string) {
+    const activity = this.db
+      .prepare(
+        `SELECT count(*) FILTER (WHERE state='saved') AS pending,
+                max(json_extract(document, '$.change.at')) FILTER (WHERE state='published') AS lastPublishedAt,
+                max(json_extract(document, '$.change.at')) FILTER (WHERE state='applied') AS lastReceivedAt
+         FROM project_records WHERE scope=?`,
+      )
+      .get(scope) as {
+      pending: number
+      lastPublishedAt: number | null
+      lastReceivedAt: number | null
+    }
+    return { ...activity, lastSyncAt: this.projectCheckpoint(scope)?.at ?? null }
+  }
+
   projectCheckpoint(scope: string): RecordCheckpoint | null {
     return JSON.parse(this.meta('project-records:' + scope) ?? 'null')
   }

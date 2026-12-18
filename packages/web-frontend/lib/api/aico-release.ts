@@ -1,3 +1,4 @@
+import type { MachineHealth } from '@aico/shared/backup-targets'
 // Typed client, normalizers, and pure display helpers for Aico release controls
 // and linked-install drift visibility (Wave 2 wire contract).
 
@@ -91,6 +92,7 @@ export interface PeerReleaseSnapshot {
 }
 
 export interface LinkedPeerRelease {
+  health?: MachineHealth<PeerReleaseSnapshot>
   name: string
   hostname: string | null
   kind:
@@ -131,6 +133,7 @@ export interface LinkedPeerRelease {
 
 export interface LinkedPeersResponse {
   local: {
+    health?: MachineHealth<PeerReleaseSnapshot>
     name: string
     commit: string | null
     sequence: number | null

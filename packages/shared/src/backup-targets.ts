@@ -13,3 +13,33 @@ export type BackupTargetId = keyof typeof BACKUP_TARGET_NAMES
 export function backupTargetName(target: string): string {
   return (BACKUP_TARGET_NAMES as Record<string, string>)[target] ?? target
 }
+
+/** Explicit project copies only. A synchronized record or a staged local export
+ * does not imply that another machine can recover the project. */
+export interface ProjectCopy {
+  state: 'protected' | 'pending' | 'failed' | 'local'
+  capturedAt: number | null
+  uploadedAt: number | null
+  verifiedAt: number | null
+  pending: number
+}
+
+export interface ProjectHealth {
+  project: string
+  observedAt: number
+  pending: number | null
+  lastSyncAt: number | null
+  lastPublishedAt: number | null
+  lastReceivedAt: number | null
+  backup: ProjectCopy | null
+}
+
+export interface MachineHealth<Release> {
+  observedAt: number
+  release: Release
+  platform: 'mac' | 'lima' | 'windows' | 'wsl' | 'linux'
+  agents: string[]
+  skills: Record<string, number>
+  toolkit: boolean
+  projects: ProjectHealth[]
+}
