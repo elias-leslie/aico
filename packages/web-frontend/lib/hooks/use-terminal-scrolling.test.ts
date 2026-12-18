@@ -132,6 +132,48 @@ describe('getWheelMouseTickCount', () => {
 })
 
 describe('useTerminalScrolling', () => {
+  it('pages an existing alternate-screen Codex only after Join and stops on revoke', () => {
+    const terminal = {
+      buffer: { active: { type: 'alternate' } },
+      modes: { mouseTrackingMode: 'none' },
+      rows: 20,
+    }
+    const send = vi.fn()
+    const socket = { readyState: WebSocket.OPEN, send }
+    let watching = true
+    const container = document.createElement('div')
+    Object.defineProperty(container, 'clientHeight', { value: 400 })
+    const { result } = renderHook(() =>
+      useTerminalScrolling({
+        wsRef: { current: socket } as never,
+        terminalRef: { current: terminal } as never,
+        sessionMode: 'codex',
+        isReadOnly: () => watching,
+        isMobile: true,
+      }),
+    )
+    const clean = result.current.setupScrolling(container)
+    const wheel = (deltaY: number, options: WheelEventInit = {}) =>
+      container.dispatchEvent(
+        new WheelEvent('wheel', { deltaY, cancelable: true, ...options }),
+      )
+    wheel(-100)
+    watching = false
+    wheel(-100, { ctrlKey: true })
+    wheel(-3)
+    expect(send).not.toHaveBeenCalled()
+    wheel(-17)
+    wheel(1, { deltaMode: 1 })
+    container.dispatchEvent(createTouchEvent('touchstart', 100))
+    container.dispatchEvent(createTouchEvent('touchmove', 320))
+    watching = true
+    wheel(-100)
+    container.dispatchEvent(createTouchEvent('touchmove', 50))
+    expect(send.mock.calls).toEqual([['\x1b[5~'], ['\x1b[6~'], ['\x1b[5~']])
+    clean.wheelCleanup()
+    clean.touchCleanup()
+  })
+
   it('routes desktop wheel scrolling through xterm scrollLines on normal screen', () => {
     const terminal = {
       buffer: { active: { type: 'normal' } },

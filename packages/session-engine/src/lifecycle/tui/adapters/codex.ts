@@ -675,7 +675,9 @@ export const codex: TuiAdapter = {
     aliases: [],
     contextHook: 'codex-hooks',
   },
-  launch: { ensureArgs: [] },
+  // Codex full screen can keep all history inside the application without
+  // accepting wheel reports. Aico viewers need independent tmux history.
+  launch: { ensureArgs: [], inlineArgument: '--no-alt-screen' },
   spec: {
     blankSlateNative: { kind: 'home', variable: 'CODEX_REAL', path: '.local/bin/codex-real' },
     resume: { sessionIdPattern: UUID_RE, arguments: ['resume', '--no-daemon'] },

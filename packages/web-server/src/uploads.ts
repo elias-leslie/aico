@@ -19,6 +19,7 @@ import {
 import type { UploadConfig } from './config'
 import { RAW, type Router, sendJson } from './http'
 import { type Lifecycle, tetherCall } from './lifecycle'
+import type { SessionControl } from './session-control'
 import { HttpError } from './tether'
 import {
   canAccessHost,
@@ -170,7 +171,10 @@ export class RateLimiter {
 export interface UploadTargets {
   hostOf(sessionId: string): Promise<RemoteHost | null>
   /** Verify collaborator access to `sessionId` before accepting an upload. */
-  checkAccess?(sessionId: string, user?: RequestUser): Promise<void>
+  checkAccess?(
+    sessionId: string,
+    user: RequestUser,
+  ): Promise<(remote: RemoteHost | null) => Promise<void>>
   /** Tests pass a fake for the ssh send. */
   send?: typeof uploadToHost
 }
@@ -181,6 +185,7 @@ export function uploadTargets(
   tether: TetherClient,
   localHostName?: string,
   allowLocalInteractiveCollab?: boolean,
+  control?: SessionControl,
 ): UploadTargets {
   return {
     async checkAccess(sessionId, user) {
@@ -197,6 +202,22 @@ export function uploadTargets(
         const target = session.host?.trim() || localHostName?.trim() || 'this host'
         throw new HttpError(403, `Access to host ${target} is not granted`)
       }
+      const joined = control?.uploadAccess(user, session)
+      const recheck = async (remote: RemoteHost | null) => {
+        const current = await life.getSession(sessionId)
+        if (
+          current.host !== session.host ||
+          current.host !== (remote?.host ?? null) ||
+          current.generation !== session.generation ||
+          current.owner_email !== session.owner_email ||
+          current.project_id !== session.project_id ||
+          (joined && control?.uploadAccess(user, current) !== joined)
+        )
+          throw new HttpError(403, 'The session or sharing changed. The file was not sent.')
+      }
+      if (joined) return recheck
+      if (!user.permissions.interactiveTerminals)
+        throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
       if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
         throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
       }
@@ -220,6 +241,7 @@ export function uploadTargets(
       ) {
         throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
       }
+      return recheck
     },
     async hostOf(sessionId) {
       const session = await life.getSession(sessionId)
@@ -261,13 +283,14 @@ export function registerUploadRoutes(
     '/api/files',
     async (ctx) => {
       const sessionId = ctx.query.get('session_id')
+      let recheck: ((remote: RemoteHost | null) => Promise<void>) | undefined
       if (ctx.user?.multiUser && ctx.user.role !== 'owner') {
-        if (ctx.user.permissions?.interactiveTerminals !== true) {
-          throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
-        }
-        if (sessionId && targets?.checkAccess) {
-          await targets.checkAccess(sessionId, ctx.user)
-        } else if (!sessionId) {
+        if (sessionId) {
+          if (!targets?.checkAccess) throw new HttpError(403, 'Session access is unavailable')
+          recheck = await targets.checkAccess(sessionId, ctx.user)
+        } else {
+          if (ctx.user.permissions?.interactiveTerminals !== true)
+            throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
           if (ctx.user.permissions?.projects !== 'all') {
             throw new HttpError(403, 'session_id is required when project access is restricted')
           }
@@ -302,6 +325,7 @@ export function registerUploadRoutes(
       // A session on another host reads files there: send it the file, not this computer.
       const remote = sessionId && targets ? await targets.hostOf(sessionId) : null
       if (remote) {
+        await recheck?.(remote)
         try {
           const sent = await (targets?.send ?? uploadToHost)(remote, content, filename, {
             dir: config.remoteDir,
@@ -323,6 +347,7 @@ export function registerUploadRoutes(
       }
       await mkdir(config.dir, { recursive: true, mode: 0o700 })
       const path = join(config.dir, filename)
+      await recheck?.(null)
       await writeFile(path, content, { flag: 'wx', mode: 0o600 })
       console.log(
         `[aico-web] file uploaded filename=${filename} size=${content.length} mime_type=${mime}`,

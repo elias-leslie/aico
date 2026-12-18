@@ -24,6 +24,41 @@ describe('useTerminalActionHandlers', () => {
     mocks.clearError.mockReset()
   })
 
+  it('pastes multiple paths into only the initiating session while its input grant lasts', async () => {
+    const pasteInput = vi.fn()
+    let grant: object | null = {}
+    const ref = {
+      pasteInput,
+      uploadAccess: () => grant,
+    } as unknown as TerminalHandle
+    const terminalRefs = { current: new Map([['remote', ref]]) }
+    const { result } = renderHook(() =>
+      useTerminalActionHandlers({ terminalRefs, activeSessionId: 'other' }),
+    )
+    const files = [new File(['one'], 'one.txt'), new File(['two'], 'two.txt')]
+    mocks.uploadFile.mockImplementation(async (file: File) => ({
+      path: `/uploads/${file.name}`,
+      host: 'remote-machine',
+    }))
+    await act(() => result.current.handleFileSelect(files, 'remote'))
+    expect(mocks.uploadFile.mock.calls).toEqual(files.map((f) => [f, 'remote']))
+    expect(pasteInput).toHaveBeenCalledExactlyOnceWith(
+      '/uploads/one.txt /uploads/two.txt',
+    )
+    mocks.uploadFile.mockClear()
+    pasteInput.mockClear()
+    mocks.uploadFile.mockImplementationOnce(async () => {
+      grant = {}
+      return { path: '/uploads/one.txt', host: 'remote-machine' }
+    })
+    await act(() => result.current.handleFileSelect(files, 'remote'))
+    expect(result.current.uploadDone?.typed).toBe(false)
+    expect(pasteInput).not.toHaveBeenCalled()
+    grant = null
+    await act(() => result.current.handleFileSelect(files[0], 'remote'))
+    expect(mocks.uploadFile).toHaveBeenCalledTimes(1)
+  })
+
   it('pastes uploaded file paths into the pane that triggered upload', async () => {
     const nativePasteInput = vi.fn()
     const externalPasteInput = vi.fn()

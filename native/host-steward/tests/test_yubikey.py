@@ -111,13 +111,14 @@ def answer(svc, rid, proof, decision="approve"):
     return browser(svc, "answer", v=2, id=rid, decision=decision, assertion=proof)
 
 
-def test_backup_approval_uses_the_same_request_for_both_enrolled_browser_keys(service, monkeypatch):
+@pytest.mark.parametrize("operation", ["backup", "coordination"])
+def test_consent_uses_the_same_request_for_both_enrolled_browser_keys(service, monkeypatch, operation):
     svc, tray, *_ = service
     first, second = keypair(), keypair()
     desktop = approve_key(svc, tray, begin(svc, first, b"desktop", monkeypatch), 1)
     travel = approve_key(svc, tray, begin(svc, second, b"travel", monkeypatch), 2)
     for key, device in [(first, desktop), (second, travel)]:
-        card = svc.handle({"op": "backup-approval", "reason": "Backup settings"}, svc.owner)
+        card = svc.handle({"op": f"{operation}-approval", "reason": "Example change"}, svc.owner)
         proof = challenge(svc, card["id"])
         assert set(proof["credentials"]) == {desktop, travel}
         bound = json.loads(webauthn.unb64url(proof["challenge"]))
@@ -125,7 +126,7 @@ def test_backup_approval_uses_the_same_request_for_both_enrolled_browser_keys(se
         for field in ("id", "title", "reason", "agent", "grant", "minutes", "expires"):
             assert bound[field] == card[field]
         assert answer(svc, card["id"], assertion(key, device, proof))["state"] == "approved"
-        assert svc.handle({"op": "backup-confirm", "id": card["id"]}, svc.owner) == {"state": "confirmed"}
+        assert svc.handle({"op": f"{operation}-confirm", "id": card["id"]}, svc.owner) == {"state": "confirmed"}
         assert not svc.public()["grants"]
 
 

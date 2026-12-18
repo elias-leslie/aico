@@ -137,7 +137,10 @@ export interface SessionViewProps {
   onReset?: (session: ActiveSession) => void
   onCloseSession?: (session: ActiveSession) => void
   onUpload?: (sessionId?: string) => void
-  onFilePaste?: (file: File, sessionId?: string) => void | Promise<void>
+  onFilePaste?: (
+    file: File | File[],
+    sessionId?: string,
+  ) => void | Promise<void>
   onNewSession?: () => void
   onModeSwitch?: (
     session: ActiveSession,
@@ -559,7 +562,7 @@ export function SessionView({
     [onStatusChange, sessionId],
   )
   const handleTerminalFilePaste = useCallback(
-    (file: File) => {
+    (file: File | File[]) => {
       if (sessionId) void onFilePaste?.(file, sessionId)
     },
     [onFilePaste, sessionId],
@@ -759,7 +762,9 @@ export function SessionView({
               fontSize={fontSize}
               onStatusChange={handleTerminalStatusChange}
               onFilePaste={
-                onFilePaste && canManage ? handleTerminalFilePaste : undefined
+                onFilePaste && inputSession
+                  ? handleTerminalFilePaste
+                  : undefined
               }
               onSizeHolderChange={onSizeHolderChange}
               onHostStateChange={onHostStateChange}

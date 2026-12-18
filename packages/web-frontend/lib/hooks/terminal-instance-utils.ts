@@ -98,6 +98,16 @@ export function collectTerminalRendererStatus(
 // Terminal creation with addons
 // ---------------------------------------------------------------------------
 
+// Returning false leaves the browser's default paste intact. Otherwise xterm
+// sends Ctrl+V (0x16) to the TUI, which tries to read the VM's clipboard.
+export function allowTerminalKey(event: KeyboardEvent): boolean {
+  return !(
+    (event.ctrlKey || event.metaKey) &&
+    !event.altKey &&
+    (event.key.toLowerCase() === 'v' || event.code === 'KeyV')
+  )
+}
+
 export function createTerminalWithAddons(
   modules: XtermModules,
   opts: TerminalInstanceOptions,
@@ -120,6 +130,7 @@ export function createTerminalWithAddons(
     theme: LANTERN_TERMINAL_THEME,
   })
 
+  term.attachCustomKeyEventHandler(allowTerminalKey)
   const fitAddon = new modules.FitAddon()
   term.loadAddon(fitAddon)
   term.loadAddon(new modules.WebLinksAddon())
@@ -142,7 +153,7 @@ export interface TerminalInstanceOptions {
   scrollback: number
   onData: (data: string) => void
   onPaste: (data: string) => void
-  onFilePaste?: (file: File) => void
+  onFilePaste?: (file: File | File[]) => void
   onRendererStatus?: (status: TerminalRendererStatus) => void
   setupScrolling: (container: HTMLElement) => {
     wheelCleanup: () => void
@@ -260,43 +271,38 @@ export interface FocusPasteCleanup {
   pasteCleanup: () => void
 }
 
-function getClipboardImageFile(
-  clipboardData: DataTransfer | null,
-): File | null {
-  if (!clipboardData) return null
-
-  for (const item of Array.from(clipboardData.items ?? [])) {
-    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
-    const file = item.getAsFile()
-    if (file) return file
-  }
-
-  for (const file of Array.from(clipboardData.files ?? [])) {
-    if (file.type.startsWith('image/')) return file
-  }
-
-  return null
-}
-
 /**
- * Route a clipboard paste into the session: images go to the file upload
+ * Route a clipboard paste into the session: files go to the upload
  * path, text goes through `onPaste` (bracketed paste). Returns whether the
  * event was consumed; unconsumed events are left to the browser.
  */
 export function forwardClipboardPaste(
   event: ClipboardEvent,
   onPaste: (data: string) => void,
-  onFilePaste?: (file: File) => void,
+  onFilePaste?: (file: File | File[]) => void,
 ): boolean {
-  const pastedImage = getClipboardImageFile(event.clipboardData)
-  if (pastedImage) {
+  const data = event.clipboardData
+  if (!data) return false
+  // Some browsers supply both representations. Never type a file manager's
+  // local path into the terminal when a clipboard file is present.
+  const files = Array.from(data.files ?? [])
+  const items = Array.from(data.items ?? []).filter(
+    (item) => item.kind === 'file',
+  )
+  if (files.length || items.length) {
     event.preventDefault()
     event.stopImmediatePropagation()
-    onFilePaste?.(pastedImage)
+    if (!files.length) {
+      for (const item of items) {
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      }
+    }
+    if (files.length) onFilePaste?.(files.length === 1 ? files[0] : files)
     return true
   }
 
-  const pastedText = event.clipboardData?.getData('text')
+  const pastedText = data.getData('text/plain') || data.getData('text')
   if (!pastedText) return false
   event.preventDefault()
   event.stopImmediatePropagation()
@@ -308,7 +314,7 @@ export function setupFocusAndPasteTracking(
   textarea: HTMLTextAreaElement,
   isFocusedRef: React.MutableRefObject<boolean>,
   onPaste: (data: string) => void,
-  onFilePaste?: (file: File) => void,
+  onFilePaste?: (file: File | File[]) => void,
 ): FocusPasteCleanup {
   const handleFocus = () => {
     isFocusedRef.current = true

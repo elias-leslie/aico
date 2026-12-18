@@ -317,6 +317,7 @@ describe('TerminalComponent', () => {
     expect(resizeHandle).not.toHaveBeenCalled()
     expect(resizeHookOptions?.viewSize).toEqual(size)
     expect(await ref.current?.inputArrived()).toBe(false)
+    expect(ref.current?.uploadAccess?.()).toBeNull()
     act(() =>
       websocketState.options?.onAccessMode?.({
         mode: 'interactive',
@@ -324,9 +325,30 @@ describe('TerminalComponent', () => {
         owner: null,
       }),
     )
+    act(() => initialInput?.onData('\x16'))
+    expect(websocketState.sendInput).not.toHaveBeenCalled()
     act(() => initialInput?.onData('x'))
     expect(websocketState.sendInput).toHaveBeenCalledWith('x')
     expect(resizeHandle).toHaveBeenCalledOnce()
+    const access = ref.current?.uploadAccess?.()
+    expect(access).toBeTruthy()
+    const file = new File(['sample'], 'sample.txt')
+    act(() => {
+      initialInput?.onPaste('sample\r\ntext')
+      initialInput?.onFilePaste?.(file)
+      websocketState.options?.onAccessMode?.({
+        mode: 'watch',
+        canJoin: false,
+        owner: null,
+      })
+      initialInput?.onFilePaste?.(file)
+      initialInput?.onPaste('blocked')
+    })
+    expect(onFilePaste).toHaveBeenCalledExactlyOnceWith(file, 'shared')
+    expect(send).toHaveBeenLastCalledWith(
+      JSON.stringify({ __ctrl: true, paste: 'sample\ntext' }),
+    )
+    expect(ref.current?.uploadAccess?.()).toBeNull()
   })
 
   it('the first input claims the size, spaced out, and not once this view holds it', () => {
@@ -544,6 +566,7 @@ describe('TerminalComponent', () => {
   })
 
   it('routes native terminal image paste to the session file handler', () => {
+    websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send: vi.fn() }
     const onFilePaste = vi.fn()
     const image = new File(['image'], 'pasted.png', { type: 'image/png' })
 

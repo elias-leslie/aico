@@ -7,7 +7,7 @@ export interface TerminalProps {
   onStatusChange?: (status: ConnectionStatus) => void
   fontSize?: number
   isVisible?: boolean
-  onFilePaste?: (file: File, sessionId: string) => void | Promise<void>
+  onFilePaste?: (file: File | File[], sessionId: string) => void | Promise<void>
   /** Another device holds the shared size: its name, or null when this view does. */
   onSizeHolderChange?: (holder: string | null) => void
   /** A remote session's host can't be reached: its name and why, or null
@@ -66,6 +66,8 @@ export interface TerminalHandle {
   sendInput: (data: string) => void
   /** Send text wrapped in bracketed paste sequences — needed for TUI apps like Claude Code */
   pasteInput: (data: string) => Promise<void>
+  /** The same object while this view can type, null during Watch or disconnect. */
+  uploadAccess?: () => object | null
   /** False when the server never answered: what was sent may not have arrived. */
   inputArrived: () => Promise<boolean>
   search: (

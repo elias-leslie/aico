@@ -378,19 +378,31 @@ it('denies wrong targets, write attempts, multiple statements, comments and comm
 it('fails closed without printing a partial result, provider text, SQL or credentials', async () => {
   await provision()
   const row = success.result[0]
-  for (const response of [
-    { success: false, errors: [{ message: synthetic }] },
-    { ...success, result: [row, row] },
-    { ...success, result: [{ ...row, success: false }] },
-    { ...success, result: [{ ...row, meta: { rows_written: 1, changed_db: true } }] },
-    { ...success, result: [{ ...row, results: [{ row: synthetic }] }] },
-    { ...success, result: [{ ...row, results: [null] }] },
-  ]) {
+  for (const [stage, response] of [
+    ['provider', { success: false, errors: [{ message: synthetic }] }],
+    ['envelope', { result: [row] }],
+    ['count', { ...success, result: [row, row] }],
+    ['statement', { ...success, result: [{ ...row, success: false }] }],
+    ['metadata', { ...success, result: [{ ...row, meta: { rows_written: 0 } }] }],
+    ['change', { ...success, result: [{ ...row, meta: { rows_written: 1, changed_db: true } }] }],
+    ['output', { ...success, result: [{ ...row, results: [{ row: synthetic }] }] }],
+    ['rows', { ...success, result: [{ ...row, results: [null] }] }],
+  ] as const) {
     request.mockResolvedValueOnce(Response.json(response))
-    expect(await run(query)).toMatchObject({ code: 1, out: '' })
+    expect(await run(query)).toMatchObject({
+      code: 1,
+      out: '',
+      err: expect.stringContaining(`[d1-${stage}]`),
+    })
   }
   request.mockRejectedValueOnce(new Error(synthetic + sql))
-  expect(await run(query)).toMatchObject({ code: 1, out: '' })
+  expect(await run(query)).toMatchObject({
+    code: 1,
+    out: '',
+    err: expect.stringContaining('[d1-transport]'),
+  })
+  expect((await run(query, { readerPipe: () => false })).err).toContain('[d1-context]')
+  expect((await run(query, { jobUnit: () => 'other' })).err).toContain('[d1-access]')
 })
 it('scopes the existing login to a sites GET adapter only, preserving ordinary grants and rotation', async () => {
   const saved = {
@@ -423,6 +435,34 @@ it('scopes the existing login to a sites GET adapter only, preserving ordinary g
   expect((await run(args)).code).toBe(1)
   expect((await run([...bindOAuth, '--off'], { caller: owner })).code).toBe(0)
   expect(() => store.refreshProjectOAuth(reader, caller, 'invalid')).toThrow()
+})
+
+it('passes a scheduled D1 read through the approved OAuth path with the mandatory user scope', async () => {
+  const grant = {
+    ...siteGrant,
+    database_id: database,
+    client_id: 'test-client',
+    scope: 'user:read offline_access account:read d1.read',
+    refresh_token: 'test-refresh',
+    expires_at: Date.now() + 100000,
+  }
+  store.deposit(name, Buffer.from(JSON.stringify(grant)), 'tool login', owner, '', directory)
+  const payload = 'x'.repeat(400000)
+  const page = { ...success, result: [{ ...success.result[0], results: [{ payload }] }] }
+  request.mockImplementation(async (_url, { body }) => {
+    const { id, method, params } = JSON.parse(body)
+    if (method !== 'tools/call') return Response.json({ id, result: {} })
+    expect(params.arguments.truncate).toBe(false)
+    return Response.json({ id, result: { content: [{ text: JSON.stringify(page) }] } })
+  })
+  const result = await run(query)
+  expect(result).toMatchObject({ code: 0, err: '' })
+  expect(JSON.parse(result.out)).toEqual({ results: [{ payload }] })
+  expect(request).toHaveBeenCalledTimes(3)
+  expect(() => store.value(name, caller)).toThrow()
+  store.projectRead(directory, owner, false)
+  expect((await run(query)).err).toContain('[d1-access]')
+  expect(request).toHaveBeenCalledTimes(3)
 })
 
 it('keeps D1 OAuth local, reader-only and bound across refresh and revocation', () => {

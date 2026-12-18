@@ -33,6 +33,7 @@ interface UseTerminalScrollingOptions {
   /** Whether the program asked for SGR mouse reports. */
   isSgrMouse?: () => boolean
   isReadOnly?: () => boolean
+  sessionMode?: string
 }
 
 interface ScrollingSetupResult {
@@ -50,6 +51,7 @@ export function useTerminalScrolling({
   isMobile,
   isSgrMouse,
   isReadOnly,
+  sessionMode,
 }: UseTerminalScrollingOptions): UseTerminalScrollingReturn {
   const sendArrowKey = useCallback(
     (direction: 'up' | 'down') => {
@@ -77,6 +79,18 @@ export function useTerminalScrolling({
 
   const setupScrolling = useCallback(
     (container: HTMLElement): ScrollingSetupResult => {
+      // Older live Codex panes draw a full screen with no tmux history and
+      // no mouse reporting. Page keys scroll that shared display. A wheel
+      // must never send arrows (which select prompts) or type while watching.
+      const page =
+        sessionMode === 'codex'
+          ? (up: boolean) => {
+              const ws = wsRef.current
+              if (!isReadOnly?.() && ws?.readyState === WebSocket.OPEN)
+                ws.send(up ? '\x1b[5~' : '\x1b[6~')
+            }
+          : undefined
+      let pixels = 0
       const sendWheelReports = (terminal: XtermTerminal, e: WheelEvent) => {
         const screen = container.querySelector<HTMLElement>('.xterm-screen')
         const cellHeight = screen
@@ -107,8 +121,9 @@ export function useTerminalScrolling({
       const handleWheel = (e: WheelEvent) => {
         const terminal = terminalRef.current
         if (!terminal) return
+        if (e.ctrlKey || e.metaKey) return
         if (isReadOnly?.()) {
-          if (e.ctrlKey) return
+          pixels = 0
           e.preventDefault()
           e.stopImmediatePropagation()
           if (!panViewer(container, terminal, e.deltaX, e.deltaY) && e.deltaY) {
@@ -123,12 +138,30 @@ export function useTerminalScrolling({
           sgrMouse: isSgrMouse?.() ?? false,
           alternateScreen: isAlternateScreen(terminal),
         })
+        if (action !== 'consume') pixels = 0
         if (action === 'xterm-report') return
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
         if (action === 'forward-sgr') sendWheelReports(terminal, e)
-        else if (action === 'scroll') {
+        else if (action === 'consume' && page) {
+          if (e.shiftKey || e.altKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))
+            return
+          // A trackpad emits many small pixel deltas in a single gesture.
+          // Accumulate them instead of sending a whole page for each pixel.
+          pixels =
+            Math.sign(pixels) === Math.sign(e.deltaY)
+              ? pixels + e.deltaY
+              : e.deltaY
+          if (
+            e.deltaMode ||
+            Math.abs(pixels) >=
+              Math.max(1, container.clientHeight / Math.max(terminal.rows, 1))
+          ) {
+            page(pixels < 0)
+            pixels = 0
+          }
+        } else if (action === 'scroll') {
           terminal.scrollLines(computeWheelLineDelta(e.deltaY))
           refreshTerminalViewport(terminal)
         }
@@ -147,6 +180,7 @@ export function useTerminalScrolling({
       if (isMobile) {
         touchCleanup = setupTouchHandlers(container, {
           terminalRef,
+          sendPage: page,
           sendArrowKey,
           sendMouseWheel,
           sendMouseClick,
@@ -159,6 +193,8 @@ export function useTerminalScrolling({
     },
     [
       terminalRef,
+      sessionMode,
+      wsRef,
       isSgrMouse,
       isReadOnly,
       isMobile,

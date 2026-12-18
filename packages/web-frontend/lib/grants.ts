@@ -82,6 +82,13 @@ function classify(
     live: isLive,
   })
   switch (request.state) {
+    case 'coordinating':
+      return make(
+        'open',
+        'Connected',
+        'Messages only · until stopped, either session ends or the hub restarts',
+        true,
+      )
     case 'applied':
       return make('ended', 'Enrolled', `Enrolled ${formatWhen(endedMs, now)}`)
     case 'approved':

@@ -1,7 +1,10 @@
 'use client'
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { forwardClipboardPaste } from '@/lib/hooks/terminal-instance-utils'
+import {
+  allowTerminalKey,
+  forwardClipboardPaste,
+} from '@/lib/hooks/terminal-instance-utils'
 import { ControlBar } from './ControlBar'
 import { arrowSequence, ctrlLetter, KEY_SEQUENCES } from './keyMappings'
 import { caretMoves, charCount, editKeys, typingEdit } from './phoneTyping'
@@ -12,7 +15,7 @@ interface MobileKeyboardProps {
   onSend: TerminalInputHandler
   /** Sends text as one bracketed paste: nothing runs until Enter. */
   onPaste: (text: string) => void
-  onFilePaste?: (file: File) => void
+  onFilePaste?: (file: File | File[]) => void
   children?: ReactNode
   captureWaiting?: number
 }
@@ -99,7 +102,7 @@ export function MobileKeyboard({
         edit.deletes === 0 &&
         /^[a-z]$/i.test(edit.insert)
       ) {
-        onSend(ctrlLetter(edit.insert))
+        if (edit.insert.toLowerCase() !== 'v') onSend(ctrlLetter(edit.insert))
         field.value = before.text
         const index = Array.from(before.text)
           .slice(0, before.caret)
@@ -132,6 +135,12 @@ export function MobileKeyboard({
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.nativeEvent.isComposing || composingRef.current) return
       const { key } = event
+      if (!allowTerminalKey(event.nativeEvent)) return
+      if (ctrlRef.current && key.toLowerCase() === 'v') {
+        event.preventDefault()
+        setCtrl(false)
+        return
+      }
       const field = event.currentTarget
       const handled = (sequence: string) => {
         event.preventDefault()

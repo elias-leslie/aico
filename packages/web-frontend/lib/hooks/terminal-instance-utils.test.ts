@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
-import { setupFocusAndPasteTracking } from './terminal-instance-utils'
+import {
+  allowTerminalKey,
+  setupFocusAndPasteTracking,
+} from './terminal-instance-utils'
 
 function dispatchPaste(
   textarea: HTMLTextAreaElement,
@@ -20,6 +23,53 @@ function dispatchPaste(
 }
 
 describe('setupFocusAndPasteTracking', () => {
+  it('leaves Ctrl+V, Cmd+V and paste as plain text to the browser, including after Join', () => {
+    for (const options of [
+      { key: 'v', ctrlKey: true },
+      { key: 'v', metaKey: true },
+      { key: 'V', ctrlKey: true, shiftKey: true },
+      { code: 'KeyV', ctrlKey: true },
+    ]) {
+      const event = new KeyboardEvent('keydown', {
+        ...options,
+        cancelable: true,
+      })
+      expect(allowTerminalKey(event)).toBe(false)
+      expect(event.defaultPrevented).toBe(false)
+    }
+    for (const options of [{ key: 'v' }, { key: 'c', ctrlKey: true }])
+      expect(allowTerminalKey(new KeyboardEvent('keydown', options))).toBe(true)
+  })
+
+  it('captures copied files once and ignores the file manager text representation', () => {
+    const textarea = document.createElement('textarea')
+    const onPaste = vi.fn()
+    const onFilePaste = vi.fn()
+    const files = [
+      new File(['data'], 'notes.txt', { type: 'text/plain' }),
+      new File(['data'], 'doc.pdf', { type: 'application/pdf' }),
+    ]
+    const cleanup = setupFocusAndPasteTracking(
+      textarea,
+      { current: true },
+      onPaste,
+      onFilePaste,
+    )
+    const { event } = dispatchPaste(textarea, {
+      items: files.map((file) => ({
+        kind: 'file',
+        getAsFile: () => file,
+      })) as unknown as DataTransferItemList,
+      files: files as unknown as FileList,
+      getData: () => 'simulated clipboard path',
+    })
+    expect(event.defaultPrevented).toBe(true)
+    expect(onFilePaste).toHaveBeenCalledExactlyOnceWith(files)
+    expect(onPaste).not.toHaveBeenCalled()
+    cleanup.focusCleanup()
+    cleanup.pasteCleanup()
+  })
+
   it('captures clipboard images before they fall through to terminal input', () => {
     const textarea = document.createElement('textarea')
     const isFocusedRef = { current: false }

@@ -86,6 +86,8 @@ export function toolSpec(tool: AgentTool): TuiSpec {
   const adapter = adapterOf(tool.slug)
   if (adapter) {
     Object.assign(spec, adapter.spec)
+    const inline = adapter.launch.inlineArgument
+    if (inline && spec.command.length && !spec.command.includes(inline)) spec.command.push(inline)
     if (adapter.launch.ensureArgs.length) spec.ensureArgs = adapter.launch.ensureArgs
     if (adapter.capabilities.environmentSelection) spec.environmentSelection = true
   }

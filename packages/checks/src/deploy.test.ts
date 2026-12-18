@@ -347,7 +347,7 @@ it('uses the saved GitHub CLI account only for a verified native preview on its 
   expect(await run()).toBe(1)
   check('acceptance')
   expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(1)
-  expect(await deployCli(['status'], ctx)).toBe(1)
+  expect(await deployCli(['status', '--target', 'production'], ctx)).toBe(1)
   expect(await deployCli(['production', '--revision', revision], ctx)).toBe(1)
   expect(await deployCli(['rollback', '--version', version], ctx)).toBe(1)
   const pin = target.workflowSha256
@@ -401,6 +401,169 @@ it('uses the saved GitHub CLI account only for a verified native preview on its 
   expect(JSON.stringify(err.mock.calls)).not.toContain('fixture-only')
   expect(fetch).not.toHaveBeenCalled()
   expect(calls).toEqual([])
+})
+
+function guestStatus() {
+  const { ctx, out, err, root } = fixture()
+  const source = policy.source
+  const branch = targets.nate.branch
+  const path = '.github/workflows/nate-preview.yml'
+  const workflow = Buffer.from('fixture workflow')
+  const pin = createHash('sha256').update(workflow).digest('hex')
+  const blob = 'b'.repeat(40)
+  ctx.actor = 'nate'
+  ctx.executor = {
+    sourceGithubCli: true,
+    sourceLogin: login,
+    source,
+    targets: { nate: { ...targets.nate, workflowSha256: pin } },
+  }
+  vi.stubEnv('HOME', dirname(root))
+  for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'GH_DEBUG'])
+    vi.stubEnv(key, 'fixture-only')
+  mockHub()
+  const repo = { full_name: source, private: true, archived: false, default_branch: 'main' }
+  const run = {
+    id: 12,
+    path,
+    repository: repo,
+    head_repository: repo,
+    head_branch: branch,
+    head_sha: revision,
+    event: 'push',
+    status: 'completed',
+    conclusion: 'success',
+    display_title: 'fixture-only',
+  }
+  const routes = {
+    user: { login },
+    [`repos/${source}`]: { ...repo, permissions: { push: false } },
+    [`repos/${source}/git/ref/heads/${branch}`]: {
+      ref: `refs/heads/${branch}`,
+      object: { type: 'commit', sha: revision },
+    },
+    [`repos/${source}/contents/.github/workflows?ref=${revision}`]: [
+      { path, type: 'file', sha: blob },
+    ],
+    [`repos/${source}/git/blobs/${blob}`]: {
+      sha: blob,
+      encoding: 'base64',
+      content: workflow.toString('base64'),
+    },
+    [`repos/${source}/actions/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${revision}&per_page=1`]:
+      { workflow_runs: [run] },
+  }
+  const responses = new Map<string, unknown>(Object.entries(routes))
+  gh.mockImplementation((args) =>
+    responses.has(args[3])
+      ? { status: 0, stdout: JSON.stringify(responses.get(args[3])) }
+      : { status: 1, stderr: 'fixture-only' },
+  )
+  const status = (...args: string[]) => deployCli(['status', ...args], ctx)
+  const last = () => JSON.parse(out.mock.calls.at(-1)?.[0])
+  return { ctx, status, out, err, last, responses, run, source, path }
+}
+
+it('reads the guest preview tip, pinned workflow and matching CI without claiming a live deployment', async () => {
+  const { status, out, last, source, path, responses } = guestStatus()
+  const git = vi.spyOn(vcs, 'git')
+  expect(await status('--target', 'mine', '--json')).toBe(1)
+  expect(last()).toMatchObject({
+    state: 'source_on_remote',
+    target: 'nate',
+    revision,
+    repositoryPushAccess: false,
+    workflow: path,
+    ci: {
+      status: 'completed',
+      conclusion: 'success',
+      url: `https://github.com/${source}/actions/runs/12`,
+    },
+    deployment: 'unverified',
+  })
+  expect(last()).not.toHaveProperty('active')
+  expect(gh.mock.calls.map(([args]) => args)).toEqual(
+    [...responses.keys()].map((endpoint) => ['api', '--hostname', 'github.com', endpoint]),
+  )
+  for (const [, options] of gh.mock.calls) {
+    expect(options.env.GH_PROMPT_DISABLED).toBe('1')
+    expect(JSON.stringify(options.env)).not.toContain('fixture-only')
+  }
+  expect(JSON.stringify(out.mock.calls)).not.toContain('fixture-only')
+  expect(git).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('never substitutes another branch, workflow, revision or repository for the matching push', async () => {
+  const { status, last, responses, run, out, err } = guestStatus()
+  const endpoint = [...responses.keys()].at(-1) as string
+  responses.delete(endpoint)
+  expect(await status()).toBe(1)
+  expect(last().ci.status).toBe('unavailable')
+  responses.set(endpoint, { workflow_runs: [] })
+  expect(await status()).toBe(1)
+  expect(last().ci.status).toBe('not_found')
+  responses.set(endpoint, { workflow_runs: [{ ...run, status: 'in_progress', conclusion: null }] })
+  expect(await status()).toBe(1)
+  expect(last().ci.status).toBe('in_progress')
+  out.mockClear()
+  for (const patch of [
+    { path: '.github/workflows/unrelated.yml' },
+    { head_branch: 'preview/review' },
+    { event: 'workflow_dispatch' },
+    { head_sha: 'c'.repeat(40) },
+    { repository: { full_name: 'other/repo' } },
+    { head_repository: { full_name: 'other/repo' } },
+    { id: 'fixture-only' },
+    { conclusion: 'fixture-only' },
+  ]) {
+    responses.set(endpoint, { workflow_runs: [{ ...run, ...patch }] })
+    expect(await status()).toBe(1)
+    expect(err).toHaveBeenLastCalledWith(expect.stringContaining('expected preview run'))
+  }
+  expect(out).not.toHaveBeenCalled()
+  expect(JSON.stringify([out.mock.calls, err.mock.calls])).not.toContain('fixture-only')
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it('rejects guest identity, ref, workflow and pin mismatches before inspecting Actions', async () => {
+  const { ctx, status, responses, out } = guestStatus()
+  const [user, , ref, files, blob, actions] = [...responses.keys()]
+  for (const [key, value] of [
+    [user, { login: 'another' }],
+    [ref, { ref: 'refs/heads/preview/review', object: { type: 'commit', sha: revision } }],
+    [files, [responses.get(files), responses.get(files)].flat()],
+    [blob, { ...Object(responses.get(blob)), content: Buffer.from('changed').toString('base64') }],
+  ] as const) {
+    const original = responses.get(key)
+    responses.set(key, value)
+    expect(await status()).toBe(1)
+    responses.set(key, original)
+  }
+  expect(gh.mock.calls.some(([args]) => args.includes(actions))).toBe(false)
+  gh.mockClear()
+  delete ctx.executor.targets.nate.workflowSha256
+  expect(await status()).toBe(1)
+  expect(gh).not.toHaveBeenCalled()
+  expect(out).not.toHaveBeenCalled()
+})
+
+it('guides a guest without a Review executor to the owner hub without any outside calls', async () => {
+  const { ctx, status, last, out } = guestStatus()
+  expect(await status('--target', 'review')).toBe(1)
+  expect(last()).toMatchObject({
+    target: 'review',
+    state: 'owner_hub_required',
+    deployment: 'unverified',
+    next: expect.stringContaining('delivery status --target review'),
+  })
+  expect(last()).not.toHaveProperty('active')
+  expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(1)
+  expect(await status('--target', 'production')).toBe(1)
+  expect(await status('--target', 'review', '--target', 'mine')).toBe(1)
+  expect(out).toHaveBeenCalledTimes(1)
+  expect(gh).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 it('uses the isolated guest hook, toolkit scanner and personal path rules when present', () => {

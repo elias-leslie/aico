@@ -24,6 +24,7 @@ import { realRunners } from '@aico/notes/vision-extract/runners'
 import { machineId, StatusStore, statusDbPath } from '@aico/status'
 import { openTasksDb, Registry, tasksDbPathFromEnv } from '@aico/tasks'
 import { TetherClient } from '@aico/tether-client'
+import { registerAgentCoordination } from './agent-coordination'
 import { buildApi, registerTimeApi } from './api'
 import { AppApi } from './app-api'
 import { PhoneRegistry } from './app-phones'
@@ -284,6 +285,11 @@ function serve(): void {
     maintenance: config.maintenance,
     forward: (event) => {
       terminals.event(event)
+      if (event.type === 'session.ended' && typeof event.data.id === 'string')
+        coordination.end(
+          event.data.id,
+          typeof event.data.host === 'string' ? event.data.host : null,
+        )
       if (event.type === 'peer.resync') void sessionControl.refreshMachines()
       if (config.ownerTether && event.type === 'session.ended' && !event.data.host) {
         void wakeQueuedCollabInstall().catch(() =>
@@ -313,7 +319,12 @@ function serve(): void {
           .refreshIfDue()
           .catch(() => console.warn('[aico-web] Provider catalog check failed'))
       if (config.ownerTether && !standby) await phones.reconcileApprovals()
-      await Promise.all([router.tick(), thermal.tick(), sessionControl.refreshMachines()])
+      await Promise.all([
+        router.tick(),
+        thermal.tick(),
+        sessionControl.refreshMachines(),
+        coordination.tick(),
+      ])
       if (config.ownerTether && !standby)
         await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
           console.warn('[aico-web] Could not prepare project milestone reminders'),
@@ -374,8 +385,20 @@ function serve(): void {
     cachedReleaseSnapshot = { at: nowMs, value, toolkit: !!status.team?.toolkitHash }
     return value
   }
+  const guestClient = createGuestTeamClient(config, standby)
+  const coordination = registerAgentCoordination(api, {
+    guest: guestClient,
+    users: () => users,
+    host: config.hostName,
+    store,
+    tether,
+  })
   const sync = startSync({
-    guestTeam: (...args) => team.guestTeam(...args),
+    guestTeam: (peer, role, input) => {
+      if (input && typeof input === 'object' && 'op' in input && input.op === 'coordinate')
+        return coordination.remote(peer, input as Record<string, unknown>)
+      return team.guestTeam(peer, role, input)
+    },
     team: (...args) => team.presence(...args),
     config,
     store,
@@ -517,7 +540,7 @@ function serve(): void {
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
-    guestClient: createGuestTeamClient(config, standby),
+    guestClient,
     records: projectRecords,
     registry,
     store,
@@ -609,7 +632,7 @@ function serve(): void {
     guestMachines: async () => (await machines.guestsNow()).items.map((guest) => guest.machine),
   })
   places.start(() => units.poll(machines.guests(), registry.list()))
-  registerGrantRoutes(api)
+  registerGrantRoutes(api, undefined, coordination)
   const canaryFolder = join(config.dataDir, 'canary')
   const canaryEvents = new CanaryEvents(canaryFolder)
   const canaryPoller = new CanaryPoller(canaryFolder, notify.notifier, canaryEvents)

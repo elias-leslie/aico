@@ -229,6 +229,7 @@ export function panViewer(
 
 export interface TouchScrollDeps {
   terminalRef: React.RefObject<XtermTerminal | null>
+  sendPage?: (up: boolean) => void
   sendArrowKey: (direction: 'up' | 'down') => void
   sendMouseWheel: (
     direction: 'up' | 'down',
@@ -341,6 +342,21 @@ export function setupTouchHandlers(
       e.preventDefault()
       e.stopPropagation()
       const deltaY = lastSentY - currentY
+      if (readOnly) return
+      if (deps.sendPage) {
+        if (
+          Math.abs(deltaY) >=
+          Math.max(
+            SCROLL_THRESHOLD,
+            container.clientHeight / MOBILE_TOUCH_SCROLL_SENSITIVITY,
+          )
+        ) {
+          tap = null
+          deps.sendPage(deltaY < 0)
+          lastSentY = currentY
+        }
+        return
+      }
       if (Math.abs(deltaY) >= SCROLL_THRESHOLD) {
         deps.sendArrowKey(deltaY > 0 ? 'down' : 'up')
         lastSentY = currentY

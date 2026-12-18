@@ -23,6 +23,7 @@ import {
   isRootTool,
   listTuis,
   ROOT_TOOLS,
+  toolSpec,
 } from './registry'
 import type { TuiSpec } from './spec'
 
@@ -160,6 +161,17 @@ const spec = (over: Partial<TuiSpec> = {}): TuiSpec => ({
 })
 
 describe('registry', () => {
+  it('keeps history on existing Codex commands and never duplicates the inline flag', () => {
+    const argv = ['/opt/codex', '--model', 'custom']
+    const selected = toolSpec(tool({ slug: 'codex', argv }))
+    expect(selected.command).toEqual([...argv, '--no-alt-screen'])
+    expect(toolSpec(tool({ slug: 'codex', argv: selected.command })).command).toEqual(
+      selected.command,
+    )
+    expect(resumeLaunchLine(selected)).toContain('--no-alt-screen resume')
+    expect(toolSpec(tool({ slug: 'shell', argv: [] })).command).toEqual([])
+  })
+
   it('serves the seeded agent tools in display order', () => {
     registerBuiltinTuis()
     expect(listTuis().map((t) => t.slug)).toEqual([
@@ -187,10 +199,10 @@ describe('registry', () => {
       '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 claude --dangerously-skip-permissions',
     )
     expect(codex && launchLine(codex)).toBe(
-      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 codex --yolo',
+      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 codex --yolo --no-alt-screen',
     )
     expect(codex && resumeLaunchLine(codex)).toBe(
-      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 codex --yolo resume --no-daemon',
+      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 codex --yolo --no-alt-screen resume --no-daemon',
     )
     expect(antigravity && launchLine(antigravity)).toBe(
       '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 agy --dangerously-skip-permissions',

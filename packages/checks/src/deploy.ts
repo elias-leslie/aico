@@ -7,7 +7,13 @@ import { isAbsolute, relative } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import config from '../data/deploy.json' with { type: 'json' }
-import { checkedPreview, DeploymentError, type DeployTarget, pushPreview } from './deploy-source'
+import {
+  checkedPreview,
+  DeploymentError,
+  type DeployTarget,
+  previewSourceStatus,
+  pushPreview,
+} from './deploy-source'
 
 interface DispatchExecutor {
   sourceGithubCli?: false
@@ -306,14 +312,38 @@ async function deploy(argv: string[], ctx: DeployContext) {
     throw new DeploymentError('Unknown deployment target.')
   const { project, actor, root, executor } = ctx
   const name = selected === 'mine' ? actor : selected
+  // Source-only guests normally have no Review entry. Validate their own policy
+  // before giving guidance, without inventing a Worker or calling an executor.
+  if (executor?.sourceGithubCli && selected === 'review') {
+    targetFor(ctx, actor)
+    const next = `Ask the project owner to verify Review with st -P ${project} delivery status --target review on the authorized hub. This starts a GitHub Actions inspection.`
+    if (action !== 'status')
+      throw new DeploymentError(`This guest has no private Review executor. ${next}`)
+    return {
+      project,
+      actor,
+      target: name,
+      state: 'owner_hub_required',
+      deployment: 'unverified',
+      next,
+    }
+  }
   const target = targetFor(ctx, name)
   const { branch, worker, hostname } = target
   const inputs = { project, actor, target: name, source: executor.source, branch, worker, hostname }
   if (
     executor.sourceGithubCli &&
-    (action !== 'preview' || selected !== 'mine' || !target.workflowSha256)
+    (!['preview', 'status'].includes(action) || selected !== 'mine' || !target.workflowSha256)
   )
     throw new DeploymentError('This GitHub CLI connection only supports your pinned preview.')
+  if (executor.sourceGithubCli && action === 'status')
+    return {
+      ...inputs,
+      ...previewSourceStatus(target, executor.source, executor.sourceLogin),
+      state: 'source_on_remote',
+      deployment: 'unverified',
+      next: 'Source and workflow checks do not verify live traffic. Ask the project owner to verify this preview with the private executor.',
+    }
   const sha = action === 'preview' ? checkedPreview(root, target, executor.source) : null
   if (sha && executor.sourceTokenFile) {
     const route = await authorized(
@@ -427,7 +457,8 @@ export async function deployCli(argv: string[], ctx: DeployContext): Promise<num
   try {
     const result = await deploy(argv, ctx)
     ;(ctx.out ?? console.log)(JSON.stringify(result))
-    return 0
+    // Even successful CI is not a verified deployment. Fail closed for scripts.
+    return 'deployment' in result && result.deployment === 'unverified' ? 1 : 0
   } catch (error) {
     ;(ctx.err ?? console.error)(
       error instanceof DeploymentError

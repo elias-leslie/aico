@@ -630,12 +630,34 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return id
   }
 
+  function storedMessage(team: Room, data: string, version: string, author: string): Stored {
+    const saved: Stored = JSON.parse(data)
+    // Older guests cached the signed body verbatim. Verify only these rows
+    // against the original message ID, leaving records and unread state intact.
+    if (
+      !saved.agent &&
+      saved.origin &&
+      team.config &&
+      saved.text.includes('\n[Team agent proof ')
+    ) {
+      const device = [...team.config.devices.values()].find((d) => d.id === saved.origin)
+      const id = device && store.projectMessageId(team.scope, version, author, saved.origin)
+      if (id) Object.assign(saved, verifyAgentReply(saved.text, team.scope, author, id, device.key))
+    }
+    return saved
+  }
+
   function message(
     team: Room,
     row: ReturnType<WebStore['teamMessages']>[number],
     desktopOpen = false,
   ) {
-    const { text, agent, agentRole, notify, files, local, origin }: Stored = JSON.parse(row.data)
+    const { text, agent, agentRole, notify, files, local, origin } = storedMessage(
+      team,
+      row.data,
+      row.id,
+      row.author,
+    )
     const device = [...(team.config?.devices.values() ?? [])].find((d) => d.id === origin)
     const url = active(device, now()) ? device.hubUrl : undefined
     const remoteFiles =
@@ -812,7 +834,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   }
 
   function readMessage(team: Room, row: TeamMessageView) {
-    const { text, agent, agentRole, notify, files, local }: Stored = JSON.parse(row.data)
+    const { text, agent, agentRole, notify, files, local } = storedMessage(
+      team,
+      row.data,
+      row.id,
+      row.author,
+    )
     const localNames = Array.isArray(local) ? local.map((item) => safeFileName(item.name)) : []
     const totalFiles = Array.isArray(files) ? files.length : 0
     const remoteFileCount = Math.max(0, totalFiles - localNames.length)
@@ -941,7 +968,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const prior = team.config ? store.projectMessageRecords(team.scope, id)[0]?.version : id
     const row = prior ? store.teamMessage(team.scope, prior) : undefined
     if (prior && row?.author === team.me && team.canSend) {
-      const saved: Stored = JSON.parse(row.data as string)
+      const saved = storedMessage(team, row.data as string, prior, team.me)
       if (
         saved.agent === identity.agent &&
         saved.text === topic + text &&
@@ -991,7 +1018,41 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       !(await (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session))
     )
       throw denied()
-    return session.generation
+    return session
+  }
+
+  // Choose one signing authority before any write. An independent editor VM
+  // signs with its own device and syncs normally even when the hub is offline.
+  type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread'
+  function guestAgent(ctx: RequestContext, op: GuestAction, body: Record<string, unknown>) {
+    const client = deps.guestClient
+    if (!client || !collabGuest.test(hostName)) return
+    const id = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+    if (!client.hosted && store.sessionOwner(id, true)) return
+    const project = ctx.params.id
+    return proveGuest(ctx, id).then(async (session) => {
+      const generation = session.generation
+      if (client.hosted) return client.send({ op, project, body, generation })
+      const user = ctx.user
+      if (!deps.agentTether || user?.mode !== 'local' || user.role !== 'owner' || !user.email)
+        throw denied()
+      const claim = await deps.agentTether.request<{ verified: boolean }>(
+        'POST',
+        `/v1/sessions/${id}/verify-project-agent`,
+        { generation, project, ownerEmail: user.email },
+      )
+      const current = users().resolve({ viaCloudflare: false, email: null })
+      if (
+        claim.body?.verified !== true ||
+        !current.ok ||
+        current.user.email !== user.email ||
+        store.sessionOwner(id, true)
+      )
+        throw denied()
+      const team = room(project, user)
+      if (!team.config) throw denied()
+      return guestAction(op, body, team, user, session)
+    })
   }
 
   type Source = Pick<RequestContext, 'user' | 'params'> &
@@ -1090,7 +1151,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           deps.guestClient &&
           (deps.guestClient.hosted || !store.teamAgentRequest(room(project, ctx.user).scope, post))
         ) {
-          const generation = await proveGuest(ctx, requiredString(body, 'session'))
+          const { generation } = await proveGuest(ctx, requiredString(body, 'session'))
           return deps.guestClient.send({ op, body, project, generation })
         }
         return agentRequest(op, ctx, body)
@@ -1264,6 +1325,24 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
       return readRoom({ params: { id }, user, query })
     }
+    if (call.op === 'agent-plan' || call.op === 'agent-post' || call.op === 'agent-thread') {
+      if (!agents) throw denied()
+      const body = objectBody(call.body)
+      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+      const generation = requiredString(call, 'generation', { max: 128 })
+      const before = dedicatedMember()
+      const session = await agents.session(before.team, sessionId, generation, before.user, peer)
+      const { user, team } = dedicatedMember()
+      if (
+        user.email !== before.user.email ||
+        team.roomId !== before.team.roomId ||
+        agents.authorize(team, session, user) ||
+        !('visibility' in session) ||
+        session.visibility !== 'collaborator'
+      )
+        throw denied()
+      return guestAction(call.op, body, team, user, session)
+    }
     if (call.op !== 'agent-read' && call.op !== 'agent-reply') throw denied()
     if (role === 'collaborator' && !collabGuest.test(peer)) throw denied()
     const local = users().resolve({ viaCloudflare: false, email: null })
@@ -1280,25 +1359,61 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     )
   }
 
+  function guestAction(
+    op: GuestAction,
+    body: Record<string, unknown>,
+    team: Room,
+    user: RequestUser,
+    session: SessionDescriptor,
+  ) {
+    if (op === 'agent-plan')
+      return records.guestPlan(
+        team.id,
+        user,
+        body.change === undefined ? undefined : objectBody(body.change),
+      )
+    if (op === 'agent-post') return agentPost(body, team, user, session)
+    // Keep the normal agent actions and audience checks. No attaching this
+    // hub's private files or designs by guessing an identifier on the VM.
+    if (
+      body.at !== undefined ||
+      body.target !== undefined ||
+      (body.references !== undefined &&
+        (!Array.isArray(body.references) || body.references.some((ref) => ref?.kind !== 'link')))
+    )
+      throw denied()
+    const threadId = writeDiscussion(team, user, body, session).threadId
+    return { ...remoteThreads(team, user).snapshot, threadId }
+  }
+
+  function agentPost(
+    body: Record<string, unknown>,
+    team: Room,
+    user: RequestUser,
+    session: SessionDescriptor,
+  ) {
+    if (Object.keys(body).some((key) => !['id', 'topic', 'session', 'text'].includes(key)))
+      throw new HttpError(422, 'Aico sets the agent and Team audience.')
+    const id = optionalString(body, 'id', { pattern: recordId }) ?? randomUUID()
+    const topic = optionalString(body, 'topic', { max: 70 })
+    if (topic !== undefined && !validTopic(topic))
+      throw new HttpError(422, 'Check the discussion name.')
+    const text = requiredString(body, 'text', { max: 3600 }).trim()
+    if (!text || text.startsWith('[#') || agentReplyText(text).agent)
+      throw new HttpError(422, 'Write a Team update and select its discussion with --topic.')
+    return { message: sendAgent(team, user, session, id, text, topic ? `[#${topic}]\n` : '') }
+  }
   router.on(
     'POST',
     `${path}/agent-post`,
     async (ctx) => {
       const body = objectBody(await ctx.body())
-      if (Object.keys(body).some((key) => !['id', 'topic', 'session', 'text'].includes(key)))
-        throw new HttpError(422, 'Aico sets the agent and Team audience.')
+      const forwarded = guestAgent(ctx, 'agent-post', body)
+      if (forwarded) return forwarded
       const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
-      const id = optionalString(body, 'id', { pattern: recordId }) ?? randomUUID()
-      const topic = optionalString(body, 'topic', { max: 70 })
-      if (topic !== undefined && !validTopic(topic))
-        throw new HttpError(422, 'Check the discussion name.')
-      const text = requiredString(body, 'text', { max: 3600 }).trim()
-      if (!text || text.startsWith('[#') || agentReplyText(text).agent)
-        throw new HttpError(422, 'Write a Team update and select its discussion with --topic.')
       const project = ctx.params.id
       const { session, user } = await posting(ctx, project, sessionId)
-      const team = room(project, user)
-      return { message: sendAgent(team, user, session, id, text, topic ? `[#${topic}]\n` : '') }
+      return agentPost(body, room(project, user), user, session)
     },
     { ownerOnly: true },
   )
@@ -1326,7 +1441,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   async function sessionUser(ctx: RequestContext, project: string) {
     return (await posting(ctx, project, ctx.query.get('session') ?? '')).user
   }
-  records.onSessionUser(sessionUser)
+  records.onSessionUser(sessionUser, (ctx, change) =>
+    ctx.query.has('session')
+      ? guestAgent(ctx, 'agent-plan', { session: ctx.query.get('session'), change })
+      : undefined,
+  )
 
   async function askAgent(
     ctx: RequestContext,
@@ -1537,6 +1656,29 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     },
     access,
   )
+  function writeDiscussion(
+    team: Room,
+    user: RequestUser | undefined,
+    body: Record<string, unknown>,
+    session?: SessionDescriptor,
+  ) {
+    if (
+      session &&
+      typeof body.text === 'string' &&
+      (body.text.trim().startsWith('[#') || agentReplyText(body.text.trim()).agent)
+    )
+      throw new HttpError(422, 'Write a message without a discussion or agent header.')
+    return records.threadWrite(team.id, () =>
+      writeThread(discussion(team, user), body, {
+        send: (id, text, attachments) =>
+          session
+            ? sendAgent(team, user, session, id, text, '', attachments)
+            : send(team, user, { id, text, attachments, roomId: body.roomId }),
+        save: (operation, data) => records.threadEvent(team.id, user, operation, data),
+      }),
+    )
+  }
+
   router.on(
     'POST',
     path + '/threads',
@@ -1545,33 +1687,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const body = objectBody(await ctx.body())
       const at = optionalString(body, 'at', { pattern: TEAM_MESSAGE_ID })
       if (at && (!isLocalDesktopRequest(ctx) || body.action !== 'reply')) throw denied()
+      if (!at && body.session !== undefined) {
+        const forwarded = guestAgent(ctx, 'agent-thread', body)
+        if (forwarded) return forwarded
+      }
       const agent = at
         ? await addressedPost(ctx, at, requiredString(body, 'session'))
         : body.session === undefined
           ? undefined
           : await posting(ctx, id, requiredString(body, 'session'))
-      if (
-        agent &&
-        typeof body.text === 'string' &&
-        (body.text.trim().startsWith('[#') || agentReplyText(body.text.trim()).agent)
-      )
-        throw new HttpError(422, 'Write a message without a discussion or agent header.')
       const caller = () => agent?.user ?? currentUser(ctx.user)
       let threadId: string | undefined
-      const write = () =>
-        records.threadWrite(id, () => {
-          const user = caller()
-          const team = room(id, user)
-          const event = writeThread(discussion(team, user), body, {
-            send: (id, text, attachments) =>
-              agent
-                ? sendAgent(team, user, agent.session, id, text, '', attachments)
-                : send(team, user, { id, text, attachments, roomId: body.roomId }),
-            save: (operation, data) => records.threadEvent(team.id, user, operation, data),
-          })
-          threadId = event.threadId
-          return event.post ?? ''
-        })
+      const write = () => {
+        const user = caller()
+        const event = writeDiscussion(room(id, user), user, body, agent?.session)
+        threadId = event.threadId
+        return event.post ?? ''
+      }
       if (body.action === 'ask-agent') {
         if (agent) throw denied()
         await askAgent(ctx, body, write)

@@ -819,11 +819,18 @@ async function configureReader(run: LoginRun): Promise<number> {
 }
 
 async function runCloudflareReader(run: LoginRun): Promise<number> {
-  requireReaderHub(run)
   const { rest, io, store, env } = run
   const caller = io.caller
-  // A job's stdout can be its own private log. Only hand rows to a capturing process.
-  if (!io.readerPipe?.()) throw new LoginError('Capture the project read in a private pipe')
+  const d1 = rest[0] === 'd1-read'
+  try {
+    requireReaderHub(run)
+    // A job's stdout can be its own private log. Only hand rows to a capturing process.
+    if (!io.readerPipe?.()) throw new LoginError('Capture the project read in a private pipe')
+  } catch (error) {
+    if (d1)
+      throw new LoginError('D1 read failed [d1-context]. Use a private pipe on the owner hub.')
+    throw error
+  }
   const adapter = await cloudflareAdapter()
   const load = (reader: ProjectReader) => {
     const session = caller.session
@@ -861,6 +868,16 @@ async function runCloudflareReader(run: LoginRun): Promise<number> {
         store.local.refreshProjectOAuth(reader, caller, value),
     })
   } catch (error) {
+    if (d1) {
+      if (error instanceof LoginError)
+        throw new LoginError(
+          'D1 read failed [d1-access]. Check the project, job and approved reader.',
+        )
+      throw new LoginError(
+        adapter.d1FailureMessage(error) ??
+          'D1 read failed [d1-reader]. Check the local reader configuration.',
+      )
+    }
     if (error instanceof LoginError) throw error
     throw new LoginError(
       'Cloudflare project read failed. Check the query, binding and read permissions.',

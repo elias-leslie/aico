@@ -11,6 +11,7 @@ import { registryProjects } from '@aico/tasks'
 import { withOwnWidget } from '@aico/tether-client/own-session'
 import config from '../data/cli.json' with { type: 'json' }
 import usage from '../data/usage.json' with { type: 'json' }
+import { coordinate } from './coordinate'
 import {
   catalog,
   checkExtension,
@@ -782,6 +783,17 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (verb in config.removed && !aicoOnly) {
       err(`${name} ${verb}: ${config.removed[verb as keyof typeof config.removed]}.`)
       return 2
+    }
+    if (verb === 'sessions' && rest[0] === 'coordinate') {
+      const local = (options.ownEnv ?? withOwnWidget)(env)
+      return coordinate(rest.slice(1), {
+        port: localBackendPort(env, join(root, 'project.identity.json')),
+        widget: local.AICO_WIDGET_ID || local.AICO_SESSION_ID,
+        fetcher: options.fetcher ?? fetch,
+        readStdin,
+        out,
+        err,
+      })
     }
     // Commands whose help the dispatcher owns: their own code has none, or would act first.
     const own = config.commandHelp[verb as keyof typeof config.commandHelp]

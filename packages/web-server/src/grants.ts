@@ -131,7 +131,14 @@ export async function remoteApproval(
   })
 }
 
-export function registerGrantRoutes(router: Router, run: GrantCall = grantCall): void {
+export function registerGrantRoutes(
+  router: Router,
+  run: GrantCall = grantCall,
+  coordination?: {
+    active(): { id: string; reason: string }[]
+    revoke(id: string): Promise<boolean>
+  },
+): void {
   router.on(
     'POST',
     '/api/grants/keys/name',
@@ -191,10 +198,37 @@ export function registerGrantRoutes(router: Router, run: GrantCall = grantCall):
       { ownerOnly: true },
     )
   }
-  router.on('GET', '/api/grants', () => run({ op: 'list' }))
+  router.on(
+    'GET',
+    '/api/grants',
+    async () => {
+      const view = (await run({ op: 'list' })) as GrantView
+      const active = coordination?.active()
+      if (!active?.length) return view
+      // One-use signed consents can be consumed or leave the host's recent
+      // requests while the approved pair is still open. Always keep Stop visible.
+      return {
+        ...view,
+        requests: [
+          ...active.map(({ id, reason }) => ({
+            id,
+            reason,
+            agent: 'Aico',
+            title: 'Agent coordination',
+            grant: 'agent-coordination',
+            state: 'coordinating',
+            expires: 0,
+          })),
+          ...view.requests.filter((row) => !active.some((a) => a.id === row.id)),
+        ],
+      }
+    },
+    { ownerOnly: true },
+  )
   router.on('POST', '/api/grants/revoke', async (ctx) => {
     const body = objectBody(await ctx.body())
     const id = requiredString(body, 'id', { pattern: /^[a-f0-9]{32}$/ })
+    if (await coordination?.revoke(id)) return { stopped: true }
     return run({ op: 'revoke', id })
   })
 }

@@ -263,7 +263,7 @@ function TerminalContentBody({
             activeSessionId={activeSessionId}
             handleKeyboardInput={handleKeyboardInput}
             handleKeyboardPaste={handleKeyboardPaste}
-            handleFileSelect={canManage ? handleFileSelect : undefined}
+            handleFileSelect={(files) => handleFileSelect(files, inputSession)}
             onUploadClick={
               canManage
                 ? () => handleUploadClick(shown.sessionId ?? undefined)

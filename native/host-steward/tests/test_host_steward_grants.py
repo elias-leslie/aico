@@ -129,27 +129,70 @@ def test_backup_request_rejects_substitution_and_test_access(service):
 
 
 @pytest.mark.parametrize("state", ["denied", "expired", "revoked"])
-def test_backup_confirmation_fails_closed(service, state):
+@pytest.mark.parametrize("operation", ["backup", "coordination"])
+def test_consent_confirmation_fails_closed(service, state, operation):
     svc, key, clock, *_ = service
-    rid = backup(svc)["id"]
+    rid = svc.handle({"op": f"{operation}-approval", "reason": "Example change"}, svc.owner)["id"]
     svc.handle(signed(svc, key, rid, "deny" if state == "denied" else "approve"), svc.owner)
     if state == "expired":
         clock[0] += 60
     if state == "revoked":
         svc.handle({"op": "revoke", "id": rid}, svc.owner)
-    assert confirm(svc, rid) == state
+    assert svc.handle({"op": f"{operation}-confirm", "id": rid}, svc.owner) == {"state": state}
 
 
-def test_backup_phone_approval_is_bound_to_enrollment(service):
+@pytest.mark.parametrize("operation", ["backup", "coordination"])
+def test_consent_phone_approval_is_bound_to_enrollment(service, operation):
     svc, desktop, *_ = service
     key = ec.generate_private_key(ec.SECP256R1())
     fields = phone_fields(key)
     enroll(svc, desktop, fields)
-    rid = backup(svc)["id"]
+    rid = svc.handle({"op": f"{operation}-approval", "reason": "Example change"}, svc.owner)["id"]
     yes = phone_answer(svc, key, fields, rid)
     assert phone_call(svc, fields, "answer", **yes)["state"] == "approved"
     phone_call(svc, fields, "revoke")
-    assert confirm(svc, rid) == "revoked"
+    assert svc.handle({"op": f"{operation}-confirm", "id": rid}, svc.owner) == {"state": "revoked"}
+
+
+def test_coordination_cannot_replace_a_backup_or_create_generic_access(service):
+    svc, key, clock, *_ = service
+    reason = "Connect Aico helper on hub and Preview on guest. Messages only until stopped or either session ends."
+    create = {"op": "coordination-approval", "reason": reason}
+    for bad in ({"agent": "Owner"}, {"title": "Other"}, {"minutes": 9}, {"reason": "a\u202eb"}):
+        with pytest.raises(ValueError):
+            svc.handle({**create, **bad}, svc.owner)
+    with pytest.raises(ValueError):
+        request(svc, "agent-coordination")
+    card = svc.handle(create, svc.owner)
+    rid = card["id"]
+    assert card == {"id": rid, "title": "Allow these agents to exchange messages?", "agent": "Aico",
+                    "reason": reason, "grant": "agent-coordination", "mobile_approval": True,
+                    "minutes": 1, "state": "pending", "expires": int(clock[0] + svc.cfg["request_seconds"])}
+    redeem = {"op": "coordination-confirm", "id": rid}
+    assert svc.handle(redeem, svc.owner) == {"state": "pending"}
+    assert svc.handle({"op": "ask", "id": rid}, svc.owner)["lead"] == reason
+    with pytest.raises(ValueError):
+        svc.handle({"op": "test-approve", "id": rid}, 0)
+    other = backup(svc)["id"]
+    svc.handle(signed(svc, key, rid), svc.owner)
+    svc.handle(signed(svc, key, other, count=2), svc.owner)
+    assert all(r["state"] == "signed" for r in svc.public()["requests"])
+    assert not svc.public()["grants"]
+    for bad in ({"op": "use", "id": rid}, {**redeem, "kind": "agent-coordination"},
+                {**redeem, "id": other}, {**redeem, "op": "backup-confirm"}):
+        with pytest.raises(ValueError):
+            svc.handle(bad, svc.owner)
+    assert svc.handle(redeem, svc.owner) == {"state": "confirmed"}
+    assert svc.handle(redeem, svc.owner) == {"state": "used"}
+    assert confirm(svc, other) == "confirmed"
+
+
+def test_restart_cancels_coordination_even_when_already_signed(service):
+    svc, key, *_ = service
+    rid = svc.handle({"op": "coordination-approval", "reason": "Two projects"}, svc.owner)["id"]
+    svc.handle(signed(svc, key, rid), svc.owner)
+    restarted = grants.Grants(svc.cfg, now=svc.now)
+    assert restarted.handle({"op": "coordination-confirm", "id": rid}, svc.owner) == {"state": "revoked"}
 
 
 def test_assertions_bind_request_decision_and_replay_counter(service):
@@ -565,6 +608,26 @@ def test_notice_marks_only_eligible_grants_and_handles_an_older_receiver(service
     assert sent[0]["key"] == sent[1]["key"] and "enrolled phone" in sent[0]["body"]
     assert "mobile_approval" not in sent[1] and "mobile_approval" not in sent[2]
     assert "verified YubiKey" in sent[2]["body"]
+
+
+def test_agent_names_stay_on_signed_card_and_off_lock_screen(service, monkeypatch):
+    svc, _, clock, *_ = service
+    sent = []
+
+    def post(req, timeout):
+        sent.append(json.loads(req.data))
+        return nullcontext()
+
+    monkeypatch.setattr(grants.time, "time", lambda: clock[0])
+    monkeypatch.setattr(grants.urllib.request, "build_opener", lambda _: type("Offline", (), {"open": staticmethod(post)}))
+    svc.notify = grants.post_notice
+    reason = "Link private coordinator and private project agent."
+    card = svc.handle({"op": "coordination-approval", "reason": reason}, svc.owner)
+    svc.publish()
+    notice, = sent
+    assert notice["mobile_approval"] and notice["open"].endswith("?request=" + card["id"])
+    assert "private" not in json.dumps(notice)
+    assert svc.public()["requests"][0]["reason"] == reason
 
 
 def test_new_pairing_must_enroll_even_with_the_same_phone_and_key(service):

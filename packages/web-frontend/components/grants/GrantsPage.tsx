@@ -247,7 +247,9 @@ function GrantRow({
               ? 'Ending…'
               : item.kind === 'waiting'
                 ? 'Withdraw'
-                : 'End access'}
+                : request.state === 'coordinating'
+                  ? 'Stop coordination'
+                  : 'End access'}
           </button>
         </Actions>
       ) : (

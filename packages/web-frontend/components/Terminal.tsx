@@ -202,6 +202,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // immediately, including when the holder frame follows in the same batch.
     const { multiUser } = useAuthSession()
     const readOnlyRef = useRef(multiUser)
+    const inputPeriod = useRef({})
     const [readOnly, setReadOnly] = useState(multiUser)
     const inputBlocked = useCallback(
       () => readOnlyRef.current || hostAwayRef.current,
@@ -285,10 +286,12 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         },
         onHostState: (frame) => {
           hostAwayRef.current = frame.state !== 'live'
+          if (hostAwayRef.current) inputPeriod.current = {}
           onHostStateChangeRef.current?.(hostAwayRef.current ? frame : null)
         },
         onAccessMode: (frame) => {
           readOnlyRef.current = frame.mode === 'watch'
+          if (readOnlyRef.current) inputPeriod.current = {}
           setReadOnly(readOnlyRef.current)
           onAccessModeChangeRef.current?.(frame)
         },
@@ -384,11 +387,18 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         ? serverAnswers(ws, reconnect)
         : Promise.resolve(false)
     }, [inputBlocked, reconnect, wsRef])
+    const uploadAccess = useCallback(
+      () =>
+        !inputBlocked() && wsRef.current?.readyState === WebSocket.OPEN
+          ? inputPeriod.current
+          : null,
+      [inputBlocked, wsRef],
+    )
     const pasteFile = useCallback(
-      (file: File) => {
-        if (!inputBlocked()) void onFilePaste?.(file, sessionId)
+      (file: File | File[]) => {
+        if (uploadAccess()) void onFilePaste?.(file, sessionId)
       },
-      [inputBlocked, onFilePaste, sessionId],
+      [uploadAccess, onFilePaste, sessionId],
     )
 
     const isMobile = useMemo(() => isMobileDevice(), [])
@@ -399,11 +409,13 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       isMobile,
       isSgrMouse,
       isReadOnly: inputBlocked,
+      sessionMode,
     })
 
     const handleTerminalData = useCallback(
       (data: string) => {
-        if (!isFocusedRef.current) return
+        // A paste is delivered by onPaste, never by a stray Ctrl+V byte.
+        if (!isFocusedRef.current || data === '\x16') return
         sendUsedInput(data)
       },
       [sendUsedInput],
@@ -513,6 +525,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     useTerminalHandle(ref, {
       reconnect,
       sendInput: sendUsedInput,
+      uploadAccess,
       inputArrived,
       claimSize,
       reconnectHost,
@@ -540,6 +553,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // A new connection hears the holder afresh.
     useEffect(() => {
       if (status === 'connected') return
+      inputPeriod.current = {}
       setLoadingEarlier(false)
       heardHolderRef.current = false
       sameBrowserHolderRef.current = false

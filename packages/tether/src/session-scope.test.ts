@@ -92,6 +92,31 @@ describe('Tether session auth/visibility scope enforcement', () => {
       body: { workRole: 'hunting', visibility: 'collaborator' },
     })
     expect(JSON.stringify(response.body)).not.toContain('member@example.org')
+    const path = '/v1/sessions/' + id + '/verify-project-agent'
+    const claim = {
+      generation: (response.body as { generation: string }).generation,
+      ownerEmail: 'member@example.org',
+      project: 'aico',
+    }
+    expect(await call('POST', path, claim)).toMatchObject({ status: 200, body: { verified: true } })
+    for (const mismatch of [{ ownerEmail: 'other@example.org' }, { project: 'other' }])
+      expect(await call('POST', path, { ...claim, ...mismatch })).toMatchObject({
+        status: 200,
+        body: { verified: false },
+      })
+    expect(await call('POST', path, { ...claim, generation: 'c'.repeat(64) })).toMatchObject({
+      status: 409,
+    })
+    setSessionScope(id, {
+      visibility: 'collaborator',
+      ownerEmail: claim.ownerEmail,
+      accountId: null,
+      allowedProjects: [],
+    })
+    expect(await call('POST', path, claim)).toMatchObject({
+      status: 200,
+      body: { verified: false },
+    })
   })
   it('validates scope fields and blocks collaborator creation outside allowedProjects', async () => {
     expect(

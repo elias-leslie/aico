@@ -1054,7 +1054,7 @@ export function buildApi(deps: ApiDeps): Router {
   registerUploadRoutes(
     router,
     deps.uploads,
-    uploadTargets(life, tether, localHostName, allowLocalInteractiveCollab),
+    uploadTargets(life, tether, localHostName, allowLocalInteractiveCollab, deps.sessionControl),
     localHostName,
     allowLocalInteractiveCollab,
   )

@@ -39,11 +39,8 @@ function findActiveTarget(
   return null
 }
 
-function findActiveRef(
-  terminalRefs: Map<string, TerminalHandle | null>,
-  activeSessionId: string | null,
-): TerminalHandle | null {
-  return findActiveTarget(terminalRefs, activeSessionId)?.ref ?? null
+function uploadAccess(handle?: TerminalHandle | null) {
+  return handle?.uploadAccess ? handle.uploadAccess() : handle
 }
 
 export function useTerminalActionHandlers({
@@ -69,8 +66,9 @@ export function useTerminalActionHandlers({
   }, [])
 
   const handleFileSelect = useCallback(
-    async (file: File, targetSessionId?: string) => {
+    async (file: File | File[], targetSessionId?: string) => {
       const uploadTargetSessionId = targetSessionId ?? uploadTargetRef.current
+      uploadTargetRef.current = null
       // The session that gets the path, so the server stores the file where it can read it.
       const target = uploadTargetSessionId
         ? {
@@ -79,23 +77,31 @@ export function useTerminalActionHandlers({
           }
         : findActiveTarget(terminalRefs.current, activeSessionId)
       setUploadDone(null)
-      const result = await uploadFile(file, target?.id)
-      if (result) {
-        // The pane is looked up again: it may have gone while the file was on its way.
-        const terminalRef = uploadTargetSessionId
-          ? (terminalRefs.current.get(uploadTargetSessionId) ?? null)
-          : findActiveRef(terminalRefs.current, activeSessionId)
-        if (terminalRef) {
-          terminalRef.pasteInput(result.path)
-        }
+      const access = uploadAccess(target?.ref)
+      if (!target?.ref || !access) return
+      const paths: string[] = []
+      const files = Array.isArray(file) ? file : [file]
+      for (const item of files) {
+        const result = await uploadFile(item, target.id)
+        if (!result) return
+        paths.push(result.path)
+        // Never use a different pane, or paste after leaving and rejoining.
+        const current = terminalRefs.current.get(target.id)
+        const typed = !!current && uploadAccess(current) === access
+        if (typed && paths.length < files.length) continue
+        const path = paths.join(' ')
+        if (typed) await current.pasteInput(path)
         setUploadDone({
-          name: file.name || result.filename,
-          path: result.path,
+          name:
+            paths.length > 1
+              ? `${paths.length} files`
+              : item.name || result.filename,
+          path,
           host: result.host ?? null,
-          typed: !!terminalRef,
+          typed,
         })
+        return
       }
-      uploadTargetRef.current = null
     },
     [uploadFile, activeSessionId, terminalRefs],
   )

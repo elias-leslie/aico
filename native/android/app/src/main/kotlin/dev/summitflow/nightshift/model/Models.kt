@@ -59,6 +59,7 @@ data class Item(
     val openId: String get() = approvalId?.takeIf(GRANT_ID::matches)?.let { "a:$it" } ?: id
     val grantId: String? get() = if (id.startsWith("a:")) id.drop(2).takeIf(GRANT_ID::matches) else null
     val isBackupChange: Boolean get() = grant == "cloudflare-backups"
+    val isAgentCoordination: Boolean get() = grant == "agent-coordination"
 
     /** The encrypted push keeps its receipt id. The paired question link identifies the live card. */
     fun questionRow(origins: List<String>): String? {

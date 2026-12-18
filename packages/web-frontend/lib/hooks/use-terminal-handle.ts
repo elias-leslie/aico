@@ -16,6 +16,7 @@ type XtermTerminal = InstanceType<typeof import('@xterm/xterm').Terminal>
 interface UseTerminalHandleOptions {
   reconnect: () => void
   sendInput: (data: string) => void
+  uploadAccess?: TerminalHandle['uploadAccess']
   inputArrived: () => Promise<boolean>
   claimSize: () => void
   reconnectHost: () => void
@@ -37,6 +38,7 @@ export function useTerminalHandle(
   {
     reconnect,
     sendInput,
+    uploadAccess,
     inputArrived,
     claimSize,
     reconnectHost,
@@ -61,6 +63,7 @@ export function useTerminalHandle(
       getImagePaths: () => terminalImagePaths(terminalRef.current),
       sendInput,
       pasteInput,
+      uploadAccess,
       inputArrived,
       search,
       clearSearch,
@@ -69,6 +72,7 @@ export function useTerminalHandle(
     [
       clearSearch,
       pasteInput,
+      uploadAccess,
       inputArrived,
       reconnect,
       search,

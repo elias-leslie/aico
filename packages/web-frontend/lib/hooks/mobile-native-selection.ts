@@ -29,7 +29,7 @@ export function isNativeSelectionActive(container: HTMLElement): boolean {
 
 export interface MobileNativeSelectionOptions {
   onPaste: (data: string) => void
-  onFilePaste?: (file: File) => void
+  onFilePaste?: (file: File | File[]) => void
 }
 
 /**

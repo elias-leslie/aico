@@ -908,6 +908,27 @@ it('signs standalone agent updates as their authorized session owner and syncs t
   expect((await beta.read()).messages).toContainEqual(
     expect.objectContaining({ author: 'ali', agent: messages[0].agent, text: 'Main chat update.' }),
   )
+  // Older guests cached the whole proof as human text before learning to
+  // verify agent labels. The canonical signed record is still available.
+  const db = beta.store.syncHandle().db
+  const legacy = db.prepare(`UPDATE team_messages
+    SET data=json_set(json_remove(data,'$.agent','$.agentRole'),'$.text',?)
+    WHERE scope=? AND id=?`)
+  const doc = beta.store.projectMessageRecords('app:1234', post.id)[0].document
+  const raw = JSON.parse(doc).change.data.text
+  legacy.run(raw, 'app:1234', sent.message)
+  expect((await beta.read('?topic=Release+plan')).messages).toEqual(messages)
+  expect((await beta.request()).messages).toContainEqual(
+    expect.objectContaining({
+      id: sent.message,
+      agent: messages[0].agent,
+      text: messages[0].text,
+    }),
+  )
+  legacy.run('Changed ' + raw, 'app:1234', sent.message)
+  expect(
+    (await beta.read()).messages.find((m: { id: string }) => m.id === sent.message),
+  ).not.toHaveProperty('agent')
   proof.mockImplementationOnce(async () => {
     directory.replace({ users: [interactive(owner)] })
     return true
@@ -2148,6 +2169,128 @@ async function teamAgentHub() {
     target,
   }
 }
+
+it.each(['worker', 'collaborator'] as const)(
+  'binds %s agent Plan and Team to its own project editor, keeping an independent VM offline-capable',
+  async (role) => {
+    const { alpha, member, peer, remote, endpoint } = await teamAgentHub()
+    const hosted = role === 'worker'
+    const configure = (active: boolean) =>
+      alpha.users.replace({
+        users: [{ ...owner, email: owner.email! }, ...(active ? [member] : [])],
+        dedicatedHosts: hosted && active ? { [peer.name]: member.email } : {},
+      })
+    configure(true)
+    const send = vi.fn((call: unknown) => {
+      if (!hosted) throw new Error('hub offline')
+      return alpha.team.guestTeam(peer.name, role, call)
+    })
+    let proof = true
+    const local = { ...remote, host: undefined }
+    const vm = fixture(peer.name)
+    let own = true
+    const request = vi.fn(async (method, path, claim) => {
+      expect(method).toBe('POST')
+      expect(path).toBe('/v1/sessions/' + remote.id + '/verify-project-agent')
+      expect(claim).toEqual({
+        generation: local.generation,
+        ownerEmail: localOwner.email,
+        project: 'app',
+      })
+      return { body: { verified: own && local.generation === remote.generation } }
+    })
+    const guest = await vm.hub('alpha', {
+      guestClient: { hosted, send },
+      agentCaller: async () => proof,
+      agentTether: { getSession: async () => local, request } as unknown as TeamAgentTether,
+    })
+    const authority = hosted ? alpha : guest
+    const author = hosted ? 'ali' : 'alex'
+    const plan = '/projects/app/records?session=' + remote.id
+    const input = {
+      action: 'save',
+      id: randomUUID(),
+      kind: 'milestone',
+      data: { title: 'Shared work', confirmed: false, done: false, target: null },
+    }
+    await authority.request(
+      input,
+      hosted ? member : localOwner,
+      200,
+      '/projects/app/records',
+      'POST',
+    )
+    const post = { session: remote.id, id: randomUUID(), text: 'Guest update' }
+    const write = (status = 200) =>
+      guest.request(post, localOwner, status, endpoint + '/agent-post', 'POST')
+    proof = false
+    await guest.request(undefined, localOwner, 403, plan)
+    await write(403)
+    expect(send).not.toHaveBeenCalled()
+    proof = true
+    const result = await guest.request(undefined, localOwner, 200, plan)
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]).toMatchObject({ kind: 'milestone', id: input.id })
+    expect(result.records[0]).not.toHaveProperty('history')
+    const update = { ...input, id: randomUUID() }
+    expect((await guest.request(update, localOwner, 200, plan, 'POST')).records).toHaveLength(2)
+    await guest.request({ ...input, kind: 'work' }, localOwner, 403, plan, 'POST')
+    const first = await write()
+    expect(await write()).toEqual(first)
+    expect((await authority.read()).messages).toMatchObject([
+      { id: first.message, author, text: post.text, agent: expect.stringMatching(/^Codex /) },
+    ])
+    const threads = endpoint + '/threads'
+    const selection = await guest.request(
+      undefined,
+      localOwner,
+      200,
+      threads + '?session=' + remote.id,
+    )
+    const start = { ...post, action: 'start', id: randomUUID(), roomId: selection.roomId }
+    const thread = await guest.request(start, localOwner, 200, threads, 'POST')
+    expect(thread.threads[0].root).toMatchObject({ author, text: post.text })
+    const reply = {
+      ...start,
+      id: randomUUID(),
+      text: 'Follow up',
+      action: 'reply',
+      threadId: thread.threads[0].id,
+      version: thread.threads[0].version,
+    }
+    const replies = await guest.request(reply, localOwner, 200, threads, 'POST')
+    expect(replies.threads[0].replies).toMatchObject([{ author, text: reply.text }])
+    expect(await guest.request(reply, localOwner, 200, threads, 'POST')).toEqual(replies)
+    await guest.request(
+      { ...reply, references: [{ kind: 'file', id: randomUUID() }] },
+      localOwner,
+      403,
+      threads,
+      'POST',
+    )
+    await guest.request({ ...start, action: 'ask-agent' }, localOwner, 403, threads, 'POST')
+    local.generation = 'new'
+    await write(403)
+    local.generation = remote.generation
+    if (!hosted) {
+      own = false
+      await write(403)
+      own = true
+      guest.configure({ devices: { [peer.name]: { ...vm.devices.alpha, role: 'reader' } } })
+      await write(403)
+      await guest.request({ ...input, id: randomUUID() }, localOwner, 403, plan, 'POST')
+      expect(send).not.toHaveBeenCalled()
+      return
+    }
+    expect(request).not.toHaveBeenCalled()
+    configure(false)
+    await guest.request(undefined, localOwner, 403, plan)
+    await write(403)
+    configure(true)
+    alpha.store.setSessionOwner(remote.id, owner.email!, owner.name)
+    await write(403)
+  },
+)
 
 it('lets an editor ask a visible project coordinator without taking over or writing as the owner', async () => {
   const { alpha, member, peer, transport, coordinator, other, endpoint, picker, ask, target } =

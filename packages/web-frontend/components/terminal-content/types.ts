@@ -36,7 +36,7 @@ export interface TerminalContentProps {
   uploadDone?: UploadDone | null
   clearUploadDone?: () => void
   handleFileInputChange: (e: React.ChangeEvent<HTMLInputElement>) => void
-  handleFileSelect: (file: File, targetSessionId?: string) => void
+  handleFileSelect: (file: File | File[], targetSessionId?: string) => void
 
   // Phone typing
   sessions: Array<{ id: string }>

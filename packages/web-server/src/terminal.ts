@@ -493,6 +493,7 @@ export class TerminalHub {
     }
     if (!validSocket()) return
     let open = true
+    let leaveJoin: (() => void) | undefined
     let cleanup = () => {}
     let alive = true
     const userKey = user?.email ? user.email.trim().toLowerCase() : null
@@ -522,6 +523,7 @@ export class TerminalHub {
     })
     ws.on('close', () => {
       open = false
+      leaveJoin?.()
       this.sharedSockets.delete(ws)
       clearTimeout(beat)
       if (userKey) {
@@ -658,6 +660,14 @@ export class TerminalHub {
     )
     const sendAccessMode = (joinRefused?: 'personal_host' | 'not_allowed') => {
       if (!validSocket()) return
+      leaveJoin?.()
+      if (temporary && !readOnly && userKey && sharedTarget.generation)
+        leaveJoin = this.deps.sessionControl?.joinedTerminal(
+          userKey,
+          sessionId,
+          sharedTarget.generation,
+          validSocket,
+        )
       ws.send(
         controlFrame({
           __ctrl: true,

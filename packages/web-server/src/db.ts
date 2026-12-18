@@ -2754,6 +2754,15 @@ export class WebStore {
         .run(scope, row.version, row.document)
   }
 
+  projectMessageId(scope: string, version: string, author: string, device: string) {
+    const row = this.db
+      .prepare(`SELECT json_extract(document,'$.change.id') AS id FROM project_records
+        WHERE scope=? AND version=? AND json_extract(document,'$.change.kind')='message'
+        AND json_extract(document,'$.change.author')=? AND json_extract(document,'$.change.device')=?`)
+      .get(scope, version, author, device)
+    return typeof row?.id === 'string' ? row.id : undefined
+  }
+
   projectMessageRecords(scope: string, id: string): ProjectRecordRow[] {
     return this.db
       .prepare(

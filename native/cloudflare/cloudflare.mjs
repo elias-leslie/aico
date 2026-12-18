@@ -11,7 +11,8 @@ import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
 import profiles from './profiles.json' with { type: 'json' }
-import { databaseId, queryD1 } from './d1-read.mjs'
+import { databaseId, d1Failure, providerFailureStage, queryD1 } from './d1-read.mjs'
+export { d1FailureMessage } from './d1-read.mjs'
 
 const accountId = (value) => typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value)
 const loginHint = (profile) => `st cloudflare login${profile.name ? ` --profile ${profile.name} --account ID` : ''}`
@@ -458,11 +459,16 @@ async function accessToken(state) {
 }
 
 async function rpc(state, method, params, id) {
+  const d1 = state.profile.d1 && !state.verifying
   for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await accessToken(state).catch((error) => {
+      if (d1) throw d1Failure('refresh')
+      throw error
+    })
     const headers = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
-      authorization: `Bearer ${await accessToken(state)}`,
+      authorization: `Bearer ${token}`,
     }
     if (state.session) headers['mcp-session-id'] = state.session
     const res = await fetch(mcpUrl(state.profile), {
@@ -476,13 +482,20 @@ async function rpc(state, method, params, id) {
       continue
     }
     const text = await res.text()
+    if (d1 && !res.ok) throw d1Failure(providerFailureStage(String(res.status), 'transport'))
     if (res.status === 403) {
       throw new Error(`Cloudflare says the grant lacks a permission. Run: ${loginHint(state.profile)}`)
     }
     if (!res.ok) throw new Error(`Cloudflare MCP failed (HTTP ${res.status}).`)
     if (id === undefined) return undefined
     state.session = res.headers.get('mcp-session-id') || state.session
-    const msg = parseRpc(text, res.headers.get('content-type'), id)
+    let msg
+    try { msg = parseRpc(text, res.headers.get('content-type'), id) }
+    catch (error) {
+      if (d1) throw d1Failure('protocol')
+      throw error
+    }
+    if (d1 && !msg?.result) throw d1Failure(providerFailureStage(msg?.error?.message, 'protocol'))
     if (msg.error) throw providerFailure(msg.error, 'MCP protocol')
     return msg.result
   }
@@ -511,6 +524,11 @@ function providerFailure(value, category) {
 
 async function callTool(state, name, args) {
   const result = await rpc(state, 'tools/call', { name, arguments: args }, 2)
+  if (state.profile.d1 && !state.verifying) {
+    if (result.truncated === true || result._meta?.truncated === true) throw d1Failure('size')
+    if (!Array.isArray(result.content)) throw d1Failure('protocol')
+    if (result.isError) throw d1Failure(providerFailureStage(textOf(result), 'tool'))
+  }
   if (result.isError) {
     const text = textOf(result)
     let details = result.structuredContent
@@ -550,18 +568,19 @@ function readerOutput(reader, output, ...grants) {
   for (const grant of grants)
     for (const secret of [grant.access_token, grant.refresh_token])
       if (secret && (output.includes(secret) || output.includes(JSON.stringify(secret).slice(1, -1))))
-        throw new Error('Unsafe Cloudflare response.')
+        throw (grant.database_id ? d1Failure('output') : new Error('Unsafe Cloudflare response.'))
   return reader.output(output + '\n')
 }
 
 async function readD1(profile, database, readInput, reader) {
   const login = projectLogin(profile.name, profile.login)
-  const grant = readJson(reader.load(login))
-  if (grant?.profile !== profile.name) throw new Error('Wrong D1 profile.')
+  const value = reader.load(login)
+  let grant
+  try { grant = readJson(value) } catch { throw d1Failure('grant') }
+  if (grant?.profile !== profile.name) throw d1Failure('grant')
   const rest = Object.hasOwn(grant, 'api_token')
-  if (rest && ('access_token' in grant || 'refresh_token' in grant || 'scope' in grant))
-    throw new Error('Ambiguous D1 grant.')
-  if (!rest) checkProfile(profile, grant, {})
+  if (rest ? ('access_token' in grant || 'refresh_token' in grant || 'scope' in grant)
+    : !isD1OAuthGrant(grant, profile.name)) throw d1Failure('grant')
 
   // Validate the target and SELECT before connecting or rotating a grant.
   let current = grant
@@ -571,7 +590,9 @@ async function readD1(profile, database, readInput, reader) {
       account_id: grant.account_id, truncate: false, code: requestCode(request),
     })
     current = state.grant
-    return readJson(textOf(result))
+    const text = textOf(result)
+    try { return readJson(text) }
+    catch { throw d1Failure(/truncat|too large/i.test(text) ? 'size' : 'json') }
   }
   const output = await queryD1(profiles.d1Api, grant, database, await readInput(), rest ? undefined : execute)
   return readerOutput(reader, output, grant, current)

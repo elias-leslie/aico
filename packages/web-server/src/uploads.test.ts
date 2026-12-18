@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { controlSocketPath, RemoteUploadError, type uploadToHost } from '@aico/tether-client/term'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { SessionControl } from './session-control'
 import { FakeTether, serveRoutes } from './testing'
 import { HttpError } from './tether'
 import {
@@ -21,6 +22,7 @@ import {
   shellPath,
   uploadTargets,
 } from './uploads'
+import type { RequestUser } from './users'
 
 const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(100)])
 
@@ -136,6 +138,8 @@ describe('upload for a session on another host', () => {
   let dir: string
   let server: Awaited<ReturnType<typeof serveRoutes>>
   let tether: FakeTether
+  let control: SessionControl
+  let viewer: RequestUser | undefined
   let sessions: Record<
     string,
     { host: string | null; peer: { state: string; since: number } | null }
@@ -176,22 +180,75 @@ describe('upload for a session on another host', () => {
         return sessions[id]
       },
     }
-    server = await serveRoutes((router) =>
+    control = new SessionControl({ localHostName: 'hub' })
+    viewer = undefined
+    server = await serveRoutes((router) => {
+      const handle = router.handle.bind(router)
+      vi.spyOn(router, 'handle').mockImplementation((req, res, url) =>
+        handle(req, res, url, viewer),
+      )
       registerUploadRoutes(
         router,
         { dir, remoteDir: '~/.cache/aico/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
         {
-          ...uploadTargets(life as never, tether as never),
+          ...uploadTargets(life as never, tether as never, 'hub', false, control),
           send: send as unknown as typeof uploadToHost,
         },
-      ),
-    )
+      )
+    })
   })
 
   afterEach(async () => {
+    control.stop()
     await server.close()
     rmSync(dirname(dir), { recursive: true, force: true })
     vi.restoreAllMocks()
+  })
+
+  it('sends a temporary Join paste only to its live machine and rechecks after host lookup', async () => {
+    const email = 'guest@example.test'
+    viewer = {
+      email,
+      name: 'Guest',
+      role: 'collaborator',
+      mode: 'cloudflare-access',
+      multiUser: true,
+      permissions: {
+        projects: ['example'],
+        hosts: ['agent-work', 'hub'],
+        yourSessions: 'watch',
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+      },
+    }
+    const session = { id: 'there', generation: 'run', project_id: 'example' }
+    Object.assign(sessions.there, session)
+    Object.assign(sessions.here, { ...session, id: 'here' })
+    let granted = true
+    vi.spyOn(control, 'allows').mockImplementation(
+      (user, target) => granted && user?.email === email && target.id === session.id,
+    )
+    expect((await upload('there')).status).toBe(403)
+    const leave = control.joinedTerminal(email, 'there', 'run', () => true)
+    expect((await upload()).status).toBe(403)
+    expect((await upload('here')).status).toBe(403)
+    expect((await upload('there')).status).toBe(200)
+    expect(send).toHaveBeenCalledOnce()
+    expect(send.mock.calls[0][0]).toMatchObject({ host: 'agent-work' })
+    leave()
+    expect((await upload('there')).status).toBe(403)
+    control.joinedTerminal(email, 'there', 'prior-run', () => true)
+    expect((await upload('there')).status).toBe(403)
+    control.joinedTerminal(email, 'there', 'run', () => true)
+    const hosts = tether.hosts.bind(tether)
+    vi.spyOn(tether, 'hosts').mockImplementationOnce(async () => {
+      granted = false
+      return hosts()
+    })
+    expect((await upload('there')).status).toBe(403)
+    expect(send).toHaveBeenCalledOnce()
+    expect(() => readdirSync(dir)).toThrow()
   })
 
   it('sends the file to the session’s host and answers the path there, keeping no local copy', async () => {

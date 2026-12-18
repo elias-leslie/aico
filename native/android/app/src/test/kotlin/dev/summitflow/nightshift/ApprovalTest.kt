@@ -186,7 +186,7 @@ class ApprovalTest {
         assertThrows(ApprovalError::class.java) { client.registration("revoke") }
     }
 
-    @Test fun backupApprovalFinishesInAicoInsteadOfGrantingTimedAccess() {
+    @Test fun oneTimeApprovalsDoNotGrantTimedAccess() {
         val backup = row.copy(grant = "cloudflare-backups", minutes = 1)
         val proof = signed.replace("owner-chrome", "cloudflare-backups").replace("\"minutes\":10", "\"minutes\":1")
         assertArrayEquals(proof.toByteArray(), backup.challengeBytes(reply(proof), phone, key, "approve", expires - 1))
@@ -200,6 +200,14 @@ class ApprovalTest {
         assertTrue(message.contains("until"))
         assertFalse(message.contains("min."))
         assertEquals("Access denied.", client.answer(backup, "deny", signature))
+        val pair = row.copy(grant = "agent-coordination", minutes = 1)
+        val pairProof = proof.replace("cloudflare-backups", "agent-coordination")
+        assertArrayEquals(pairProof.toByteArray(), pair.challengeBytes(reply(pairProof), phone, key, "approve", expires - 1))
+        assertThrows(IllegalArgumentException::class.java) {
+            pair.challengeBytes(reply(proof), phone, key, "approve", expires - 1)
+        }
+        assertEquals("Messaging approved until stopped or either session ends.", client.answer(pair, "approve", signature))
+        assertEquals("Access denied.", client.answer(pair, "deny", signature))
         assertEquals("Approved for 10 min.", client.answer(row, "approve", signature))
     }
 

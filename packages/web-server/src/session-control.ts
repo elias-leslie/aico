@@ -38,6 +38,12 @@ export type ControlDescriptor = Partial<Omit<SessionDescriptor, 'status'>> & {
 
 export class SessionControl {
   private readonly grants = new Map<string, Grant>()
+  private readonly joined = new Set<{
+    email: string
+    id: string
+    generation: string
+    active: () => boolean
+  }>()
   private readonly listeners = new Set<Change>()
   private listChats?: () => Promise<ControlDescriptor[]>
   private now = Date.now
@@ -145,8 +151,31 @@ export class SessionControl {
   stop() {
     clearTimeout(this.timer)
     this.grants.clear()
+    this.joined.clear()
     this.listeners.clear()
     this.machines?.stop()
+  }
+
+  // An offer to Join alone cannot upload a file. Keep the identity of this
+  // period of input so a later rejoin cannot finish an earlier upload.
+  joinedTerminal(email: string, id: string, generation: string, active: () => boolean) {
+    const input = { email, id, generation, active }
+    this.joined.add(input)
+    return () => this.joined.delete(input)
+  }
+
+  uploadAccess(user: RequestUser | undefined, session: Target) {
+    if (!user?.email || !this.allows(user, session)) return null
+    for (const input of this.joined) {
+      if (
+        input.email === user.email.toLowerCase() &&
+        input.id === session.id &&
+        input.generation === session.generation &&
+        input.active()
+      )
+        return input
+    }
+    return null
   }
 
   private eligible(user: RequestUser, project: string, host: string) {

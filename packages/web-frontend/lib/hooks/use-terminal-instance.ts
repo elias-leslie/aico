@@ -137,10 +137,14 @@ export function useTerminalInstance(
 
       scrollbarCleanupRef.current = setupScrollbarAutoHide(containerRef.current)
       setupMobileTerminal(containerRef.current)
+      // Join can change the available callbacks without recreating xterm.
+      const onPaste = (text: string) => optionsRef.current.onPaste(text)
+      const onFilePaste = (file: File | File[]) =>
+        optionsRef.current.onFilePaste?.(file)
       nativeSelectionCleanupRef.current = setupMobileNativeSelection(
         term,
         containerRef.current,
-        { onPaste: opts.onPaste, onFilePaste: opts.onFilePaste },
+        { onPaste, onFilePaste },
       )
       fitTerminal(fitAddon)
       window.setTimeout(() => {
@@ -155,12 +159,14 @@ export function useTerminalInstance(
         focusPasteCleanupRef.current = setupFocusAndPasteTracking(
           term.textarea,
           isFocusedRef,
-          opts.onPaste,
-          opts.onFilePaste,
+          onPaste,
+          onFilePaste,
         )
       }
 
-      onDataDisposableRef.current = term.onData(opts.onData)
+      onDataDisposableRef.current = term.onData((data) =>
+        optionsRef.current.onData(data),
+      )
     }
 
     initTerminal()

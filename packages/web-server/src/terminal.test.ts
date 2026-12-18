@@ -884,6 +884,16 @@ describe('single-session Join on a workstation', () => {
 
   it('offers Join only on the selected run, requires opting in and restores Watch on Stop sharing', async () => {
     const { session, share } = setup()
+    const viewer = users.resolve({ email, viaCloudflare: true })
+    if (!viewer.ok) throw new Error('Missing test viewer')
+    const access = () =>
+      deps.sessionControl?.uploadAccess(viewer.user, {
+        id: session.id,
+        generation: session.generation,
+        project_id: projectId,
+        owner_email: owner.email,
+        host: null,
+      })
     const watch = open(session.id)
     expect(await watch.next((f) => 'access_mode' in f)).toMatchObject({
       access_mode: 'watch',
@@ -905,15 +915,21 @@ describe('single-session Join on a workstation', () => {
       temporary_join: true,
     })
     view.ws.send('before join')
+    expect(access()).toBeNull()
     view.ws.send(ctrl({ paste: 'read only' }))
     view.ws.send(ctrl({ interactive: true }))
     await view.next((f) => f.access_mode === 'interactive')
+    expect(access()).toBeTruthy()
     view.ws.send('joined\r')
     view.ws.send(ctrl({ paste: 'pasted' }))
     view.ws.send(ctrl({ probe: true }))
     await view.next((f) => f.pong === true)
     expect(links[1].written).toEqual(['joined\r'])
     expect(links[1].pasted).toEqual(['pasted'])
+    view.controls.length = 0
+    view.ws.send(ctrl({ interactive: false }))
+    await view.next((f) => f.access_mode === 'watch')
+    expect(access()).toBeNull()
 
     share(false)
     expect(JSON.parse((await view.closed).reason)).toMatchObject({ error: 'permissions_changed' })

@@ -50,13 +50,13 @@ ONE_SHOTS: dict[str, Provider] = {
     worker_release.KIND: worker_release,
 }
 
-BACKUP = "cloudflare-backups"
+CONSENTS = {"backup": "cloudflare-backups", "coordination": "agent-coordination"}
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
 
 
 def one_use(kind: str) -> bool:
-    # Logins consumes a decision. No Cloudflare backup credentials enter this service.
-    return kind == BACKUP or kind in ONE_SHOTS
+    # Aico consumes these decisions once. They never provide access to a credential.
+    return kind in CONSENTS.values() or kind in ONE_SHOTS
 
 
 def approval_tier(cfg: dict[str, Any], kind: str) -> str:
@@ -111,8 +111,8 @@ def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
     # Keep one-shot details on the signed card, off lock-screen previews.
     provider = ONE_SHOTS.get(req["grant"])
     reason = provider.NOTICE if provider else req["reason"]
-    if req["grant"] == BACKUP:
-        reason = "Review the backup request in Aico."
+    if req["grant"] in CONSENTS.values():
+        reason = cfg["kinds"][req["grant"]]["notice"]
     body = {
         "v": 1, "source": "aico", "kind": "info", "severity": "warning",
         "title": req["title"], "body": f"{reason} {where}",
@@ -273,7 +273,7 @@ class Grants:
         ]
         # The web and CLI histories reserve "approved" for open timed access.
         for row in requests:
-            if row["grant"] == BACKUP and row["state"] == "approved":
+            if row["grant"] in CONSENTS.values() and row["state"] == "approved":
                 row.update(state="signed", ended=row["expires"] - row["minutes"] * 60)
         uses = []
         with contextlib.suppress(FileNotFoundError), (self.folder / "uses.jsonl").open() as handle:
@@ -318,26 +318,26 @@ class Grants:
         self.state["requests"].append(req)
         self.refresh(changed=True)
         self.audit("request", req, uid)
-        if kind == BACKUP:
+        if kind in CONSENTS.values():
             return {**{k: req[k] for k in ("id", "grant", "title", "reason", "agent", "minutes", "state")},
                     "expires": int(req["expires"]), "mobile_approval": mobile_approval(self.cfg, kind)}
         return {"id": req["id"], "state": req["state"], "approve_url": f"{self.cfg['public_url']}?request={req['id']}"}
 
-    def backup_consent(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
-        """Aico Logins retains the target and browser binding for the request ID we issue."""
+    def consent(self, msg: dict[str, Any], uid: int, kind: str) -> dict[str, Any]:
+        """Aico binds the exact target to the returned request ID and rechecks it at use."""
         if uid != self.owner:
             raise ValueError("expected the session owner")
-        if msg["op"] == "backup-approval":
+        if msg["op"].endswith("-approval"):
             reason = msg.get("reason")
             if (set(msg) != {"op", "reason"} or not isinstance(reason, str) or not reason
                     or not reason.isprintable() or reason != reason.strip()):
-                raise ValueError("expected a single backup change")
-            return self.new_request(BACKUP, reason, self.cfg["kinds"][BACKUP]["apply_minutes"],
-                                    "Aico Logins", "Change Cloudflare backup access?", uid)
+                raise ValueError("expected a single approval request")
+            spec = self.cfg["kinds"][kind]
+            return self.new_request(kind, reason, spec["apply_minutes"], spec["agent"], spec["title"], uid)
         # Never allow the generic selector's match by kind or a different grant.
-        req = next((r for r in self.state["requests"] if r["id"] == msg.get("id") and r["grant"] == BACKUP), None)
+        req = next((r for r in self.state["requests"] if r["id"] == msg.get("id") and r["grant"] == kind), None)
         if set(msg) != {"op", "id"} or req is None:
-            raise ValueError("backup request not found")
+            raise ValueError("approval request not found")
         if req["state"] != "approved":
             return {"state": req["state"]}
         # Under the same lock as approvals and revocation, persist consumption before confirming.
@@ -541,7 +541,7 @@ class Grants:
                          else "GitHub admin requires a verified YubiKey.")
                 self.new_request(f"{source}-enroll",
                                  f"Match the fingerprint {where}. Approve with a key already trusted by the tray. "
-                                 "This key can approve Chrome and email access, backup settings, single DNS changes "
+                                 "This key can approve Chrome and email access, agent messaging, backup settings, single DNS changes "
                                  f"and individual releases. {scope}",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
                 waiting = entry
@@ -713,8 +713,10 @@ class Grants:
             return self.remote(msg, uid)
         if op == "request":
             return self.request(msg, uid)
-        if op in ("backup-approval", "backup-confirm"):
-            return self.backup_consent(msg, uid)
+        if isinstance(op, str):
+            name, _, action = op.partition("-")
+            if name in CONSENTS and action in ("approval", "confirm"):
+                return self.consent(msg, uid, CONSENTS[name])
         selected = [r for r in self.state["requests"] if r["id"] == msg.get("id") or r["grant"] == msg.get("kind")]
         if op == "revoke":
             count = 0

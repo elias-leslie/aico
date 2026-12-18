@@ -52,7 +52,20 @@ env = []
 [kinds.cloudflare-backups]
 approval_tier = "routine"
 label = "Cloudflare backup settings"
+title = "Change Cloudflare backup access?"
+agent = "Aico Logins"
+notice = "Review the backup request in Aico."
 what = "one backup access change. Enabled readers stay on until you turn them off"
+apply_minutes = 1
+env = []
+
+[kinds.agent-coordination]
+approval_tier = "routine"
+label = "Agent coordination"
+title = "Allow these agents to exchange messages?"
+agent = "Aico"
+notice = "Review the two sessions in Aico."
+what = "Messages only, until stopped or either session ends. No terminal control or approval rights."
 apply_minutes = 1
 env = []
 

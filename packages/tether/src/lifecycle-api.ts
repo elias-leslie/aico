@@ -1263,6 +1263,25 @@ function registerSessionCatalogRoutes(router: Router, context: LifecycleApiConte
         resumeId: context.continuity?.resumeIdOf(latest.id, latest.tool) ?? null,
       })
     })
+    // A hub-launched agent has no web session ownership row on the VM.
+    // Confirm a local editor against the stored scope without returning it.
+    .add('POST', '/v1/sessions/:id/verify-project-agent', async (req, res, params) => {
+      const body = await readJsonObject(req)
+      onlyFields(body, ['generation', 'ownerEmail', 'project'])
+      const row = requireSession(params.id)
+      fence(row, requireGeneration(body))
+      const scope = getSessionScope(row.id)
+      const verified =
+        scope?.visibility === 'collaborator' &&
+        !!scope.ownerEmail &&
+        scope.ownerEmail === body.ownerEmail &&
+        row.tool !== 'shell' &&
+        !!row.projectId &&
+        row.projectId === body.project &&
+        (scope.allowedProjects === null ||
+          scope.allowedProjects.includes(row.projectId.toLowerCase()))
+      sendJson(res, 200, { verified })
+    })
     .add('PATCH', '/v1/sessions/:id', async (req, res, params) => {
       const body = await readJsonObject(req)
       onlyFields(body, ['generation', 'name'])

@@ -64,6 +64,29 @@ describe('GrantsPage', () => {
     api.calls = []
   })
 
+  it('keeps an approved pair stoppable after its one-use tap expired', async () => {
+    api.view = view({
+      requests: [
+        {
+          ...request('a'.repeat(32), 'coordinating', 0),
+          title: 'Agent coordination',
+          grant: 'agent-coordination',
+          reason: 'Owner and project agent',
+        },
+      ],
+    })
+    renderPage()
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Stop coordination' }),
+    )
+    await waitFor(() =>
+      expect(api.calls).toContainEqual({
+        url: '/api/grants/revoke',
+        method: 'POST',
+      }),
+    )
+  })
+
   it('opens key settings from a link and starts only the no-access drill', async () => {
     api.view = view()
     window.history.replaceState(null, '', '/grants#approval-keys')

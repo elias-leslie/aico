@@ -213,7 +213,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     }
   }
 
-  function status(id: string, user?: RequestUser) {
+  function status(id: string, user?: RequestUser, planOnly = false) {
     let current: Actor | undefined
     let blocked = false
     try {
@@ -233,7 +233,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         detail: blocked ? unavailable().message : 'Project sharing is off.',
       }
     const { scope } = current.project
-    const all = store.projectRecords(scope, 'records')
+    const all = store.projectRecords(scope, planOnly ? 'milestones' : 'records')
     // An older peer may edit/remove a comment. Keep its descendants out of Shared too.
     const internal = new Set(
       all.flatMap((row) => {
@@ -490,6 +490,9 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     { ownerOnly: true },
   )
   let sessionUser: ((ctx: RequestContext, project: string) => Promise<RequestUser>) | undefined
+  let guestPlan:
+    | ((ctx: RequestContext, change?: Record<string, unknown>) => Promise<unknown> | undefined)
+    | undefined
   async function caller(ctx: RequestContext) {
     if (!ctx.query.has('session')) return ctx.user
     if (!sessionUser) throw denied()
@@ -497,13 +500,20 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     if (user.role === 'collaborator' && !project(ctx.params.id)) throw denied()
     return user
   }
-  router.on('GET', route, async (ctx) => status(ctx.params.id, await caller(ctx)), access)
+  router.on(
+    'GET',
+    route,
+    async (ctx) => guestPlan?.(ctx) ?? status(ctx.params.id, await caller(ctx)),
+    access,
+  )
   router.on(
     'POST',
     route,
     async (ctx) => {
       const { id } = ctx.params
       const body = objectBody(await ctx.body())
+      const forwarded = guestPlan?.(ctx, body)
+      if (forwarded) return forwarded
       const user = await caller(ctx)
       let who: Actor | undefined
       try {
@@ -557,8 +567,37 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       })
       return { enabled, state, pending, lastSyncAt, canEdit: false, records }
     },
-    onSessionUser(resolve: NonNullable<typeof sessionUser>) {
+    onSessionUser(
+      resolve: NonNullable<typeof sessionUser>,
+      forward: NonNullable<typeof guestPlan>,
+    ) {
       sessionUser = resolve
+      guestPlan = forward
+    },
+    // Return only shared Plan heads. No record history, private milestones,
+    // review decisions or unrelated project records cross the guest link.
+    guestPlan(id: string, user: RequestUser, change?: Record<string, unknown>) {
+      const who = actor(id, user)
+      if (!who) throw denied()
+      if (change) {
+        if (change.kind !== 'milestone' || (change.action !== 'save' && change.action !== 'remove'))
+          throw denied()
+        save(who, change)
+      }
+      const { enabled, canEdit, state, pending, records } = status(id, user, true)
+      return {
+        enabled,
+        canEdit,
+        state,
+        pending,
+        records: records
+          .filter((row) => row.kind === 'milestone')
+          .map(({ kind, id, heads }) => ({
+            kind,
+            id,
+            heads: heads.map(({ version, data }) => ({ version, data })),
+          })),
+      }
     },
     // Publish and notify only after the message and transition commit together.
     threadWrite<T>(id: string, write: () => T) {

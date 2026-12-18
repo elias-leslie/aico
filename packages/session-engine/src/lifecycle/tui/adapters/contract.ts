@@ -139,6 +139,8 @@ export interface TuiAdapter {
   launch: {
     /** Arguments the launch adds when the stored command lacks them. */
     ensureArgs: string[]
+    /** Keep the shared pane's own scrollback on every launch, including resume. */
+    inlineArgument?: string
   }
   /** Fields of the TuiSpec this tool declares (resume, flags, input line, probe metadata). */
   spec: Pick<

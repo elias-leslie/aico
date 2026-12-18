@@ -125,7 +125,8 @@ class ApprovalFlow(private val vm: MainViewModel) {
             if (cfg === vm.config.value) {
                 vm.answers.value = mapOf(item.id to reply)
                 // The row can leave the inbox immediately when the server closes it.
-                val duration = if (item.isBackupChange && decision == "approve") Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                val oneTime = item.isBackupChange || item.isAgentCoordination
+                val duration = if (oneTime && decision == "approve") Toast.LENGTH_LONG else Toast.LENGTH_SHORT
                 Toast.makeText(activity.applicationContext, reply, duration).show()
             }
         } catch (e: Exception) {

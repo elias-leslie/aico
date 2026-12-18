@@ -69,8 +69,9 @@ class Approvals(
         if (state != expected) throw ApprovalError("No confirmation. Check the request on desktop.")
         return when {
             state == "denied" -> "Access denied."
-            // The minute is for the approval tab to redeem this decision, not the reader's lifetime.
+            // These minutes are the window for Aico to claim a single decision.
             item.isBackupChange -> "Return to Aico to finish. Enabled access lasts until turned off."
+            item.isAgentCoordination -> "Messaging approved until stopped or either session ends."
             else -> "Approved for ${item.minutes} min."
         }
     }

@@ -20,7 +20,7 @@ export type GuestCall =
       query?: string
     }
   | {
-      op: 'agent-read' | 'agent-reply'
+      op: 'agent-read' | 'agent-reply' | 'agent-plan' | 'agent-post' | 'agent-thread' | 'coordinate'
       project: string
       body: Record<string, unknown>
       generation: string
@@ -94,6 +94,8 @@ export function createGuestTeamClient(
           throw new HttpError(403, 'This agent cannot use that Team discussion.')
         if (response.status === 404)
           throw new HttpError(404, 'The hub could not find that Team discussion.')
+        if (response.status === 409)
+          throw new HttpError(409, 'The project changed. Check the current version before saving.')
         if (response.status === 422) throw new HttpError(422, 'Check the Team request and session.')
       } catch (error) {
         if (error instanceof HttpError) throw error

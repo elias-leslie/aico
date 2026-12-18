@@ -109,6 +109,7 @@ const sizeHolderHooks = vi.hoisted(() => ({
     | ((away: { host: string; state: string } | null) => void)
     | null,
   claimSize: vi.fn(),
+  filePaste: null as ((file: File) => void) | null,
   accessChange: null as ((mode: AccessModeState | null) => void) | null,
   setInteractive: vi.fn(),
   search: vi.fn(() => ({
@@ -141,6 +142,7 @@ vi.mock('@/components/Terminal', async () => {
         sessionMode,
         isVisible,
         onSizeHolderChange,
+        onFilePaste,
         onHostStateChange,
         onAccessModeChange,
       }: {
@@ -148,6 +150,7 @@ vi.mock('@/components/Terminal', async () => {
         sessionMode?: string
         isVisible?: boolean
         onSizeHolderChange?: (holder: string | null) => void
+        onFilePaste?: (file: File) => void
         onAccessModeChange?: (access: AccessModeState | null) => void
         onHostStateChange?: (
           away: { host: string; state: string } | null,
@@ -166,6 +169,7 @@ vi.mock('@/components/Terminal', async () => {
       }))
       terminalProps.push({ sessionId, sessionMode, isVisible })
       sizeHolderHooks.change = onSizeHolderChange ?? null
+      sizeHolderHooks.filePaste = onFilePaste ?? null
       sizeHolderHooks.hostChange = onHostStateChange ?? null
       sizeHolderHooks.accessChange = onAccessModeChange ?? null
       return <div data-testid={`terminal-${sessionId}`} />
@@ -383,6 +387,7 @@ describe('SessionView', () => {
     expect(sizeHolderHooks.setInteractive).toHaveBeenCalledWith(true)
     expect(badge.current).toBe('join')
     expect(keyboard()).toBeNull()
+    expect(sizeHolderHooks.filePaste).toBeNull()
     act(() =>
       sizeHolderHooks.accessChange?.({
         ...watch,
@@ -393,6 +398,9 @@ describe('SessionView', () => {
     )
     expect(keyboard()).toBeInTheDocument()
     expect(badge.current).toBe('type')
+    const image = new File(['sample'], 'sample.png', { type: 'image/png' })
+    sizeHolderHooks.filePaste?.(image)
+    expect(onFile).toHaveBeenCalledExactlyOnceWith(image, 'session-1')
     expect(screen.queryByTestId('mobile-bar-upload')).toBeNull()
     expect(fileInputRef.current).toBeDisabled()
     for (const handler of [
@@ -406,6 +414,7 @@ describe('SessionView', () => {
     act(() => sizeHolderHooks.accessChange?.(watch))
     expect(badge.current).toBe('watch')
     expect(keyboard()).toBeNull()
+    expect(sizeHolderHooks.filePaste).toBeNull()
     act(() =>
       sizeHolderHooks.accessChange?.({
         ...watch,

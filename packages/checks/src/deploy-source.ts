@@ -118,7 +118,21 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
   return sha
 }
 
-/** Only metadata reaches ST. Git invokes the CLI directly on its private credential pipe. */
+// Use only the guest's installed tools and saved account. Ignore caller PATH,
+// profile overrides, CI credentials, alternate hosts and debug settings.
+function githubCliEnvironment(): NodeJS.ProcessEnv {
+  return {
+    ...environment(),
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    GH_CONFIG_DIR: join(homedir(), '.config/gh'),
+    GH_PROMPT_DISABLED: '1',
+    GH_NO_UPDATE_NOTIFIER: '1',
+    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+  }
+}
+
+/** Only source metadata and the workflow pin cross the GitHub CLI boundary. */
 function checkGithubCli(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -126,13 +140,14 @@ function checkGithubCli(
   source: string,
   branch: string,
 ) {
-  const api = (path: string) => {
+  const api = (path: string, optional = false) => {
     const result = spawnSync('gh', ['api', '--hostname', 'github.com', path], {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'ignore'],
       encoding: 'utf8',
     })
+    if (optional && result.status !== 0) return null
     if (result.status !== 0)
       throw new DeploymentError('Check GitHub CLI sign-in and access to the preview repository.')
     return JSON.parse(result.stdout)
@@ -144,12 +159,93 @@ function checkGithubCli(
     repo?.full_name !== source ||
     repo.private !== true ||
     repo.archived !== false ||
-    repo.permissions?.push !== true ||
     typeof repo.default_branch !== 'string' ||
     !repo.default_branch ||
     repo.default_branch === branch
   )
-    throw new DeploymentError('Check the private repository, preview branch and push access.')
+    throw new DeploymentError('Check the private repository and preview branch.')
+  return { api, canPush: repo.permissions?.push === true }
+}
+
+/** Read the immutable remote revision. Never inspect the checkout, run a workflow or infer traffic. */
+export function previewSourceStatus(target: DeployTarget, source: string, login: string) {
+  const { branch } = target
+  const { api, canPush } = checkGithubCli('/', githubCliEnvironment(), login, source, branch)
+  const repo = `repos/${source}`
+  const ref = api(`${repo}/git/ref/heads/${branch}`)
+  const revision = ref?.object?.sha
+  if (
+    ref?.ref !== `refs/heads/${branch}` ||
+    ref.object?.type !== 'commit' ||
+    typeof revision !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(revision)
+  )
+    throw new DeploymentError('Could not verify the source preview branch.')
+
+  const files = api(`${repo}/contents/.github/workflows?ref=${revision}`)
+  const file = Array.isArray(files) && files.length === 1 && files[0]
+  if (
+    file?.type !== 'file' ||
+    typeof file.path !== 'string' ||
+    !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(file.path) ||
+    typeof file.sha !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(file.sha)
+  )
+    throw new DeploymentError('Expected one remote preview workflow.')
+  const blob = api(`${repo}/git/blobs/${file.sha}`)
+  if (
+    blob?.sha !== file.sha ||
+    blob.encoding !== 'base64' ||
+    typeof blob.content !== 'string' ||
+    createHash('sha256').update(Buffer.from(blob.content, 'base64')).digest('hex') !==
+      target.workflowSha256
+  )
+    throw new DeploymentError('The remote workflow does not match the reviewed pin.')
+
+  const sourceStatus = { revision, workflow: file.path, repositoryPushAccess: canPush }
+  const result = api(
+    `${repo}/actions/runs?branch=${encodeURIComponent(branch)}&event=push&head_sha=${revision}&per_page=1`,
+    true,
+  )
+  if (result === null) return { ...sourceStatus, ci: { status: 'unavailable' } }
+  const runs = result?.workflow_runs
+  if (Array.isArray(runs) && !runs.length) return { ...sourceStatus, ci: { status: 'not_found' } }
+  const run = Array.isArray(runs) && runs.length === 1 && runs[0]
+  if (
+    run?.event !== 'push' ||
+    run.path !== file.path ||
+    run.head_branch !== branch ||
+    run.head_sha !== revision ||
+    run.repository?.full_name !== source ||
+    run.head_repository?.full_name !== source ||
+    !Number.isSafeInteger(run.id) ||
+    run.id < 1 ||
+    !['completed', 'queued', 'in_progress', 'requested', 'waiting', 'pending'].includes(
+      run.status,
+    ) ||
+    (run.status === 'completed'
+      ? ![
+          'success',
+          'failure',
+          'cancelled',
+          'timed_out',
+          'action_required',
+          'skipped',
+          'neutral',
+          'stale',
+          'startup_failure',
+        ].includes(run.conclusion)
+      : run.conclusion !== null)
+  )
+    throw new DeploymentError('GitHub did not confirm the expected preview run.')
+  return {
+    ...sourceStatus,
+    ci: {
+      status: run.status,
+      conclusion: run.conclusion,
+      url: `https://github.com/${source}/actions/runs/${run.id}`,
+    },
+  }
 }
 
 export function pushPreview(
@@ -159,17 +255,7 @@ export function pushPreview(
   source: string,
   credential: string | { login: string },
 ): void {
-  const env = environment()
-  if (typeof credential !== 'string') {
-    // Use the guest's installed tools and saved account. Ignore caller PATH,
-    // profile overrides, CI credentials, alternate hosts and debug settings.
-    env.PATH = '/usr/local/bin:/usr/bin:/bin'
-    env.GH_CONFIG_DIR = join(homedir(), '.config/gh')
-    env.GH_PROMPT_DISABLED = '1'
-    env.GH_NO_UPDATE_NOTIFIER = '1'
-    env.XDG_RUNTIME_DIR = process.env.XDG_RUNTIME_DIR
-    env.DBUS_SESSION_BUS_ADDRESS = process.env.DBUS_SESSION_BUS_ADDRESS
-  }
+  const env = typeof credential === 'string' ? environment() : githubCliEnvironment()
   const objects = realpathSync(
     git(
       root,
@@ -221,7 +307,8 @@ export function pushPreview(
         '!credential() { if test "$1" = get; then printf "username=x-access-token\\npassword=%s\\n" "$(cat -- "$AICO_DEPLOY_SOURCE_FILE")"; fi; }; credential',
       )
     } else {
-      checkGithubCli(bare, env, credential.login, source, target.branch)
+      if (!checkGithubCli(bare, env, credential.login, source, target.branch).canPush)
+        throw new DeploymentError('Check push access to the private source repository.')
       run('config', `credential.${url}.username`, credential.login)
       run(
         'config',

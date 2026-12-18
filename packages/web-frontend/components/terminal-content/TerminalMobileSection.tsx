@@ -13,7 +13,7 @@ interface TerminalMobileSectionProps {
   activeSessionId?: string | null
   handleKeyboardInput: (input: string) => void
   handleKeyboardPaste: (text: string) => void
-  handleFileSelect?: (file: File) => void
+  handleFileSelect?: (file: File | File[]) => void
   onUploadClick?: () => void
   isMobile?: boolean
 }

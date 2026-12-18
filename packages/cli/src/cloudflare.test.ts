@@ -426,9 +426,41 @@ esac
       await expect(read()).rejects.toThrow(/^(D1 read failed|Unsafe Cloudflare response)/)
     }
     toolError = 'private SQL and provider details'
-    await expect(read()).rejects.toThrow(/^D1 read failed or returned an incomplete result\.$/)
+    // The expired login must pass the account check before any query is sent.
+    await expect(read()).rejects.toThrow(/^D1 read failed \[d1-refresh\]\./)
     expect(reader.output).not.toHaveBeenCalled()
     expect(process.stdout.write).not.toHaveBeenCalled()
+  })
+
+  it('keeps D1 MCP errors and partial rows private while reporting the failed stage', async () => {
+    const reader = {
+      load: () => JSON.stringify({ ...grant, expires_at: Date.now() + 3600000 }),
+      refresh: vi.fn(),
+      output: vi.fn(),
+    }
+    const secret = 'private provider diagnostic'
+    const read = () => cf.main(query, false, () => 'SELECT 1', reader)
+    for (const [stage, result] of [
+      ['tool', { content: [{ text: secret }], isError: true }],
+      ['size', { content: [{ text: 'response truncated ' + secret }], isError: true }],
+      [
+        'size',
+        { content: [{ text: JSON.stringify({ success: true, result: [data] }) }], truncated: true },
+      ],
+      ['permission', { content: [{ text: 'insufficient_scope ' + secret }], isError: true }],
+      ['json', { content: [{ text: '{"result":[' + secret }] }],
+      ['protocol', { unexpected: secret }],
+    ] as const) {
+      mocked
+        .mockResolvedValueOnce(Response.json({ id: 1, result: {} }))
+        .mockResolvedValueOnce(Response.json({}))
+        .mockResolvedValueOnce(Response.json({ id: 2, result }))
+      const message = await read().catch(cf.d1FailureMessage)
+      expect(message).toContain(`[d1-${stage}]`)
+      expect(message).not.toContain(secret)
+    }
+    expect(cf.d1FailureMessage(new Error(secret))).toBeUndefined()
+    expect(reader.output).not.toHaveBeenCalled()
   })
 
   it('sends SQL only over stdin to the fixed reader and returns large results intact', () => {

@@ -68,6 +68,13 @@ describe('MobileKeyboard', () => {
     expect(field.value).toBe('')
   })
 
+  it('leaves physical paste shortcuts to the browser instead of asking the remote TUI to paste', () => {
+    const { field, sent } = setup()
+    expect(fireEvent.keyDown(field, { ctrlKey: true, key: 'v' })).toBe(true)
+    expect(fireEvent.keyDown(field, { metaKey: true, key: 'v' })).toBe(true)
+    expect(sent()).toBe('')
+  })
+
   it('pastes as one block and types nothing', () => {
     const { field, onPaste, sent } = setup()
     const event = new Event('paste', { bubbles: true, cancelable: true })
