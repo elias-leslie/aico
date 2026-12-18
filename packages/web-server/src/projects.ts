@@ -1238,7 +1238,7 @@ export class ProjectsService {
       id: project.id,
       name: project.name,
       archived: project.retired_at !== null,
-      overview: roadmap?.overview ?? readmeIntro(project.root_path),
+      overview: roadmap?.overview?.replace(planLink, '$1') ?? readmeIntro(project.root_path),
       sharedPlan,
       now: original(roadmap?.now),
       next: original(roadmap?.next),
@@ -1577,6 +1577,9 @@ export class ProjectsService {
           )
         : [],
     )
+    // A project using Team can retire its Git checklist without losing its
+    // plan documents. Only explicit plan links in the repository grant access.
+    for (const match of roadmap?.overview?.matchAll(planLink) ?? []) linked.add(match[2])
     if (!project.root_path || !wanted || !linked.has(wanted))
       throw new HttpError(404, 'The roadmap does not link this plan')
     try {
@@ -1612,6 +1615,8 @@ export class ProjectsService {
     return this.deps.places.power(place, action)
   }
 }
+
+const planLink = /\[plan: ([^\]\n]+)\]\((docs\/(?:[\w-]+\/)*[\w-]+\.md)\)/g
 
 /** A roadmap plan path as written ("./docs/x.md" and "docs/x.md" are one); '' when unusable. */
 function cleanPlanPath(path: string): string {

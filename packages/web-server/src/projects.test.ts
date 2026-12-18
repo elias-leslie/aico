@@ -599,6 +599,16 @@ describe('ProjectsService', () => {
     await expect(
       service.editRoadmap('one', { op: 'add', lane: 'now', text: 'Duplicate' }),
     ).rejects.toMatchObject({ status: 409 })
+    mkdirSync(join(dir, 'docs'))
+    writeFileSync(join(dir, 'docs/launch.md'), 'Release steps')
+    writeFileSync(join(dir, 'docs/other.md'), 'Other material')
+    writeFileSync(
+      join(dir, 'ROADMAP.md'),
+      '# One\nSee [plan: Launch](docs/launch.md) and [notes](docs/other.md).\n## Now\n## Next\n## Later\n',
+    )
+    expect((await service.detail('one')).overview).toBe('See Launch and [notes](docs/other.md).')
+    expect((await service.plan('one', 'docs/launch.md')).content).toBe('Release steps')
+    await expect(service.plan('one', 'docs/other.md')).rejects.toMatchObject({ status: 404 })
   })
 
   it('opens only the plans the roadmap links, inside the project folder, with secrets hidden', async () => {
