@@ -2,7 +2,7 @@
 
 import * as Dialog from '@radix-ui/react-dialog'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   type AicoReleaseAction,
   type AicoReleaseOp,
@@ -197,6 +197,26 @@ function GuestRelease({
     },
     onError: () => void client.invalidateQueries({ queryKey }),
   })
+  // A manual VM can report "Current" from an old manifest. Check its
+  // configured feed once on open, never install or replay a prior action.
+  const opened = useRef(false)
+  const check = change.mutate
+  useEffect(() => {
+    const status = release.data
+    if (!status || opened.current || release.error) return
+    opened.current = true
+    if (
+      status.state === 'Current' &&
+      status.enabled &&
+      status.mode !== 'pinned' &&
+      status.source !== 'unconfigured' &&
+      status.activeOp?.status !== 'running' &&
+      !status.queuedInstall &&
+      !change.isPending
+    )
+      check({ action: 'check' })
+  }, [release.data, release.error, change.isPending, check])
+
   return (
     <AicoReleaseView
       host={host}

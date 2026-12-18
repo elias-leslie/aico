@@ -249,3 +249,34 @@ it('distinguishes a standby hub from a missing link and does not reach any VM', 
   expect(request).toHaveBeenCalledTimes(1)
   expect(screen.queryByTestId('aico-release-check')).toBeNull()
 })
+
+it('rechecks a cached Current once when opening a manual guest without installing', async () => {
+  const posts: string[] = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === base) return Response.json({ hosts: ['mine'] })
+      if (init?.method === 'POST') {
+        posts.push(String(input))
+        return Response.json({
+          op: { id: 'op', action: 'check', status: 'done' },
+        })
+      }
+      return Response.json(
+        posts.length
+          ? current
+          : {
+              ...current,
+              state: 'Current',
+              available: current.installed,
+              availableDigest: null,
+            },
+      )
+    }),
+  )
+  openUpdates()
+  expect(
+    await screen.findByRole('button', { name: 'Install when idle' }),
+  ).toBeEnabled()
+  expect(posts).toEqual([base + '/mine/check'])
+})
