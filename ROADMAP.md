@@ -3,7 +3,6 @@ Aico is a Linux companion for people working with terminal AI tools. Agent sessi
 
 ## Now
 - Cover Aico workflows in ST, including private project plans and milestones (plan: docs/plans/st-coverage.md)
-- Direct Aico remote control, guest access and recovery checks (plan: docs/plans/remote-control.md)
 - Collab Aico: enroll Nate’s Mac and the hosted guest, verify live project sync in both directions and activate private delivery with scoped logins (plan: docs/plans/collab-aico.md)
 - Family Shopping: model fallback, fault repair and Dadbot handoff (plan: docs/plans/family-shopping.md)
 - Notifications leftovers: home alarm, update ready and phone pairing can't get a Settings switch until the next Android release; the Proxmox sender's own alarms (when no Aico answers) reach the phone but aren't on the shared list
