@@ -1,3 +1,4 @@
+import { HttpError } from '../tether'
 // Wires sync into the server: the unix-socket listener, the pull loop, the
 // local-write nudge, and the Hosts status route.
 
@@ -331,6 +332,7 @@ export function startSync(options: {
   /** This Aico stands in for a primary (AICO_PRIMARY_HOST). */
   standby?: boolean
   log?: (message: string) => void
+  guestTeam?: (name: string, role: FleetRole, body: unknown) => Promise<unknown>
   team?: (name: string, pin: string, id: string, repo: number) => unknown
   /** Optional cheap cached provider for sanitized release metadata advertised on `/sync/hello`. */
   releaseSnapshot?: () => PeerReleaseSnapshot | null | undefined
@@ -421,6 +423,18 @@ export function startSync(options: {
         target,
       )
     },
+    guestTeam:
+      options.guestTeam &&
+      (async (peer, body) => {
+        const policy = readLiveSyncPolicies(config).peerPolicies.get(peer)
+        if (
+          !policy?.role ||
+          (policy.role === 'collaborator' &&
+            (!policy.peerHub || !policy.wan || policy.personal || policy.databases?.length !== 0))
+        )
+          throw new HttpError(403, 'Team peer unavailable.')
+        return options.guestTeam?.(peer, policy.role, body)
+      }),
     team:
       options.team &&
       ((name, id, repo) => {

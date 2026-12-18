@@ -1,0 +1,103 @@
+// Team requests return to the dispatching hub over the authenticated Fleet
+// connection. No guest supplies a URL, an account, or a hub credential.
+import { join } from 'node:path'
+import { peerRequest } from '@aico/fleet/peer-http'
+import { type FleetSettings, readSettings } from '@aico/fleet/settings'
+import {
+  collabGuest,
+  effectivePeerRole,
+  type Pin,
+  readPins,
+  TEAM_AGENT_ROUTE,
+} from '@aico/fleet/trust'
+import type { WebConfig } from './config'
+import { HttpError } from './tether'
+
+export type GuestCall =
+  | { op: 'read' | 'threads'; project: string; query?: string }
+  | {
+      op: 'agent-read' | 'agent-reply'
+      project: string
+      body: Record<string, unknown>
+      generation: string
+    }
+export interface GuestTeamClient {
+  hosted: boolean
+  send(call: GuestCall): Promise<unknown>
+}
+
+export function teamHub(settings: FleetSettings, pins: Pin[], now: number) {
+  const guest = collabGuest.test(settings.machine)
+  if (guest && settings.mode !== 'worker') {
+    const managers = settings.peers.filter((p) => {
+      const grant = pins.find((pin) => pin.name === p.name && pin.role === 'collaborator')?.manage
+      return (
+        p.dial === false &&
+        p.wan &&
+        p.peerHub &&
+        !p.personal &&
+        p.databases?.length === 0 &&
+        grant?.guest === settings.machine &&
+        (grant.expiresAt === null || grant.expiresAt > now)
+      )
+    })
+    return managers.length === 1 ? managers[0].name : undefined
+  }
+  // Worker configuration lists the primary before its standby. Never
+  // redeliver a write to a second machine after an ambiguous response.
+  return settings.peers.find(
+    (p) =>
+      effectivePeerRole(
+        pins.find((pin) => pin.name === p.name),
+        settings,
+      ) === 'full',
+  )?.name
+}
+
+export function createGuestTeamClient(
+  config: WebConfig,
+  standby: boolean,
+): GuestTeamClient | undefined {
+  let initial: FleetSettings | null
+  try {
+    initial = readSettings(process.env, config.tetherSocket)
+  } catch {
+    return
+  }
+  if (!initial || (!standby && initial.mode !== 'worker' && !collabGuest.test(initial.machine)))
+    return
+  const machine = initial.machine
+  const hosted = initial.mode === 'worker' && collabGuest.test(machine)
+  return {
+    hosted,
+    async send(call) {
+      try {
+        const settings = readSettings(process.env, config.tetherSocket)
+        if (!settings || settings.machine !== machine || settings.mode !== initial.mode)
+          throw new Error()
+        const hub = teamHub(settings, readPins(settings.allowlist), Date.now())
+        if (!hub) throw new Error()
+        const response = await peerRequest(
+          join(settings.peerRoot, hub, 'sync.sock'),
+          'POST',
+          TEAM_AGENT_ROUTE,
+          call,
+          config.sync.idleMs,
+          { maxResponseBytes: config.uploads.maxBytes },
+        )
+        if (response.status === 200) return response.body
+        if (response.status === 403)
+          throw new HttpError(403, 'This agent cannot use that Team discussion.')
+        if (response.status === 404)
+          throw new HttpError(404, 'The hub could not find that Team discussion.')
+        if (response.status === 422) throw new HttpError(422, 'Check the Team request and session.')
+      } catch (error) {
+        if (error instanceof HttpError) throw error
+      }
+      throw new HttpError(
+        503,
+        'Could not confirm this Team request with the hub. Check the connection and the thread before sending again.',
+      )
+    },
+  }
+}

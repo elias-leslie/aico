@@ -7,7 +7,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs
 import { readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { dirname } from 'node:path'
-import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
+import { FLEET_PEER_HEADER, TEAM_AGENT_ROUTE } from '@aico/fleet/trust'
 import { type BlobVariant, blobPath, isBlobHash } from '@aico/notes/blobs'
 import { RAW, type RequestContext, Router, sendJson } from '../http'
 import { HttpError } from '../tether'
@@ -51,6 +51,7 @@ export interface SyncServerDeps {
    */
   requireAuthenticatedPeer?: boolean
   team?: (peer: string, id: string, repo: number) => unknown
+  guestTeam?: (peer: string, body: unknown) => Promise<unknown>
   coordinationAccess?: (peer: string, project: string, target?: string) => Promise<boolean>
   /** Optional cheap cached provider for sanitized release metadata advertised on `/sync/hello`. */
   releaseSnapshot?: () => PeerReleaseSnapshot | null | undefined
@@ -147,6 +148,11 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       throw new HttpError(403, 'Coordination unavailable.')
     return { allowed: true }
   })
+  if (deps.guestTeam)
+    router.on('POST', TEAM_AGENT_ROUTE, async (ctx) => {
+      const peer = authenticatedPeer(ctx, true)
+      return deps.guestTeam?.(peer, await ctx.body())
+    })
   if (deps.team)
     router.on('GET', '/sync/team/:id', (ctx) => {
       const peer = authenticatedPeer(ctx)

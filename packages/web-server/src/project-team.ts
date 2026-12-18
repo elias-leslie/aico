@@ -2,11 +2,13 @@
 // Only the composer action dispatches a post. Agents read Team as untrusted
 // reference text and can reply to the post they were explicitly asked about.
 import { createHash, randomUUID } from 'node:crypto'
+import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
+import type { GuestTeamClient } from './guest-team'
 import {
   objectBody,
   optionalString,
@@ -47,6 +49,7 @@ import { HttpError } from './tether'
 import {
   canAccessHost,
   canAccessProject,
+  canCollaboratorInteractOnHost,
   canReviewChanges,
   canViewChanges,
   canViewSession,
@@ -73,6 +76,7 @@ interface Deps {
   tether: Pick<TetherClient, 'listSessions'>
   agentTether?: TeamAgentTether
   sessionControl?: Parameters<typeof teamAgents>[4]
+  guestClient?: GuestTeamClient
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
   reports?: MachineReports
@@ -813,7 +817,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
-  function readRoom(ctx: RequestContext) {
+  function readRoom(ctx: Pick<RequestContext, 'params' | 'user' | 'query'>) {
     const team = room(ctx.params.id, ctx.user)
     for (const key of ctx.query.keys())
       if (key !== 'at' && key !== 'topic')
@@ -880,7 +884,20 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     },
     access,
   )
-  router.on('GET', path + '/read', readRoom, access)
+  router.on(
+    'GET',
+    path + '/read',
+    (ctx) => {
+      if (deps.guestClient?.hosted && localTool(ctx))
+        return deps.guestClient.send({
+          op: 'read',
+          project: ctx.params.id,
+          query: ctx.query.toString(),
+        })
+      return readRoom(ctx)
+    },
+    access,
+  )
   const validTopic = (name: string) =>
     name === name.trim() && /^[\p{L}\p{N}][\p{L}\p{N} .,_&+!?()’-]{0,69}$/u.test(name)
   const topicTag = (text: string) => {
@@ -940,7 +957,34 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const visiblePost = (team: Room, post: string) =>
     store.teamMessageWindow(team.scope, team.viewer, post, 0, 0)?.messages[0]
 
-  async function addressedPost(ctx: RequestContext, post: string, sessionId: string) {
+  function localTool(ctx: RequestContext) {
+    return isLocalDesktopRequest(ctx) && !ctx.req.headers.origin
+  }
+
+  async function proveGuest(ctx: RequestContext, sessionId: string) {
+    if (!deps.agentTether || !localTool(ctx) || !/^[a-f0-9]{8}$/.test(sessionId)) throw denied()
+    const session = await deps.agentTether.getSession(sessionId)
+    if (
+      session.id !== sessionId ||
+      session.projectId !== ctx.params.id ||
+      session.host ||
+      session.peer ||
+      session.tool === 'shell' ||
+      session.status !== 'running' ||
+      !session.available ||
+      !session.generation ||
+      !(await (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session))
+    )
+      throw denied()
+    return session.generation
+  }
+
+  type Source = Pick<RequestContext, 'user' | 'params'> &
+    (
+      | { req: RequestContext['req']; peer?: never }
+      | { peer: string; generation: string; req?: never }
+    )
+  async function addressedPost(ctx: Source, post: string, sessionId: string) {
     const { id } = ctx.params
     const owner = ctx.user
     if (!owner || !agents) throw denied()
@@ -959,7 +1003,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       return team
     }
     const before = requester()
-    const [, , related, host] = JSON.parse(deliveredTo) as [unknown, unknown, unknown, string?]
+    const [, , related, encodedHost] = JSON.parse(deliveredTo) as [
+      unknown,
+      unknown,
+      unknown,
+      (string | null)?,
+    ]
+    const host = encodedHost ?? undefined
     const session = await agents.session(
       requestingRoom(before),
       sessionId,
@@ -967,9 +1017,19 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       before,
       host,
     )
-    // Only this machine's own terminal can prove a local caller.
-    if (session.host) throw denied()
-    if (!(await (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session))) throw denied()
+    if (ctx.peer !== undefined) {
+      if (
+        !host ||
+        host !== ctx.peer ||
+        session.host !== ctx.peer ||
+        request.generation !== ctx.generation
+      )
+        throw denied()
+    } else if (
+      session.host ||
+      !(await (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session))
+    )
+      throw denied()
     const user = requester()
     const team = requestingRoom(user)
     const anchor = visiblePost(team, post)
@@ -1002,12 +1062,33 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     access,
   )
 
-  router.on(
-    'POST',
-    `${path}/agent-read`,
-    async (ctx) => {
-      if (!isLocalDesktopRequest(ctx)) throw denied()
-      const body = objectBody(await ctx.body())
+  for (const op of ['agent-read', 'agent-reply'] as const)
+    router.on(
+      'POST',
+      path + '/' + op,
+      async (ctx) => {
+        if (!isLocalDesktopRequest(ctx)) throw denied()
+        const body = objectBody(await ctx.body())
+        const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
+        const project = ctx.params.id
+        if (
+          deps.guestClient &&
+          (deps.guestClient.hosted || !store.teamAgentRequest(room(project, ctx.user).scope, post))
+        ) {
+          const generation = await proveGuest(ctx, requiredString(body, 'session'))
+          return deps.guestClient.send({ op, body, project, generation })
+        }
+        return agentRequest(op, ctx, body)
+      },
+      { ownerOnly: true },
+    )
+
+  async function agentRequest(
+    op: 'agent-read' | 'agent-reply',
+    ctx: Source,
+    body: Record<string, unknown>,
+  ) {
+    if (op === 'agent-read') {
       if (Object.keys(body).some((key) => !['at', 'session', 'before', 'search'].includes(key)))
         throw new HttpError(422, 'Read the post addressed to this agent.')
       const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
@@ -1080,46 +1161,69 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         newer: false,
         messages,
       }
-    },
-    { ownerOnly: true },
-  )
-
-  router.on(
-    'POST',
-    `${path}/agent-reply`,
-    async (ctx) => {
-      if (!isLocalDesktopRequest(ctx)) throw denied()
-      const body = objectBody(await ctx.body())
-      if (Object.keys(body).some((key) => !['at', 'session', 'text'].includes(key)))
-        throw new HttpError(422, 'Aico sets the agent name and discussion.')
-      const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
-      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
-      const text = requiredString(body, 'text', { max: 3600 }).trim()
-      if (!text || topicTag(text) || agentReplyText(text).agent)
-        throw new HttpError(422, 'Write a Team reply without a discussion header.')
-      const { team, user, session, anchor, request } = await addressedPost(ctx, post, sessionId)
-      const original = JSON.parse(anchor.data) as Stored
-      const respond = () => {
-        const message = sendAgent(
-          team,
-          user,
-          session,
-          request.request,
-          text,
-          topicTag(original.text),
+    }
+    if (Object.keys(body).some((key) => !['at', 'session', 'text'].includes(key)))
+      throw new HttpError(422, 'Aico sets the agent name and discussion.')
+    const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
+    const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+    const text = requiredString(body, 'text', { max: 3600 }).trim()
+    if (!text || topicTag(text) || agentReplyText(text).agent)
+      throw new HttpError(422, 'Write a Team reply without a discussion header.')
+    const { team, user, session, anchor, request } = await addressedPost(ctx, post, sessionId)
+    const original = JSON.parse(anchor.data) as Stored
+    const respond = () => {
+      const message = sendAgent(team, user, session, request.request, text, topicTag(original.text))
+      if (team.config)
+        attachAgentReply(discussion(team, user), post, message, request.request, (id, data) =>
+          records.threadEvent(team.id, user, id, data),
         )
-        if (team.config)
-          attachAgentReply(discussion(team, user), post, message, request.request, (id, data) =>
-            records.threadEvent(team.id, user, id, data),
-          )
-        return message
-      }
-      const message = team.config ? records.threadWrite(team.id, respond) : respond()
-      await agents?.acknowledge(team.scope, post, sessionId)
-      return { message, at: post }
-    },
-    { ownerOnly: true },
-  )
+      return message
+    }
+    const message = team.config ? records.threadWrite(team.id, respond) : respond()
+    await agents?.acknowledge(team.scope, post, sessionId)
+    return { message, at: post }
+  }
+
+  // Only a dedicated worker can read a shared project's discussions without
+  // a dispatch. Resolve its member again on each request, including revocation.
+  async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
+    const call = objectBody(input)
+    const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
+    const directory = users()
+    if (call.op === 'read' || call.op === 'threads') {
+      const email = directory.dedicatedHosts[peer]
+      if (!email || role !== 'worker' || !collabGuest.test(peer)) throw denied()
+      const resolved = directory.resolve({ viaCloudflare: true, email })
+      if (!resolved.ok || resolved.user.role !== 'collaborator') throw denied()
+      const user = resolved.user
+      if (
+        !user.permissions.interactiveTerminals ||
+        !canAccessHost(user, peer, hostName) ||
+        !canCollaboratorInteractOnHost(user, peer, { localHostName: hostName }) ||
+        !canAccessProject(user, id)
+      )
+        throw denied()
+      const team = room(id, user)
+      if (!team.config) throw denied()
+      if (call.op === 'threads') return threadState(discussion(team, user)).snapshot
+      const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
+      return readRoom({ params: { id }, user, query })
+    }
+    if (call.op !== 'agent-read' && call.op !== 'agent-reply') throw denied()
+    if (role === 'collaborator' && !collabGuest.test(peer)) throw denied()
+    const local = directory.resolve({ viaCloudflare: false, email: null })
+    if (!local.ok) throw denied()
+    return agentRequest(
+      call.op,
+      {
+        peer,
+        params: { id },
+        user: local.user,
+        generation: requiredString(call, 'generation', { max: 128 }),
+      },
+      objectBody(call.body),
+    )
+  }
 
   router.on(
     'POST',
@@ -1192,7 +1296,17 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       target.host === undefined
         ? undefined
         : requiredString(target, 'host', { pattern: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ })
-    const intent = JSON.stringify([sessionId, generation, context, ...(host ? [host] : [])])
+    const tool =
+      target.tool === undefined
+        ? undefined
+        : requiredString(target, 'tool', { pattern: /^[a-z0-9][a-z0-9_-]{0,63}$/ })
+    if (existing && tool) throw new HttpError(422, 'Choose a tool only for a new agent.')
+    const intent = JSON.stringify([
+      sessionId,
+      generation,
+      context,
+      ...(tool ? [host, tool] : host ? [host] : []),
+    ])
     const email = user?.mode === 'cloudflare-access' ? user.email : null
     const message = requiredString(body, 'id', { pattern: recordId })
     const prior = team.config
@@ -1238,6 +1352,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             attempted = true
           },
           host,
+          tool,
         ))
       const recipient = reauthorize(session)
       store.setTeamAgentSession(team.scope, post, session.id, session.generation, {
@@ -1245,7 +1360,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         ...(host && { host }),
       })
       attempted = true
-      const delivery = await agents.deliver(session, id, post, recipient ? team.me : undefined)
+      const delivery = await agents.deliver(
+        session,
+        id,
+        post,
+        recipient ? team.me : undefined,
+        body,
+      )
       store.confirmTeamAgent(team.scope, post, intent, delivery)
     } catch (error) {
       // Refusals and failed preflight are safe to retry. Never duplicate a
@@ -1262,6 +1383,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return snapshot(ctx, team)
   }
 
+  const threadStore = {
+    teamThreadEvents: store.teamThreadEvents.bind(store),
+    teamFilePost: store.teamFilePost.bind(store),
+  }
   function discussion(team: Room, user?: RequestUser, withPlan = true) {
     const config = team.config
     if (!config) throw new HttpError(409, 'Threads need a shared project.')
@@ -1274,7 +1399,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     for (const member of config.members.values())
       if (!active(member, now()) || member.role !== 'editor') respondents.delete(member.author)
     return {
-      store,
+      store: threadStore,
       team,
       respondents,
       personal: !withPlan,
@@ -1302,6 +1427,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     path + '/threads',
     async (ctx) => {
       const { id } = ctx.params
+      if (deps.guestClient?.hosted && localTool(ctx)) {
+        if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '')
+        return deps.guestClient.send({ op: 'threads', project: id })
+      }
       const user = ctx.query.has('session') ? await sessionUser(ctx, id) : currentUser(ctx.user)
       return threadState(discussion(room(id, user), user)).snapshot
     },
@@ -1531,6 +1660,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   )
   return {
     sessionUser,
+    guestTeam,
     presence,
     addReports(linked: LinkedPeersResponse) {
       if (!deps.reports) return

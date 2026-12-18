@@ -8,6 +8,7 @@ export type FleetRole = 'full' | 'worker' | 'collaborator'
 
 /** Internal HTTP header bound by Fleet to the TLS-authenticated peer name on forwarded sync channels. */
 export const FLEET_PEER_HEADER = 'x-aico-fleet-peer'
+export const TEAM_AGENT_ROUTE = '/sync/team-agent'
 
 export interface Pin {
   name: string

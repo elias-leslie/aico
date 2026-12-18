@@ -1277,6 +1277,34 @@ describe('collaborator fleet role isolation & authenticated sync forwarding', ()
     ).toBe(false)
   })
 
+  it('only lets a managed guest send authenticated Team calls back, never sync or coordination', async () => {
+    const p = await managedPair()
+    const served = vi.fn()
+    const server = createHttpServer((req, res) => {
+      served()
+      res.end(JSON.stringify({ peer: req.headers[FLEET_PEER_HEADER] }))
+    })
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    await new Promise<void>((resolve) => server.listen(p.sb.syncSocket, resolve))
+    await p.fa.start()
+    await p.fb.start()
+    await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+    const socket = join(p.sa.peerRoot, p.b.name, 'sync.sock')
+    for (const [method, path] of [
+      ['GET', trust.TEAM_AGENT_ROUTE],
+      ['POST', '/sync/changes'],
+      ['GET', '/sync/hello'],
+      ['POST', '/sync/team-agent?peer=spoof'],
+      ['POST', '/sync/coordination'],
+    ]) {
+      expect((await peerRequest(socket, method, path, {}, 2000)).status).toBe(403)
+    }
+    expect(
+      await peerRequest(socket, 'POST', trust.TEAM_AGENT_ROUTE, {}, 2000, { fleetPeer: 'spoof' }),
+    ).toMatchObject({ status: 200, body: { peer: p.a.name } })
+    expect(served).toHaveBeenCalledTimes(1)
+  })
+
   it('carries one-way guest commands and closes an active control channel on revocation', async () => {
     const p = await managedPair()
     pushedLogins.mockClear()

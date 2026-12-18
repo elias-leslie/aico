@@ -91,6 +91,7 @@ function fixture(alphaMachine = 'alpha') {
       teamPeers?: Parameters<typeof registerProjectTeam>[1]['teamPeers']
       relayPort?: number
       agentTether?: TeamAgentTether
+      guestClient?: Parameters<typeof registerProjectTeam>[1]['guestClient']
       agentCaller?: typeof teamAgentCaller
       project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
     } = {},
@@ -184,6 +185,7 @@ function fixture(alphaMachine = 'alpha') {
         : undefined,
       tether: options.agentTether ?? { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
+      guestClient: options.guestClient,
       agentCaller: options.agentCaller,
     })
     let caller: RequestUser | undefined = localOwner
@@ -723,7 +725,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   const start = {
     ...ask,
     id: randomUUID(),
-    target: { kind: 'fresh' },
+    target: { kind: 'fresh', tool: 'codex' },
     text: '[#Release plan]\nCheck the synthetic draft.',
   }
   const projects = vi.spyOn(agentTether, 'projects')
@@ -747,6 +749,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
       expect.objectContaining({ source: `team:${freshPost.id}` }),
     ],
   ])
+  await alpha.request({ at: freshPost.id, session: fresh.id }, localOwner, 200, readPath, 'POST')
   const before = await alpha.request(readBody, localOwner, 200, readPath, 'POST')
   expect(before.messages).toHaveLength(2)
   alpha.configure({ members: {} })
@@ -2196,6 +2199,73 @@ it('lets an editor ask a visible project coordinator without taking over or writ
   )
   coordinator.coordinator = false
   await alpha.request(read, localOwner, 403, endpoint + '/agent-read', 'POST')
+})
+
+it('round trips a dispatched remote request and reply only through the bound guest process and live grant', async () => {
+  const { alpha, member, remote, peer, ask, target, endpoint } = await teamAgentHub()
+  const [post] = (await alpha.request(ask(target(remote)), member)).messages
+  const body = { at: post.id, session: remote.id }
+  const call = { op: 'agent-read', project: 'app', body, generation: remote.generation }
+  for (const role of ['collaborator', 'worker'] as const) {
+    await expect(alpha.team.guestTeam('collab-other', role, call)).rejects.toMatchObject({
+      status: 403,
+    })
+    await expect(
+      alpha.team.guestTeam(peer.name, role, { ...call, generation: 'replaced' }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      alpha.team.guestTeam(peer.name, role, { ...call, op: 'threads' }),
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(
+      alpha.team.guestTeam(peer.name, role, { ...call, op: 'agent-post' }),
+    ).rejects.toMatchObject({ status: 403 })
+  }
+  const send = vi.fn((value: unknown) => alpha.team.guestTeam(peer.name, 'collaborator', value))
+  let proved = false
+  const beta = await fixture().hub('beta', {
+    agentTether: {
+      getSession: async () => ({ ...remote, host: undefined }),
+    } as unknown as TeamAgentTether,
+    agentCaller: async () => proved,
+    guestClient: { hosted: false, send },
+  })
+  await beta.request(body, localOwner, 403, endpoint + '/agent-read', 'POST')
+  expect(send).not.toHaveBeenCalled()
+  proved = true
+  const data = await beta.request(body, localOwner, 200, endpoint + '/agent-read', 'POST')
+  expect(data.messages.at(-1).id).toBe(post.id)
+  expect(send).toHaveBeenCalledWith(call)
+  const reply = await beta.request(
+    { ...body, text: 'Work complete.' },
+    localOwner,
+    200,
+    endpoint + '/agent-reply',
+    'POST',
+  )
+  expect(reply.at).toBe(post.id)
+  peer.state = 'offline'
+  await beta.request(body, localOwner, 403, endpoint + '/agent-read', 'POST')
+})
+
+it('reads shared discussions as the current dedicated worker member and refuses other machines and projects', async () => {
+  const { alpha, member, peer, ask, target, remote } = await teamAgentHub()
+  alpha.users.replace({
+    users: [{ ...owner, email: owner.email! }, member, { ...reader, email: reader.email! }],
+    dedicatedHosts: { [peer.name]: member.email },
+  })
+  await alpha.request(ask(target(remote)), member)
+  const read = (name: string, op: string, project = 'app') =>
+    alpha.team.guestTeam(name, 'worker', { op, project })
+  expect(await read(peer.name, 'threads')).toMatchObject({ threads: [] })
+  expect(await read(peer.name, 'read')).toMatchObject({
+    synced: true,
+    messages: [{ text: 'Synthetic user instructions.' }],
+  })
+  await expect(read('collab-other', 'read')).rejects.toMatchObject({ status: 403 })
+  await expect(read(peer.name, 'read', 'other')).rejects.toMatchObject({ status: 403 })
+  await expect(
+    alpha.team.guestTeam(peer.name, 'collaborator', { op: 'threads', project: 'app' }),
+  ).rejects.toMatchObject({ status: 403 })
 })
 
 it('binds existing and new agent requests to a permitted online VM, with no fallback or local proof', async () => {

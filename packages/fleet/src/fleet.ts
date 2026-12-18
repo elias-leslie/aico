@@ -30,7 +30,14 @@ import { guestPower, POWER_UNREAD_OFF, peerStatusRow, withHostPower } from './po
 import { type PveRequest, pveRequest } from './proxmox'
 import { pushToolLogins } from './secrets'
 import { type FleetSettings, localAddress, readSettings } from './settings'
-import { collabGuest, effectivePeerRole, FLEET_PEER_HEADER, type Pin, PinCache } from './trust'
+import {
+  collabGuest,
+  effectivePeerRole,
+  FLEET_PEER_HEADER,
+  type Pin,
+  PinCache,
+  TEAM_AGENT_ROUTE,
+} from './trust'
 
 export { effectivePeerRole, FLEET_PEER_HEADER }
 
@@ -67,6 +74,15 @@ const FORWARDS_BYTES = 4096
 export function collaboratorChannel(s: FleetSettings, pin: Pin, request: OpenChannel): boolean {
   const peer = s.peers.find((entry) => entry.name === pin.name)
   if (!pin.manage) return request.target === 'sync' && peer?.databases?.length !== 0
+  return (
+    managesGuest(s, pin) &&
+    ((request.target === 'control' && request.type === 'control') ||
+      (request.target === 'exec' && request.type === 'terminal-view'))
+  )
+}
+function managesGuest(s: FleetSettings, pin: Pin) {
+  if (!pin.manage) return false
+  const peer = s.peers.find((entry) => entry.name === pin.name)
   const { guest, expiresAt } = pin.manage
   return (
     pin.role === 'collaborator' &&
@@ -79,9 +95,7 @@ export function collaboratorChannel(s: FleetSettings, pin: Pin, request: OpenCha
     !peer.personal &&
     peer.databases?.length === 0 &&
     peer.tools?.length === 0 &&
-    !peer.syncUsers?.length &&
-    ((request.target === 'control' && request.type === 'control') ||
-      (request.target === 'exec' && request.type === 'terminal-view'))
+    !peer.syncUsers?.length
   )
 }
 
@@ -389,13 +403,19 @@ export class Fleet {
         const connection = this.connections.get(name)
         if (!connection) throw new Error('Fleet peer is disconnected')
         const peer = this.options.settings.peers.find((entry) => entry.name === name)
+        const pin = this.pins().find((entry) => entry.name === name)
         if (
           peer?.wan &&
           peer.peerHub &&
           !peer.personal &&
           peer.databases?.length === 0 &&
-          (this.pins().find((pin) => pin.name === name)?.manage ||
-            (target !== 'exec' && target !== 'control'))
+          (pin?.manage
+            ? !(
+                target === 'sync' &&
+                peer.dial === false &&
+                managesGuest(this.options.settings, pin)
+              )
+            : target !== 'exec' && target !== 'control')
         )
           return socket.destroy()
         const channel = connection.open({
@@ -451,6 +471,28 @@ export class Fleet {
     // A hosted guest can ask which ports are lent, but it has no owner-side
     // jobs, login carrier or loopback access. Owner management runs in reverse.
     const hosted = isHostedWorker(peer, role)
+    // A managed guest has no database sync rights. Its addressed project
+    // agents can contact the issuing hub only through this one JSON method.
+    if (
+      role === 'collaborator' &&
+      pin &&
+      !pin.manage &&
+      request.target === 'sync' &&
+      request.type === 'sync' &&
+      collabGuest.test(peer) &&
+      s.peers.some(
+        (p) =>
+          p.name === peer &&
+          p.dial === true &&
+          p.peerHub &&
+          p.wan &&
+          !p.personal &&
+          p.databases?.length === 0,
+      )
+    ) {
+      this.forwardSync(channel, peer, s.syncSocket, socket, true)
+      return
+    }
     const allowed =
       role === 'full'
         ? true
@@ -567,8 +609,16 @@ export class Fleet {
    * Proxy HTTP/1.1 sync requests from `channel` to the local sync Unix socket, stripping any
    * peer-supplied `x-aico-fleet-peer` header and binding the TLS-authenticated `peer` name.
    */
-  private forwardSync(channel: Duplex, peer: string, syncSocket: string, socket: TLSSocket): void {
+  private forwardSync(
+    channel: Duplex,
+    peer: string,
+    syncSocket: string,
+    socket: TLSSocket,
+    teamOnly = false,
+  ): void {
     const proxy = createHttpServer((req, res) => {
+      if (teamOnly && (req.method !== 'POST' || req.url !== TEAM_AGENT_ROUTE))
+        return sendJson(res, 403, { error: 'team_request_only' })
       if (req.url === COORDINATION_PATH) {
         void receiveCoordination(req, res, async (body) => {
           if (!this.options.coordination) throw new HttpError(404, 'coordination_unsupported')

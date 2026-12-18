@@ -54,6 +54,7 @@ import { WebStore } from './db'
 import { registerDigestRoutes } from './digest'
 import { ExtractWorker } from './extract-worker'
 import { registerGrantRoutes, syncPhoneApprovals } from './grants'
+import { createGuestTeamClient } from './guest-team'
 import { hubMachines } from './hub-machines'
 import { registerLoginRoutes } from './logins'
 import { MachineReports } from './machine-reports'
@@ -372,6 +373,7 @@ function serve(): void {
     return value
   }
   const sync = startSync({
+    guestTeam: (...args) => team.guestTeam(...args),
     team: (...args) => team.presence(...args),
     config,
     store,
@@ -513,6 +515,7 @@ function serve(): void {
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
+    guestClient: createGuestTeamClient(config, standby),
     records: projectRecords,
     registry,
     store,
