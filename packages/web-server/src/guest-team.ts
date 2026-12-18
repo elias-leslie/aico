@@ -14,7 +14,7 @@ import type { WebConfig } from './config'
 import { HttpError } from './tether'
 
 export type GuestCall =
-  | { op: 'read' | 'threads'; project: string; query?: string }
+  | { op: 'read' | 'threads' | 'work-list' | 'work-check'; project: string; query?: string }
   | {
       op: 'agent-read' | 'agent-reply'
       project: string

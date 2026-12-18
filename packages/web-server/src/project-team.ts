@@ -1189,8 +1189,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
     const call = objectBody(input)
     const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
-    const directory = users()
-    if (call.op === 'read' || call.op === 'threads') {
+    const dedicatedMember = () => {
+      const directory = users()
       const email = directory.dedicatedHosts[peer]
       if (!email || role !== 'worker' || !collabGuest.test(peer)) throw denied()
       const resolved = directory.resolve({ viaCloudflare: true, email })
@@ -1205,13 +1205,27 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw denied()
       const team = room(id, user)
       if (!team.config) throw denied()
+      return { user, team }
+    }
+    if (call.op === 'work-list' || call.op === 'work-check') {
+      let { user } = dedicatedMember()
+      if (call.op === 'work-check') {
+        await records.syncWork(id, user)
+        const current = dedicatedMember().user
+        if (current.email !== user.email) throw denied()
+        user = current
+      }
+      return { ...records.workSnapshot(id, user), hubSnapshot: true }
+    }
+    if (call.op === 'read' || call.op === 'threads') {
+      const { user, team } = dedicatedMember()
       if (call.op === 'threads') return threadState(discussion(team, user)).snapshot
       const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
       return readRoom({ params: { id }, user, query })
     }
     if (call.op !== 'agent-read' && call.op !== 'agent-reply') throw denied()
     if (role === 'collaborator' && !collabGuest.test(peer)) throw denied()
-    const local = directory.resolve({ viaCloudflare: false, email: null })
+    const local = users().resolve({ viaCloudflare: false, email: null })
     if (!local.ok) throw denied()
     return agentRequest(
       call.op,
@@ -1248,7 +1262,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     { ownerOnly: true },
   )
 
-  async function posting(ctx: RequestContext, project: string, sessionId: string) {
+  async function posting(ctx: RequestContext, project: string, sessionId: string, read = false) {
     const owner = ctx.user
     if (!owner || !agents || !isLocalDesktopRequest(ctx)) throw denied()
     return agents.postingSession(
@@ -1264,7 +1278,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         return identity.user
       },
       (session) => (deps.agentCaller ?? teamAgentCaller)(ctx.req.socket, session),
-      ctx.req.method === 'GET',
+      read || ctx.req.method === 'GET',
     )
   }
   async function sessionUser(ctx: RequestContext, project: string) {
@@ -1422,6 +1436,43 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
+  // A session launched through another hub has its ownership record there.
+  // Let that local process read the same shared project as this VM's CLI.
+  // This is never a signing identity or permission to post on the user's behalf.
+  async function sharedReader(ctx: RequestContext, id: string) {
+    if (!ctx.query.has('session')) return currentUser(ctx.user)
+    if (
+      deps.guestClient &&
+      collabGuest.test(hostName) &&
+      localTool(ctx) &&
+      !store.sessionOwner(ctx.query.get('session') ?? '', true)
+    ) {
+      await proveGuest(ctx, ctx.query.get('session') ?? '')
+      if (!room(id, ctx.user).config) throw denied()
+      return ctx.user
+    }
+    return (await posting(ctx, id, ctx.query.get('session') ?? '', true)).user
+  }
+
+  for (const check of [false, true]) {
+    router.on(
+      check ? 'POST' : 'GET',
+      path + (check ? '/work/check' : '/work'),
+      async (ctx) => {
+        if (!localTool(ctx)) throw denied()
+        const { id } = ctx.params
+        if (deps.guestClient?.hosted) {
+          if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '')
+          return deps.guestClient.send({ op: check ? 'work-check' : 'work-list', project: id })
+        }
+        const user = await sharedReader(ctx, id)
+        if (check) await records.syncWork(id, user)
+        return records.workSnapshot(id, check ? await sharedReader(ctx, id) : user)
+      },
+      { ownerOnly: true },
+    )
+  }
+
   router.on(
     'GET',
     path + '/threads',
@@ -1431,7 +1482,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '')
         return deps.guestClient.send({ op: 'threads', project: id })
       }
-      const user = ctx.query.has('session') ? await sessionUser(ctx, id) : currentUser(ctx.user)
+      const user = await sharedReader(ctx, id)
       return threadState(discussion(room(id, user), user)).snapshot
     },
     access,

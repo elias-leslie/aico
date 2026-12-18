@@ -2247,6 +2247,20 @@ it('round trips a dispatched remote request and reply only through the bound gue
   await beta.request(body, localOwner, 403, endpoint + '/agent-read', 'POST')
 })
 
+it('uses the dedicated work snapshot for hosted tools, requiring proof for an agent', async () => {
+  const send = vi.fn(async () => ({ hubSnapshot: true, records: [] }))
+  const alpha = await fixture().hub('alpha', { guestClient: { hosted: true, send } })
+  const path = '/projects/app/team/work'
+  expect(await alpha.request(undefined, localOwner, 200, path)).toMatchObject({ hubSnapshot: true })
+  await alpha.request(undefined, localOwner, 200, path + '/check', 'POST')
+  await alpha.request(undefined, localOwner, 403, path + '?session=aaaabbbb')
+  await alpha.request(undefined, editor, 403, path)
+  expect(send.mock.calls).toEqual([
+    [{ project: 'app', op: 'work-list' }],
+    [{ project: 'app', op: 'work-check' }],
+  ])
+})
+
 it('reads shared discussions as the current dedicated worker member and refuses other machines and projects', async () => {
   const { alpha, member, peer, ask, target, remote } = await teamAgentHub()
   alpha.users.replace({
@@ -2257,6 +2271,15 @@ it('reads shared discussions as the current dedicated worker member and refuses 
   const read = (name: string, op: string, project = 'app') =>
     alpha.team.guestTeam(name, 'worker', { op, project })
   expect(await read(peer.name, 'threads')).toMatchObject({ threads: [] })
+  expect(await read(peer.name, 'work-list')).toMatchObject({
+    hubSnapshot: true,
+    enabled: true,
+    records: [],
+  })
+  await expect(read('collab-other', 'work-list')).rejects.toMatchObject({ status: 403 })
+  await expect(
+    alpha.team.guestTeam(peer.name, 'collaborator', { op: 'work-check', project: 'app' }),
+  ).rejects.toMatchObject({ status: 403 })
   expect(await read(peer.name, 'read')).toMatchObject({
     synced: true,
     messages: [{ text: 'Synthetic user instructions.' }],
