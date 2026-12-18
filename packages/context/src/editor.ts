@@ -2,6 +2,7 @@
 // overwriting another edit.
 import { transaction } from '@aico/store'
 import type { Database } from './db'
+import { workRoleIds } from './deliver'
 import { getPrompt, listPrompts, putPrompt } from './prompts'
 
 export class ContextEditError extends Error {
@@ -14,6 +15,7 @@ export class ContextEditError extends Error {
 }
 interface ContextRole {
   name: string
+  workRoles: string[]
   label: string
   description: string
   context: string | null
@@ -23,10 +25,13 @@ interface ContextRole {
 export function contextCatalog(db: Database) {
   const rows = db
     .prepare(
-      'SELECT r.name, r.label, r.description, coalesce(o.mode, r.context) AS context, r.updated_at FROM roles r LEFT JOIN role_context_overrides o ON o.role = r.name ORDER BY r.position, r.name',
+      `SELECT r.name, r.label, r.description, coalesce(o.mode, r.context) AS context, r.updated_at, r.work_roles
+         FROM roles r LEFT JOIN role_context_overrides o ON o.role = r.name
+         ORDER BY r.position, r.name`,
     )
     .all() as unknown as {
     name: string
+    work_roles: string
     label: string
     description: string
     context: string | null
@@ -35,6 +40,7 @@ export function contextCatalog(db: Database) {
   const links = db.prepare('SELECT prompt_id FROM role_prompts WHERE role = ? ORDER BY position')
   const roles: ContextRole[] = rows.map((r) => ({
     name: r.name,
+    workRoles: workRoleIds(r.work_roles),
     label: r.label,
     description: r.description,
     context: r.context,

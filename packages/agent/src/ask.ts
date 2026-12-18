@@ -421,8 +421,6 @@ async function viaAgy(
   scratch: string,
   dispatch: () => void,
 ): Promise<Answer> {
-  const nativeSchema =
-    schema !== undefined && !req.images?.length && !req.publicSearch && !req.schemaInPrompt
   let lockdown: string[]
   try {
     if (req.publicSearch) {
@@ -449,7 +447,7 @@ async function viaAgy(
       )
       lockdown = ['--agent', 'aico-image-reader', ...agyReaderFlags(scratch)]
     } else {
-      lockdown = agyAnswerFlags(scratch, nativeSchema)
+      lockdown = agyAnswerFlags(scratch, schema !== undefined)
     }
   } catch (error) {
     return failed(entry.id, `could not set up agy's limits: ${(error as Error).message}`)
@@ -457,7 +455,7 @@ async function viaAgy(
   const args = ['-p', prompt, ...lockdown, '--model', entry.id, '--output-format', 'stream-json']
   if (req.effort) args.push('--effort', req.effort)
   // With a custom agent agy's native schema mode can fail to finish. Validate its JSON ourselves.
-  if (nativeSchema) args.push('--json-schema', JSON.stringify(schema))
+  if (schema !== undefined) args.push('--json-schema', JSON.stringify(schema))
   // agy takes the prompt as an argument, and Linux refuses a single argument of 128 KiB or more with
   // E2BIG. Its stdin is no way round: seen live, it cuts a prompt there at about 175 KB and still
   // says SUCCESS, answering from the first part.
@@ -932,13 +930,19 @@ export async function ask(
     return bad('Inline images need an image-capable Gemini, Codex or local model')
   const silenceMs = deps.silenceMs ?? harness.ask.wire_silence_seconds * 1000
   const agyImageReader = run === 'agy' && Boolean(req.images?.length)
+  // Pi has no native schema channel. agy's custom agents must also get the
+  // schema in text so they retain their reader, search or no-tool restrictions.
+  const promptSchema =
+    run === 'pi-ai' ||
+    run === 'pi-cli' ||
+    (run === 'agy' && (agyImageReader || req.publicSearch || req.schemaInPrompt))
   const system = [
     req.publicSearch
       ? 'Use search_web to discover URLs for the supplied public query. Return search results only; do not invent URLs or prices.'
       : agyImageReader
         ? 'Answer using only the supplied text and attached images. Open the attached images to read them; use no other tools.'
         : harness.ask.prompt,
-    ...(req.schema !== undefined
+    ...(promptSchema && req.schema !== undefined
       ? [
           `Reply with only one JSON value that fits this JSON Schema, and nothing else:\n${JSON.stringify(req.schema)}`,
         ]
@@ -960,7 +964,6 @@ export async function ask(
     }
   }
   try {
-    if (run === 'codex') dispatch()
     if (run === 'codex') {
       const watch = silenceWatch(silenceMs)
       try {
@@ -972,6 +975,7 @@ export async function ask(
           req,
           scratch,
           watch,
+          dispatch,
         )
         if (watch.silent) answer = silentOutcome(entry.id, silenceMs)
       } finally {
@@ -995,7 +999,7 @@ export async function ask(
                 entry,
                 `${system}\n\n${user}`,
                 req,
-                req.schema,
+                promptSchema ? undefined : req.schema,
                 deps,
                 harness,
                 silenceMs,

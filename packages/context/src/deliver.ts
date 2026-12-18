@@ -151,6 +151,9 @@ const lower = (value: unknown): string[] =>
     ? value.filter((v): v is string => typeof v === 'string').map((v) => v.trim().toLowerCase())
     : []
 
+/** The catalog and delivery must agree on which work roles inherit a blank slate. */
+export const workRoleIds = (column: string) => lower(safeJson(column, []))
+
 /** Audience tags: `work-role:<id>` for the role's work roles, `aico-coordinator`
  * for a coordinator, and `work-role:unknown` when no known work role applies
  * (Agent Hub's rule, so a memory can target "coordinators and unknown roles"). */
@@ -167,19 +170,19 @@ function consumerOf(
     )
     .all() as { name: string; work_roles: string; context: string | null }[]
   const known = new Set<string>()
-  for (const r of roleRows) for (const work of lower(safeJson(r.work_roles, []))) known.add(work)
+  for (const r of roleRows) for (const work of workRoleIds(r.work_roles)) known.add(work)
   const tags = new Set<string>()
   const roleLower = role?.toLowerCase() ?? null
   const row = role
     ? (roleRows.find((r) => r.name === role) ??
-      roleRows.find((r) => lower(safeJson(r.work_roles, [])).includes(roleLower as string)))
+      roleRows.find((r) => workRoleIds(r.work_roles).includes(roleLower as string)))
     : undefined
   const roleNames: string[] = []
   if (role) roleNames.push(role)
   if (row?.name && !roleNames.includes(row.name)) roleNames.push(row.name)
   const roleSlugs = new Set(roleNames.map(slugOf))
   if (role) {
-    const works = row ? lower(safeJson(row.work_roles, [])) : [roleLower as string]
+    const works = row ? workRoleIds(row.work_roles) : [roleLower as string]
     for (const work of works) if (known.has(work)) tags.add(`work-role:${work}`)
   }
   if (!tags.size) tags.add('work-role:unknown')

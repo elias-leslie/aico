@@ -6,11 +6,23 @@ import { type Roadmap, type RoadmapItem, readRoadmap } from './roadmap'
 
 const SHOWN = 3
 const OVERVIEW_CHARS = 220
+const ITEM_CHARS = 140
+
+function shorten(text: string, limit: number) {
+  if (text.length <= limit) return text
+  const chars = Array.from(text)
+  if (chars.length <= limit) return text
+  const prefix = chars
+    .slice(0, limit - 3)
+    .join('')
+    .trimEnd()
+  return `${prefix}...`
+}
 
 function itemLine(item: RoadmapItem): string {
   const plan = item.plan ? ` (plan: ${item.plan})` : ''
   const blocked = item.blocked ? ` (blocked: ${item.blocked})` : ''
-  return `- ${item.text}${plan}${blocked}`
+  return `- ${shorten(item.text, ITEM_CHARS)}${plan}${blocked}`
 }
 
 function sharedLine({ title, phase, target, data }: PlanItem) {
@@ -37,11 +49,7 @@ function section(name: string, items: string[], source = 'ROADMAP.md'): string[]
 }
 
 function roadmapBriefLines(roadmap: Roadmap): string[] {
-  const overview = roadmap.overview
-    ? roadmap.overview.length > OVERVIEW_CHARS
-      ? `${roadmap.overview.slice(0, OVERVIEW_CHARS - 3).trimEnd()}...`
-      : roadmap.overview
-    : null
+  const overview = roadmap.overview && shorten(roadmap.overview, OVERVIEW_CHARS)
   return [
     `Project roadmap (ROADMAP.md${roadmap.name ? `, ${roadmap.name}` : ''}):`,
     ...(overview ? [overview] : []),

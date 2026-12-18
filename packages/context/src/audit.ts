@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto'
 import type { Database } from './db'
-import { DELIVERY, type DeliveryConfig, deliver } from './deliver'
+import { DELIVERY, type DeliveryConfig, deliver, type Source } from './deliver'
 
 export type AuditCheckKind =
   | 'booster'
@@ -19,6 +19,7 @@ export type AuditCheckKind =
   | 'duplicate-body'
   | 'never-cut-overflow'
   | 'budget-cut'
+  | 'manifest-unavailable'
   | 'malformed-policy'
 
 export type AuditSeverity = 'warn' | 'error'
@@ -42,6 +43,8 @@ export interface StaleRefRule {
 
 export interface NeverCutBudgetReport {
   tool: string
+  project?: string
+  role?: string
   budgetKind: 'hook' | 'launch'
   budgetBytes: number
   neverCutBytes: number
@@ -63,6 +66,10 @@ export interface AuditOptions {
   slugs?: readonly string[]
   /** Delivery settings (default: `DELIVERY` from `data/delivery.json`). */
   settings?: DeliveryConfig
+  /** Current startup manifests, keyed by project (empty string for global). */
+  manifests?: ReadonlyMap<string, Source<string>>
+  /** Registered scenarios selected before reading the manifests. */
+  scenarios?: DeliveryConfig['auditScenarios']
   /** Override stale command/flag patterns (defaults to `DEFAULT_STALE_REFS`). */
   staleRefs?: readonly StaleRefRule[]
 }
@@ -218,6 +225,17 @@ function neverCutBytesOf(sections: readonly { bytes: number }[]): number {
   )
 }
 
+export function auditScenarios(
+  db: Database,
+  settings: DeliveryConfig,
+  registered?: (id: string) => boolean,
+) {
+  const known = db.prepare('SELECT 1 FROM project_permissions WHERE project_id = ?')
+  return settings.auditScenarios.filter(
+    ({ project }) => known.get(project) || registered?.(project),
+  )
+}
+
 /** Runs all harness-agnostic prompt, memory, duplicate, and NEVER_CUT budget checks against context.db. */
 export function auditContext(db: Database, options: AuditOptions = {}): PromptAuditReport {
   const settings = options.settings ?? DELIVERY
@@ -270,23 +288,41 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
   // Harness-agnostic budget, silent-cut, and malformed-policy checks across every tool declared in delivery.json.
   const budgets: NeverCutBudgetReport[] = []
   const malformedSeen = new Set<string>()
-  const tools = Object.entries(
-    settings.tools as Record<string, { budgetBytes: number; hookBudgetBytes?: number }>,
-  ).sort(([a], [b]) => a.localeCompare(b))
+  const checks = Object.entries(settings.tools)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([tool, limits]) =>
+      'hookBudgetBytes' in limits && typeof limits.hookBudgetBytes === 'number'
+        ? [
+            { tool, hook: true },
+            { tool, hook: false },
+          ]
+        : [{ tool, hook: false }],
+    )
 
-  for (const [tool, limits] of tools) {
-    const checks: { budgetKind: 'hook' | 'launch'; hook: boolean; budgetBytes: number }[] = []
-    if (typeof limits.hookBudgetBytes === 'number') {
-      checks.push({
-        budgetKind: 'hook',
-        hook: true,
-        budgetBytes: Math.min(limits.budgetBytes, limits.hookBudgetBytes),
+  // Only simulate projects known on this installation. Reuse the same manifest
+  // across tools and budgets and let deliver resolve role and audience rules.
+  const scopes = [
+    { project: '', role: '', coordinator: false },
+    ...(options.scenarios ?? auditScenarios(db, settings)),
+  ]
+  for (const scope of scopes) {
+    const toolUsage = options.manifests?.get(scope.project)
+    if (toolUsage !== undefined && (typeof toolUsage !== 'string' || !toolUsage.trim()))
+      findings.push({
+        kind: 'manifest-unavailable',
+        severity: 'warn',
+        target: `tool-usage:${scope.project || 'global'}`,
+        detail: 'Startup manifest missing from budget checks.',
       })
-    }
-    checks.push({ budgetKind: 'launch', hook: false, budgetBytes: limits.budgetBytes })
+    const request = { ...scope, toolUsage, registered: (id: string) => id === scope.project }
 
-    for (const check of checks) {
-      const result = deliver(db, { tool, hook: check.hook }, settings)
+    for (const { tool, hook } of checks) {
+      const result = deliver(db, { ...request, tool, hook }, settings)
+      const budgetKind = hook ? 'hook' : 'launch'
+      const label = hook ? 'hookBudgetBytes' : 'budgetBytes'
+      const target = ['budget', tool, budgetKind, scope.project, scope.role]
+        .filter(Boolean)
+        .join(':')
       for (const gap of result.missing) {
         if (
           (gap.id.startsWith('prompt:') || gap.id.startsWith('memory:')) &&
@@ -305,15 +341,17 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
         .filter((s) => NEVER_CUT_KINDS.has(s.kind))
         .map((s) => ({ id: s.id, kind: s.kind, bytes: s.bytes }))
       const bytes = neverCutBytesOf(neverCut)
-      const overBytes = Math.max(0, bytes - check.budgetBytes)
+      const overBytes = Math.max(0, bytes - result.budget)
       const cutBytes = result.cut.reduce((sum, s) => sum + s.bytes, 0)
       const cutSections = result.cut.map((s) => s.id)
       // Always include hook budgets in the report; include launch budgets when they overflow or cut sections.
-      if (check.budgetKind === 'hook' || overBytes > 0 || cutBytes > 0) {
+      if (hook || overBytes > 0 || cutBytes > 0) {
         budgets.push({
           tool,
-          budgetKind: check.budgetKind,
-          budgetBytes: check.budgetBytes,
+          ...(scope.project && { project: scope.project }),
+          ...(scope.role && { role: scope.role }),
+          budgetKind,
+          budgetBytes: result.budget,
           neverCutBytes: bytes,
           overBytes,
           cutBytes,
@@ -322,7 +360,6 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
         })
       }
       if (overBytes > 0) {
-        const label = check.budgetKind === 'hook' ? 'hookBudgetBytes' : 'budgetBytes'
         const top = [...neverCut]
           .sort((a, b) => b.bytes - a.bytes)
           .slice(0, 4)
@@ -331,18 +368,17 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
         findings.push({
           kind: 'never-cut-overflow',
           severity: 'error',
-          target: `budget:${tool}:${check.budgetKind}`,
-          detail: `NEVER_CUT is ${bytes}B > ${label} ${check.budgetBytes}B (+${overBytes}B; ${top})`,
+          target,
+          detail: `NEVER_CUT is ${bytes}B > ${label} ${result.budget}B (+${overBytes}B; ${top})`,
           matches: neverCut.map((s) => s.id),
         })
       }
       if (cutSections.length > 0) {
-        const label = check.budgetKind === 'hook' ? 'hookBudgetBytes' : 'budgetBytes'
         findings.push({
           kind: 'budget-cut',
           severity: 'warn',
-          target: `budget:${tool}:${check.budgetKind}`,
-          detail: `${cutSections.length} section(s) (${cutBytes}B) cut under ${label} ${check.budgetBytes}B: ${cutSections.join(', ')}`,
+          target,
+          detail: `${cutSections.length} section(s) (${cutBytes}B) cut under ${label} ${result.budget}B: ${cutSections.join(', ')}`,
           matches: cutSections,
         })
       }
@@ -363,7 +399,7 @@ export function formatAuditReport(report: PromptAuditReport): string {
   const budgetNote = report.budgets
     .map(
       (b) =>
-        `${b.tool}/${b.budgetKind} ${b.neverCutBytes}B/${b.budgetBytes}B${b.overBytes > 0 ? ` (+${b.overBytes}B OVER)` : ''}`,
+        `${[b.tool, b.budgetKind, b.project, b.role].filter(Boolean).join('/')} ${b.neverCutBytes}B/${b.budgetBytes}B${b.overBytes > 0 ? ` (+${b.overBytes}B OVER)` : ''}`,
     )
     .join(', ')
   const header =

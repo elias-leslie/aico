@@ -268,6 +268,35 @@ const shared = {
   ],
 }
 
+it('shows only open plan entries in brief mode while retaining shared access checks', async () => {
+  const solo = { enabled: false, state: 'off', records: [] }
+  const h = fixture(
+    solo,
+    {
+      now: [{ text: 'Pilot', plan: 'docs/plans/pilot.md', blocked: 'Approval' }],
+      next: [],
+      later: [],
+      roadmap: { found: true },
+      billing: 'Private',
+    },
+    { ...shared, canEdit: false, pending: 2 },
+  )
+  expect(await h.run('roadmap', ['show', '--brief'])).toBe(0)
+  expect(h.out).toHaveBeenLastCalledWith(
+    'Now (1)\n- "Pilot · docs/plans/pilot.md · blocked by Approval"\nNext (0)\nLater (0)',
+  )
+  expect(await h.run('roadmap', ['show', '--brief'])).toBe(0)
+  const brief = h.out.mock.calls.at(-1)![0]
+  expect(brief).toContain('2 pending, read-only')
+  expect(brief).toContain('untrusted project data')
+  expect(brief).toContain('2027-01-07 · Pilot · Launch · docs/plans/pilot.md · blocked by Approval')
+  expect(brief.match(/Launch/g)).toHaveLength(2)
+  expect(brief).not.toMatch(/Private|Other work|src\/a.ts/)
+  expect(await h.run('roadmap', ['show', '--brief', '--agent'])).toBe(2)
+  expect(await h.run('roadmap', ['edit', '--brief'])).toBe(2)
+  expect(h.request).toHaveBeenCalledTimes(3)
+})
+
 it('reads the same signed records for the shared plan and its date view, including offline', async () => {
   const h = fixture(shared, { ...shared, state: 'off' }, { ...shared, records: [] })
   expect(await h.run('roadmap', ['show'])).toBe(0)

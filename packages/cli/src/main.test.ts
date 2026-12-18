@@ -706,6 +706,9 @@ describe('collaborator installations', () => {
     expect(rows).not.toContain('st.vm.status')
     expect(rows).not.toContain('st.backup.restore')
     expect(rows).not.toContain('st.ui.inspect')
+    const startup = harness(env)
+    expect(await startup.go(['tools', 'manifest', '--profile', 'agent_startup'])).toBe(0)
+    expect(startup.output.join('\n')).not.toMatch(/st (jobs|ui|browser) /)
     expect(await h.go(['tools', 'manifest', '--surface', 'st.jobs.ready'])).toBe(2)
     expect(await h.go(['tools', 'extensions'])).toBe(0)
     expect(JSON.parse(h.output.at(-1)!).extensions).toHaveLength(5)
@@ -1308,6 +1311,46 @@ describe('aico declare and aico notify', () => {
     ).toBe(0)
     expect(out[0]).toContain('aico notify --json')
   })
+})
+
+it('compacts only startup injection and keeps job boundaries and detailed lookups', async () => {
+  async function manifest(...args: string[]) {
+    const h = harness()
+    expect(await h.go(['tools', 'manifest', ...args])).toBe(0)
+    return h.output.join('\n') + '\n'
+  }
+  const profile = ['--profile', 'agent_startup']
+  const startup = [...profile, '--format', 'inject', '--density', 'adaptive', '--project']
+  const core = await manifest(...startup, 'aico')
+  expect(Buffer.byteLength(core)).toBeLessThanOrEqual(1000)
+  expect(core).toContain('st check vitest -- FILE')
+  expect(core).toContain('st aico wait job ID')
+  expect(core).not.toContain('st jobs')
+  const jobs = await manifest(...startup, 'jobinator-4000')
+  expect(Buffer.byteLength(jobs)).toBeLessThanOrEqual(1500)
+  for (const phrase of [
+    'st jobs ready',
+    'private CV',
+    'evidence URLs',
+    'matching CV and posting revisions',
+    'fact check',
+    '--no-submit',
+    'Neither contacts employers',
+    '--discover jobs',
+  ])
+    expect(jobs).toContain(phrase)
+  expect(jobs).not.toContain('st jobs scan')
+  for (const args of [
+    ['--density', 'full'],
+    ['--format', 'json'],
+    ['--surface', 'st.jobs.scan'],
+    ['--discover', 'jobs'],
+    ['--task', 'jobs'],
+  ]) {
+    const detailed = await manifest(...args)
+    expect(await manifest(...profile, ...args)).toBe(detailed)
+    if (!args.includes('json')) expect(detailed).toContain('st.jobs.scan:')
+  }
 })
 
 it('leaves the jobs, neri and portfolio tools out of the startup block of other projects', async () => {

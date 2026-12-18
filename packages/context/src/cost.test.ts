@@ -193,7 +193,9 @@ describe('context inventory and use', () => {
     putSetting(db, 'launch', { version: 5, about: '', usage_providers: [], work_roles: [] })
     db.prepare('UPDATE roles SET context = NULL WHERE name = ?').run('builder')
     const before = loadPolicy(db)!.jobs.length
+    db.prepare("UPDATE roles SET work_roles = ? WHERE name = 'builder'").run('["implementation"]')
     const role = contextCatalog(db).roles[0]!
+    expect(role.workRoles).toEqual(['implementation'])
     editRole(db, role.name, { ...role, description: 'New description' }, '2026-11-04T12:01:00Z')
     expect(loadPolicy(db)!.jobs).toHaveLength(before)
     const next = contextCatalog(db).roles[0]!
@@ -260,7 +262,8 @@ describe('context inventory and use', () => {
       )
     }
     let d = recentDeliveries(db, now)[0]!
-    expect(d.items.every((i) => i.use === (i.type === 'rule' ? 'unknown' : 'unused'))).toBe(true)
+    expect(d.items.filter((i) => i.use === 'unused').map((i) => i.type)).toEqual(['skill', 'file'])
+    expect(d.items.find((i) => i.type === 'memory')?.use).toBe('unknown')
     observeDelivery(
       db,
       d,
@@ -281,7 +284,7 @@ describe('context inventory and use', () => {
     d = recentDeliveries(db, now)[0]!
     expect(d.items.find((i) => i.type === 'memory')?.use).toBe('used')
     expect(d.items.find((i) => i.type === 'skill')?.use).toBe('used')
-    expect(d.items.find((i) => i.type === 'prompt')?.use).toBe('unused')
+    expect(d.items.find((i) => i.type === 'prompt')?.use).toBe('unknown')
   })
   it('keeps repeated hooks, incomplete evidence and new content from qualifying', () => {
     const db = seeded()
@@ -297,16 +300,20 @@ describe('context inventory and use', () => {
     // New content needs its own observed sessions; unchanged content keeps the verdict of
     // its observed sessions despite this unobserved one.
     expect(latest.items.find((i) => i.type === 'skill')?.use).toBe('unknown')
-    expect(latest.items.find((i) => i.type === 'prompt')?.use).toBe('unused')
+    expect(latest.items.find((i) => i.type === 'file')?.use).toBe('unused')
   })
-  it('never makes an always-on harness rule an unused candidate', () => {
+  it('only suggests files and skills, even when prompts and mandatory memories go uncited', () => {
     const db = seeded()
+    db.prepare(`UPDATE memories SET tier = 'mandate'`).run()
     for (let n = 0; n < COST.minObservedSessions; n++)
       observeDelivery(db, add(db, `rule-${n}`), [], true, `codex:rule-${n}`, now)
     const items = recentDeliveries(db, now)[0]!.items
     expect(items.find((i) => i.type === 'rule')?.use).toBe('unknown')
-    expect(items.some((i) => i.use === 'unused')).toBe(true)
-    expect(unusedItems(recentDeliveries(db, now)).some((i) => i.id.startsWith('rule:'))).toBe(false)
+    expect(items.find((i) => i.type === 'memory')?.use).toBe('unknown')
+    expect(unusedItems(recentDeliveries(db, now)).map((i) => i.id)).toEqual([
+      'skill:/skills/review/SKILL.md',
+      'file:/sample/AGENTS.md',
+    ])
   })
   it('separates roles/projects and excludes configured private projects', () => {
     const db = seeded()

@@ -314,8 +314,8 @@ export function recentDeliveries(
   // Each session counts once, even if a hook delivered again. Keep role/project/tool
   // boundaries: use in another role cannot hide a candidate in this one. Only fully
   // observed sessions count toward absence; an unobserved one neither proves use nor
-  // blocks the verdict of the others. Always-on harness rules (rule:*) have no use
-  // marker of their own, so they are never candidates.
+  // blocks the verdict of the others. A citation is positive evidence for a
+  // prompt or memory, but silence tells us nothing about its influence.
   const groups = new Map<string, { items: InventoryItem[]; sessions: Set<string>; used: boolean }>()
   for (const delivery of result)
     for (const item of delivery.items) {
@@ -338,7 +338,8 @@ export function recentDeliveries(
       item.observedSessions = stats.sessions.size
       item.use = stats.used
         ? 'used'
-        : stats.sessions.size >= config.minObservedSessions
+        : (item.type === 'skill' || item.type === 'file') &&
+            stats.sessions.size >= config.minObservedSessions
           ? 'unused'
           : 'unknown'
     }

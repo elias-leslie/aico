@@ -11,6 +11,7 @@ export interface ContextPrompt {
 }
 export interface ContextRole {
   name: string
+  workRoles?: string[]
   label: string
   description: string
   context: string | null
@@ -24,6 +25,12 @@ export interface ContextDelivery {
   role: string | null
   project: string | null
   session: string | null
+  channel: string
+  bytes: number
+  budgetBytes: number
+  overBudget: boolean
+  cutBytes: number
+  cutCount: number
   tokens: number
   budget: number | null
   observed: boolean

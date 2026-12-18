@@ -21,6 +21,12 @@
     "antigravity": "agy"
   },
   "profile": "agent_startup",
+  "auditScenarios": [
+    { "project": "aico", "role": "coordinator", "coordinator": true },
+    { "project": "jobinator-4000", "role": "implementation" },
+    { "project": "portfolio-ai", "role": "implementation" },
+    { "project": "seeyousunday", "role": "implementation" }
+  ],
   "cutOrder": ["activity", "tool-usage", "instruction", "role", "project"],
   "toolUsage": {
     "command": [

@@ -39,6 +39,12 @@ const view: ContextView = {
       role: 'builder',
       project: 'sample',
       session: 'one',
+      channel: 'launch',
+      bytes: 400,
+      budgetBytes: 32768,
+      overBudget: false,
+      cutBytes: 0,
+      cutCount: 0,
       tokens: 100,
       budget: null,
       observed: false,
@@ -139,6 +145,100 @@ it('says nothing was loaded for a start with no items, not a size of zero', asyn
     screen.getByRole('option', { name: /nothing loaded/ }),
   ).toBeInTheDocument()
 })
+it('keeps groups newest first, prefers loaded context and explains blank-slate starts', async () => {
+  const latest = view.deliveries[0]!
+  const blank = {
+    ...latest,
+    id: 5,
+    role: 'review',
+    bytes: 0,
+    tokens: 0,
+    items: [],
+    missing: [],
+  }
+  const other = { ...latest, id: 3, tool: 'agy', project: 'other', tokens: 70 }
+  const data = {
+    ...view,
+    roles: [
+      ...view.roles,
+      { ...view.roles[0]!, name: 'review', context: 'blank-slate' },
+      {
+        ...view.roles[0]!,
+        name: 'testing',
+        workRoles: ['verification'],
+        context: 'blank-slate',
+      },
+    ],
+    deliveries: [
+      blank,
+      { ...latest, id: 4 },
+      other,
+      { ...latest, id: 2, tokens: 30 },
+      { ...blank, id: 1 },
+      { ...blank, id: 0, role: 'verification' },
+    ],
+  }
+  show(vi.fn(async () => Response.json(data)))
+  expect(await screen.findByText('~100 tokens at start')).toBeInTheDocument()
+  const select = screen.getByRole('combobox', {
+    name: 'Agent and role',
+  }) as HTMLSelectElement
+  expect(Array.from(select.options, (o) => o.text)).toEqual([
+    'codex · review · sample · blank slate',
+    'codex · builder · sample',
+    'agy · builder · other',
+    'codex · verification · sample · blank slate',
+  ])
+  fireEvent.change(select, { target: { value: select.options[0]!.value } })
+  expect(
+    screen.getByText('No Aico context — blank-slate role'),
+  ).toBeInTheDocument()
+  expect(screen.queryByText(/~0 tokens|Nothing loaded/)).toBeNull()
+  fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), {
+    target: { value: 'other' },
+  })
+  expect(screen.getByText('~70 tokens at start')).toBeInTheDocument()
+})
+
+it('separates byte cuts, required overflow, transcript coverage and token estimates', async () => {
+  const d = view.deliveries[0]!
+  const cut = {
+    ...d.items[0]!,
+    id: 'tool-usage',
+    title: 'Tool usage',
+    type: 'computed',
+    cut: true,
+  }
+  const data = {
+    ...view,
+    deliveries: [
+      {
+        ...d,
+        channel: 'hook:claude',
+        tokens: 2500,
+        bytes: 10000,
+        budgetBytes: 9500,
+        overBudget: true,
+        cutCount: 1,
+        cutBytes: 1210,
+        observed: true,
+        missing: [],
+        items: [{ ...d.items[0]!, observedSessions: 5 }, cut],
+      },
+    ],
+  }
+  show(vi.fn(async () => Response.json(data)))
+  expect(await screen.findByText(/hook:claude/)).toBeInTheDocument()
+  expect(screen.getByText('Full transcript read')).toBeInTheDocument()
+  expect(screen.getByText('10,000 of 9,500 bytes')).toBeInTheDocument()
+  expect(
+    screen.getByText('Required context exceeded the byte budget'),
+  ).toBeInTheDocument()
+  expect(screen.getByText('1 item cut · 1,210 bytes')).toBeInTheDocument()
+  expect(screen.getByText('Not loaded')).toBeInTheDocument()
+  expect(screen.queryByText(/5 of 3/)).toBeNull()
+})
+
 it('shows the context in use when the provider counted it', async () => {
   const counted = {
     ...view,

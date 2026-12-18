@@ -197,7 +197,10 @@ describe('claude -p', () => {
       data: { answer: 42 },
       text: '{"answer":42}',
     })
-    expect(readFileSync(`${good}.args`, 'utf8')).toContain('--json-schema')
+    expect(readFileSync(`${good}.args`, 'utf8')).toContain(
+      `--json-schema\n${JSON.stringify(SCHEMA)}`,
+    )
+    expect(readFileSync(`${good}.stdin`, 'utf8')).not.toContain(JSON.stringify(SCHEMA))
 
     const wrong = fakeBin(
       'claude-wrong',
@@ -275,6 +278,7 @@ describe('agy', () => {
     })
     const args = readFileSync(`${agy}.args`, 'utf8')
     expect(args).toContain('aico-public-search')
+    expect(args).toContain('JSON Schema')
     expect(args).toContain('read_file(*)')
     expect(args).toContain('command(*)')
     expect(args).toContain('read_url(*)')
@@ -317,6 +321,7 @@ describe('agy', () => {
       expect(args.join('\n')).not.toContain('You have no tools and must not call any')
       expect(args).not.toContain('--json-schema')
       expect(args).toContain('aico-image-reader')
+      expect(args).toContain(JSON.stringify(SCHEMA))
       expect(args[args.indexOf('--model') + 1]).toBe(model)
       expect(readFileSync(`${dir}/agy-image.agent`, 'utf8')).toContain('tools: [read_file]')
       expect(readFileSync(`${dir}/agy-image.first`, 'utf8')).toBe('x')
@@ -387,6 +392,8 @@ describe('agy', () => {
     await ask(request('gemini-3.8-flash', { schema: SCHEMA }), { context, bins: { agy } })
     const args = readFileSync(`${agy}.args`, 'utf8').split('\n')
     expect(args).not.toContain('--agent')
+    expect(args[args.indexOf('--json-schema') + 1]).toBe(JSON.stringify(SCHEMA))
+    expect(args.filter((arg) => arg.includes(JSON.stringify(SCHEMA)))).toHaveLength(1)
     const { deny } = JSON.parse(args[args.indexOf('--settings') + 1] as string).permissions
     expect(deny).toEqual(expect.arrayContaining(['read_file(*)', 'write_file(*)', 'command(*)']))
   })
@@ -403,6 +410,7 @@ describe('agy', () => {
       const args = readFileSync(`${agy}.args`, 'utf8').split('\n')
       expect(args).toContain('aico-answer')
       expect(args).not.toContain('--json-schema')
+      expect(args).toContain(JSON.stringify(SCHEMA))
     },
   )
 
@@ -769,7 +777,10 @@ describe('local receipt images', () => {
       expect(JSON.parse(String(fetcher.mock.calls[0]?.[1]?.body))).toMatchObject({
         model: 'qwen3-vl:8b-instruct',
         format: SCHEMA,
-        messages: [{ role: 'system' }, { role: 'user', images: ['eA=='] }],
+        messages: [
+          { role: 'system', content: HARNESS.ask.prompt },
+          { role: 'user', images: ['eA=='] },
+        ],
       })
     } finally {
       fetcher.mockRestore()
@@ -929,12 +940,15 @@ describe('askMain', () => {
 void Catalog
 
 describe('Codex text subscription', () => {
-  async function native(scenario: string) {
+  async function native(scenario: string, config?: string) {
     const codex = join(dir, 'codex-' + scenario)
+    const home = mkdtempSync(join(dir, 'codex-home-'))
+    if (config !== undefined) writeFileSync(join(home, 'config.toml'), config)
     writeFileSync(
       codex,
       `#!/usr/bin/env node
 const scenario = ${JSON.stringify(scenario)}
+require('fs').writeFileSync(process.argv[1]+'.args', JSON.stringify(process.argv.slice(2)))
 const send = data => console.log(JSON.stringify(data))
 require('readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method,params:p}=JSON.parse(line)
@@ -943,35 +957,84 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
   if (method==='account/read') send({id,result:{account:{type:scenario==='key'?'apiKey':'chatgpt'}}})
   if (method==='thread/start') {
     if (!p.ephemeral || p.sandbox!=='read-only' || p.environments.length || p.allowProviderModelFallback) process.exit(1)
+    if (p.baseInstructions!==${JSON.stringify(HARNESS.ask.prompt)}) process.exit(1)
     send({id,result:{thread:{id:threadId},model:scenario==='swap'?'other':p.model}})
   }
   if (method==='turn/start') {
-    if (!p.outputSchema?.properties.answer || p.effort!=='low') process.exit(1)
+    if (JSON.stringify(p.outputSchema)!==${JSON.stringify(JSON.stringify(SCHEMA))} || p.effort!=='low') process.exit(1)
+    if (scenario==='silent') return
     send({id,result:{}})
     const event=(method,data)=>send({method,params:{threadId,...data}})
     if(scenario==='tool') event('item/started',{item:{type:'commandExecution'}})
     if(scenario==='reroute') event('model/rerouted',{toModel:'something-else'})
     event('thread/tokenUsage/updated',{tokenUsage:{total:{inputTokens:42,outputTokens:7}}})
-    event('item/completed',{item:{type:'agentMessage',text:JSON.stringify({answer:42})}})
+    event('item/completed',{item:{type:'agentMessage',text:JSON.stringify({answer:scenario==='invalid'?'x':42})}})
     event('turn/completed',{turn:scenario==='error'?{status:'failed',error:{codexErrorInfo:'usageLimitExceeded',message:'do not display'}}:{status:'completed'}})
   }
 })
 `,
       { mode: 0o700 },
     )
-    return ask(request('codex', { schema: SCHEMA, role: 'review', effort: 'low' }), {
-      context,
-      bins: { codex },
-    })
+    vi.stubEnv('CODEX_HOME', home)
+    try {
+      return await ask(request('codex', { schema: SCHEMA, role: 'review', effort: 'low' }), {
+        context,
+        bins: { codex },
+        silenceMs: scenario === 'silent' ? 150 : undefined,
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
   }
 
   it('checks the account, disables tools and validates the structured answer', async () => {
-    expect(await native('ok')).toMatchObject({
+    const config = `mcp_servers.inline.command = "private"
+[mcp_servers.my-server]
+command = "private"
+[mcp_servers.my-server.env]
+[mcp_servers."quoted.name"]
+[mcp_servers.'two words']`
+    expect(await native('ok', config)).toMatchObject({
       outcome: { kind: 'done', data: { answer: 42 } },
       tokens: { input: 42, output: 7 },
     })
+    expect(JSON.parse(readFileSync(join(dir, 'codex-ok.args'), 'utf8'))).toEqual([
+      'app-server',
+      '-c',
+      'project_doc_max_bytes=0',
+      '-c',
+      'mcp_servers={"inline"={enabled=false},"my-server"={enabled=false},"quoted.name"={enabled=false},"two words"={enabled=false}}',
+      '-c',
+      'skills.include_instructions=false',
+      '-c',
+      'web_search="disabled"',
+      '--disable',
+      'apps',
+      '--disable',
+      'plugins',
+      '--disable',
+      'shell_tool',
+      '--disable',
+      'unified_exec',
+      '--disable',
+      'image_generation',
+      '--disable',
+      'hooks',
+      '--disable',
+      'memories',
+      '--disable',
+      'remote_plugin',
+    ])
+  })
+  it('does not launch or leak config text when server names cannot be read', async () => {
+    const { outcome } = await native('bad-config', '[mcp_servers."do not display"')
+    expect(outcome.kind).toBe('error')
+    expect(JSON.stringify(outcome)).not.toContain('do not display')
+    expect(existsSync(join(dir, 'codex-bad-config.args'))).toBe(false)
   })
   it.each([
+    ['invalid', 'schema_invalid', null],
+    ['silent', 'silent', null],
     ['key', 'error', 'auth'],
     ['swap', 'model_swap', null],
     ['tool', 'tool_denied', null],

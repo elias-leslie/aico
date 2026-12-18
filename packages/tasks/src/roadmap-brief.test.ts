@@ -23,6 +23,18 @@ A small demo project that does one thing well.
 `
 
 describe('startup roadmap brief', () => {
+  it('bounds item text without losing plan links or blockers', () => {
+    const root = mkdtempSync(join(tmpdir(), 'roadmap-brief-'))
+    const suffix = ' (plan: docs/plans/x.md) (blocked: waiting on the owner)'
+    writeFileSync(
+      join(root, 'ROADMAP.md'),
+      `# Demo\n## Now\n- ${'a'.repeat(136)}🔎${'b'.repeat(900)}${suffix}\n## Next\n- ${'x'.repeat(140)}`,
+    )
+    const lines = roadmapBrief(root)
+    expect(lines).toContain(`- ${'a'.repeat(136)}🔎...${suffix}`)
+    expect(lines).toContain(`- ${'x'.repeat(140)}`)
+  })
+
   it('shows the overview, Now and a bounded Next; nothing without a file', () => {
     const root = mkdtempSync(join(tmpdir(), 'roadmap-brief-'))
     expect(roadmapBrief(root)).toEqual([])

@@ -43,9 +43,14 @@ export function formatMemories(found: Memory[], missing: string[]): string {
   return lines.join('\n')
 }
 
-export function formatMemoryList(memories: Memory[], next: number | null): string {
+export function formatMemoryList(memories: Memory[], next: number | null, brief = false): string {
   const lines = [`EPISODES[${memories.length}]:cursor=${next ?? 'none'}`]
   for (const memory of memories) {
+    if (brief) {
+      const label = (memory.summary || memory.content).replace(/\s+/g, ' ').trim()
+      lines.push(`${memory.id.slice(0, 8)} [${memory.tier}] ${clipped(label, 80)}`)
+      continue
+    }
     lines.push(`  ${memory.id.slice(0, 8)} [${memory.tier}] summary=${memory.summary || '-'}`)
     const meta = metaLine(memory)
     if (meta) lines.push(`    ${meta}`)
@@ -77,12 +82,13 @@ export function formatSearch(query: string, found: Found[]): string {
 const lineCount = (text: string) =>
   text.split('\n').length - 1 + (text && !text.endsWith('\n') ? 1 : 0)
 
-export function formatPromptList(prompts: Prompt[]): string {
+export function formatPromptList(prompts: Prompt[], brief = false): string {
   return [
     `PROMPTS[${prompts.length}]`,
-    ...prompts.map(
-      (prompt) =>
-        `  ${prompt.slug.padEnd(20)} ${prompt.name.padEnd(24)} ${prompt.isGlobal ? 'Y' : 'N'} Y ${lineCount(prompt.content)}L`,
+    ...prompts.map((prompt) =>
+      brief
+        ? prompt.slug
+        : `  ${prompt.slug.padEnd(20)} ${prompt.name.padEnd(24)} ${prompt.isGlobal ? 'Y' : 'N'} Y ${lineCount(prompt.content)}L`,
     ),
   ].join('\n')
 }

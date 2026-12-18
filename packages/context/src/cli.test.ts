@@ -52,6 +52,55 @@ it('serves prompt JSON and saved revisions for root instruction snapshots', asyn
   }
 })
 
+it('offers short lists without changing prompt JSON, filters or memory cursors', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aico-list-cli-'))
+  try {
+    const dbPath = join(dir, 'context.db')
+    const db = openContext(dbPath)
+    const updatedAt = '2026-11-05T00:00:00Z'
+    putPrompt(
+      db,
+      {
+        id: 1,
+        slug: 'guide',
+        name: 'Long name',
+        description: '',
+        content: 'Body',
+        kind: 'standard',
+        isGlobal: true,
+        bootEligible: true,
+        contextPolicy: null,
+        updatedAt,
+      },
+      'seed',
+    )
+    addMemory(db, { content: 'A second memory.' }, updatedAt)
+    const memory = addMemory(
+      db,
+      { summary: 'Line one\nline two', content: 'Full details.', tier: 'guardrail' },
+      updatedAt,
+    )
+    db.close()
+    const lines: string[] = []
+    const io = { dbPath, now: () => new Date(), out: (s: string) => lines.push(s), err: vi.fn() }
+    async function list(command: string, ...flags: string[]) {
+      expect(await runContextCli(command, ['list', ...flags], io)).toBe(0)
+      return lines.pop()
+    }
+    expect(await list('prompt', '--brief', '--global')).toBe('PROMPTS[1]\nguide\n')
+    expect(await list('prompt', '--brief', '--no-global')).toBe('PROMPTS[0]\n')
+    expect(await list('prompt', '--brief', '--json')).toBe(await list('prompt', '--json'))
+    expect(await list('prompt')).toContain('Long name')
+    expect(await list('memory', '--brief', '-l', '1')).toBe(
+      `EPISODES[1]:cursor=1\n${memory.id.slice(0, 8)} [guardrail] Line one line two\n`,
+    )
+    expect(await list('memory', '--brief', '--cursor', '1')).toContain('A second memory.')
+    expect(await list('memory')).toContain('Full details.')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 it('updates a prompt and a memory as new revisions, and measures prompts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'aico-update-cli-'))
   try {
@@ -202,6 +251,29 @@ it('runs prompt measure --audit in both text and json modes', async () => {
     expect(textOut).toContain('[booster]')
     expect(textOut).toContain('[stale-ref]')
     expect(textOut).toContain('[duplicate-body]')
+    io.delivery = {
+      env: {},
+      activity: async () => [],
+      registered: (id) => id === 'aico',
+      toolUsage: async (project) =>
+        project === 'aico' ? 'x'.repeat(10_000) : { error: 'offline' },
+    }
+    expect(await runContextCli('prompt', ['measure', '--audit', '--json'], io)).toBe(0)
+    const { audit } = JSON.parse(out.pop() || '{}')
+    expect(audit.budgets).toContainEqual(
+      expect.objectContaining({
+        project: 'aico',
+        role: 'coordinator',
+        budgetKind: 'hook',
+        cutSections: ['tool-usage'],
+      }),
+    )
+    expect(audit.findings).toContainEqual(
+      expect.objectContaining({
+        kind: 'manifest-unavailable',
+        target: 'tool-usage:global',
+      }),
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

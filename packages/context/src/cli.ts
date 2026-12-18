@@ -8,7 +8,7 @@ import { buffer } from 'node:stream/consumers'
 import { transaction } from '@aico/store'
 import { routeFacts } from '@aico/usage'
 import { startedBy } from './ancestry'
-import { auditContext, formatAuditReport } from './audit'
+import { auditContext, auditScenarios, formatAuditReport } from './audit'
 import { bindContextSession, estimatedTokens } from './cost'
 import { type Database, openContext } from './db'
 import {
@@ -88,11 +88,11 @@ export interface ContextCliIo {
 const USAGE = `Usage: aico <memory|prompt|models|context> ...
 
   aico memory search QUERY [-l N] [--min-score F] [-t TIER] [-s global|project|agent] [--scope-id ID]
-  aico memory list [-l N] [--cursor N] [-t TIER] [-s SCOPE] [--scope-id ID] [--tag TAG]
+  aico memory list [-l N] [--cursor N] [-t TIER] [-s SCOPE] [--scope-id ID] [--tag TAG] [--brief]
   aico memory get ID [ID...]
   aico memory save CONTENT [-S SUMMARY] [-t TIER] [-s SCOPE] [--scope-id ID] [--tags a,b] [--content-file F]
   aico memory update ID (CONTENT | --content-file F) [-S SUMMARY] [-t TIER] [--reason R]
-  aico prompt list [--global|--no-global]
+  aico prompt list [--global|--no-global] [--brief] [--json]
   aico prompt get SLUG [--json]
   aico prompt revisions SLUG [--limit N] [--json]
   aico prompt update SLUG --content-file F [--reason R]
@@ -216,7 +216,7 @@ function where(parsed: Parsed): Where {
 
 function memory(db: Database, argv: string[], io: ContextCliIo): number {
   const [sub, ...rest] = argv
-  const parsed = parse(rest, MEMORY_FLAGS, ['--pinned'])
+  const parsed = parse(rest, MEMORY_FLAGS, sub === 'list' ? ['--pinned', '--brief'] : ['--pinned'])
   if (sub === 'search') {
     const query = parsed.args.join(' ')
     if (!query) throw new UsageError('memory search needs a query')
@@ -234,7 +234,7 @@ function memory(db: Database, argv: string[], io: ContextCliIo): number {
       limit: int(parsed, 'limit', 20, 1, 300),
       offset: int(parsed, 'cursor', 0, 0, Number.MAX_SAFE_INTEGER),
     })
-    io.out(`${formatMemoryList(page.memories, page.next)}\n`)
+    io.out(`${formatMemoryList(page.memories, page.next, parsed.flags.has('--brief'))}\n`)
     return 0
   }
   if (sub === 'get') {
@@ -344,12 +344,12 @@ function team(argv: string[], io: ContextCliIo): number {
   }
 }
 
-function prompt(db: Database, argv: string[], io: ContextCliIo): number {
+async function prompt(db: Database, argv: string[], io: ContextCliIo): Promise<number> {
   const [sub, ...rest] = argv
   const parsed = parse(
     rest,
     { '--limit': 'limit', '--content-file': 'content-file', '--reason': 'reason' },
-    ['--global', '--no-global', '--json', '--audit'],
+    ['--global', '--no-global', '--json', '--audit', ...(sub === 'list' ? ['--brief'] : [])],
   )
   if (sub === 'update') {
     const slug = parsed.args[0]
@@ -388,9 +388,20 @@ function prompt(db: Database, argv: string[], io: ContextCliIo): number {
         tokens: estimatedTokens(bytes),
       }
     })
-    const audit = parsed.flags.has('--audit')
-      ? auditContext(db, parsed.args.length ? { slugs: parsed.args } : {})
-      : null
+    let audit = null
+    if (parsed.flags.has('--audit')) {
+      const scenarios = auditScenarios(db, DELIVERY, io.delivery?.registered)
+      const manifests = new Map<string, Source<string>>()
+      const delivery = io.delivery
+      if (delivery) {
+        const projects = [...new Set(['', ...scenarios.map((s) => s.project)])]
+        const read = await Promise.all(
+          projects.map(async (project) => [project, await delivery.toolUsage(project)] as const),
+        )
+        for (const [project, manifest] of read) manifests.set(project, manifest)
+      }
+      audit = auditContext(db, { slugs: parsed.args, scenarios, manifests })
+    }
     if (parsed.flags.has('--json')) {
       io.out(`${JSON.stringify(audit ? { prompts: rows, audit } : { prompts: rows })}\n`)
     } else {
@@ -409,7 +420,7 @@ function prompt(db: Database, argv: string[], io: ContextCliIo): number {
         : {}
     const prompts = listPrompts(db, filter)
     io.out(
-      `${parsed.flags.has('--json') ? JSON.stringify({ prompts }) : formatPromptList(prompts)}\n`,
+      `${parsed.flags.has('--json') ? JSON.stringify({ prompts }) : formatPromptList(prompts, parsed.flags.has('--brief'))}\n`,
     )
     return 0
   }
@@ -675,7 +686,7 @@ export async function runContextCli(
     }
     db = openContext(io.dbPath)
     if (command === 'memory') return memory(db, argv, io)
-    if (command === 'prompt') return prompt(db, argv, io)
+    if (command === 'prompt') return await prompt(db, argv, io)
     if (command === 'models') return models(db, argv, io)
     if (command === 'context') return context(db, argv, io)
     throw new UsageError(`unknown command ${command}`)

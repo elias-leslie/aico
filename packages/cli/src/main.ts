@@ -369,7 +369,7 @@ async function toolsCommand(cli: Cli, rest: string[]): Promise<number> {
   })
   if (values.help) {
     out(
-      `${name} tools manifest --surface ID | --discover WORD | --density core|full [--project ID] [--format json|inject]`,
+      `${name} tools manifest --surface ID | --discover WORD | --density core|full [--profile agent_startup] [--project ID] [--format json|inject]`,
     )
     return 0
   }
@@ -406,11 +406,26 @@ async function toolsCommand(cli: Cli, rest: string[]): Promise<number> {
   })
   if (!found.length && (values.surface || values.discover))
     throw new Error(`No tool surface matches ${values.surface || values.discover}`)
+  // Apply owner startup copy only after capability and project filtering. Guests
+  // have their own instructions, including a narrower browser command set.
+  const compact =
+    !cli.collab &&
+    values.profile === 'agent_startup' &&
+    values.density !== 'full' &&
+    !values.surface &&
+    !values.discover &&
+    !values.task
   if (values.format === 'json') out(json({ manifest_version: 1, tools: found }))
   else
     for (const row of found) {
+      if (compact && Object.hasOwn(config.startupNotes, String(row.surface))) {
+        out(`${row.cmd} — ${config.startupNotes[row.surface as keyof typeof config.startupNotes]}`)
+        continue
+      }
       out(`${row.surface}: ${row.cmd}${row.when ? ` — ${row.when}` : ''}`)
-      for (const note of (row.precautions as string[]) ?? []) out(`  ${note}`)
+      const notes = (row.precautions as string[]) ?? []
+      if (compact && notes.length) out(`  ${notes.join(' · ')}`)
+      else for (const note of notes) out(`  ${note}`)
     }
   return 0
 }

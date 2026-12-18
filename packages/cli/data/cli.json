@@ -1,4 +1,22 @@
 {
+  "startupNotes": {
+    "st.commit": "Review the diff. Use --paths FILE... to preserve unrelated work. Commit before rollback. Publish separately with st publish --source ID --sha FULL_OID.",
+    "st.check": "Commit runs quick checks. Focus with st check vitest -- FILE. Never run check tools directly.",
+    "st.service.rebuild": "Deploy committed HEAD when runtime changes. No raw builds or restarts. Fix preflight blockers, then st aico wait job ID and yield.",
+    "st.ui.inspect": "Get IDs from st ui windows. Inspect after changes. Never replay partial batches.",
+    "st.browser": "Use managed targets. Close your session when done. Login/2FA/CAPTCHA: st browser session pause --reason R --wait; owner Chrome: st browser selected-tabs ask. See st browser help all.",
+    "st.browser.preview": "Leave open for the owner. Reuse the printed session for follow-up.",
+    "st.jobs.ready": "Start here. Read postings with st jobs show ID. More commands via st tools manifest --discover jobs.",
+    "st.jobs.tailor": "May open an application. Never bypass a blocked fact check. Fix CV facts or regenerate.",
+    "st.jobs.apply": "Only after submission, otherwise use --no-submit. Apply and status only record state. Neither contacts employers.",
+    "st.jobs.cv": "Read the private CV before assessment or drafting.",
+    "st.jobs.assess": "Requires evidence URLs and matching CV and posting revisions.",
+    "st.portfolio.positions": "Current holdings, cost basis, cash and P&L (read-only).",
+    "st.portfolio.market-status": "Market session and status before intraday checks (read-only).",
+    "st.neri.next": "Pick the next authorized case; run before selecting targets (read-only).",
+    "st.neri.advance": "Move a case forward only after required stage artifacts pass.",
+    "st.neri.check": "Validate scope, sanitized evidence and case state before handoff."
+  },
   "stores": {
     "context": "context.db",
     "tasks": "tasks.db",
@@ -222,7 +240,7 @@
     "sessions": "Usage: {cli} sessions send TARGET 'one line' [--fyi] [--source-key K]   message another session\n       {cli} sessions coordinate request SESSION | list | read LINK | send LINK < note.txt | stop LINK   owner-approved messages between live agents\n       {cli} sessions ack ID yes|no|eta:MIN [NOTE]   answer a handshake\n       {cli} sessions confirm ID [--withdraw]        close a handshake you sent, or one from a session you launched or one that has ended\n       {cli} sessions inbox                          what other sessions sent you\n       {cli} sessions may-disrupt [TARGET] [--requests ID,ID]\n       {cli} sessions wait KIND ID                   wait for a session, job, reply, ask or host\nPast sessions and their transcripts: {cli} recent --help",
     "mandates": "Usage: {cli} mandates [--project P] [--format text|json|claude|codex|pi] [--force]\nThis session's startup context ({cli} context deliver for the calling tool).",
     "vcs": "Usage: {cli} vcs publish [--source ID] [--sha REV] [--now]   publish checked main ({cli} publish --help)\n       {cli} vcs deliver ...                                 checked-main delivery\nFor local inspection use git.",
-    "tools": "Usage: {cli} tools manifest [--surface ID|--discover WORD] [--density core|full] [--format json|inject]\n       {cli} tools extensions [--check]   check local runtimes without testing remote logins\n       {cli} tools run --label TEXT [--class light] -- COMMAND ...",
+    "tools": "Usage: {cli} tools manifest [--surface ID|--discover WORD] [--density core|full] [--profile agent_startup] [--format json|inject]\n       {cli} tools extensions [--check]   check local runtimes without testing remote logins\n       {cli} tools run --label TEXT [--class light] -- COMMAND ...",
     "db": "Usage: {cli} db tables|schema TABLE|count TABLE|sample TABLE [N]|query SQL [--store NAME]\nRead-only Aico stores: {stores}. -t is the query text alias.",
     "mockup": "Usage: {cli} mockup add FILE --project ID --title TITLE [--note TEXT] [--session ID] [--no-ask]\n       {cli} mockup remove ID --project ID\nFILE is HTML, SVG, PNG/JPEG/GIF/WebP, PDF, Markdown (.md; a ```mermaid block draws a diagram) or Mermaid (.mmd), up to 5 MB of text or 8 MB of image or PDF. It shows in the Workbench Designs tab under its project. Adding the same title again from the same session replaces the design and the open view refreshes; Use this one answers the asking session. --no-ask adds it without a question in the owner's Needs you (for tests and plain adds); Use this one is then only kept in Aico.",
     "monitor": "Usage: {cli} monitor status [--json] | connections [--all] | processes [--all] | mounts\n  status       load, memory and uptime (--json: the raw readings)\n  connections  listening ports (--all: every connection)\n  processes    the 20 using the most memory (--all: every process)\nA service's logs: {cli} logs UNIT.",

@@ -77,7 +77,7 @@
     },
     {
       "surface": "st.jobs.show",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs show <posting-id>",
       "when": "read one posting in full before evaluating, tailoring, or deciding to skip it",
       "why": "returns the job description together with its evaluation, skill gap and legitimacy flags",
@@ -86,7 +86,7 @@
     },
     {
       "surface": "st.jobs.scan",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs scan --source greenhouse",
       "when": "pull new postings from the tracked boards before triaging",
       "why": "one run fetches, filters, de-duplicates and persists; counters say what was dropped and why",
@@ -98,7 +98,7 @@
     },
     {
       "surface": "st.jobs.screen",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs screen --limit 50",
       "when": "triage the postings a scan left in `new` so the scored queues stop coming back empty",
       "why": "one cheap call per posting sorts it into shortlisted or discarded; nothing else moves a posting out of `new`",
@@ -111,7 +111,7 @@
     },
     {
       "surface": "st.jobs.evaluate",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs evaluate <posting-id>",
       "when": "score a posting for fit before spending a tailoring run on it",
       "why": "persists the full report, subscores, legitimacy signal and skill gap against the posting",
@@ -147,7 +147,7 @@
     },
     {
       "surface": "st.jobs.status",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs status <app-id> <status> -m 'note'",
       "when": "an application moved — a reply arrived, an interview was scheduled, a rejection landed",
       "why": "writes a timeline transition as well as the new status, so funnel analytics stay truthful",
@@ -244,7 +244,7 @@
     },
     {
       "surface": "st.jobs.search",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs search --remote-kind remote --employment full_time",
       "when": "answer a shaped question about the board — remote full-time at small companies, anything within 50 miles, channel vendors only",
       "why": "`ready` ranks the whole queue by score; this is the same list narrowed by work mode, employment type, company size, segment and distance",
@@ -261,7 +261,7 @@
     },
     {
       "surface": "st.jobs.session",
-      "tier": "mandate",
+      "tier": "reference",
       "cmd": "st jobs session",
       "when": "start a weekly job-search session",
       "why": "one snapshot of ready and pending roles, scans, failures, decisions, and events",

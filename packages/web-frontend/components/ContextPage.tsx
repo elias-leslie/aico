@@ -27,16 +27,19 @@ const count = (n: number) => n.toLocaleString('en-US')
 const group = (d: ContextDelivery) =>
   JSON.stringify([d.tool, d.role, d.project])
 const who = (d: ContextDelivery) =>
-  `${d.tool} · ${d.role ?? 'No role'} · ${d.project ?? 'No project'}`
+  `${d.tool === 'claude-code' ? 'Claude' : d.tool} · ${d.role ?? 'No role'} · ${d.project ?? 'No project'}`
 /** A start with no items and no bytes: nothing was recorded as loaded, which is not a size of zero. */
 const nothingLoaded = (d: ContextDelivery) =>
   d.items.length === 0 && d.tokens === 0
-const sizeText = (d: ContextDelivery) =>
-  nothingLoaded(d) ? 'nothing loaded' : `~${count(d.tokens)} tokens`
-const startText = (d: ContextDelivery) =>
-  nothingLoaded(d)
-    ? 'Nothing loaded at start'
-    : `~${count(d.tokens)} tokens at start`
+function blankSlate(d: ContextDelivery, roles: ContextRole[]) {
+  if (!d.role || d.missing.length || !nothingLoaded(d)) return false
+  // Delivery resolves exact role names before work-role aliases.
+  const work = d.role.toLowerCase()
+  const role =
+    roles.find((r) => r.name === d.role) ??
+    roles.find((r) => r.workRoles?.includes(work))
+  return role?.context === 'blank-slate'
+}
 const typeText = {
   prompt: 'Prompt',
   memory: 'Memory',
@@ -52,16 +55,65 @@ const useText = {
   unknown: 'Usage unknown',
 }
 
+function StartSize({
+  delivery: d,
+  roles,
+}: {
+  delivery: ContextDelivery
+  roles: ContextRole[]
+}) {
+  if (nothingLoaded(d))
+    return (
+      <div className={kit.summary}>
+        <strong>
+          {blankSlate(d, roles)
+            ? 'No Aico context — blank-slate role'
+            : 'Nothing loaded at start'}
+        </strong>
+      </div>
+    )
+  return (
+    <>
+      <div className={kit.summary}>
+        <strong>~{count(d.tokens)} tokens at start</strong>
+        <span>
+          {d.budget === null
+            ? 'No size limit set'
+            : `Size limit ${count(d.budget)} tokens${d.tokens > d.budget ? ` · Over by ${count(d.tokens - d.budget)}` : ''}`}
+        </span>
+      </div>
+      <div className={kit.summary}>
+        <span>
+          {count(d.bytes)} of {count(d.budgetBytes)} bytes
+        </span>
+        {d.overBudget && (
+          <strong>Required context exceeded the byte budget</strong>
+        )}
+        {d.cutCount > 0 && (
+          <strong>
+            {count(d.cutCount)} {d.cutCount === 1 ? 'item' : 'items'} cut ·{' '}
+            {count(d.cutBytes)} bytes
+          </strong>
+        )}
+      </div>
+    </>
+  )
+}
+
 function Costs({ view }: { view: ContextView }) {
   const [selected, setSelected] = useState('')
   const [project, setProject] = useState('')
   const [onlyUnused, setOnlyUnused] = useState(false)
-  const latest = [
-    ...new Map(
-      [...view.deliveries].reverse().map((d) => [group(d), d]),
-    ).values(),
-  ].filter((d) => !project || d.project === project)
-  const current = latest.find((d) => group(d) === selected) ?? latest[0]
+  // The server sends newest first. Keep the first row and its position.
+  const groups = new Map<string, ContextDelivery>()
+  for (const d of view.deliveries) {
+    if (project && d.project !== project) continue
+    const key = group(d)
+    if (!groups.has(key)) groups.set(key, d)
+  }
+  const latest = [...groups.values()]
+  const current =
+    groups.get(selected) ?? latest.find((d) => d.tokens > 0) ?? latest[0]
   const projects = [
     ...new Set(view.deliveries.flatMap((d) => (d.project ? [d.project] : []))),
   ].sort()
@@ -73,14 +125,15 @@ function Costs({ view }: { view: ContextView }) {
   const useUnknown =
     counted.length > 0 && counted.every((i) => i.use === 'unknown')
   const mostObserved = Math.max(0, ...counted.map((i) => i.observedSessions))
-  const shown =
-    current?.items.filter((i) => !onlyUnused || i.use === 'unused') ?? []
+  const filterUnused = onlyUnused && counted.length > 0
+  const shown = filterUnused
+    ? counted.filter((i) => i.use === 'unused')
+    : (current?.items ?? [])
   return (
     <section aria-label="Context cost">
       <Quiet>
-        What an agent starts with and how much room it takes. Sizes are
-        estimates from the text; the conversation itself and your provider’s
-        billing add more.
+        Latest start for each agent, role and project. Aico estimates tokens
+        from text size. Your provider measures the full conversation separately.
       </Quiet>
       {!view.deliveries.length ? (
         <Quiet>
@@ -94,7 +147,10 @@ function Costs({ view }: { view: ContextView }) {
               Project
               <select
                 value={project}
-                onChange={(e) => setProject(e.target.value)}
+                onChange={(e) => {
+                  setProject(e.target.value)
+                  setSelected('')
+                }}
               >
                 <option value="">All projects</option>
                 {projects.map((p) => (
@@ -110,7 +166,11 @@ function Costs({ view }: { view: ContextView }) {
               >
                 {latest.map((d) => (
                   <option key={group(d)} value={group(d)}>
-                    {who(d)} · {sizeText(d)}
+                    {who(d)}
+                    {nothingLoaded(d) &&
+                      (blankSlate(d, view.roles)
+                        ? ' · blank slate'
+                        : ' · nothing loaded')}
                   </option>
                 ))}
               </select>
@@ -118,32 +178,27 @@ function Costs({ view }: { view: ContextView }) {
           </Form>
           {current && (
             <>
+              <StartSize delivery={current} roles={view.roles} />
               <div className={kit.summary}>
-                <strong>{startText(current)}</strong>
-                <span>
-                  {current.budget === null
-                    ? 'No size limit set'
-                    : `Size limit ${count(current.budget)} tokens${current.tokens > current.budget ? ` · Over by ${count(current.tokens - current.budget)}` : ''}`}
-                </span>
-                <span>
-                  {contextInUse === null ? (
-                    <span title="No count has been read from the provider for this session yet.">
-                      Conversation size not read yet
-                    </span>
-                  ) : (
-                    `${count(contextInUse)} tokens in the conversation at its last reply`
-                  )}
-                </span>
                 <time dateTime={current.at}>
                   Started {shortWhen(current.at)}
                 </time>
+                <span>{current.channel}</span>
+                <span>
+                  {current.observed
+                    ? 'Full transcript read'
+                    : 'Transcript incomplete or unavailable'}
+                </span>
               </div>
-              {nothingLoaded(current) && (
-                <Quiet role="status">
-                  Nothing was recorded as loaded at start, so there is no size
-                  to show.
-                </Quiet>
-              )}
+              <div className={kit.summary}>
+                {contextInUse === null ? (
+                  <span title="No count has been read from the provider for this session yet.">
+                    Conversation size not read yet
+                  </span>
+                ) : (
+                  `${count(contextInUse)} tokens in the conversation at its last reply`
+                )}
+              </div>
               {current.missing.length > 0 && (
                 <Quiet role="status">
                   Part of it didn’t load: {current.missing.length} item
@@ -151,38 +206,35 @@ function Costs({ view }: { view: ContextView }) {
                   {current.missing.map((m) => m.reason).join('; ')})
                 </Quiet>
               )}
-              <Quiet>
-                Whether the agent used each item in the last {view.recentDays}{' '}
-                days. “No recorded use” needs {view.minObservedSessions} full
-                sessions where it never cited or opened the item. It doesn’t
-                measure how much the item shaped the answer.
-              </Quiet>
-              {!current.observed && (
+              {counted.length > 0 && (
                 <Quiet>
-                  Couldn’t read this session’s full transcript (it is missing,
-                  cut short or still running), so use stays unknown.
+                  “No recorded use” applies only to files and skills with no
+                  recorded loads in at least {view.minObservedSessions} full
+                  sessions over {view.recentDays} days. Prompts and memories can
+                  shape answers without a citation.
                 </Quiet>
               )}
-              {useUnknown && (
+              {useUnknown && mostObserved < view.minObservedSessions && (
                 <Quiet role="status">
                   Use isn’t known yet: {mostObserved} of{' '}
                   {view.minObservedSessions} full sessions read so far.
                 </Quiet>
               )}
-              <Form onSubmit={(e) => e.preventDefault()}>
-                <label className={`${kit.check} ${kit.wide}`}>
-                  <input
-                    type="checkbox"
-                    checked={onlyUnused}
-                    onChange={(e) => setOnlyUnused(e.target.checked)}
-                  />
-                  Only items with no recorded use
-                </label>
-              </Form>
+              {counted.length > 0 && (
+                <Form onSubmit={(e) => e.preventDefault()}>
+                  <label className={`${kit.check} ${kit.wide}`}>
+                    <input
+                      type="checkbox"
+                      checked={onlyUnused}
+                      onChange={(e) => setOnlyUnused(e.target.checked)}
+                    />
+                    Only items with no recorded use
+                  </label>
+                </Form>
+              )}
               {shown.length > 0 && (
                 <Group
-                  title="Loaded items"
-                  label="Loaded items"
+                  title={current.cutCount ? 'Context items' : 'Loaded items'}
                   count={shown.length}
                 >
                   {shown.map((i) => {
@@ -192,11 +244,13 @@ function Costs({ view }: { view: ContextView }) {
                       <Row
                         key={i.id}
                         name={i.title}
-                        meta={`${typeText[i.type as keyof typeof typeText] ?? i.type} · ~${count(i.tokens)} tokens${i.cut ? ' · cut' : ''}`}
+                        meta={`${typeText[i.type as keyof typeof typeText] ?? i.type} · ~${count(i.tokens)} tokens`}
                         chip={showChip ? chip : undefined}
                         chipText={i.cut ? 'Not loaded' : useText[i.use]}
                         chipTitle={
-                          i.use === 'unknown' && !i.cut
+                          i.use === 'unknown' &&
+                          !i.cut &&
+                          i.observedSessions < view.minObservedSessions
                             ? `Read in ${i.observedSessions} of the ${view.minObservedSessions} full sessions needed to say.`
                             : undefined
                         }
@@ -205,7 +259,7 @@ function Costs({ view }: { view: ContextView }) {
                   })}
                 </Group>
               )}
-              {onlyUnused && !current.items.some((i) => i.use === 'unused') && (
+              {filterUnused && !shown.length && (
                 <Quiet>No items qualify for this view.</Quiet>
               )}
             </>

@@ -202,6 +202,49 @@ function launched(db: ReturnType<typeof openContext>, session = 'aico-widget-123
 const source = (db: ReturnType<typeof openContext>) =>
   (db.prepare('SELECT source FROM context_observations').get() as { source: string } | undefined)
     ?.source
+it.each([
+  ['agy', null, true],
+  ['codex', null, false],
+  ['agy', 'elsewhere', false],
+  ['agy', COST.excludedProjects[0]!, false],
+] as const)(
+  'checks project-less transcripts only for bound agy launches (%s, %s)',
+  async (tool, project, allowed) => {
+    const db = openContext(':memory:')
+    const { tether } = deps().options
+    const read: string[] = []
+    tether.historySession = async () => ({ tool, project, outcome: 'completed' }) as never
+    const events = tether.historyEvents
+    tether.historyEvents = async (id, options) => {
+      read.push(id)
+      return events(id, options)
+    }
+    try {
+      recordDelivery(
+        db,
+        deliver(db, {
+          tool,
+          session: 'bound',
+          project: 'sample',
+          registered: () => true,
+        }),
+        'launch',
+        now,
+      )
+      bindContextSession(db, tool, 'bound', 'native')
+      expect(await observeContext(db, tether, now)).toBe(allowed ? 0 : 1)
+      expect(read).toEqual(allowed ? ['agy:native'] : [])
+      expect(recentDeliveries(db, now)[0]?.observed).toBe(allowed)
+      db.prepare('UPDATE deliveries SET project = ?').run(COST.excludedProjects[0]!.toUpperCase())
+      read.length = 0
+      expect(await observeContext(db, tether, now)).toBe(0)
+      expect(read).toEqual([])
+    } finally {
+      db.close()
+    }
+  },
+)
+
 it('never saves a guessed history id when Tether no longer knows the session', async () => {
   const db = openContext(':memory:')
   const d = deps()

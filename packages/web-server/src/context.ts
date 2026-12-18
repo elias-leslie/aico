@@ -88,7 +88,7 @@ export async function observeContext(
   for (const d of deliveries)
     if (d.session && d.tool !== 'aico-agent') {
       const source = knownSource(d, savedByDelivery.get(d.id))
-      const key = JSON.stringify([d.tool, d.session, source])
+      const key = JSON.stringify([d.tool, d.session, d.project, d.channel, source])
       const group = groups.get(key) ?? { source, deliveries: [] }
       group.deliveries.push(d)
       groups.set(key, group)
@@ -114,7 +114,19 @@ export async function observeContext(
       }
       const id = historyId
       const detail = await tether.historySession(id)
-      if (detail.project !== d.project || COST.excludedProjects.includes(detail.project ?? ''))
+      // agy's transcripts have no cwd. For a Tether-bound launch we already
+      // know the project. A reported mismatch still disqualifies the session.
+      const boundAgy =
+        d.channel === 'launch' &&
+        d.tool === 'agy' &&
+        detail.tool === 'agy' &&
+        detail.project === null
+      if (
+        (!boundAgy && detail.project !== d.project) ||
+        COST.excludedProjects.some(
+          (project) => project.toLowerCase() === detail.project?.toLowerCase(),
+        )
+      )
         throw new Error('session project differs')
       let from = 0
       let size: number | null = null

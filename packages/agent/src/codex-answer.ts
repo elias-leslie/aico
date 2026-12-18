@@ -1,8 +1,41 @@
 // One ephemeral text turn through the installed Codex subscription. Keep auth
 // inside Codex and disable environment access. Do not load the user's project.
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
 import type { AskOutcome } from './outcomes'
+
+// Codex merges tables, so mcp_servers={} leaves configured servers active, and
+// `-c mcp_servers."a.b".enabled=false` breaks Codex's dotted key-path parser.
+// Emit one TOML inline-table override (parsed with a real TOML parser and deep-merged).
+// Only server names leave tomllib. An absent config is an empty config.
+async function disableMcpServers(cwd: string): Promise<string[]> {
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex')
+  const { stdout } = await promisify(execFile)(
+    'python3',
+    [
+      '-I',
+      '-c',
+      `import json, sys, tomllib
+try:
+    with open(sys.argv[1], 'rb') as config:
+        servers = tomllib.load(config).get('mcp_servers', {})
+except FileNotFoundError:
+    servers = {}
+print(json.dumps(list(servers.keys())))`,
+      resolve(cwd, home, 'config.toml'),
+    ],
+    { timeout: 5000 },
+  )
+  const names = JSON.parse(stdout) as string[]
+  if (!names.length) return []
+  return [
+    '-c',
+    `mcp_servers={${names.map((name) => `${JSON.stringify(name)}={enabled=false}`).join(',')}}`,
+  ]
+}
 
 export async function codexAnswer(
   bin: string,
@@ -12,26 +45,47 @@ export async function codexAnswer(
   request: { schema?: unknown; effort?: string },
   cwd: string,
   watch: { arm: () => void; signal: AbortSignal },
+  dispatch: () => void,
 ) {
+  const tokens = { input: 0, output: 0 }
+  let servers: string[]
+  try {
+    servers = await disableMcpServers(cwd)
+  } catch {
+    // An unreadable or malformed config may hide servers. Never echo parser errors.
+    return {
+      outcome: { kind: 'error' as const, model, detail: 'Could not isolate Codex MCP servers.' },
+      tokens,
+    }
+  }
+  dispatch()
   const child = spawn(
     bin,
     [
       'app-server',
       '-c',
-      'mcp_servers={}',
+      'project_doc_max_bytes=0',
+      ...servers,
+      '-c',
+      'skills.include_instructions=false',
       '-c',
       'web_search="disabled"',
-      ...['apps', 'plugins', 'shell_tool', 'unified_exec', 'image_generation'].flatMap((name) => [
-        '--disable',
-        name,
-      ]),
+      ...[
+        'apps',
+        'plugins',
+        'shell_tool',
+        'unified_exec',
+        'image_generation',
+        'hooks',
+        'memories',
+        'remote_plugin',
+      ].flatMap((name) => ['--disable', name]),
     ],
     { cwd, stdio: ['pipe', 'pipe', 'pipe'], signal: watch.signal },
   )
   const lines = createInterface({ input: child.stdout })
   const send = (id: number, method: string, params: unknown) =>
     child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
-  const tokens = { input: 0, output: 0 }
   let answer = ''
   let threadId = ''
   let stage = 'initialize'

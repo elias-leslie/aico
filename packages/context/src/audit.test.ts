@@ -210,6 +210,57 @@ describe('auditContext', () => {
     }
   })
 
+  it('checks project and role rules together with the startup manifest for each budget', () => {
+    const db = openContext(':memory:')
+    try {
+      addMemory(
+        db,
+        { scope: 'project', scopeId: 'demo', tier: 'guardrail', content: 'p'.repeat(300) },
+        NOW,
+      )
+      addMemory(
+        db,
+        { scope: 'agent', scopeId: 'builder', tier: 'mandate', content: 'a'.repeat(300) },
+        NOW,
+      )
+      const settings = {
+        ...DELIVERY,
+        auditScenarios: [
+          { project: 'demo', role: 'builder' },
+          { project: 'unknown', role: 'builder' },
+        ],
+        tools: {
+          ...DELIVERY.tools,
+          'claude-code': { budgetBytes: 1000, hookBudgetBytes: 600 },
+        },
+      }
+      db.prepare('INSERT INTO project_permissions (project_id) VALUES (?)').run('demo')
+      const report = auditContext(db, {
+        settings,
+        manifests: new Map([['demo', 'm'.repeat(400)]]),
+      })
+      expect(report.budgets).toHaveLength(3)
+      expect(report.budgets[0]?.cutSections).toEqual([])
+      expect(report.findings).toContainEqual(
+        expect.objectContaining({
+          kind: 'never-cut-overflow',
+          target: 'budget:claude-code:hook:demo:builder',
+          matches: ['memories:guardrail', 'memories:mandate'],
+        }),
+      )
+      expect(report.findings).toContainEqual(
+        expect.objectContaining({
+          kind: 'budget-cut',
+          target: 'budget:claude-code:launch:demo:builder',
+          matches: ['tool-usage'],
+        }),
+      )
+      expect(formatAuditReport(report)).toContain('claude-code/hook/demo/builder')
+    } finally {
+      db.close()
+    }
+  })
+
   it('detects NEVER_CUT overflow across every harness with hookBudgetBytes', () => {
     const db = openContext(':memory:')
     try {
