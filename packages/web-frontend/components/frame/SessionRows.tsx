@@ -198,12 +198,10 @@ export function SessionRow({
     isTeam && row.summary,
     row.orphaned && 'coordinator ended',
     chat?.role,
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  ].filter(Boolean)
   const detail = [
     agent,
-    context,
+    ...context,
     chat?.model,
     chat && (CHAT_STATE[chat.state] ?? chat.state),
     alsoRunningText(slot, agentTools),
@@ -528,9 +526,9 @@ export function SessionRow({
               <span className={`status-chip ${chip.kind}`}>
                 <span>{chip.text}</span>
               </span>
-              {context && (
-                <span className="session-context" title={context}>
-                  {context}
+              {context.length > 0 && (
+                <span className="session-context" title={context.join(' · ')}>
+                  {context[0]}
                 </span>
               )}
               <span className="when">

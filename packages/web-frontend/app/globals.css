@@ -709,7 +709,8 @@ select {
 .session-context {
   border-left: 1px solid rgb(var(--bone-rgb) / 0.24);
   padding-left: 6px;
-  flex-shrink: 8;
+  flex: 1 1 0;
+  min-width: 0;
 }
 .session-line .when {
   margin-left: auto;

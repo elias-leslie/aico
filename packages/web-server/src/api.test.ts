@@ -48,7 +48,8 @@ beforeEach(async () => {
   api = buildApi({
     tether: tether.client,
     store,
-    localHostName: 'main-box',
+    localHostName: 'workstation',
+    machine: 'main-box',
     uploads: {
       dir: '/nonexistent/uploads',
       remoteDir: '~/uploads',

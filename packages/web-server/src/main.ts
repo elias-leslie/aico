@@ -336,6 +336,7 @@ function serve(): void {
   const api = buildApi({
     users: () => usersRef,
     sessionControl,
+    machine,
     publicHost: config.publicHost,
     tether,
     store,

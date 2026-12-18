@@ -90,6 +90,8 @@ export interface ApiDeps {
   publicHost?: string | null
   /** This hub's own host name for collaborator host checks. */
   localHostName?: string
+  /** Physical machine shown in Status. The routing name can be an alias. */
+  machine?: string
   /**
    * Explicitly override whether local sessions on this hub allow interactive collaborator shells.
    * Personal workstation hosts (`davion-sidarli`, `davion-gem`, `aico`) can never be enabled.
@@ -1100,7 +1102,11 @@ export function buildApi(deps: ApiDeps): Router {
     (ctx) => {
       // A local session has no routing host. Give the sidebar its display name
       // once, and only to viewers who can see this machine.
-      const localMachine = canAccessHost(ctx.user, null, localHostName) ? localHostName : undefined
+      const localMachine = isCollaborator(ctx.user)
+        ? canAccessHost(ctx.user, null, localHostName)
+          ? localHostName
+          : undefined
+        : (deps.machine ?? localHostName)
       if (ctx.user?.multiUser) {
         return {
           enabled: true,
