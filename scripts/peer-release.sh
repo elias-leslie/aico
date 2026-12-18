@@ -310,7 +310,7 @@ protect_build_team() {
 team, checked = (Path(p).absolute() / "team" for p in sys.argv[1:])
 if team.resolve(strict=True) != team or checked.resolve(strict=True) != checked:
     sys.exit("Expected ordinary Team directories.")
-for name in ("context.json", "team-drive.json", "team-relay.json", "review-sites.json"):
+for name in ("context.json", "team-drive.json", "team-relay.json", "review-sites.json", "primer.json"):
     path, source = team / name, checked / name
     if path.is_symlink() or source.is_symlink():
         sys.exit("Unexpected link in the Team export.")
@@ -419,7 +419,7 @@ prepare_collab_build() {
   local work="$target_dir" digest
   local presets=()
   select_team_presets presets
-  AICO_REPO_ROOT="$repo_root" bash "$HERE/collab-team.sh" --pack "$work/team" --root "$pack_root" --project "$TEAM_PROJECT" "${presets[@]}" >&2
+  AICO_REPO_ROOT="$repo_root" AICO_COLLAB_COMMIT="$want" bash "$HERE/collab-team.sh" --pack "$work/team" --root "$pack_root" --project "$TEAM_PROJECT" "${presets[@]}" >&2
   # Hash the exact export, never the operator's multi-project files. The
   # context includes the project ID and the toolkit manifest covers its files.
   digest=$(cd "$work/team" && sha256sum -- *.json toolkit/manifest.json | sha256sum)

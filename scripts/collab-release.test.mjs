@@ -30,7 +30,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function fixture(omitBundle = '') {
+function fixture(omitBundle = '', reviewed = '') {
   const dir = mkdtempSync(join(tmpdir(), 'release-'))
   roots.push(dir)
   const home = join(dir, 'guest')
@@ -108,6 +108,16 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
   src('package.json', '{}')
   src('package-lock.json', '{"packages":{}}')
   src('scripts/collab-release.py', read(updater))
+  if (reviewed) {
+    src('scripts/collab_primer.py', read(join(import.meta.dirname, 'collab_primer.py')))
+    src(
+      'docs/desktop-recovery/approved.json',
+      JSON.stringify({
+        project: 'site',
+        files: { 'PROJECT-PRIMER.md': createHash('sha256').update(reviewed).digest('hex') },
+      }),
+    )
+  }
   src('native/hook/go.mod', 'module aico/hook\n\ngo 1.26\n')
   src('native/st-sdk/tools_run.py', 'import os,sys\nos.execvp(sys.argv[4],sys.argv[4:])')
   src('packages/tether/bin/tether', tether, 0o755)
@@ -219,13 +229,39 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
   }
 }
 
+const primer = (text) =>
+  JSON.stringify({
+    project: 'site',
+    sha256: createHash('sha256').update(text).digest('hex'),
+    text,
+  }) + '\n'
+
+it('requires the exact public primer pinned in the signed source commit', () => {
+  const { pack, team, repo, enable, current } = fixture('', 'Public summary')
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  const file = join(team, 'primer.json')
+  expect(pack(12).state).toBe('Fault')
+  put(join(repo, 'docs/desktop-recovery/approved.json'), '{}')
+  put(file, primer('Unreviewed replacement'))
+  expect(pack(12).state).toBe('Fault')
+  put(file, primer('Public summary'))
+  put(join(team, 'context.json'), JSON.stringify({ project: 'other' }))
+  expect(pack(12).state).toBe('Fault')
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  expect(pack(13).sha256).toMatch(/^[0-9a-f]{64}$/)
+  enable()
+  expect(read(join(current, 'team/primer.json'))).toBe(primer('Public summary'))
+  expect(existsSync(join(current, 'docs/desktop-recovery/approved.json'))).toBe(false)
+})
+
 it('includes the optional menu sources and selected Team settings in the Mac bootstrap bundle', () => {
-  const { home, repo, team, env, commit } = fixture()
+  const { home, repo, team, env, commit } = fixture('', 'Public summary')
   const drive = { projects: { site: { folderId: '1folder-A' } } }
   const relay = { projects: { site: { repoId: 123, origin: 'https://relay.example.org' } } }
   put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
   put(join(team, 'team-drive.json'), JSON.stringify(drive))
   put(join(team, 'team-relay.json'), JSON.stringify(relay))
+  put(join(team, 'primer.json'), primer('Public summary'))
   const bundle = join(home, 'Aico.bundle')
   const packer = join(import.meta.dirname, 'collab-bundle.py')
   execFileSync('python3', ['-B', packer, '--commit', commit, '--team', team, '--out', bundle], {
@@ -236,6 +272,8 @@ it('includes the optional menu sources and selected Team settings in the Mac boo
   execFileSync('git', ['clone', '--quiet', '--template=', bundle, checkout], { env })
   expect(json(join(checkout, 'team/team-drive.json'))).toEqual(drive)
   expect(json(join(checkout, 'team/team-relay.json'))).toEqual(relay)
+  expect(read(join(checkout, 'team/primer.json'))).toBe(primer('Public summary'))
+  expect(existsSync(join(checkout, 'docs/desktop-recovery'))).toBe(false)
   for (const name of ['AicoMenu.swift', 'install-menu.sh']) {
     expect(read(join(checkout, 'native/lima-host', name))).toBe(
       read(join(import.meta.dirname, '../native/lima-host', name)),

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -550,6 +551,7 @@ ln -sfn "$release" "$base/ops"
   for (const rel of [
     'scripts/collab-team.sh',
     'scripts/collab_release_pack.py',
+    'scripts/collab_primer.py',
     'packages/shared/data/secret-shapes.json',
   ]) {
     mkdirSync(join(dir, rel, '..'), { recursive: true })
@@ -656,6 +658,43 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
   }
   return { build, run, config, log, peerHome, workDir, sha }
 }
+
+it('packs the selected release’s reviewed primer from the real checkout, including a managed launch', () => {
+  const { workDir, build, peerHome } = autoGuest(true, true)
+  const base = join(workDir, '..')
+  const commit = (project: string, filename: string, body: string) => {
+    const cwd = join(base, 'projects', project)
+    const git = (...args: string[]) =>
+      execFileSync('git', args, {
+        cwd,
+        env: { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+        encoding: 'utf8',
+      }).trim()
+    mkdirSync(join(cwd, filename, '..'), { recursive: true })
+    git('init', '--quiet', '--template=')
+    writeFileSync(join(cwd, filename), body)
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '-qm', 'fixture')
+    return git('rev-parse', 'HEAD')
+  }
+  const text = 'Only this reviewed file'
+  const sha256 = createHash('sha256').update(text).digest('hex')
+  commit('site', 'docs/PROJECT-PRIMER.md', text)
+  const policy = 'docs/desktop-recovery/approved.json'
+  const accepted = commit(
+    'aico',
+    policy,
+    JSON.stringify({ project: 'site', files: { 'PROJECT-PRIMER.md': sha256 } }),
+  )
+  commit('aico', policy, '{}')
+  writeFileSync(join(base, 'releases/.accepted'), accepted)
+  const cache = build('site')
+  for (const dir of [cache, join(peerHome, '.local/lib/aico/releases', accepted)]) {
+    const file = join(dir, 'team/primer.json')
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ project: 'site', sha256, text })
+  }
+})
 
 it('reconciles a reactivated release’s stale Team settings in the same deployment job', () => {
   const { run, config, peerHome, sha } = autoGuest(true)

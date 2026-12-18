@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   copyFileSync,
   existsSync,
@@ -33,6 +34,10 @@ beforeEach(() => {
   copyFileSync(
     fileURLToPath(new URL('./collab_release_pack.py', import.meta.url)),
     join(root, 'scripts/collab_release_pack.py'),
+  )
+  copyFileSync(
+    fileURLToPath(new URL('./collab_primer.py', import.meta.url)),
+    join(root, 'scripts/collab_primer.py'),
   )
   writeFileSync(
     join(root, 'packages/web-server/scripts/aico'),
@@ -95,6 +100,98 @@ function run(action, env = {}, extra = []) {
 function steps() {
   return readFileSync(trace, 'utf8').trim().split('\n')
 }
+
+function reviewedPrimer(text, project = 'site') {
+  const checkout = join(root, 'projects/aico')
+  const commit = (repo, file, body) => {
+    mkdirSync(join(repo, file, '..'), { recursive: true })
+    const git = (...args) =>
+      execFileSync('git', args, {
+        cwd: repo,
+        env: { PATH: '/usr/bin:/bin', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      })
+    git('init', '--quiet', '--template=')
+    writeFileSync(join(repo, file), body)
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=t@example.org', 'commit', '-qm', 'fixture')
+  }
+  commit(
+    checkout,
+    'docs/desktop-recovery/approved.json',
+    JSON.stringify({
+      project,
+      files: { 'PROJECT-PRIMER.md': createHash('sha256').update(text).digest('hex') },
+    }),
+  )
+  const site = join(root, 'projects/site')
+  commit(site, 'docs/PROJECT-PRIMER.md', text)
+  writeFileSync(join(site, 'docs/PROJECT-PRIMER.md'), 'never copy working changes')
+  return { AICO_REPO_ROOT: checkout }
+}
+
+it('packs only reviewed committed text, installs privately and restores the prior managed copy', () => {
+  const path = join(root, '.config/aico/team-primers/site.md')
+  const first = reviewedPrimer('Shared one\n')
+  const packed = run('--pack', first)
+  expect(packed.status, packed.stderr).toBe(0)
+  const file = join(team, 'primer.json')
+  expect(statSync(file).mode & 0o777).toBe(0o600)
+  expect(run('--preflight').status).toBe(0)
+  expect(existsSync(path)).toBe(false)
+  expect(run('--apply').status).toBe(0)
+  expect(readFileSync(path, 'utf8')).toBe('Shared one\n')
+  expect(statSync(path).mode & 0o777).toBe(0o600)
+  expect(statSync(join(path, '..')).mode & 0o777).toBe(0o700)
+  expect(run('--apply').status).toBe(0)
+  expect(run('--rollback').status).toBe(0)
+  expect(existsSync(path)).toBe(false)
+  // Recognize and adopt an identical copy already shared by hand.
+  writeFileSync(path, 'Shared one\n', { mode: 0o600 })
+  expect(run('--apply').status).toBe(0)
+  rmSync(team, { recursive: true })
+  expect(run('--pack', reviewedPrimer('Shared two\n')).status).toBe(0)
+  expect(run('--apply').status).toBe(0)
+  expect(readFileSync(path, 'utf8')).toBe('Shared two\n')
+  expect(run('--rollback').status).toBe(0)
+  expect(readFileSync(path, 'utf8')).toBe('Shared one\n')
+  writeFileSync(path, 'Local edit')
+  expect(run('--apply').status).toBe(0)
+  expect(run('--rollback').status).toBe(0)
+  expect(readFileSync(path, 'utf8')).toBe('Local edit')
+})
+
+it('never exports a different project, stale approval or edited payload', () => {
+  expect(run('--pack', reviewedPrimer('Other\n', 'other')).status).toBe(0)
+  expect(existsSync(join(team, 'primer.json'))).toBe(false)
+  rmSync(team, { recursive: true })
+  const env = reviewedPrimer('Reviewed\n')
+  // Keep the policy pinned to the old commit even if the working tree changes.
+  writeFileSync(join(env.AICO_REPO_ROOT, 'docs/desktop-recovery/approved.json'), '{}')
+  expect(run('--pack', env).status).toBe(0)
+  const file = join(team, 'primer.json')
+  const bytes = readFileSync(file, 'utf8')
+  writeFileSync(file, bytes.replace('Reviewed', 'changed'))
+  expect(run('--preflight').status).not.toBe(0)
+  writeFileSync(file, bytes)
+  symlinkSync(join(root, 'projects'), join(root, '.config'))
+  expect(run('--apply').status).not.toBe(0)
+  expect(existsSync(join(root, 'projects/aico/team-primers'))).toBe(false)
+  rmSync(team, { recursive: true })
+  const site = join(root, 'projects/site')
+  execFileSync('git', [
+    '-C',
+    site,
+    '-c',
+    'user.name=T',
+    '-c',
+    'user.email=t@example.org',
+    'commit',
+    '-qam',
+    'new',
+  ])
+  expect(run('--pack', env).status).not.toBe(0)
+  expect(existsSync(team)).toBe(false)
+})
 
 it('packs without reading a personal profile and preflights without changing the guest', () => {
   const config = join(root, '.config/aico')

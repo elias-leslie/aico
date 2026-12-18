@@ -12,6 +12,7 @@ team=$(realpath -m -- "$2")
 context="$root/packages/web-server/scripts/aico"
 tools="$root/scripts/collab-toolkit.py"
 adapters="$root/scripts/collab-adapters.sh"
+primer="$root/scripts/collab_primer.py"
 export PATH="$HOME/.local/bin:/snap/bin:$PATH"
 
 if [[ $1 == --pack ]]; then
@@ -25,6 +26,11 @@ if [[ $1 == --pack ]]; then
   # A parent default ACL can grant group access despite the private umask.
   chmod 600 "$team/context.json"
   "$context" prompt team check --project "$6" --file "$team/context.json"
+  source_root=${AICO_REPO_ROOT:-$root}
+  if [[ ! -e $source_root/.git ]]; then source_root=$root; fi
+  if [[ -f $source_root/.git/HEAD || -f $source_root/.git ]]; then
+    python3 -I "$primer" --pack "$team" "$source_root" "${AICO_COLLAB_COMMIT:-HEAD}"
+  fi
   shift 6
   while (( $# )); do
     [[ $1 =~ ^--(review-sites|team-drive|team-relay)$ && -n ${2:-} ]] || die "$usage"
@@ -52,11 +58,17 @@ team_context() {
 }
 toolkit() { python3 "$tools" "$1" --source "$team/toolkit"; }
 
-# Each signed release has its own unique root. Store only change markers,
-# separate from the signed payload. The DB and toolkit own the actual backups.
+# Each signed release has its own root. Keep undo receipts outside the
+# signed payload. The DB and toolkit own their respective backups.
 key=$(printf '%s\0%s' "$root" "$project" | sha256sum)
 markers="$HOME/.local/state/aico/collab-team/${key%% *}"
+team_primer() {
+  if [[ -e $team/primer.json || -L $team/primer.json ]]; then
+    python3 -I "$primer" "$1" "$team" "$markers"
+  fi
+}
 if [[ $1 == --rollback ]]; then
+  team_primer --rollback
   if [[ -f $markers/tools ]]; then
     # The toolkit undoes only its matching active manifest.
     toolkit rollback
@@ -73,8 +85,10 @@ if [[ $1 == --rollback ]]; then
 fi
 team_context check
 if [[ $1 == --check ]]; then
+  team_primer --check
   toolkit check
 else
+  team_primer --preflight
   preview=$(toolkit preflight) || { echo "$preview" >&2; exit 1; }
 fi
 bash "$adapters" --check --root "$root"
@@ -100,4 +114,5 @@ if ! toolkit apply; then
   fi
   die "Toolkit activation failed. Check the guest prerequisites."
 fi
+team_primer --apply
 jq '{project,installedVersion,changed,applied:(.applied|length),preserved:(.preserved|length)}' <<< "$receipt"

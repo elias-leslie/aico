@@ -29,7 +29,7 @@ ROOT_FILES = {
     "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
     "native/host-steward/aico-root-watch.py", "native/host-steward/aico-due.py", "scripts/install.sh",
     "scripts/collab-release.py", "scripts/collab_release_pack.py", "scripts/collab-clis.py",
-    "scripts/collab-maintenance.py",
+    "scripts/collab-maintenance.py", "scripts/collab_primer.py",
     "scripts/systemd/aico-web.service", "scripts/systemd/aico-jobs.service",
 }
 BOOTSTRAP = {
@@ -258,12 +258,17 @@ def export(commit, root, team, *, bootstrap=False):
 
     if git("cat-file", "-t", commit).strip() != b"commit":
         raise ValueError("Expected a commit.")
+    from collab_primer import POLICY, pin, verified
+
     files = {}
+    policy = None
     for row in git("ls-tree", "-rz", commit).split(b"\0"):
         if not row:
             continue
         info, raw_name = row.split(b"\t", 1)
         name = raw_name.decode()
+        if name == POLICY and team:
+            policy = json.loads(git("cat-file", "blob", commit + ":" + POLICY))
         if not include(name) and not (bootstrap and name in BOOTSTRAP):
             continue
         mode, kind, oid = info.decode().split()
@@ -273,6 +278,7 @@ def export(commit, root, team, *, bootstrap=False):
     required = REQUIRED | BOOTSTRAP if bootstrap else REQUIRED
     if required.difference(files) or (team and TEAM_SCRIPTS.difference(files)):
         raise ValueError("Missing portable installer, runtime or team integration.")
+    has_importer = "scripts/collab_primer.py" in files
     raw = git("archive", "--format=tar", commit, "--", *sorted(files))
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
         for member in archive:
@@ -300,8 +306,23 @@ def export(commit, root, team, *, bootstrap=False):
             raise ValueError("Expected the prepared team export directory.")
         if not (team / "context.json").is_file() or not (team / "toolkit/manifest.json").is_file():
             raise ValueError("Use the context and toolkit from the reviewed team export.")
+        # Keep earlier release trees unchanged. For a primer-aware release,
+        # check the prepared bytes against the *release's* committed review.
+        expected = None
+        if has_importer and policy:
+            selected = team_json(team / "context.json")
+            project = selected.get("project") if isinstance(selected, dict) else None
+            expected = pin(policy, project)
+            if expected and not (team / "primer.json").is_file():
+                raise ValueError("Rebuild the Team export with the reviewed project primer.")
         for path in team.rglob("*"):
             relative = path.relative_to(team)
+            if relative == Path("primer.json") and expected:
+                dest = root / "team" / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(verified(path, project, expected))
+                dest.chmod(0o644)
+                continue
             if (path.is_symlink() or not safe(relative) or
                     (relative not in TEAM_PRESETS and relative != Path("context.json") and relative.parts[0] != "toolkit")):
                 raise ValueError("Remove links, local data and private files from the team export.")
