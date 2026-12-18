@@ -53,6 +53,7 @@ export interface AicoReleaseOp {
 /** Returned by GET /api/collab/release (and POST /api/collab/release/mode). */
 export interface AicoReleaseStatus {
   platform: string
+  source?: 'directory' | 'github' | 'unconfigured' | 'unknown'
   enabled: boolean
   installKind: AicoInstallKind
   mode: AicoUpdateMode
@@ -181,6 +182,7 @@ export function normalizeAicoReleaseStatus(
     state === 'Pinned' ? 'pinned' : enabled ? 'manual' : 'disabled'
   return {
     platform: typeof raw?.platform === 'string' ? raw.platform : '',
+    source: raw?.source,
     enabled,
     installKind: raw?.installKind ?? (enabled ? 'collab-guest' : 'workstation'),
     mode: raw?.mode ?? defaultMode,
@@ -226,7 +228,7 @@ export interface ReleaseStateBadge {
 
 export function releaseStateBadge(
   release: Pick<AicoReleaseStatus, 'state' | 'activeOp' | 'busySessions'> &
-    Partial<Pick<AicoReleaseStatus, 'queuedInstall'>>,
+    Partial<Pick<AicoReleaseStatus, 'queuedInstall' | 'source'>>,
 ): ReleaseStateBadge {
   if (release.activeOp?.status === 'running') {
     if (release.activeOp.action === 'check') {
@@ -256,6 +258,12 @@ export function releaseStateBadge(
   }
   switch (release.state) {
     case 'Current':
+      if (release.source === 'directory')
+        return {
+          label: 'Matches local folder',
+          tone: 'off',
+          dataState: 'Current',
+        }
       return { label: 'Current', tone: 'ok', dataState: 'Current' }
     case 'Ready to update':
       return {
@@ -272,7 +280,7 @@ export function releaseStateBadge(
         dataState: 'Deferred',
       }
     case 'Offline':
-      return { label: 'Offline', tone: 'off', dataState: 'Offline' }
+      return { label: 'Source offline', tone: 'off', dataState: 'Offline' }
     case 'Fault':
       return { label: 'Fault', tone: 'failed', dataState: 'Fault' }
     default:
@@ -342,6 +350,8 @@ export function peerVersionText(
   >,
 ): string {
   if (peer.drift === 'checking') return 'Waiting for the next version report.'
+  if (peer.hostState === 'identity_changed') return 'Machine identity changed'
+  if (peer.hostState === 'connecting') return 'Connecting…'
   const commit = shortCommit(peer.installedCommit)
   if (commit) {
     return peer.installedSequence !== null
@@ -351,7 +361,7 @@ export function peerVersionText(
   if (peer.installedSequence !== null) {
     return `release #${peer.installedSequence}`
   }
-  const last = peer.hostState !== 'identity_changed' && peer.health?.release
+  const last = peer.health?.release
   if (last && (last.sequence || last.commit)) {
     const version = last.sequence
       ? `Aico ${last.sequence}`
@@ -359,6 +369,7 @@ export function peerVersionText(
     return `Last confirmed · ${version}`
   }
   if (!peer.online) {
+    if (peer.hostState === 'unknown') return 'No connection report'
     return peer.hostState === 'powered_off' ? 'Powered off' : 'Offline'
   }
   return 'Version unknown'
@@ -563,7 +574,10 @@ export function combineUpdateIndicators(
   const aicoFault =
     aico !== null &&
     (aico.state === 'Fault' || aico.activeOp?.status === 'failed')
-  const aicoReady = aico !== null && aico.state === 'Ready to update'
+  const aicoReady =
+    aico !== null &&
+    (aico.state === 'Ready to update' ||
+      (aico.state === 'Deferred' && Boolean(aico.availableDigest)))
 
   if (provider.kind === 'running') {
     return aicoRunning

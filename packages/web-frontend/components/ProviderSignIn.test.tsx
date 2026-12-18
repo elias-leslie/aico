@@ -439,9 +439,15 @@ describe('ProviderSignInPanel', () => {
       checkedAt: '2026-12-01T18:00:00Z',
     }
     const fetchRelease = vi.fn(() => Response.json(release))
-    vi.stubGlobal('fetch', async (url: string) => {
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url === '/api/hosts/local/logins') return Response.json(localLogins)
       if (url === '/api/collab/release') return fetchRelease()
+      if (url === '/api/collab/release/check' && init?.method === 'POST') {
+        release.state = 'Offline'
+        return Response.json({
+          op: { id: '1', action: 'check', status: 'done' },
+        })
+      }
       if (url.startsWith('/api/provider-updates'))
         return Response.json({ hosts: [], behindCount: 0, checking: false })
       return Response.json({}, { status: 404 })
@@ -455,9 +461,8 @@ describe('ProviderSignInPanel', () => {
     expect(summary).toHaveTextContent('Installed 0.2.10 → Available 0.2.11')
     expect(summary).toHaveTextContent(/Checked Dec/)
     expect(screen.getByTestId('update-confirm-run')).toBeDisabled()
-    release.state = 'Offline'
     fireEvent.click(screen.getByTestId('update-check-now'))
-    expect(await screen.findByText('Offline')).toBeVisible()
+    expect(await screen.findByText('Source offline')).toBeVisible()
   })
 
   it('shows installed versions, models + new badges, and per-tool Update button opening the confirm sheet', async () => {

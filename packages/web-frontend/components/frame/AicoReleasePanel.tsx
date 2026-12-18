@@ -17,7 +17,12 @@ import {
   shortCommit,
   updateModeLabel,
 } from '@/lib/api/aico-release'
-import { useAicoRelease, useLinkedReleases } from '@/lib/hooks/use-aico-release'
+import {
+  type UseAicoReleaseResult,
+  type UseLinkedReleasesResult,
+  useAicoRelease,
+  useLinkedReleases,
+} from '@/lib/hooks/use-aico-release'
 import { MachineHealthDetails } from '../machines/MachineHealthDetails'
 import styles from './AicoReleasePanel.module.css'
 
@@ -63,41 +68,78 @@ export function AicoReleasePanel({
 }: AicoReleasePanelProps) {
   const aico = useAicoRelease(open)
   const linked = useLinkedReleases(open)
-  const [pinFormOpen, setPinFormOpen] = useState(false)
-  const [pinDraft, setPinDraft] = useState('')
-  const [confirmRollback, setConfirmRollback] = useState(false)
   const prevSignalRef = useRef(refreshSignal)
-  const pinInputRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    if (!open) {
-      setPinFormOpen(false)
-      setConfirmRollback(false)
-    }
-  }, [open])
 
   useEffect(() => {
     if (refreshSignal !== prevSignalRef.current) {
       prevSignalRef.current = refreshSignal
       if (open) {
-        void aico.refresh()
+        if (!aico.unavailable) {
+          const check = async () => {
+            const status = aico.status ?? (await aico.refresh())
+            if (
+              aico.opBusy ||
+              aico.modeBusy ||
+              aico.reconnecting ||
+              status?.activeOp?.status === 'running'
+            )
+              return
+            if (status?.enabled) await aico.triggerOp('check')
+            else if (aico.status) await aico.refresh()
+          }
+          void check()
+        }
         if (!linked.unavailable) void linked.refresh()
       }
     }
   }, [refreshSignal, open, aico, linked])
 
+  if (!open || aico.unavailable) return null
+  return <AicoReleaseView aico={aico} linked={linked} />
+}
+
+type ReleaseControls = Pick<
+  UseAicoReleaseResult,
+  | 'status'
+  | 'loadError'
+  | 'actionError'
+  | 'opBusy'
+  | 'reconnecting'
+  | 'refresh'
+  | 'triggerOp'
+> &
+  Partial<
+    Pick<UseAicoReleaseResult, 'setMode' | 'modeBusy' | 'clearActionError'>
+  >
+
+/** Both views use the same digest-bound controls. Only the local owner manages modes and rollback. */
+export function AicoReleaseView({
+  aico,
+  linked,
+  host,
+}: {
+  aico: ReleaseControls
+  linked?: UseLinkedReleasesResult
+  host?: string
+}) {
+  const [pinFormOpen, setPinFormOpen] = useState(false)
+  const [pinDraft, setPinDraft] = useState('')
+  const [confirmRollback, setConfirmRollback] = useState(false)
+  const pinInputRef = useRef<HTMLInputElement>(null)
+
   useEffect(() => {
     if (pinFormOpen) pinInputRef.current?.focus()
   }, [pinFormOpen])
-
-  if (!open) return null
-  if (aico.unavailable) return null
 
   if (!aico.status) {
     if (aico.loadError) {
       return (
         <div className={styles.quietRow} role="status">
-          <p className={styles.quiet}>Couldn’t check the Aico release.</p>
+          <p className={styles.quiet}>
+            {host
+              ? `${host} · ${aico.loadError}`
+              : 'Couldn’t check the Aico release.'}
+          </p>
           <button
             type="button"
             className="lantern-btn small"
@@ -110,27 +152,30 @@ export function AicoReleasePanel({
     }
     return (
       <p className={styles.quiet} role="status">
-        Checking the Aico release…
+        {host ? `Checking Aico on ${host}…` : 'Checking the Aico release…'}
       </p>
     )
   }
 
   const release = aico.status
-  const badge = releaseStateBadge(release)
+  const badge = aico.loadError
+    ? { tone: 'unknown', dataState: 'Stale', label: 'Last known version' }
+    : releaseStateBadge(release)
   const installedText = formatInstalledVersion(release)
   const availableText = formatAvailableVersion(release)
   const hasNewerAvailable =
     availableText !== null &&
-    availableText !== release.installed &&
-    (!release.availableCommit ||
-      release.availableCommit !== release.installedCommit)
+    (release.available
+      ? release.available !== release.installed
+      : release.availableCommit !== release.installedCommit)
   const showAvailable =
     availableText !== null &&
     (hasNewerAvailable ||
       release.state === 'Ready to update' ||
       release.state === 'Deferred')
   const opRunning = release.activeOp?.status === 'running' || aico.reconnecting
-  const controlsDisabled = opRunning || aico.modeBusy || aico.opBusy
+  const controlsDisabled =
+    opRunning || aico.modeBusy || aico.opBusy || Boolean(aico.loadError)
   const isPinned = release.mode === 'pinned' || release.state === 'Pinned'
   const showSegmentedModes =
     release.installKind === 'collab-guest' && release.enabled
@@ -148,19 +193,19 @@ export function AicoReleasePanel({
     !release.availableDigest
   const queueDigest =
     updateBlockedByBusy && !isPinned && release.availableDigest
-  const showRollbackButton = release.canRollback && !isPinned
+  const showRollbackButton = !host && release.canRollback && !isPinned
 
   const openPinForm = () => {
     setPinDraft(release.pinReason ?? '')
     setPinFormOpen(true)
     setConfirmRollback(false)
-    aico.clearActionError()
+    aico.clearActionError?.()
   }
 
   const handlePinSubmit = async (event: FormEvent) => {
     event.preventDefault()
     const clean = sanitizePinReason(pinDraft)
-    const updated = await aico.setMode('pinned', clean)
+    const updated = await aico.setMode?.('pinned', clean)
     if (updated) {
       setPinFormOpen(false)
     }
@@ -169,7 +214,7 @@ export function AicoReleasePanel({
   const handleUnpin = async () => {
     setPinFormOpen(false)
     const targetMode = release.enabled ? 'manual' : 'disabled'
-    await aico.setMode(targetMode)
+    await aico.setMode?.(targetMode)
   }
 
   const handleModeClick = async (mode: 'auto' | 'manual' | 'pinned') => {
@@ -180,7 +225,7 @@ export function AicoReleasePanel({
     }
     setPinFormOpen(false)
     if (release.mode === mode) return
-    await aico.setMode(mode)
+    await aico.setMode?.(mode)
   }
 
   const teamParts: string[] = []
@@ -212,7 +257,12 @@ export function AicoReleasePanel({
     >
       <div className={styles.head}>
         <strong className={styles.title}>
-          Aico{release.platform ? ` · ${release.platform}` : ''}
+          Aico
+          {host
+            ? ` · ${host}`
+            : release.platform
+              ? ` · ${release.platform}`
+              : ''}
         </strong>
         <span
           className={`status-chip ${badge.tone}`}
@@ -224,6 +274,22 @@ export function AicoReleasePanel({
       </div>
 
       <div className={styles.metaBlock}>
+        {release.enabled && release.source === 'directory' && (
+          <p className={styles.detailText}>
+            Aico checks a local folder. New releases must be added to that
+            folder.
+          </p>
+        )}
+        {release.enabled && release.source === 'github' && (
+          <p className={styles.detailText}>
+            Signed releases from private GitHub
+          </p>
+        )}
+        {release.source === 'unknown' && (
+          <p className={styles.detailText}>
+            Aico couldn’t identify the update source.
+          </p>
+        )}
         {(installedText || showAvailable) && (
           <div
             className={styles.versionLine}
@@ -238,8 +304,13 @@ export function AicoReleasePanel({
             )}
           </div>
         )}
-        {release.detail && !opRunning && (
+        {release.detail && !opRunning && !aico.loadError && (
           <p className={styles.detailText}>{release.detail}</p>
+        )}
+        {host && isPinned && (
+          <p className={styles.detailText}>
+            Unpin this version in the VM’s local Aico to resume updates.
+          </p>
         )}
         {release.checkedAt &&
           Number.isFinite(Date.parse(release.checkedAt)) && (
@@ -249,13 +320,26 @@ export function AicoReleasePanel({
           )}
       </div>
 
+      {aico.loadError && (
+        <div className={styles.errorBanner} role="alert">
+          Couldn’t refresh Aico. Showing the last result.{' '}
+          <button
+            className="lantern-btn small"
+            type="button"
+            onClick={() => void aico.refresh()}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+
       {release.team && (
         <div className={styles.teamCard} data-testid="aico-team-baseline">
           <div className={styles.teamLine}>
             {teamParts.length > 0 ? (
               <span>{teamParts.join(' · ')}</span>
             ) : (
-              <span>Team rules synced</span>
+              <span>Team rules not yet reported</span>
             )}
           </div>
           <p className={styles.teamHint}>
@@ -281,6 +365,7 @@ export function AicoReleasePanel({
       {!opRunning &&
         release.activeOp?.status === 'done' &&
         release.activeOp.action !== 'install-when-idle' &&
+        release.activeOp.detail !== release.detail &&
         release.activeOp.detail && (
           <p
             className={styles.opDone}
@@ -298,7 +383,9 @@ export function AicoReleasePanel({
           data-testid="aico-release-op-error"
         >
           {release.activeOp.detail ||
-            'The last Aico update didn’t finish. Your previous version is still running.'}
+            (release.activeOp.action === 'check'
+              ? 'The last Aico check didn’t finish.'
+              : 'The last Aico update didn’t finish. Check the installed version before trying again.')}
         </div>
       )}
 
@@ -340,7 +427,11 @@ export function AicoReleasePanel({
 
       <div className={styles.modeRow}>
         <span className={styles.modeLabel}>Update mode</span>
-        {showSegmentedModes ? (
+        {host ? (
+          <span className={styles.modeBadge}>
+            {updateModeLabel[release.mode]}
+          </span>
+        ) : showSegmentedModes ? (
           <div
             className={styles.seg}
             role="group"
@@ -405,7 +496,7 @@ export function AicoReleasePanel({
         )}
       </div>
 
-      {isPinned && !pinFormOpen && (
+      {isPinned && !host && !pinFormOpen && (
         <div className={styles.pinActive} data-testid="aico-pin-summary">
           <div className={styles.pinActiveBody}>
             <strong>
@@ -501,7 +592,7 @@ export function AicoReleasePanel({
               }}
             >
               <RefreshCw size={12} aria-hidden="true" />
-              Check
+              Check for Aico updates
             </button>
           )}
 
@@ -558,13 +649,21 @@ export function AicoReleasePanel({
         </div>
       )}
 
-      {updateBlockedByBusy && (showUpdateButton || showRollbackButton) && (
-        <p className={styles.busyNote} data-testid="aico-release-busy-note">
-          Finish {release.busySessions} active{' '}
-          {release.busySessions === 1 ? 'session' : 'sessions'} before updating.
-          Running sessions aren’t interrupted.
-        </p>
-      )}
+      {updateBlockedByBusy &&
+        !release.queuedInstall &&
+        !isPinned &&
+        (showUpdateButton || showRollbackButton) && (
+          <p className={styles.busyNote} data-testid="aico-release-busy-note">
+            {release.busySessions} open{' '}
+            {release.busySessions === 1 ? 'session' : 'sessions'} including idle
+            terminals.{' '}
+            {showUpdateButton && queueDigest
+              ? 'Install when idle keeps them open and updates Aico after they close.'
+              : showRollbackButton
+                ? 'Roll back is available after they close.'
+                : 'Aico can update after they close.'}
+          </p>
+        )}
 
       {confirmRollback && showRollbackButton && (
         <div
@@ -601,14 +700,14 @@ export function AicoReleasePanel({
         </div>
       )}
 
-      {!linked.unavailable && linked.local?.health && (
+      {linked && !linked.unavailable && linked.local?.health && (
         <MachineHealthDetails
           name={linked.local.name}
           local
           health={linked.local.health}
         />
       )}
-      {!linked.unavailable && linked.peers.length > 0 && (
+      {linked && !linked.unavailable && linked.peers.length > 0 && (
         <div className={styles.peersSection} data-testid="linked-installs">
           <h4 className="lantern-sec">
             Linked installs <span className="n">{linked.peers.length}</span>

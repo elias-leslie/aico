@@ -2,6 +2,7 @@
 
 import {
   Activity,
+  ArrowUp,
   Gauge,
   GitCompare,
   History,
@@ -9,7 +10,7 @@ import {
   UserRound,
 } from 'lucide-react'
 import Link from 'next/link'
-import { lazy, type MouseEvent, Suspense } from 'react'
+import { lazy, type MouseEvent, Suspense, useState } from 'react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useFrame } from './FrameContext'
 import { GlancePopover } from './glance/GlancePopover'
@@ -25,6 +26,9 @@ const LazySystemSection = lazy(() =>
 )
 const LazyGlanceQuota = lazy(() =>
   import('./glance/GlanceQuota').then((mod) => ({ default: mod.GlanceQuota })),
+)
+const LazyGuestUpdates = lazy(() =>
+  import('./GuestUpdates').then((mod) => ({ default: mod.GuestUpdates })),
 )
 
 const SYSTEM_DOT: Record<'ok' | 'warn' | 'failed' | 'pending', string> = {
@@ -117,7 +121,7 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
 /**
  * Unified sidebar footer toolbar:
  * - Owner: [System•] [Changes] [History] [Usage] [Settings] + reserved right-aligned slot for P4a's [↑].
- * - Collaborator: [Changes] + subtle Collaborator badge.
+ * - Collaborator: [Changes] + identity and updates for their own machines.
  */
 export function SidebarFooter({
   rail = false,
@@ -129,6 +133,7 @@ export function SidebarFooter({
 }) {
   const frame = useFrame()
   const auth = useAuthSession()
+  const [guestUpdates, setGuestUpdates] = useState(false)
   const pathname = frame?.pathname ?? '/'
 
   const openHref = (event: MouseEvent<HTMLAnchorElement>, href: string) => {
@@ -186,6 +191,22 @@ export function SidebarFooter({
             </span>
             <span className="status-chip off">Collaborator</span>
           </div>
+        )}
+        <button
+          type="button"
+          aria-label="Aico updates for my machines"
+          title="Aico updates for my machines"
+          className={styles.iconBtn}
+          aria-haspopup="dialog"
+          aria-expanded={guestUpdates}
+          onClick={() => setGuestUpdates(true)}
+        >
+          <ArrowUp size={17} aria-hidden="true" />
+        </button>
+        {guestUpdates && (
+          <Suspense fallback={null}>
+            <LazyGuestUpdates key={auth.email} onOpenChange={setGuestUpdates} />
+          </Suspense>
         )}
       </nav>
     )

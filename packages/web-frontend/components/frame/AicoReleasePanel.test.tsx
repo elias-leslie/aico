@@ -171,6 +171,55 @@ describe('AicoReleasePanel', () => {
     resetAicoReleaseForTest()
   })
 
+  it('checks the actual signed source from Check now and identifies a local folder and rollback-only block', async () => {
+    let checks = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/collab/release')
+          return Response.json(
+            makeGuestRelease(
+              checks
+                ? { source: 'directory', busySessions: 2 }
+                : {
+                    source: 'directory',
+                    state: 'Current',
+                    available: '2-111122223333',
+                    availableDigest: null,
+                    busySessions: 2,
+                    detail: 'Matches the signed release.',
+                  },
+            ),
+          )
+        if (
+          String(input) === '/api/collab/release/check' &&
+          init?.method === 'POST'
+        ) {
+          checks++
+          return Response.json({
+            op: { id: 'check', action: 'check', status: 'done' },
+          })
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+    const { rerender } = render(<AicoReleasePanel open />)
+    expect(await screen.findByText('Matches local folder')).toBeVisible()
+    expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
+      'Roll back',
+    )
+    expect(screen.getByTestId('aico-release-busy-note')).not.toHaveTextContent(
+      /updat/i,
+    )
+    expect(screen.queryByTestId('aico-release-update')).toBeNull()
+    expect(checks).toBe(0)
+    rerender(<AicoReleasePanel open refreshSignal={1} />)
+    expect(
+      await screen.findByRole('button', { name: 'Install when idle' }),
+    ).toBeVisible()
+    expect(checks).toBe(1)
+  })
+
   it('schedules the verified release while busy and cancels the saved selection', async () => {
     const digest = 'b'.repeat(64)
     let status = makeGuestRelease({ availableDigest: digest, busySessions: 1 })
@@ -442,7 +491,7 @@ describe('AicoReleasePanel', () => {
     )
     expect(screen.getByTestId('aico-release-update')).toBeDisabled()
     expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
-      'Finish 2 active sessions before updating.',
+      '2 open sessions including idle terminals.',
     )
 
     // Check works even when sessions are active

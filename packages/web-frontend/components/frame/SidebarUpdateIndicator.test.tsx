@@ -460,7 +460,7 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     expect(screen.getByTestId('update-progress-ring')).toBeInTheDocument()
     runningView.unmount()
 
-    // Pinned stays calmly hidden when no CLI tools are behind
+    // Even without tool updates the guest owner can unpin or check for releases.
     resetAicoReleaseForTest()
     resetProviderUpdatesForTest()
     releaseBody = {
@@ -470,8 +470,9 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
       activeOp: null,
     }
     render(<SidebarUpdateIndicator />)
-    await waitFor(() => {
-      expect(screen.queryByTestId('footer-updates')).toBeNull()
-    })
+    expect(
+      await screen.findByRole('button', { name: 'Updates' }),
+    ).toHaveAttribute('data-update-state', 'idle')
+    expect(screen.queryByTestId('update-available-dot')).toBeNull()
   })
 })

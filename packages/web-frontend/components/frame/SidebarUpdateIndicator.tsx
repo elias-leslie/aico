@@ -19,7 +19,7 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 
 /**
  * Owner-only footer `↑` button mounted in `SidebarFooter`'s `data-slot="footer-updates"`.
- * Hidden until Aico or >=1 tool on an owned hub is behind (or an update is running / failed / settling).
+ * Guest owners can always check their signed release, including while pinned.
  */
 export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
   const enabled = useOwnerQueries()
@@ -29,7 +29,9 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
 
   if (!enabled) return null
   const indicator = combineUpdateIndicators(updates.indicator, aico.status)
-  if (indicator.kind === 'hidden' && !sheetOpen) return null
+  const visible =
+    indicator.kind !== 'hidden' || aico.status?.installKind === 'collab-guest'
+  if (!visible && !sheetOpen) return null
 
   const progressRatio =
     indicator.kind === 'running'
@@ -42,7 +44,7 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
 
   return (
     <>
-      {indicator.kind !== 'hidden' && (
+      {visible && (
         <button
           type="button"
           className={styles.btn}
@@ -51,7 +53,9 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
           aria-haspopup="dialog"
           aria-expanded={sheetOpen}
           data-testid={testId}
-          data-update-state={indicator.kind}
+          data-update-state={
+            indicator.kind === 'hidden' ? 'idle' : indicator.kind
+          }
           onClick={() => {
             setSheetOpen(true)
             if (!updates.isChecking && !updates.activeRun)
