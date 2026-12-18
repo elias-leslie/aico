@@ -100,7 +100,7 @@ type TeamAgentSession = {
 }
 export type TeamAgentTarget =
   | { kind: 'session'; id: string; generation: string; host?: string }
-  | { kind: 'fresh'; host?: string }
+  | { kind: 'fresh'; host?: string; tool?: string }
 
 const teamPath = (project: string) =>
   `/api/projects/${encodeURIComponent(project)}/team`
@@ -117,6 +117,7 @@ export function teamAgents(
     sessions: TeamAgentSession[]
     canStart: boolean
     startOn?: string[]
+    launchTools?: { host?: string; tools: string[] }[]
     localHost?: string
   }>(
     `${teamPath(project)}/agents?${new URLSearchParams({ roomId })}`,

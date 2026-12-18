@@ -112,7 +112,7 @@ export interface ThreadAction {
   references?: ThreadReferenceInput[]
   target?:
     | { kind: 'session'; id: string; generation: string; host?: string }
-    | { kind: 'fresh'; host?: string }
+    | { kind: 'fresh'; host?: string; tool?: string }
   mode?: 'review' | 'work' | 'plan'
   session?: string
 }

@@ -651,6 +651,7 @@ it('distinguishes asking a shared coordinator from starting a project agent on a
       ],
       canStart: false,
       startOn: ['collab-app'],
+      launchTools: [{ host: 'collab-app', tools: ['codex', 'claude-code'] }],
     }),
   )
   type('Test @agent')
@@ -668,12 +669,15 @@ it('distinguishes asking a shared coordinator from starting a project agent on a
     name: 'Start a new agent on collab-app',
   })
   fireEvent.change(picker, { target: { value: vm.getAttribute('value') } })
+  const toolPicker = screen.getByRole('combobox', { name: 'Tool' })
+  expect(toolPicker).toHaveValue('codex')
+  fireEvent.change(toolPicker, { target: { value: 'claude-code' } })
   enter()
   await waitFor(() =>
     expect(send).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'ask-agent',
-        target: { kind: 'fresh', host: 'collab-app' },
+        target: { kind: 'fresh', host: 'collab-app', tool: 'claude-code' },
       }),
     ),
   )

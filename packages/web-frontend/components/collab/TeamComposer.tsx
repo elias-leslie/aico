@@ -32,6 +32,7 @@ import {
   uploadTeamFile,
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
+import { toolName } from '@/lib/history'
 import styles from './TeamComposer.module.css'
 import { agentByline, senderName } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
@@ -244,14 +245,22 @@ export function AgentPicker({
       : agent?.host
         ? 'fresh:' + agent.host
         : (agent?.kind ?? 'pending')
+  const toolsOn = (host?: string) =>
+    choices?.launchTools?.find((source) => source.host === host)?.tools
+  const start = (host?: string) => {
+    const tool = toolsOn(host)?.[0]
+    choose({ kind: 'fresh', ...(host && { host }), ...(tool && { tool }) })
+  }
+  const tools = agent?.kind === 'fresh' ? toolsOn(agent.host) : undefined
   const unavailable =
     choices &&
     agent &&
     (agent.kind === 'session'
       ? !selected
-      : agent.host
-        ? !choices.startOn?.includes(agent.host)
-        : !choices.canStart)
+      : (agent.tool && !tools?.includes(agent.tool)) ||
+        (agent.host
+          ? !choices.startOn?.includes(agent.host)
+          : !choices.canStart))
   const ready = !!agent && !!choices && !unavailable && !query.isError
   useEffect(() => {
     onReady(ready)
@@ -298,13 +307,9 @@ export function AgentPicker({
                 generation: session.generation,
                 ...(session.host && { host: session.host }),
               })
-            else if (host) choose({ kind: 'fresh', host })
-            else
-              choose(
-                value === 'fresh' && choices?.canStart
-                  ? { kind: 'fresh' }
-                  : undefined,
-              )
+            else if (host) start(host)
+            else if (value === 'fresh' && choices?.canStart) start()
+            else if (value === '') choose(undefined)
           }}
         >
           <option value="pending" disabled>
@@ -338,6 +343,21 @@ export function AgentPicker({
           {!context && <option value="">Team only</option>}
         </select>
       </label>
+      {agent?.kind === 'fresh' && tools && !unavailable && (
+        <label>
+          Tool
+          <select
+            value={agent.tool ?? tools[0]}
+            onChange={(event) => choose({ ...agent, tool: event.target.value })}
+          >
+            {tools.map((tool) => (
+              <option key={tool} value={tool}>
+                {toolName(tool)}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <small id={contextId}>
         {empty
           ? 'No project agents or machines are available. Refresh when a machine connects.'
