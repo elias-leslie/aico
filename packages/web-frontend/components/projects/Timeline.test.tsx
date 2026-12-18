@@ -52,7 +52,7 @@ afterEach(() => {
 it('links an invited collaborator to the shared copy and drops the link on project change', async () => {
   const { invitations, select } = show()
   const link = await screen.findByRole('link', {
-    name: 'Review shared timeline',
+    name: 'Review timeline snapshot',
   })
   expect(link).toHaveAttribute(
     'href',
@@ -69,7 +69,7 @@ it('links an invited collaborator to the shared copy and drops the link on proje
   )
   await screen.findByText('No commits yet')
   expect(
-    screen.queryByRole('link', { name: 'Review shared timeline' }),
+    screen.queryByRole('link', { name: 'Review timeline snapshot' }),
   ).toBeNull()
 })
 
@@ -83,7 +83,7 @@ it.each([
     await screen.findByText('No commits yet')
     expect(invitations).not.toHaveBeenCalled()
     expect(
-      screen.queryByRole('link', { name: 'Review shared timeline' }),
+      screen.queryByRole('link', { name: 'Review timeline snapshot' }),
     ).toBeNull()
   },
 )

@@ -62,6 +62,13 @@ it('shows the snapshot and opens a suggestion from the marker without posting a 
   const slider = await screen.findByRole('slider', {
     name: 'Suggest a date for Design review',
   })
+  expect(
+    screen.getByRole('heading', { name: 'Timeline snapshot' }),
+  ).toBeVisible()
+  expect(screen.getByRole('link', { name: 'Open project' })).toHaveAttribute(
+    'href',
+    '/projects?id=orchard&tab=roadmap',
+  )
   expect(screen.getByText('As of Dec 14, 2026')).toBeVisible()
   expect(screen.getByText('Done · Dec 13, 2026')).toBeVisible()
   expect(screen.getByText('Tentative · Dec 20, 2026')).toBeVisible()

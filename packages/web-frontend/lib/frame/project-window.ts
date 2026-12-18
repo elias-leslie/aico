@@ -1,3 +1,4 @@
+import type { MouseEvent } from 'react'
 import { canOpenSideWindow } from '../utils/device'
 
 const projectWindow = '/projects/window'
@@ -48,4 +49,16 @@ export function openProjectWindow(href: string): boolean {
     // Popups may be blocked or the named window may have left this origin.
     return false
   }
+}
+
+export function followProject(event: MouseEvent<HTMLAnchorElement>) {
+  if (
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey ||
+    event.button !== 0
+  )
+    return
+  if (openProjectWindow(event.currentTarget.href)) event.preventDefault()
 }

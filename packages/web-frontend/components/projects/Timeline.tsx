@@ -178,7 +178,7 @@ function TimelineInvitation({ project }: { project: string }) {
   return (
     <div className={styles.lane}>
       <Link
-        className="lantern-btn primary"
+        className="lantern-btn ghost"
         href={
           '/review-timeline?project=' +
           id +
@@ -188,7 +188,7 @@ function TimelineInvitation({ project }: { project: string }) {
         prefetch={false}
       >
         <CalendarDays size={17} aria-hidden="true" />
-        Review shared timeline
+        Review timeline snapshot
       </Link>
     </div>
   )

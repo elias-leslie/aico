@@ -5,29 +5,17 @@ import {
   isLocalAddress,
 } from '@aico/shared/project-environment'
 import Link from 'next/link'
-import { type MouseEvent, useState } from 'react'
+import { useState } from 'react'
 import type {
   ServiceComponent,
   ServiceEntry,
   ServiceState,
   ServiceTier,
 } from '@/lib/api/services'
-import { openProjectWindow } from '@/lib/frame/project-window'
+import { followProject } from '@/lib/frame/project-window'
 import { useServiceChange } from '@/lib/hooks/use-services'
 import { ServiceActionDialog } from './ServiceActionDialog'
 import styles from './ServicesDirectory.module.css'
-
-function followProject(event: MouseEvent<HTMLAnchorElement>) {
-  if (
-    event.metaKey ||
-    event.ctrlKey ||
-    event.shiftKey ||
-    event.altKey ||
-    event.button !== 0
-  )
-    return
-  if (openProjectWindow(event.currentTarget.href)) event.preventDefault()
-}
 
 export const tiers: Record<ServiceTier, string> = {
   live: 'Live',

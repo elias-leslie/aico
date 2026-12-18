@@ -7,6 +7,7 @@ import { type FormEvent, Suspense, useEffect, useRef, useState } from 'react'
 import { MilestoneTimeline } from '@/components/projects/MilestoneTimeline'
 import { formatDateLong } from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
+import { followProject } from '@/lib/frame/project-window'
 import css from './page.module.css'
 
 interface Snapshot {
@@ -203,7 +204,7 @@ function Editor({
   )
 }
 
-function Review({ endpoint }: { endpoint: string }) {
+function Review({ endpoint, project }: { endpoint: string; project: string }) {
   const [editing, setEditing] = useState<Suggestion>()
   const [status, setStatus] = useState<string>()
   const query = useQuery({
@@ -251,7 +252,21 @@ function Review({ endpoint }: { endpoint: string }) {
       )}
       <header>
         <strong>{data.project}</strong>
-        <h1>Project timeline</h1>
+        <h1>Timeline snapshot</h1>
+        {!data.preview && (
+          <p>
+            This copy shows the dates when it was shared.{' '}
+            <a
+              className="lantern-btn ghost"
+              href={
+                '/projects?id=' + encodeURIComponent(project) + '&tab=roadmap'
+              }
+              onClick={followProject}
+            >
+              Open project
+            </a>
+          </p>
+        )}
         {!hasTargets && <p>As of {formatDateLong(data.asOf)}</p>}
       </header>
       <MilestoneTimeline
@@ -342,7 +357,7 @@ function SharedLink() {
     encodeURIComponent(project) +
     '/milestones/shared/' +
     encodeURIComponent(id)
-  return <Review key={endpoint} endpoint={endpoint} />
+  return <Review key={endpoint} endpoint={endpoint} project={project} />
 }
 
 export default function Page() {
