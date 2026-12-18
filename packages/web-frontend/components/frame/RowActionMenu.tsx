@@ -210,6 +210,7 @@ export function RowActionMenu({
   label,
   title,
   items,
+  feedback,
   subview,
   tooltipId,
   onClose,
@@ -219,6 +220,7 @@ export function RowActionMenu({
   label: string
   title?: string
   items: readonly RowActionItem[]
+  feedback?: string
   /** Optional inline subview (e.g. Check in later panel) shown in place of items. */
   subview?: ReactNode
   /** A passive preview beside the row. Keep keyboard focus on the trigger. */
@@ -396,6 +398,11 @@ export function RowActionMenu({
                 </button>
               </div>
             ))}
+            {feedback && (
+              <div className={styles.feedback} role="status">
+                {feedback}
+              </div>
+            )}
           </>
         )}
       </div>

@@ -8,6 +8,18 @@ Inspect the private preview routes, repositories, configuration, prerequisites a
 
 Record guest instructions in the maintained onboarding source. Check managed tests separately from installed versions, real agent evidence and operator approvals. Preserve active sessions throughout.
 
+## Referring to another session
+
+Open the other session’s menu and choose **Mention in current draft**. Check the name and session ID before sending. **Copy session reference** lets you paste the same details elsewhere. Neither action grants access or includes messages.
+
+## Recovering from an offline collaborator
+
+On December 18 the hub retained the Team request, a finished work record and the last known Tether status. The managed guest had no independent copy of the local session or checkout here. The shared branch and the deployed revision both still pointed to the previous site. A finished work record releases the claim. It does not establish that a commit or build reached another machine.
+
+Check the Team thread, `st -P PROJECT records list --kind work --history`, the shared branch, and the deployment receipt separately. For enrolled machines also check [project protection](../project-protection.md). `aico shift` and the work mirror cover full machines. When the guest returns, compare its local commits, uncommitted work and original decisions before reconciling. Preserve both copies.
+
+For offline continuation, keep the agreed behavior, open issues, tests and exact revision with the project. Pair that with a separately verified copy of selected work. Keep personal transcripts and credentials out of shared records.
+
 ## Checks and use
 
 - A managed guest can have a working terminal link without sharing the hub's web database. Ordinary `st sessions send` can then return access denied. Check `st sessions coordinate --help` on both installations and use the approved pair below. Retrying a denied send, adding database permissions or switching to email is not a remedy.

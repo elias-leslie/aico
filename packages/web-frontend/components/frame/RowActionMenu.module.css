@@ -74,6 +74,14 @@
   border-top: 1px solid rgb(var(--glass-rgb) / 0.08);
 }
 
+.feedback {
+  padding: 6px 10px;
+  color: var(--mist);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .item {
   display: flex;
   align-items: center;

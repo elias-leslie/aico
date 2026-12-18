@@ -3,8 +3,10 @@
 import { QueryClientContext } from '@tanstack/react-query'
 import { clsx } from 'clsx'
 import {
+  AtSign,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   PanelsTopLeft,
   Pencil,
@@ -34,6 +36,7 @@ import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { timesLabel } from '@/lib/hooks/use-check-ins'
 import { useClock } from '@/lib/hooks/use-clock'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
+import { addToDraft, currentDraft, type DraftTarget } from '@/lib/insert-chat'
 import {
   getSlotSessionId,
   type PaneSlot,
@@ -45,6 +48,7 @@ import { CheckInPanel } from '../CheckInPanel'
 import { ConfirmationDialog } from '../ConfirmationDialog'
 import { SessionJoinPanel, sessionJoinTarget } from '../collab/SessionJoinPanel'
 import { alsoRunningText, alsoRunningTip, useTeamFolds } from '../SessionList'
+import { useFrame } from './FrameContext'
 import { pinKeyOf } from './project-tree'
 import { usePopoverClose } from './RailPopover'
 import {
@@ -111,6 +115,7 @@ export function SessionRow({
   const { isCollaborator } = auth
   const live = useLiveSessions()
   const now = useClock(30_000)
+  const frame = useFrame()
   const closePopover = usePopoverClose()
   const folds = useTeamFolds(false)
   const pinnedStore = usePinnedSessions()
@@ -140,6 +145,8 @@ export function SessionRow({
     pinnedStore.isPinned(pinKey) || pinnedStore.isPinned(entry.id)
 
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
+  const [draft, setDraft] = useState<DraftTarget | null>(null)
+  const [feedback, setFeedback] = useState('')
   const [menuView, setMenuView] = useState<'actions' | 'check-in' | 'join'>(
     'actions',
   )
@@ -227,11 +234,15 @@ export function SessionRow({
       : undefined
 
   const openMenu = useCallback((anchor: MenuAnchor) => {
+    setDraft(currentDraft())
+    setFeedback('')
     setMenuView('actions')
     setMenuAnchor(anchor)
   }, [])
   const closeMenu = useCallback(() => {
     setMenuAnchor(null)
+    setDraft(null)
+    setFeedback('')
     setMenuView('actions')
   }, [])
   const trigger = useRowActionTrigger(openMenu, !renaming)
@@ -376,6 +387,56 @@ export function SessionRow({
         },
       },
     ]
+    if (sessionId && menuAnchor) {
+      // A collaborator can name a session. Keep it a single line of plain
+      // text even when copied outside Aico or pasted into an agent.
+      const address = slot.host ? `${sessionId}@${slot.host}` : sessionId
+      const reference = ['Aico', 'session', address, label].map((part) =>
+        part.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]+/gu, ' ').trim(),
+      )
+      if (draft && draft.id !== sessionId) {
+        items.push({
+          id: 'mention',
+          label: 'Mention in current draft',
+          title: `Add the name and session ID to “${draft.name}” without sending`,
+          icon: (
+            <AtSign className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+          ),
+          keepOpen: true,
+          onSelect: async () => {
+            setDraft(null)
+            try {
+              await addToDraft(reference, false, draft)
+              closeMenu()
+              closePopover?.()
+              if (frame?.sheetOpen) frame.close()
+            } catch (error) {
+              setFeedback(
+                error instanceof Error
+                  ? error.message
+                  : 'Check the draft before trying again.',
+              )
+            }
+          },
+        })
+      }
+      items.push({
+        id: 'copy-reference',
+        label: 'Copy session reference',
+        icon: <Copy className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
+        keepOpen: true,
+        onSelect: async () => {
+          try {
+            await navigator.clipboard.writeText(reference.join(' '))
+            setFeedback('Session name and ID copied.')
+          } catch {
+            setFeedback(
+              `Select and copy this reference. ${reference.join(' ')}`,
+            )
+          }
+        },
+      })
+    }
     if (canRename) {
       items.push({
         id: 'rename',
@@ -436,10 +497,15 @@ export function SessionRow({
     canRename,
     canShare,
     checkInUnavailable,
+    closeMenu,
     closePopover,
     ctx,
+    draft,
+    frame,
     isCollaborator,
     isPinned,
+    label,
+    menuAnchor,
     name,
     pinKey,
     pinnedStore,
@@ -607,6 +673,7 @@ export function SessionRow({
         label={`Actions for ${name}`}
         title={name}
         items={menuItems}
+        feedback={feedback}
         subview={
           menuView === 'join' && joinSession ? (
             <SessionJoinPanel

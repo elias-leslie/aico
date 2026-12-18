@@ -12,7 +12,7 @@ import { fetchCapture, uploadCapture } from '@/lib/api/captures'
 import type { ChatView } from '@/lib/chat'
 import { setFilesOpener } from '@/lib/files-opener'
 import { useShownSessionInput } from '@/lib/frame/session-input'
-import { addToDraft } from '@/lib/insert-chat'
+import { addToDraft, currentDraft } from '@/lib/insert-chat'
 import { ChatSession } from './ChatSession'
 
 vi.mock('@/lib/api/captures', async (original) => ({
@@ -191,6 +191,7 @@ describe('desktop chat', () => {
     const { fetcher } = show(chat, vi.fn())
     const badge = renderHook(() => useShownSessionInput(chat.id)).result
     expect(badge.current).toBe('join')
+    expect(currentDraft()).toBeNull()
     expect(screen.getByText('First question')).toBeInTheDocument()
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.queryByLabelText('Session menu')).toBeNull()
@@ -265,6 +266,35 @@ describe('desktop chat', () => {
     const heading = screen.getByRole('heading', { level: 1 })
     expect(heading).toHaveTextContent('Letters')
     expect(heading).toHaveTextContent(chat.title)
+  })
+
+  it('adds a session to a writable draft without a send, and rejects it once disconnected', async () => {
+    const chat = view({ draft: 'Check' })
+    const { fetcher } = show(chat)
+    const draft = currentDraft()
+    if (!draft) throw new Error('No active chat draft')
+    expect(draft.id).toBe(chat.id)
+    await expect(addToDraft(['other tab'], true, draft)).rejects.toThrow(
+      /draft changed/,
+    )
+    await act(async () => {
+      await addToDraft(
+        ['Aico', 'session', 'a1b2c3d4', 'Fairfax research'],
+        false,
+        draft,
+      )
+    })
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue(
+      'Check Aico session a1b2c3d4 "Fairfax research" ',
+    )
+    act(() => Stream.current.onerror?.())
+    expect(currentDraft()).toBeNull()
+    await expect(addToDraft(['again'], false, draft)).rejects.toThrow(
+      /draft changed/,
+    )
+    expect(
+      fetcher.mock.calls.some(([url]) => String(url).endsWith('/send')),
+    ).toBe(false)
   })
 
   it('appends image references to an existing draft, preserving its attachments without a send', async () => {

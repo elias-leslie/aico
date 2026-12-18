@@ -140,6 +140,8 @@ function ChatSessionBody({
           return true
         }
       : undefined,
+    disconnected || revoked || opened.isError ? null : id,
+    generation,
   )
   useEffect(() => {
     if (chat?.state && chat.state !== 'working') setModel('')

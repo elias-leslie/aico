@@ -12,7 +12,7 @@ import { openFiles } from '@/lib/files-opener'
 import { useShownSessionInput } from '@/lib/frame/session-input'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
-import { addToDraft } from '@/lib/insert-chat'
+import { addToDraft, currentDraft } from '@/lib/insert-chat'
 import { type ActiveSession, fromPane, fromSession } from '@/lib/utils/slot'
 import {
   getWorkbenchDockState,
@@ -587,6 +587,70 @@ describe('SessionView', () => {
     ])
     ;(headers[0]?.onReset as () => void)?.()
     expect(onReset).toHaveBeenCalledWith(list[0])
+  })
+
+  it('mentions an offline session in the open agent draft and stops on access or run changes', async () => {
+    const onSelect = vi.fn()
+    const source = fromSession(
+      session('deadbeef', {
+        host: 'team-mac',
+        name: 'Fairfax\r\nreview\x1b[201~',
+      }),
+      { as: 'adhoc', place: 'free' },
+    )
+    source.hostState = 'offline'
+    const [row] = foldSessionEntries(sortSessionEntries([source]))
+    const page = (generation: string, mode = 'codex') => (
+      <>
+        <SessionView
+          sessions={[
+            fromSession(session('agent', { mode, generation }), {
+              as: 'adhoc',
+              place: 'free',
+            }),
+          ]}
+          activeSessionId="agent"
+          fontSize={14}
+          terminalStatuses={new Map([['agent', 'connected']])}
+        />
+        <SessionRow row={row} ctx={{ onSelect }} />
+      </>
+    )
+    const { rerender } = render(page('run-1'))
+    const open = () =>
+      fireEvent.contextMenu(screen.getByTestId('project-session'))
+    const mention = () =>
+      screen.getByRole('menuitem', { name: 'Mention in current draft' })
+    open()
+    expect(mention()).toHaveAttribute('title', expect.stringContaining('agent'))
+    fireEvent.click(mention())
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
+    expect(sizeHolderHooks.paste).toHaveBeenCalledExactlyOnceWith(
+      'agent',
+      ' Aico session deadbeef@team-mac "Fairfax review [201~" ',
+    )
+    open()
+    rerender(page('run-2'))
+    fireEvent.click(mention())
+    expect(await screen.findByText(/active draft changed/)).toBeVisible()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    open()
+    act(() =>
+      sizeHolderHooks.accessChange?.({
+        mode: 'watch',
+        canJoin: true,
+        owner: null,
+      }),
+    )
+    fireEvent.click(mention())
+    expect(await screen.findByText(/active draft changed/)).toBeVisible()
+    expect(currentDraft()).toBeNull()
+    act(() => sizeHolderHooks.accessChange?.(null))
+    rerender(page('run-3', 'shell'))
+    expect(currentDraft()).toBeNull()
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(sizeHolderHooks.paste).toHaveBeenCalledTimes(1)
+    sizeHolderHooks.paste.mockClear()
   })
 
   it('inserts several references in one paste to the now active session, never sending Enter', async () => {

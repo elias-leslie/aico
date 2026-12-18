@@ -544,6 +544,13 @@ export function SessionView({
           return handle.inputArrived()
         }
       : undefined,
+    authStatus === 'ready' &&
+      session?.mode &&
+      session.mode !== 'shell' &&
+      !signInTool
+      ? inputSession
+      : null,
+    session?.liveGeneration,
   )
   useEffect(() => {
     onInputSessionChange?.(inputSession, temporaryJoin)
