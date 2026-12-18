@@ -162,7 +162,9 @@ describe('useTerminalScrolling', () => {
     wheel(-100, { ctrlKey: true })
     wheel(-3)
     expect(send).not.toHaveBeenCalled()
-    wheel(-17)
+    wheel(-97)
+    expect(send).not.toHaveBeenCalled()
+    wheel(-100)
     wheel(1, { deltaMode: 1 })
     container.dispatchEvent(createTouchEvent('touchstart', 100))
     container.dispatchEvent(createTouchEvent('touchmove', 320))
@@ -172,6 +174,46 @@ describe('useTerminalScrolling', () => {
     expect(send.mock.calls).toEqual([['\x1b[5~'], ['\x1b[6~'], ['\x1b[5~']])
     clean.wheelCleanup()
     clean.touchCleanup()
+  })
+
+  it('accumulates a smooth desktop Codex gesture in viewport units and keeps wheel clicks', () => {
+    const send = vi.fn()
+    const container = document.createElement('div')
+    Object.defineProperty(container, 'clientHeight', { value: 400 })
+    const terminal = {
+      buffer: { active: { type: 'alternate' } },
+      modes: { mouseTrackingMode: 'none' },
+      rows: 20,
+    }
+    const { result } = renderHook(() =>
+      useTerminalScrolling({
+        wsRef: { current: { readyState: WebSocket.OPEN, send } } as never,
+        terminalRef: { current: terminal } as never,
+        sessionMode: 'codex',
+        isMobile: false,
+      }),
+    )
+    const clean = result.current.setupScrolling(container)
+    const wheel = (deltaY: number, deltaMode = 0) =>
+      container.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaMode }))
+    for (let i = 0; i < 20; i++) wheel(-20)
+    expect(send.mock.calls).toEqual([['\x1b[5~'], ['\x1b[5~']])
+    send.mockClear()
+    wheel(-90)
+    wheel(-90)
+    wheel(30)
+    expect(send).not.toHaveBeenCalled()
+    wheel(100)
+    wheel(120)
+    wheel(-3, 1)
+    wheel(1, 2)
+    expect(send.mock.calls).toEqual([
+      ['\x1b[6~'],
+      ['\x1b[6~'],
+      ['\x1b[5~'],
+      ['\x1b[6~'],
+    ])
+    clean.wheelCleanup()
   })
 
   it('routes desktop wheel scrolling through xterm scrollLines on normal screen', () => {

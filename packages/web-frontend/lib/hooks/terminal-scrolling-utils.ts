@@ -25,6 +25,15 @@ const WHEEL_DELTA_MODE_PAGE = 2
 const MOBILE_TOUCH_SCROLL_SENSITIVITY = 2
 const DESKTOP_WHEEL_LINE_HEIGHT_PX = 14
 const SCROLL_SPEED_MULTIPLIER = 2
+// Chromium reports ordinary wheel notches in pixels on some platforms.
+const WHEEL_NOTCH_PX = new Set([100, 120])
+
+/** Match the page gesture on touch. Line/page events and wheel detents
+ * are discrete, while a continuous device may emit dozens of pixel events. */
+export function codexPageStep(event: WheelEvent, height: number): number {
+  if (event.deltaMode || WHEEL_NOTCH_PX.has(Math.abs(event.deltaY))) return 0
+  return Math.max(SCROLL_THRESHOLD, height / SCROLL_SPEED_MULTIPLIER)
+}
 
 // ---------------------------------------------------------------------------
 // Terminal state queries

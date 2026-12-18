@@ -213,6 +213,17 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     }
   }
 
+  function requestActor(id: string, user?: RequestUser) {
+    try {
+      const who = actor(id, user)
+      if (!who) throw denied()
+      return who
+    } catch (error) {
+      if (error instanceof RecordsBlocked) throw new HttpError(409, unavailable().message)
+      throw error
+    }
+  }
+
   function status(id: string, user?: RequestUser, planOnly = false) {
     let current: Actor | undefined
     let blocked = false
@@ -497,7 +508,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     if (!ctx.query.has('session')) return ctx.user
     if (!sessionUser) throw denied()
     const user = await sessionUser(ctx, ctx.params.id)
-    if (user.role === 'collaborator' && !project(ctx.params.id)) throw denied()
+    if (user.role === 'collaborator' && ctx.req.method === 'GET') requestActor(ctx.params.id, user)
     return user
   }
   router.on(
@@ -515,15 +526,8 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       const forwarded = guestPlan?.(ctx, body)
       if (forwarded) return forwarded
       const user = await caller(ctx)
-      let who: Actor | undefined
-      try {
-        who = actor(id, user)
-      } catch (error) {
-        if (error instanceof RecordsBlocked) throw new HttpError(409, error.message)
-        throw error
-      }
+      const who = requestActor(id, user)
       if (
-        !who ||
         body.kind === 'message' ||
         (body.kind === 'comment' && objectBody(body.data ?? {}).source === 'team-thread')
       )
@@ -577,8 +581,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     // Return only shared Plan heads. No record history, private milestones,
     // review decisions or unrelated project records cross the guest link.
     guestPlan(id: string, user: RequestUser, change?: Record<string, unknown>) {
-      const who = actor(id, user)
-      if (!who) throw denied()
+      const who = requestActor(id, user)
       if (change) {
         if (change.kind !== 'milestone' || (change.action !== 'save' && change.action !== 'remove'))
           throw denied()

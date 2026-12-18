@@ -41,11 +41,18 @@ export function UploadProgressToast({ progress }: UploadProgressToastProps) {
 
 interface UploadErrorToastProps {
   message: string
+  partial?: UploadDone | null
   onDismiss?: () => void
 }
 
+const uploadLabel = (upload: UploadDone) =>
+  upload.host
+    ? `Sent ${upload.name} to ${sessionHostLabel(upload.host)}`
+    : `Uploaded ${upload.name}`
+
 export function UploadErrorToast({
   message,
+  partial,
   onDismiss,
 }: UploadErrorToastProps) {
   return (
@@ -62,7 +69,19 @@ export function UploadErrorToast({
           strokeWidth={1.7}
           style={{ color: 'var(--ember)' }}
         />
-        <span className="flex-1 text-[13px]">{message}</span>
+        <div className="min-w-0 flex-1 break-words text-[13px]">
+          {message}
+          {partial && (
+            <>
+              <p className="m-0 mt-1">
+                {uploadLabel(partial)}. No paths pasted.
+              </p>
+              <p className="m-0 mt-1 break-all font-mono text-xs">
+                {partial.path}
+              </p>
+            </>
+          )}
+        </div>
         {onDismiss && (
           <button
             type="button"
@@ -102,9 +121,7 @@ export function UploadDoneToast({
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1 text-[13px]">
           <p className="m-0 break-words" dir="auto">
-            {upload.host
-              ? `Sent ${upload.name} to ${sessionHostLabel(upload.host)}`
-              : `Uploaded ${upload.name}`}
+            {uploadLabel(upload)}
           </p>
           <p
             className="m-0 mt-1 break-all text-xs"

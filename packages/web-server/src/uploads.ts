@@ -3,11 +3,12 @@
 // name, and its `~/…` path is typed for the agent. Types are sniffed from the
 // content, not taken from the browser's word; maintenance deletes old ones.
 
+import { isUtf8 } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readdir, rmdir, unlink, writeFile } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { homedir } from 'node:os'
-import { join, relative } from 'node:path'
+import { extname, join, relative } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import type { TetherClient } from '@aico/tether-client'
 import {
@@ -20,6 +21,7 @@ import type { UploadConfig } from './config'
 import { RAW, type Router, sendJson } from './http'
 import { type Lifecycle, tetherCall } from './lifecycle'
 import type { SessionControl } from './session-control'
+import type { WebSession } from './sessions'
 import { HttpError } from './tether'
 import {
   canAccessHost,
@@ -29,6 +31,7 @@ import {
   isOwnSession,
   type RequestUser,
   sessionVisibilityFor,
+  type UserDirectory,
 } from './users'
 
 const ALLOWED_MIME_TYPES = [
@@ -81,7 +84,15 @@ export function detectMimeType(content: Uint8Array, claimed: string): string | n
   return null
 }
 
-function validateMimeType(content: Uint8Array, claimed: string): string {
+function validateMimeType(content: Uint8Array, file: File): string {
+  let claimed = file.type || 'application/octet-stream'
+  // Multipart encodes an unknown browser MIME type as octet-stream. Only
+  // infer an already supported text type, and only from actual text bytes.
+  if (claimed === 'application/octet-stream') {
+    const extension = extname(file.name).toLowerCase()
+    const inferred = [...TEXT_MIME_TYPES].find((type) => MIME_TO_EXTENSION[type] === extension)
+    if (inferred && !content.includes(0) && isUtf8(content)) claimed = inferred
+  }
   if (!ALLOWED_MIME_TYPES.includes(claimed))
     throw new HttpError(
       400,
@@ -174,6 +185,7 @@ export interface UploadTargets {
   checkAccess?(
     sessionId: string,
     user: RequestUser,
+    refresh: () => RequestUser,
   ): Promise<(remote: RemoteHost | null) => Promise<void>>
   /** Tests pass a fake for the ssh send. */
   send?: typeof uploadToHost
@@ -187,23 +199,53 @@ export function uploadTargets(
   allowLocalInteractiveCollab?: boolean,
   control?: SessionControl,
 ): UploadTargets {
+  const access = (session: WebSession, user: RequestUser) => {
+    if (!canAccessProject(user, session.project_id)) {
+      throw new HttpError(
+        403,
+        session.project_id
+          ? `Access to project ${session.project_id} is not granted`
+          : 'Access to ad-hoc sessions requires access to all projects',
+      )
+    }
+    if (!canAccessHost(user, session.host, localHostName)) {
+      const target = session.host?.trim() || localHostName?.trim() || 'this host'
+      throw new HttpError(403, `Access to host ${target} is not granted`)
+    }
+    const joined = control?.uploadAccess(user, session)
+    if (joined) return joined
+    if (!user.permissions.interactiveTerminals)
+      throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
+    if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
+      throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
+    }
+    if (
+      !canCollaboratorInteractOnHost(user, session.host, {
+        localHostName,
+        allowLocalInteractiveCollab,
+      })
+    ) {
+      const target = session.host?.trim() || localHostName?.trim() || 'this host'
+      throw new HttpError(
+        403,
+        `Interactive collaborator access is not allowed on personal host ${target}`,
+      )
+    }
+    if (
+      user?.multiUser &&
+      user.role !== 'owner' &&
+      !isOwnSession(user, session.owner_email) &&
+      sessionVisibilityFor(user, session.project_id) !== 'join'
+    ) {
+      throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
+    }
+    return null
+  }
   return {
-    async checkAccess(sessionId, user) {
+    async checkAccess(sessionId, user, refresh) {
       const session = await life.getSession(sessionId)
-      if (!canAccessProject(user, session.project_id)) {
-        throw new HttpError(
-          403,
-          session.project_id
-            ? `Access to project ${session.project_id} is not granted`
-            : 'Access to ad-hoc sessions requires access to all projects',
-        )
-      }
-      if (!canAccessHost(user, session.host, localHostName)) {
-        const target = session.host?.trim() || localHostName?.trim() || 'this host'
-        throw new HttpError(403, `Access to host ${target} is not granted`)
-      }
-      const joined = control?.uploadAccess(user, session)
-      const recheck = async (remote: RemoteHost | null) => {
+      const joined = access(session, user)
+      return async (remote) => {
         const current = await life.getSession(sessionId)
         if (
           current.host !== session.host ||
@@ -211,37 +253,11 @@ export function uploadTargets(
           current.generation !== session.generation ||
           current.owner_email !== session.owner_email ||
           current.project_id !== session.project_id ||
-          (joined && control?.uploadAccess(user, current) !== joined)
+          current.peer ||
+          access(current, refresh()) !== joined
         )
           throw new HttpError(403, 'The session or sharing changed. The file was not sent.')
       }
-      if (joined) return recheck
-      if (!user.permissions.interactiveTerminals)
-        throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
-      if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
-        throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
-      }
-      if (
-        !canCollaboratorInteractOnHost(user, session.host, {
-          localHostName,
-          allowLocalInteractiveCollab,
-        })
-      ) {
-        const target = session.host?.trim() || localHostName?.trim() || 'this host'
-        throw new HttpError(
-          403,
-          `Interactive collaborator access is not allowed on personal host ${target}`,
-        )
-      }
-      if (
-        user?.multiUser &&
-        user.role !== 'owner' &&
-        !isOwnSession(user, session.owner_email) &&
-        sessionVisibilityFor(user, session.project_id) !== 'join'
-      ) {
-        throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
-      }
-      return recheck
     },
     async hostOf(sessionId) {
       const session = await life.getSession(sessionId)
@@ -271,6 +287,7 @@ export function registerUploadRoutes(
   targets?: UploadTargets,
   localHostName?: string,
   allowLocalInteractiveCollab?: boolean,
+  users?: () => UserDirectory | undefined,
 ): void {
   const limiter = new RateLimiter()
 
@@ -284,32 +301,50 @@ export function registerUploadRoutes(
     async (ctx) => {
       const sessionId = ctx.query.get('session_id')
       let recheck: ((remote: RemoteHost | null) => Promise<void>) | undefined
-      if (ctx.user?.multiUser && ctx.user.role !== 'owner') {
-        if (sessionId) {
+      if (ctx.user?.multiUser) {
+        const user = ctx.user
+        // Uploads can outlast a permission change. Resolve the authenticated
+        // address again after reading the body and looking up the destination.
+        const refresh = () => {
+          if (user.mode === 'local') return user
+          const latest = users?.()?.resolve({ viaCloudflare: true, email: user.email })
+          if (!latest?.ok || !latest.user.multiUser || latest.user.role !== user.role)
+            throw new HttpError(403, 'Your access changed. The file was not sent.')
+          return latest.user
+        }
+        if (user.role === 'owner') {
+          recheck = async () => {
+            refresh()
+          }
+        } else if (sessionId) {
           if (!targets?.checkAccess) throw new HttpError(403, 'Session access is unavailable')
-          recheck = await targets.checkAccess(sessionId, ctx.user)
+          recheck = await targets.checkAccess(sessionId, user, refresh)
         } else {
-          if (ctx.user.permissions?.interactiveTerminals !== true)
-            throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
-          if (ctx.user.permissions?.projects !== 'all') {
-            throw new HttpError(403, 'session_id is required when project access is restricted')
+          const local = (actor: RequestUser) => {
+            if (actor.permissions?.interactiveTerminals !== true)
+              throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
+            if (actor.permissions?.projects !== 'all') {
+              throw new HttpError(403, 'session_id is required when project access is restricted')
+            }
+            if (!canAccessHost(actor, null, localHostName)) {
+              const target = localHostName?.trim() || 'this host'
+              throw new HttpError(403, `Access to host ${target} is not granted`)
+            }
+            if (
+              !canCollaboratorInteractOnHost(actor, null, {
+                localHostName,
+                allowLocalInteractiveCollab,
+              })
+            ) {
+              const target = localHostName?.trim() || 'this host'
+              throw new HttpError(
+                403,
+                `Interactive collaborator access is not allowed on personal host ${target}`,
+              )
+            }
           }
-          if (!canAccessHost(ctx.user, null, localHostName)) {
-            const target = localHostName?.trim() || 'this host'
-            throw new HttpError(403, `Access to host ${target} is not granted`)
-          }
-          if (
-            !canCollaboratorInteractOnHost(ctx.user, null, {
-              localHostName,
-              allowLocalInteractiveCollab,
-            })
-          ) {
-            const target = localHostName?.trim() || 'this host'
-            throw new HttpError(
-              403,
-              `Interactive collaborator access is not allowed on personal host ${target}`,
-            )
-          }
+          local(user)
+          recheck = async () => local(refresh())
         }
       }
       if (!limiter.allow(ctx.req.socket.remoteAddress ?? '')) {
@@ -320,7 +355,7 @@ export function registerUploadRoutes(
       const file = await readUpload(ctx.req, config)
       const content = new Uint8Array(await file.arrayBuffer())
       if (content.length === 0) throw new HttpError(400, 'Empty file not allowed')
-      const mime = validateMimeType(content, file.type || 'application/octet-stream')
+      const mime = validateMimeType(content, file)
       const filename = `${randomUUID()}${MIME_TO_EXTENSION[mime] ?? ''}`
       // A session on another host reads files there: send it the file, not this computer.
       const remote = sessionId && targets ? await targets.hostOf(sessionId) : null

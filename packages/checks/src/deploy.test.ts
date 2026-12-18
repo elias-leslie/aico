@@ -464,6 +464,26 @@ function guestStatus() {
   return { ctx, status, out, err, last, responses, run, source, path }
 }
 
+it.each(['darwin', 'linux'])(
+  'locates GitHub CLI on %s without inheriting an agent path',
+  async (platform) => {
+    const { status, last } = guestStatus()
+    vi.stubEnv('PATH', '/tmp/untrusted-fixture-only')
+    const previous = Object.getOwnPropertyDescriptor(process, 'platform')
+    if (!previous) throw new Error('Expected a Node platform')
+    try {
+      Object.defineProperty(process, 'platform', { value: platform })
+      await status('--target', 'mine', '--json')
+      expect(last().state).toBe('source_on_remote')
+      const path = gh.mock.calls.at(-1)?.[1].env.PATH
+      expect(path).not.toContain('fixture-only')
+      expect(path.split(':').includes('/opt/homebrew/bin')).toBe(platform === 'darwin')
+    } finally {
+      Object.defineProperty(process, 'platform', previous)
+    }
+  },
+)
+
 it('reads the guest preview tip, pinned workflow and matching CI without claiming a live deployment', async () => {
   const { status, out, last, source, path, responses } = guestStatus()
   const git = vi.spyOn(vcs, 'git')

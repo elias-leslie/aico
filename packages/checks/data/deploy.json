@@ -2,6 +2,10 @@
   "githubApi": "https://api.github.com",
   "githubVersion": "2026-03-10",
   "observeIntervalMs": 3000,
+  "githubCliDirectories": {
+    "darwin": ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"],
+    "default": ["/usr/local/bin", "/usr/bin", "/bin"]
+  },
   "builds": [
     {
       "source": "SeeYouSundayOrg/seeyousunday",

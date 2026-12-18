@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
 import { blobPath, sha256 } from '@aico/notes/blobs'
-import type { SessionDescriptor } from '@aico/tether-client'
+import { type SessionDescriptor, TetherError, TetherUnavailable } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { LinkedPeersResponse } from './collab-release'
@@ -2169,6 +2169,42 @@ async function teamAgentHub() {
     target,
   }
 }
+
+it('denies missing or replaced guest agent sessions without disclosing Tether details or changing records', async () => {
+  const local = {
+    id: 'aabb1111',
+    projectId: 'app',
+    generation: 'one',
+    tool: 'codex',
+    status: 'running',
+    available: true,
+  }
+  const getSession = vi.fn(async () => local)
+  const request = vi.fn()
+  const send = vi.fn()
+  const guest = await fixture('collab-app').hub('alpha', {
+    guestClient: { hosted: false, send },
+    agentCaller: async () => true,
+    agentTether: { getSession, request } as unknown as TeamAgentTether,
+  })
+  const plan = '/projects/app/records?session=' + local.id
+  const post = { session: local.id, id: randomUUID(), text: 'No unintended post' }
+  getSession.mockRejectedValueOnce(
+    new TetherError(404, 'not_found', { reason: 'internal details' }),
+  )
+  const missing = await guest.request(undefined, localOwner, 403, plan)
+  expect(request).not.toHaveBeenCalled()
+  request.mockRejectedValueOnce(
+    new TetherError(409, 'stale_generation', { reason: 'internal details' }),
+  )
+  const stale = await guest.request(post, localOwner, 403, '/projects/app/team/agent-post', 'POST')
+  expect(stale).toEqual(missing)
+  request.mockRejectedValueOnce(new TetherUnavailable('internal details'))
+  const unavailable = await guest.request(undefined, localOwner, 503, plan)
+  expect(JSON.stringify([missing, stale, unavailable])).not.toContain('internal details')
+  expect(send).not.toHaveBeenCalled()
+  expect(guest.store.projectRecords('app:1234')).toEqual([])
+})
 
 it.each(['worker', 'collaborator'] as const)(
   'binds %s agent Plan and Team to its own project editor, keeping an independent VM offline-capable',

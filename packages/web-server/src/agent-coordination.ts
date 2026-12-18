@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
-import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
+import { type SessionDescriptor, type TetherClient, TetherError } from '@aico/tether-client'
 import type { WebStore } from './db'
 import { type GrantCall, grantCall } from './grants'
 import { fromThisMachine } from './guard'
@@ -28,6 +28,7 @@ type Pair = {
   a: Endpoint
   b: Endpoint
   active: boolean
+  decision?: NodeJS.Timeout
   checking?: Promise<void>
   reason: string
   messages: { id: string; from: string; at: number; text: string }[]
@@ -40,6 +41,7 @@ type Options = {
   guest?: GuestTeamClient
   grant?: GrantCall
   prove?: typeof teamAgentCaller
+  decisionIntervalMs?: number
 }
 const denied = () => new HttpError(403, 'This live agent has no matching coordination permission.')
 const malformed = () => new HttpError(422, 'Check the session and coordination command.')
@@ -134,10 +136,38 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       label: safe(s.name || s.taskName || s.tool),
     }
   }
+  function discard(p: Pair) {
+    clearTimeout(p.decision)
+    if (pairs.get(p.id) === p) pairs.delete(p.id)
+  }
   async function check(p: Pair) {
-    const [a, b] = await Promise.all([lookup(p.a.id), lookup(p.b.id)])
-    if (pairs.get(p.id) !== p || !same(p.a, endpoint(a, true)) || !same(p.b, endpoint(b)))
+    const [a, b] = await Promise.all(
+      [p.a, p.b].map(async (side) => {
+        try {
+          return await opts.tether.getSession(side.id)
+        } catch (error) {
+          if (error instanceof TetherError && [404, 409].includes(error.status)) discard(p)
+          throw denied()
+        }
+      }),
+    )
+    // A temporarily disconnected host cannot exchange notes. Keep Stop
+    // available until we can confirm whether the same run is still there.
+    if (a?.status === 'running' && b?.status === 'running' && (!a.available || !b.available))
       throw denied()
+    try {
+      if (
+        !a ||
+        !b ||
+        pairs.get(p.id) !== p ||
+        !same(p.a, endpoint(a, true)) ||
+        !same(p.b, endpoint(b))
+      )
+        throw denied()
+    } catch {
+      discard(p)
+      throw denied()
+    }
   }
   async function activate(p: Pair) {
     if (p.active) return
@@ -145,15 +175,16 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     p.checking = (async () => {
       const reply = objectBody(await grant({ op: 'coordination-confirm', id: p.id }))
       if (reply.state === 'pending') return
+      clearTimeout(p.decision)
       if (reply.state !== 'confirmed') {
-        pairs.delete(p.id)
+        discard(p)
         return
       }
       try {
         await check(p)
         p.active = true
       } catch (e) {
-        pairs.delete(p.id)
+        discard(p)
         throw e
       }
     })().finally(() => {
@@ -162,7 +193,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     return p.checking
   }
   async function stop(p: Pair) {
-    pairs.delete(p.id)
+    discard(p)
     if (!p.active) await grant({ op: 'revoke', id: p.id })
     return { stopped: true }
   }
@@ -199,10 +230,30 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       !/^[a-f0-9]{32}$/.test(r.id) ||
       r.grant !== 'agent-coordination' ||
       r.state !== 'pending' ||
+      typeof r.minutes !== 'number' ||
+      !Number.isSafeInteger(r.minutes) ||
+      r.minutes <= 0 ||
+      typeof r.expires !== 'number' ||
+      !Number.isFinite(r.expires) ||
       r.reason !== reason
     )
       throw new HttpError(503, 'Could not verify the approval request.')
-    pairs.set(r.id, { id: r.id, a, b, reason, active: false, messages: [] })
+    const p: Pair = { id: r.id, a, b, reason, active: false, messages: [] }
+    pairs.set(p.id, p)
+    // Tray and phone decisions may arrive without a browser or an agent
+    // watching. Observe only this pending request during its claim window.
+    const lastClaim = (r.expires + r.minutes * 60) * 1000
+    function observe() {
+      if (p.active || pairs.get(p.id) !== p) return
+      if (Date.now() >= lastClaim) return discard(p)
+      p.decision = setTimeout(() => {
+        void activate(p)
+          .catch(() => undefined)
+          .then(observe)
+      }, opts.decisionIntervalMs ?? 2000)
+      p.decision.unref()
+    }
+    observe()
     return { id: r.id, state: 'pending', reason }
   }
   function relative(p: Pair, caller: Endpoint) {
@@ -342,7 +393,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     },
     async tick() {
       await Promise.all(
-        [...pairs.values()].filter((p) => !p.active).map((p) => activate(p).catch(() => undefined)),
+        [...pairs.values()].map((p) => (p.active ? check(p) : activate(p)).catch(() => undefined)),
       )
     },
     end(id: string, host?: string | null) {

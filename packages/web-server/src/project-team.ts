@@ -4,7 +4,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
-import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
+import {
+  type SessionDescriptor,
+  type TetherClient,
+  TetherError,
+  TetherUnavailable,
+} from '@aico/tether-client'
 import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
@@ -1003,9 +1008,18 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return isLocalDesktopRequest(ctx) && !ctx.req.headers.origin
   }
 
+  // A missing and a replaced session both fail the proof. Never expose
+  // Tether's underlying diagnostic or try another signing identity.
+  function proofFailed(error: unknown): never {
+    if (error instanceof TetherError && error.status >= 400 && error.status < 500) throw denied()
+    if (error instanceof TetherError || error instanceof TetherUnavailable)
+      throw new HttpError(503, 'Aico could not verify this agent session.')
+    throw error
+  }
+
   async function proveGuest(ctx: RequestContext, sessionId: string, readProject?: string) {
     if (!deps.agentTether || !localTool(ctx) || !/^[a-f0-9]{8}$/.test(sessionId)) throw denied()
-    const session = await deps.agentTether.getSession(sessionId)
+    const session = await deps.agentTether.getSession(sessionId).catch(proofFailed)
     if (
       session.id !== sessionId ||
       session.projectId !== (readProject ?? ctx.params.id) ||
@@ -1036,11 +1050,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const user = ctx.user
       if (!deps.agentTether || user?.mode !== 'local' || user.role !== 'owner' || !user.email)
         throw denied()
-      const claim = await deps.agentTether.request<{ verified: boolean }>(
-        'POST',
-        `/v1/sessions/${id}/verify-project-agent`,
-        { generation, project, ownerEmail: user.email },
-      )
+      const claim = await deps.agentTether
+        .request<{ verified: boolean }>('POST', `/v1/sessions/${id}/verify-project-agent`, {
+          generation,
+          project,
+          ownerEmail: user.email,
+        })
+        .catch(proofFailed)
       const current = users().resolve({ viaCloudflare: false, email: null })
       if (
         claim.body?.verified !== true ||

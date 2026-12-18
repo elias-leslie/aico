@@ -1,6 +1,29 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { UPLOAD_DONE_MS, UploadDoneToast } from './UploadStatusToast'
+import {
+  UPLOAD_DONE_MS,
+  UploadDoneToast,
+  UploadErrorToast,
+} from './UploadStatusToast'
+
+it('shows the saved path alongside the failure for a partial batch', () => {
+  render(
+    <UploadErrorToast
+      message="File too large"
+      partial={{
+        name: 'notes.md',
+        host: 'agent-work',
+        path: '/uploads/abc.md',
+        typed: false,
+      }}
+    />,
+  )
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('File too large')
+  expect(alert).toHaveTextContent('Sent notes.md to agent-work')
+  expect(alert).toHaveTextContent('/uploads/abc.md')
+  expect(alert).toHaveTextContent('No paths pasted')
+})
 
 describe('UploadDoneToast', () => {
   afterEach(() => {

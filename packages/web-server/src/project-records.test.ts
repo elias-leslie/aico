@@ -381,6 +381,15 @@ it('checks project, user, role, active author and signer each time, including fo
   expect(await b.call(sync)).toMatchObject({ state: 'blocked', records: [] })
   b.configure({ devices: { ...devices, beta: { ...devices.beta, expiresAt: 999 } } })
   expect(await b.call()).toMatchObject({ enabled: false, state: 'blocked', records: [] })
+  // The device may expire after the Team session check but before Plan resolves the signer.
+  for (const change of [undefined, save('milestone', { title: 'Blocked item' })])
+    expect(() => b.controls.guestPlan('app', owner, change)).toThrow(
+      expect.objectContaining({
+        status: 409,
+        detail: 'Check the project records configuration and device access.',
+      }),
+    )
+  expect(b.store.projectRecords('app:1234', 'milestones')).toEqual([])
 })
 
 it('blocks credential-shaped values, unknown fields, local paths and unsafe destinations before journaling', async () => {

@@ -81,27 +81,27 @@ export function useTerminalActionHandlers({
       if (!target?.ref || !access) return
       const paths: string[] = []
       const files = Array.isArray(file) ? file : [file]
+      let receipt: UploadDone | null = null
       for (const item of files) {
         const result = await uploadFile(item, target.id)
-        if (!result) return
+        if (!result) break
         paths.push(result.path)
         // Never use a different pane, or paste after leaving and rejoining.
         const current = terminalRefs.current.get(target.id)
-        const typed = !!current && uploadAccess(current) === access
-        if (typed && paths.length < files.length) continue
-        const path = paths.join(' ')
-        if (typed) await current.pasteInput(path)
-        setUploadDone({
+        const active = !!current && uploadAccess(current) === access
+        receipt = {
           name:
             paths.length > 1
               ? `${paths.length} files`
               : item.name || result.filename,
-          path,
+          path: paths.join(' '),
           host: result.host ?? null,
-          typed,
-        })
-        return
+          typed: active && paths.length === files.length,
+        }
+        if (!active) break
+        if (receipt.typed) await current.pasteInput(receipt.path)
       }
+      setUploadDone(receipt)
     },
     [uploadFile, activeSessionId, terminalRefs],
   )

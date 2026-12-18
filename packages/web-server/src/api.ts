@@ -1057,6 +1057,7 @@ export function buildApi(deps: ApiDeps): Router {
     uploadTargets(life, tether, localHostName, allowLocalInteractiveCollab, deps.sessionControl),
     localHostName,
     allowLocalInteractiveCollab,
+    deps.users,
   )
   if (deps.captures) {
     registerCaptureRoutes(router, deps.captures)

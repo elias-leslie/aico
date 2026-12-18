@@ -87,7 +87,11 @@ export function TerminalFileSection({
       {uploadError && (
         <UploadErrorToast
           message={uploadError.message}
-          onDismiss={clearUploadError}
+          partial={uploadDone}
+          onDismiss={() => {
+            clearUploadDone?.()
+            clearUploadError?.()
+          }}
         />
       )}
       {uploadDone && !isUploading && !uploadError && clearUploadDone && (

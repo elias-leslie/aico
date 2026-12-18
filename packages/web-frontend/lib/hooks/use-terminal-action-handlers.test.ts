@@ -24,6 +24,33 @@ describe('useTerminalActionHandlers', () => {
     mocks.clearError.mockReset()
   })
 
+  it('keeps the first receipt but types nothing when the next file fails', async () => {
+    const pasteInput = vi.fn()
+    const ref = { pasteInput } as unknown as TerminalHandle
+    const terminalRefs = { current: new Map([['remote', ref]]) }
+    const { result } = renderHook(() =>
+      useTerminalActionHandlers({ terminalRefs, activeSessionId: 'remote' }),
+    )
+    mocks.uploadFile
+      .mockResolvedValueOnce({
+        path: '/uploads/one.md',
+        host: 'remote-machine',
+      })
+      .mockResolvedValueOnce(null)
+    const files = ['one.md', 'two.html', 'three.txt'].map(
+      (name) => new File(['x'], name),
+    )
+    await act(() => result.current.handleFileSelect(files))
+    expect(mocks.uploadFile).toHaveBeenCalledTimes(2)
+    expect(pasteInput).not.toHaveBeenCalled()
+    expect(result.current.uploadDone).toMatchObject({
+      name: 'one.md',
+      path: '/uploads/one.md',
+      host: 'remote-machine',
+      typed: false,
+    })
+  })
+
   it('pastes multiple paths into only the initiating session while its input grant lasts', async () => {
     const pasteInput = vi.fn()
     let grant: object | null = {}

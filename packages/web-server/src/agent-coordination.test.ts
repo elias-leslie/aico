@@ -54,7 +54,14 @@ async function fixture() {
   const grant = vi.fn(async (body: Record<string, unknown>) => {
     if (body.op === 'list') return { requests: [], uses: [] }
     return body.op === 'coordination-approval'
-      ? { id, grant: 'agent-coordination', reason: body.reason, state: 'pending' }
+      ? {
+          id,
+          grant: 'agent-coordination',
+          reason: body.reason,
+          state: 'pending',
+          minutes: 1,
+          expires: Math.floor(Date.now() / 1000) + 300,
+        }
       : { state: access.state }
   })
   let links!: ReturnType<typeof registerAgentCoordination>
@@ -72,7 +79,10 @@ async function fixture() {
     })
     registerGrantRoutes(router, grant, links)
   })
-  cleanup.push(server.close)
+  cleanup.push(async () => {
+    links.end(owner)
+    await server.close()
+  })
   const call = (body: Record<string, unknown>, headers?: Record<string, string>) =>
     fetch(server.base + '/api/agent-coordination', {
       method: 'POST',
@@ -90,6 +100,33 @@ async function fixture() {
 }
 
 describe('live agent message links', () => {
+  it('redeems a tray decision without waiting for either agent or scheduled maintenance', async () => {
+    const { call, access, links, grant } = await fixture()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      await call(ask)
+      access.state = 'confirmed'
+      await vi.advanceTimersByTimeAsync(59_000)
+      expect(links.active()).toMatchObject([{ id }])
+      expect(grant.mock.calls.filter(([r]) => r.op === 'coordination-confirm')).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows Stop immediately after approval and retires a changed run even without an end event', async () => {
+    const { call, access, links, base, sessions } = await fixture()
+    await call(ask)
+    access.state = 'confirmed'
+    const view = async () => (await fetch(base + '/api/grants')).json()
+    expect(await view()).toMatchObject({ requests: [{ id, state: 'coordinating' }] })
+    sessions[agent].generation = 'replacement'
+    expect(await view()).toMatchObject({ requests: [] })
+    expect(links.active()).toEqual([])
+    sessions[agent].generation = 'g1'
+    expect((await call({ action: 'read', id })).status).toBe(403)
+  })
+
   it('requires an authenticated local coordinator and an allowed target', async () => {
     const { call, sessions, grant, access } = await fixture()
     expect((await call(ask, { origin: 'https://localhost' })).status).toBe(403)
@@ -153,6 +190,19 @@ describe('live agent message links', () => {
     access.state = state
     await links.tick()
     expect(await (await call({ action: 'list' })).json()).toEqual({ links: [] })
+  })
+  it('fails closed during a disconnect and forgets a revoked pair when access returns', async () => {
+    const { call, links, access, sessions, users } = await fixture()
+    await call(ask)
+    access.state = 'confirmed'
+    await links.tick()
+    sessions[agent].available = false
+    expect((await call({ action: 'read', id })).status).toBe(403)
+    expect(links.active()).toHaveLength(1)
+    sessions[agent].available = true
+    users.replace({ users: [{ role: 'owner', name: 'Owner', email: 'host@example.test' }] })
+    await links.tick()
+    expect(links.active()).toEqual([])
   })
   it('checks current generation, project access and session end for every exchange', async () => {
     const { call, links, access, sessions, users } = await fixture()

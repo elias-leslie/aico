@@ -22,7 +22,7 @@ import {
   shellPath,
   uploadTargets,
 } from './uploads'
-import type { RequestUser } from './users'
+import { type RequestUser, UserDirectory } from './users'
 
 const PNG = Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(100)])
 
@@ -91,6 +91,19 @@ describe('upload routes', () => {
   })
 
   it.each([
+    ['# heading', 'README.MD', '', 'text/markdown', '.md'],
+    ['notes', 'notes.txt', 'application/octet-stream', 'text/plain', '.txt'],
+    ['{"a":1}', 'data.json', '', 'application/json', '.json'],
+  ])('recognizes untyped text in %s (%s)', async (content, filename, type, mime, extension) => {
+    const response = await upload(content, filename, type)
+    expect(response.status).toBe(200)
+    expect(await response.json()).toMatchObject({
+      mime_type: mime,
+      filename: expect.stringMatching(new RegExp(`^.+\\${extension}$`)),
+    })
+  })
+
+  it.each([
     ['hello world', 'notes.txt', 'text/plain', '.txt'],
     ['{"a":1}', 'data.json', 'application/json', '.json'],
     [PNG, 'image.png', 'image/png', '.png'],
@@ -108,6 +121,9 @@ describe('upload routes', () => {
 
   it.each([
     ['<html></html>', 'page.html', 'text/html', 400, /not allowed/],
+    ['<html></html>', 'page.html', '', 400, /not allowed/],
+    ['hello\x00world', 'notes.md', '', 400, /not allowed/],
+    [PNG, 'not-markdown.md', '', 400, /not allowed/],
     ['', 'empty.txt', 'text/plain', 400, /Empty file/],
     ['plain text', 'fake.png', 'image/png', 400, /does not match/],
     ['x'.repeat(1025), 'big.txt', 'text/plain', 413, /File too large/],
@@ -140,6 +156,7 @@ describe('upload for a session on another host', () => {
   let tether: FakeTether
   let control: SessionControl
   let viewer: RequestUser | undefined
+  let directory: UserDirectory | undefined
   let sessions: Record<
     string,
     { host: string | null; peer: { state: string; since: number } | null }
@@ -182,6 +199,7 @@ describe('upload for a session on another host', () => {
     }
     control = new SessionControl({ localHostName: 'hub' })
     viewer = undefined
+    directory = undefined
     server = await serveRoutes((router) => {
       const handle = router.handle.bind(router)
       vi.spyOn(router, 'handle').mockImplementation((req, res, url) =>
@@ -194,6 +212,9 @@ describe('upload for a session on another host', () => {
           ...uploadTargets(life as never, tether as never, 'hub', false, control),
           send: send as unknown as typeof uploadToHost,
         },
+        'hub',
+        false,
+        () => directory,
       )
     })
   })
@@ -222,6 +243,12 @@ describe('upload for a session on another host', () => {
         linkPeerHub: false,
       },
     }
+    directory = new UserDirectory({
+      users: [
+        { email: 'owner@example.test', name: 'Owner', role: 'owner' },
+        { ...viewer, email },
+      ],
+    })
     const session = { id: 'there', generation: 'run', project_id: 'example' }
     Object.assign(sessions.there, session)
     Object.assign(sessions.here, { ...session, id: 'here' })
@@ -250,6 +277,52 @@ describe('upload for a session on another host', () => {
     expect(send).toHaveBeenCalledOnce()
     expect(() => readdirSync(dir)).toThrow()
   })
+
+  it.each(['host', 'project', 'watch', 'removed'])(
+    'rechecks a standing grant changed during upload (%s)',
+    async (change) => {
+      const owner = { role: 'owner', name: 'Owner', email: 'owner@example.test' } as const
+      const guest = {
+        role: 'collaborator' as const,
+        name: 'Guest',
+        email: 'guest@example.test',
+        permissions: {
+          hosts: ['agent-work'],
+          projects: ['example'],
+          yourSessions: 'join' as const,
+          interactiveTerminals: true,
+          managePreviews: false,
+          linkPeerHub: false,
+        },
+      }
+      directory = new UserDirectory({ users: [owner, guest] })
+      const resolved = directory.resolve({ email: guest.email, viaCloudflare: true })
+      if (!resolved.ok) throw new Error('Fixture missing')
+      viewer = resolved.user
+      Object.assign(sessions.there, {
+        id: 'there',
+        generation: 'run',
+        project_id: 'example',
+        owner_email: owner.email,
+      })
+      expect((await upload('there')).status).toBe(200)
+      const hosts = tether.hosts.bind(tether)
+      vi.spyOn(tether, 'hosts').mockImplementationOnce(async () => {
+        const permissions = {
+          ...guest.permissions,
+          ...(change === 'project' && { projects: [] }),
+          ...(change === 'host' && { hosts: [] }),
+          ...(change === 'watch' && { yourSessions: 'watch' as const }),
+        }
+        directory?.replace({
+          users: change === 'removed' ? [owner] : [owner, { ...guest, permissions }],
+        })
+        return hosts()
+      })
+      expect((await upload('there')).status).toBe(403)
+      expect(send).toHaveBeenCalledOnce()
+    },
+  )
 
   it('sends the file to the session’s host and answers the path there, keeping no local copy', async () => {
     const response = await upload('there')

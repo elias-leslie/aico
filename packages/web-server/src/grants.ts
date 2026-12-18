@@ -135,6 +135,7 @@ export function registerGrantRoutes(
   router: Router,
   run: GrantCall = grantCall,
   coordination?: {
+    tick(): Promise<void>
     active(): { id: string; reason: string }[]
     revoke(id: string): Promise<boolean>
   },
@@ -202,6 +203,7 @@ export function registerGrantRoutes(
     'GET',
     '/api/grants',
     async () => {
+      await coordination?.tick()
       const view = (await run({ op: 'list' })) as GrantView
       const active = coordination?.active()
       if (!active?.length) return view

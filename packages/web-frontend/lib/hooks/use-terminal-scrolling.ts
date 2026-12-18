@@ -7,6 +7,7 @@ import {
   ARROW_UP,
   buildMouseClickSequence,
   buildMouseWheelSequence,
+  codexPageStep,
   computeWheelLineDelta,
   getWheelMouseTickCount,
   isAlternateScreen,
@@ -147,19 +148,14 @@ export function useTerminalScrolling({
         else if (action === 'consume' && page) {
           if (e.shiftKey || e.altKey || Math.abs(e.deltaX) > Math.abs(e.deltaY))
             return
-          // A trackpad emits many small pixel deltas in a single gesture.
-          // Accumulate them instead of sending a whole page for each pixel.
+          const step = codexPageStep(e, container.clientHeight)
           pixels =
             Math.sign(pixels) === Math.sign(e.deltaY)
               ? pixels + e.deltaY
               : e.deltaY
-          if (
-            e.deltaMode ||
-            Math.abs(pixels) >=
-              Math.max(1, container.clientHeight / Math.max(terminal.rows, 1))
-          ) {
+          if (Math.abs(pixels) >= step) {
             page(pixels < 0)
-            pixels = 0
+            pixels = step ? pixels % step : 0
           }
         } else if (action === 'scroll') {
           terminal.scrollLines(computeWheelLineDelta(e.deltaY))

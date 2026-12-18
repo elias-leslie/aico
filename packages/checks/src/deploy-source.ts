@@ -121,9 +121,10 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
 // Use only the guest's installed tools and saved account. Ignore caller PATH,
 // profile overrides, CI credentials, alternate hosts and debug settings.
 function githubCliEnvironment(): NodeJS.ProcessEnv {
+  const dirs = config.githubCliDirectories
   return {
     ...environment(),
-    PATH: '/usr/local/bin:/usr/bin:/bin',
+    PATH: (process.platform === 'darwin' ? dirs.darwin : dirs.default).join(delimiter),
     GH_CONFIG_DIR: join(homedir(), '.config/gh'),
     GH_PROMPT_DISABLED: '1',
     GH_NO_UPDATE_NOTIFIER: '1',
@@ -148,6 +149,8 @@ function checkGithubCli(
       encoding: 'utf8',
     })
     if (optional && result.status !== 0) return null
+    if (result.error && 'code' in result.error && result.error.code === 'ENOENT')
+      throw new DeploymentError('GitHub CLI was not found in the trusted tool directories.')
     if (result.status !== 0)
       throw new DeploymentError('Check GitHub CLI sign-in and access to the preview repository.')
     return JSON.parse(result.stdout)
