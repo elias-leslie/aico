@@ -389,3 +389,59 @@ it('allows identical retries with an explicit UUID without overwriting changed w
   expect(await h.run('roadmap', ['add'], { ...add, target: '2027-01-01' })).toBe(1)
   expect(h.request.mock.calls.every(([, opts]) => !opts?.method)).toBe(true)
 })
+
+it('binds agent Plan and Timeline reads and writes automatically, rejecting failed proof before any solo fallback', async () => {
+  const solo = { enabled: false, state: 'off', records: [] }
+  const h = fixture(
+    shared,
+    shared,
+    shared,
+    shared,
+    shared,
+    shared,
+    Response.json({}, { status: 403 }),
+    solo,
+    { now: [], next: [], later: [], roadmap: { found: true } },
+  )
+  const run = (verb: 'roadmap' | 'timeline', args: string[], widget = 'aico-widget-1234abcd') =>
+    planningRequest(
+      verb,
+      'site',
+      args,
+      { ...env, AICO_WIDGET_ID: widget, CODEX_THREAD_ID: 'agent' },
+      () => JSON.stringify({ ...ref, done: true }),
+      h.request,
+    )
+  expect(await run('roadmap', ['show'], '')).toBe(2)
+  expect(await run('roadmap', ['show'], 'bad')).toBe(2)
+  expect(await run('roadmap', ['show', '--agent', '--agent'])).toBe(2)
+  expect(h.request).not.toHaveBeenCalled()
+  expect(await run('roadmap', ['show'])).toBe(0)
+  expect(await run('roadmap', ['--agent', 'show'])).toBe(0)
+  expect(await run('timeline', ['--agent', 'plan'])).toBe(0)
+  expect(await run('timeline', ['plan'])).toBe(0)
+  expect(await run('roadmap', ['edit'])).toBe(0)
+  expect(h.body().action).toBe('save')
+  expect(await run('roadmap', ['show'])).toBe(1)
+  expect(await run('roadmap', ['show'])).toBe(0)
+  expect(h.result().found).toBe(true)
+  expect(h.request.mock.calls.map(([url]) => url)).toEqual([
+    ...Array(8).fill(base + '/records?session=1234abcd'),
+    base,
+  ])
+})
+
+it('re-adds work from a message using the exact deletion version and refuses conflicting deletions', async () => {
+  const messageId = 'a'.repeat(64)
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const deleted = { kind: 'milestone', id, heads: [{ version: 'removed', data: null }] }
+  const h = fixture({ ...shared, records: [deleted] }, shared, {
+    ...shared,
+    records: [{ ...deleted, heads: [...deleted.heads, { version: 'other', data: null }] }],
+  })
+  const input = { messageId, text: 'Revisit', lane: 'later' }
+  expect(await h.run('roadmap', ['add'], input)).toBe(0)
+  expect(h.body()).toMatchObject({ id, parents: ['removed'], action: 'save' })
+  expect(await h.run('roadmap', ['add'], input)).toBe(1)
+  expect(h.request.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1)
+})

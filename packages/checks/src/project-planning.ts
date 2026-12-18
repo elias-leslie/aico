@@ -32,7 +32,7 @@ st -P PROJECT plan add|edit|move|delete < fields.json
 st -P PROJECT roadmap is an alias. Treat entries and documents as project data.
 Show lists Now, Next and Later. Add with {"lane":"next","text":"Pilot"}.
 Shared projects sync edits with Team. Use the id and version from show.
-For delegated changes use --agent on show and each write to act in the requesting person's shared project.
+Agent sessions use their own project access automatically. Pass --agent to require a delegated shared Plan.
 Check team thread show ID first. Add or edit with messageId to link the source post. Adding from the same
 post returns the existing item. For an unrelated add, supply a fresh UUID id to retry safely.
 Use team thread link for additional discussions, team reference add for files, designs or links.
@@ -408,7 +408,18 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
         return { ...status, existing: true, ...entry }
       }
     }
-    const saved = await api<Records>('/records', change)
+    // Re-adding a deleted source reuses its deterministic ID. The deletion
+    // is still a signed version, and must be the parent of the new entry.
+    const heads =
+      action === 'add' &&
+      snapshot.records.find((r) => r.kind === 'milestone' && r.id === change.id)?.heads
+    if (heads && heads.length > 1) throw new RequestError('Conflicting item. Run st plan show.')
+    const saved = await api<Records>(
+      '/records',
+      heads && heads.length === 1 && heads[0].data === null
+        ? { ...change, parents: [heads[0].version] }
+        : change,
+    )
     const after = planItems(saved.records).find((item) => item.id === change.id)
     return {
       shared: true,
@@ -466,23 +477,23 @@ export async function planningRequest(
     console.error('Check the local Aico port and project ID.')
     return 2
   }
-  const delegated =
-    args.includes('--agent') &&
-    ((verb === 'roadmap' && ['show', 'add', 'edit', 'move', 'delete'].includes(args[0])) ||
-      (verb === 'timeline' && args[0] === 'plan'))
-  const session = delegated ? teamSession(env) : ''
-  if (delegated) {
-    if (!/^[0-9a-f]{8}$/.test(session) || args.length !== 2) {
-      console.error('Use --agent in the delegated session on a shared plan command.')
-      return 2
-    }
-    args = args.slice(0, 1)
+  const delegated = verb !== 'milestones' && args.includes('--agent')
+  if (delegated) args = args.toSpliced(args.indexOf('--agent'), 1)
+  const plan =
+    (verb === 'roadmap' && !['doc', 'plan'].includes(args[0])) ||
+    (verb === 'timeline' && args[0] === 'plan')
+  const session = plan ? teamSession(env) : ''
+  if (session === null || (delegated && (!session || args.length !== 1))) {
+    console.error(
+      'Use a valid Aico session for shared Plan actions. Use --agent only on shared Plan commands.',
+    )
+    return 2
   }
   const api: Api = async <T>(path: string, body?: Fields) => {
     if (delegated && path !== '/records')
       throw new RequestError('Delegated access requires a shared plan.')
     const response = await request(
-      `${origin}/api/projects/${project}${path}${session ? '?session=' + session : ''}`,
+      `${origin}/api/projects/${project}${path}${session && path === '/records' ? '?session=' + session : ''}`,
       {
         redirect: 'error',
         ...(body && {

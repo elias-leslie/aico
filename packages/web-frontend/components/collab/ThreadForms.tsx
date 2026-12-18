@@ -33,28 +33,38 @@ function Recipients({
   return (
     <fieldset className={css.recipients}>
       <legend>Request a reply</legend>
-      {snapshot.members.map((member) => (
-        <label key={member.id}>
-          <input
-            type="checkbox"
-            checked={selected.includes(member.id)}
-            onChange={(e) =>
-              change(
-                e.target.checked
-                  ? [...selected, member.id]
-                  : selected.filter((id) => id !== member.id),
-              )
-            }
-          />
-          {member.name}
-          {member.id === snapshot.me ? ' · You' : ''}
-        </label>
-      ))}
+      {snapshot.members
+        .filter((member) => member.canRespond !== false)
+        .map((member) => (
+          <label key={member.id}>
+            <input
+              type="checkbox"
+              checked={selected.includes(member.id)}
+              onChange={(e) =>
+                change(
+                  e.target.checked
+                    ? [...selected, member.id]
+                    : selected.filter((id) => id !== member.id),
+                )
+              }
+            />
+            {member.name}
+            {member.id === snapshot.me ? ' · You' : ''}
+          </label>
+        ))}
       <small>Only people you select will see this in Needs you.</small>
     </fieldset>
   )
 }
 
+export type ThreadDraft = {
+  text?: string
+  url?: string
+  selected?: Selection[]
+  requested?: string[]
+  agent?: TeamAgentTarget
+  mode?: ThreadAction['mode']
+}
 export function ThreadFormView({
   team,
   snapshot,
@@ -65,7 +75,11 @@ export function ThreadFormView({
   save,
   busy,
   cancel,
+  drafts,
+  formKey,
 }: {
+  drafts: Map<string, ThreadDraft>
+  formKey: string
   team: Team
   snapshot: ThreadSnapshot
   view: ThreadForm
@@ -76,13 +90,20 @@ export function ThreadFormView({
   busy: boolean
   cancel: () => void
 }) {
-  const [text, setText] = useState('')
+  const [saved, setSaved] = useState<ThreadDraft>(
+    () => drafts.get(formKey) ?? {},
+  )
+  const { text = '', url = '', selected = [], agent, mode = 'review' } = saved
+  function patch(change: ThreadDraft) {
+    const next = { ...drafts.get(formKey), ...change }
+    drafts.set(formKey, next)
+    setSaved(next)
+  }
+  const requested = (saved.requested ?? thread?.requested ?? []).filter((id) =>
+    snapshot.members.some((m) => m.id === id && m.canRespond !== false),
+  )
   const [pending, setPending] = useState(false)
-  const [adding, setAdding] = useState(false)
-  const [selected, change] = useState<Selection[]>([])
-  const [requested, setRequested] = useState(thread?.requested ?? [])
-  const [agent, setAgent] = useState<TeamAgentTarget>()
-  const [mode, setMode] = useState<ThreadAction['mode']>('review')
+  const [adding, setAdding] = useState(!!selected.length || !!url)
   const newRequest = view === 'request' && !!plan
   const start = view === 'start' || newRequest
   const ask = view === 'ask'
@@ -103,6 +124,7 @@ export function ThreadFormView({
   const blocked =
     busy ||
     pending ||
+    !!url.trim() ||
     (reference && !inputs.length) ||
     (ask && (!agent || !draft || !snapshot.canAskAgent)) ||
     (start && !message && !draft && (!inputs.length || newRequest)) ||
@@ -143,7 +165,9 @@ export function ThreadFormView({
       project={snapshot.project}
       team={team}
       selected={selected}
-      change={change}
+      change={(selected) => patch({ selected })}
+      url={url}
+      setUrl={(url) => patch({ url })}
       busy={busy}
       pending={setPending}
     />
@@ -183,7 +207,7 @@ export function ThreadFormView({
                 project={snapshot.project}
                 roomId={snapshot.roomId}
                 agent={agent}
-                choose={setAgent}
+                choose={(agent) => patch({ agent })}
                 locked={busy}
                 context={
                   plan
@@ -196,7 +220,7 @@ export function ThreadFormView({
                 <select
                   value={mode}
                   onChange={(e) =>
-                    setMode(e.target.value as ThreadAction['mode'])
+                    patch({ mode: e.target.value as ThreadAction['mode'] })
                   }
                 >
                   <option value="review">Review and suggest</option>
@@ -217,7 +241,7 @@ export function ThreadFormView({
                 rows={4}
                 maxLength={3200}
                 value={text}
-                onChange={(e) => setText(e.target.value)}
+                onChange={(e) => patch({ text: e.target.value })}
                 placeholder={
                   ask
                     ? 'What should the agent check or change?'
@@ -230,21 +254,20 @@ export function ThreadFormView({
             <Recipients
               snapshot={snapshot}
               selected={requested}
-              change={setRequested}
+              change={(requested) => patch({ requested })}
             />
           )}
           {reference
             ? picker
             : (start || ask) && (
                 <details
-                  onToggle={(event) => {
-                    if (event.currentTarget.open) setAdding(true)
-                  }}
+                  open={adding}
+                  onToggle={(event) => setAdding(event.currentTarget.open)}
                 >
                   <summary>
                     Add reference
                     {selected.length ? ' · ' + selected.length : ''}
-                    {pending && ' · Finish attaching'}
+                    {(pending || !!url.trim()) && ' · Finish attaching'}
                   </summary>
                   {adding && picker}
                 </details>
@@ -252,7 +275,14 @@ export function ThreadFormView({
         </fieldset>
       </div>
       <div className={css.footer}>
-        <button type="button" disabled={busy} onClick={cancel}>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            drafts.delete(formKey)
+            cancel()
+          }}
+        >
           Cancel
         </button>
         <button

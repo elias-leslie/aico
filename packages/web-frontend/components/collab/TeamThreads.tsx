@@ -9,12 +9,20 @@ import { ThreadDetail } from './ThreadDetail'
 import {
   SettleThread,
   type ThreadChange,
+  type ThreadDraft,
   type ThreadForm,
   ThreadFormView,
 } from './ThreadForms'
-import { ThreadList } from './ThreadList'
+import { ThreadList, type ThreadListMemory } from './ThreadList'
 import { ThreadPlanLink } from './ThreadPlanLink'
 import type { useTeamThreads } from './use-team-threads'
+
+// View state lives for one room, including when Plan or chat replaces the panel.
+export type ThreadMemory = ThreadListMemory & {
+  room: string
+  forms: Map<string, ThreadDraft>
+  retry?: { payload: string; id: string }
+}
 
 export type ThreadEntry =
   | PlanDiscussion
@@ -54,6 +62,8 @@ export function TeamThreads({
   header,
   openPlan,
   drafts,
+  memory,
+  fromPlan,
   saveDraft,
 }: {
   team: Team
@@ -61,7 +71,9 @@ export function TeamThreads({
   threads: ReturnType<typeof useTeamThreads>
   records: ReturnType<typeof usePlanRecords>
   header: (heading: string, back?: () => void) => ReactNode
-  openPlan: (id: string) => void
+  openPlan: (id?: string) => void
+  memory: ThreadMemory
+  fromPlan?: boolean
   drafts: Record<string, string>
   saveDraft: (id: string, text: string) => void
 }) {
@@ -70,26 +82,22 @@ export function TeamThreads({
   const thread = snapshot?.threads.find((t) => t.id === page.id)
   const plan = snapshot?.plans.find((item) => item.id === page.plan)
   const busy = update.isPending || records.update.isPending
-  const retry = useRef<{ payload: string; id: string } | undefined>(undefined)
+  const formKey = JSON.stringify([
+    page.view,
+    page.id,
+    page.plan,
+    page.message?.id,
+  ])
   const section = useRef<HTMLDivElement>(null)
-  const list = useRef<HTMLDivElement>(null)
-  const scroll = useRef(0)
   useLayoutEffect(() => {
-    if (page.view === 'list') {
-      const area = list.current?.querySelector('.' + css.scroll)
-      if (area) area.scrollTop = scroll.current
-    }
     if (page.view !== 'list') section.current?.focus({ preventScroll: true })
   }, [page])
   function go(next: Page) {
-    if (page.view === 'list')
-      scroll.current =
-        list.current?.querySelector('.' + css.scroll)?.scrollTop ?? 0
     update.reset()
     setPage(next)
   }
   function back() {
-    if (page.plan) openPlan(page.plan)
+    if (page.plan || (fromPlan && page.view === 'thread')) openPlan(page.plan)
     else if (page.view === 'planSettle') go({ view: 'settle', id: page.id })
     else if (page.id && page.view !== 'thread')
       go({ view: 'thread', id: page.id })
@@ -104,12 +112,13 @@ export function TeamThreads({
       ...change,
     }
     const payload = JSON.stringify(body)
-    if (retry.current?.payload !== payload)
-      retry.current = { payload, id: crypto.randomUUID() }
-    const action: ThreadAction = { ...body, id: retry.current.id }
+    if (memory.retry?.payload !== payload)
+      memory.retry = { payload, id: crypto.randomUUID() }
+    const action: ThreadAction = { ...body, id: memory.retry.id }
     update.mutate(action, {
       onSuccess(next) {
-        retry.current = undefined
+        memory.retry = undefined
+        memory.forms.delete(formKey)
         if (
           thread &&
           (change.action === 'reply' || change.action === 'answer')
@@ -183,15 +192,17 @@ export function TeamThreads({
           )
         ) : (
           <>
-            <div ref={list} className={css.scene} hidden={view !== 'list'}>
+            {view === 'list' && (
               <ThreadList
+                memory={memory}
                 snapshot={snapshot}
                 show={show}
                 start={canSend ? () => go({ view: 'start' }) : undefined}
               />
-            </div>
+            )}
             {thread && view === 'thread' ? (
               <ThreadDetail
+                positions={memory.scroll}
                 snapshot={snapshot}
                 thread={thread}
                 busy={busy}
@@ -216,13 +227,15 @@ export function TeamThreads({
                 settle={view === 'planSettle'}
                 busy={busy}
                 cancel={back}
-                link={(planId, planVersion) =>
+                link={(planId, planVersion, answerId, summary) =>
                   save({
                     action: view === 'planSettle' ? 'settle' : 'link',
                     planId,
                     planVersion,
                     ...(view === 'planSettle' && {
                       outcome: 'planned' as const,
+                      answerId,
+                      summary,
                     }),
                   })
                 }
@@ -241,6 +254,8 @@ export function TeamThreads({
                 view === 'start' ||
                 view === 'request') && (
                 <ThreadFormView
+                  formKey={formKey}
+                  drafts={memory.forms}
                   team={team}
                   snapshot={snapshot}
                   view={view}

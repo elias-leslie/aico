@@ -13,6 +13,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Team } from '@/lib/api/project-team'
+import css from './TeamThreads.module.css'
 import { TeamWindow } from './TeamWindow'
 import { teamWindowHref } from './use-team'
 
@@ -180,12 +181,19 @@ function fixture(query = '', canSend = true) {
     throw new Error('Unexpected ' + url)
   })
   vi.stubGlobal('fetch', fetch)
-  render(
-    <QueryClientProvider client={new QueryClient()}>
+  const client = new QueryClient()
+  const view = () => (
+    <QueryClientProvider client={client}>
       <TeamWindow />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
-  return { snapshot, thread, save, plan, fetch }
+  const { rerender } = render(view())
+  const navigate = (href: string) => {
+    window.history.replaceState(null, '', href)
+    nav.params = new URLSearchParams(window.location.search)
+    rerender(view())
+  }
+  return { snapshot, thread, save, plan, fetch, navigate }
 }
 
 async function click(name: string | RegExp) {
@@ -610,4 +618,169 @@ it('starts with a file without copying the private file name into Team text', as
     }),
   )
   expect(JSON.stringify(save.mock.calls)).not.toContain('Poster.pdf')
+})
+
+it('consumes a deep link once, accepts it again and returns a Plan discussion to the same Plan', async () => {
+  const { navigate, thread } = fixture()
+  thread.planIds = [item.id]
+  expect(
+    await screen.findByRole('link', { name: 'Back to Needs you' }),
+  ).toHaveAttribute('href', '/needs-you')
+  const href = teamWindowHref('app', undefined, {
+    action: 'thread',
+    id: post.id,
+  })
+  navigate(href)
+  await screen.findByLabelText('Reply in this thread')
+  expect(location.search).toBe('?project=app')
+  await click('Go back')
+  navigate(href)
+  await screen.findByLabelText('Reply in this thread')
+  await click('Back to chat')
+  await click('Plan 1')
+  const list = await screen.findByLabelText('Project plan')
+  await click('Open thread')
+  await screen.findByLabelText('Reply in this thread')
+  await click('Go back')
+  expect(screen.getByLabelText('Project plan')).toBe(list)
+  expect(
+    screen.getByRole('button', { name: 'Edit Check the map' }),
+  ).toBeVisible()
+})
+
+it('keeps list preferences, list and thread positions and an unsent agent draft when switching screens', async () => {
+  fixture()
+  await click('Threads 1')
+  await click('Search threads')
+  fireEvent.change(screen.getByLabelText('Search discussions and decisions'), {
+    target: { value: 'hours' },
+  })
+  await click('Needs you 1')
+  const row = screen.getByRole('button', { name: /Are the hours correct/ })
+  row.closest('.' + css.scroll)!.scrollTop = 69
+  fireEvent.click(row)
+  const discussion = () =>
+    screen.getByText('Verify the holiday leaflet.').closest('.' + css.scroll)!
+  discussion().scrollTop = 81
+  await click('Ask agent')
+  await screen.findByRole('option', { name: 'Astra' })
+  fireEvent.change(screen.getByLabelText('Agent'), {
+    target: { value: 'agent' },
+  })
+  fireEvent.change(screen.getByLabelText('Instructions'), {
+    target: { value: 'Check details' },
+  })
+  fireEvent.click(screen.getByText('Add reference'))
+  fireEvent.change(await screen.findByLabelText(/Project designs/), {
+    target: { value: 'file' },
+  })
+  fireEvent.change(screen.getByLabelText('Web or Drive link'), {
+    target: { value: 'https://example.org/later' },
+  })
+  await click('Go back')
+  expect(discussion().scrollTop).toBe(81)
+  await click('Back to chat')
+  await click('Threads 1')
+  expect(screen.getByLabelText('Search discussions and decisions')).toHaveValue(
+    'hours',
+  )
+  expect(screen.getByRole('button', { name: 'Needs you 1' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  expect(
+    screen
+      .getByRole('button', { name: /Are the hours correct/ })
+      .closest('.' + css.scroll)!.scrollTop,
+  ).toBe(69)
+  await click(/Are the hours correct/)
+  expect(discussion().scrollTop).toBe(81)
+  await click('Ask agent')
+  expect(screen.getByLabelText('Instructions')).toHaveValue('Check details')
+  expect(screen.getByLabelText('Agent')).toHaveValue('agent')
+  expect(screen.getByLabelText('Web or Drive link')).toHaveValue(
+    'https://example.org/later',
+  )
+  expect(screen.getByRole('button', { name: /Poster.pdf/ })).toBeVisible()
+  await click('Cancel')
+  await click('Ask agent')
+  expect(screen.getByLabelText('Instructions')).toHaveValue('')
+})
+
+it('keeps the newly added work selected across a settlement conflict and sends the chosen answer and summary', async () => {
+  const { thread, save, plan } = fixture('thread=' + post.id)
+  plan.mockReturnValueOnce(
+    Response.json({
+      enabled: true,
+      canEdit: true,
+      records: [
+        {
+          kind: 'milestone',
+          id: 'fresh',
+          heads: [
+            {
+              version: 'created',
+              data: {
+                ...item,
+                title: 'Confirm hours',
+                status:
+                  'plan:' +
+                  JSON.stringify({
+                    messageId: post.id,
+                    lane: 'next',
+                    rank: 1,
+                    phase: '',
+                  }),
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  save.mockReturnValueOnce(
+    Response.json({ detail: 'Check the latest reply' }, { status: 409 }),
+  )
+  await click('Settle')
+  await click('Link or add to Plan')
+  fireEvent.change(screen.getByLabelText(/Chosen answer/), {
+    target: { value: 'reply' },
+  })
+  fireEvent.change(screen.getByLabelText(/Decision summary/), {
+    target: { value: 'Confirm times before publishing' },
+  })
+  await click('Add new')
+  thread.version = 'v2'
+  await click('Add & settle')
+  expect(await screen.findByText('Check the latest reply')).toBeVisible()
+  expect(screen.getByLabelText('Plan item')).toHaveValue('fresh')
+  await click('Link & settle')
+  await waitFor(() =>
+    expect(save.mock.calls[1][0]).toMatchObject({
+      action: 'settle',
+      outcome: 'planned',
+      version: 'v2',
+      planId: 'fresh',
+      planVersion: 'created',
+      answerId: 'reply',
+      summary: 'Confirm times before publishing',
+    }),
+  )
+  expect(plan).toHaveBeenCalledTimes(1)
+})
+
+it('opens a reference carrier in its original discussion, reveals an offline conflict, and omits read-only recipients', async () => {
+  const { thread, snapshot } = fixture()
+  thread.filePostIds = ['new']
+  thread.conflict = { by: 'nate', at: 1500, outcome: 'noted' }
+  snapshot.members.push({ name: 'Read only', id: 'viewer', canRespond: false })
+  const message = await screen.findByText('Add service details')
+  const row = within(message.closest('article')!)
+  fireEvent.click(await row.findByRole('button', { name: '1 reply in thread' }))
+  expect(await screen.findByText(/A decision made offline/)).toHaveTextContent(
+    'Nate',
+  )
+  await click('Change request')
+  expect(screen.getByRole('checkbox', { name: 'Nate' })).toBeChecked()
+  expect(screen.queryByRole('checkbox', { name: 'Read only' })).toBeNull()
 })

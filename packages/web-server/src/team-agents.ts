@@ -266,6 +266,7 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
       localOwner: RequestUser,
       resolveOwner: (email: string) => RequestUser,
       prove: (session: SessionDescriptor) => Promise<boolean>,
+      ownerRead = false,
     ) {
       if (!SESSION_ID.test(id)) throw unavailable()
       const read = (): Promise<LocalSession> => tetherCall(() => tether.getSession(id))
@@ -281,7 +282,11 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
         if (
           session.id !== id ||
           session.visibility !== user.role ||
-          !eligible(project, session, user)
+          !eligible(
+            ownerRead && user.role === 'owner' && session.projectId ? session.projectId : project,
+            session,
+            user,
+          )
         )
           throw unavailable()
         return user

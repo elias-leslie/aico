@@ -2708,8 +2708,8 @@ export class WebStore {
 
   teamFilePost(scope: string, id: string) {
     const row = this.db
-      .prepare(`SELECT m.id FROM team_messages AS m, json_each(m.data,'$.local') AS f
-        WHERE m.scope=? AND m.version IS NOT NULL AND json_extract(f.value,'$.id')=? LIMIT 1`)
+      .prepare(`SELECT m.id FROM team_messages AS m, json_each(m.data,'$.files') AS f
+        WHERE m.scope=? AND m.version IS NOT NULL AND f.value=? LIMIT 1`)
       .get(scope, id)
     return row?.id as string | undefined
   }

@@ -13,6 +13,7 @@ import { teamFileUrl, uploadTeamFile } from '@/lib/api/project-team'
 import { projectDesigns } from '@/lib/api/team-threads'
 import { ApiError } from '@/lib/api-fetch'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import { driveText } from './TeamDriveLinks'
 import css from './TeamThreads.module.css'
 import { formatFileSize, validateIncomingFiles } from './team-clipboard'
 
@@ -93,7 +94,9 @@ export function ThreadReferences({
           ? origin
           : file && ref.fileId
             ? teamFileUrl(project, ref.fileId)
-            : safeUrl(current?.viewUrl ?? ref.url)
+            : safeUrl(
+                current?.viewUrl ?? (ref.url && driveText(ref.url, 'href')),
+              )
         const newer =
           current &&
           ref.updatedAt &&
@@ -122,7 +125,7 @@ export function ThreadReferences({
               <Link2 size={15} aria-hidden />
             )}
             <span>
-              {ref.title}
+              {driveText(ref.title, 'href')}
               <small>{meta}</small>
             </span>
           </>
@@ -156,7 +159,11 @@ export function ReferencePicker({
   change,
   busy,
   pending,
+  url,
+  setUrl,
 }: {
+  url: string
+  setUrl: (url: string) => void
   project: string
   team: Team
   pending: (waiting: boolean) => void
@@ -165,7 +172,6 @@ export function ReferencePicker({
   busy: boolean
 }) {
   const designs = useDesigns(project, true)
-  const [url, setUrl] = useState('')
   const [error, setError] = useState('')
   const [uploading, setUploading] = useState(false)
   const options = new Map<string, Selection>()
@@ -209,7 +215,7 @@ export function ReferencePicker({
           : 'Couldn’t upload the file. Try again.',
       )
     } finally {
-      pending(!!url.trim())
+      pending(false)
       setUploading(false)
     }
   }
@@ -222,7 +228,7 @@ export function ReferencePicker({
           type="button"
           onClick={() => change(selected.filter((entry) => entry !== item))}
         >
-          <Paperclip size={14} aria-hidden /> {item.title}{' '}
+          <Paperclip size={14} aria-hidden /> {driveText(item.title, 'href')}{' '}
           <X size={16} aria-label="Remove" />
         </button>
       ))}
@@ -284,7 +290,6 @@ export function ReferencePicker({
                 placeholder="https://"
                 onChange={(e) => {
                   setUrl(e.target.value)
-                  pending(!!e.target.value.trim())
                   setError('')
                 }}
               />

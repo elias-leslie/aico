@@ -40,6 +40,8 @@ export interface TeamThread {
   replies: ThreadPost[]
   requested: string[]
   planIds: string[]
+  filePostIds?: string[]
+  conflict?: { by: string; at: number; outcome: ThreadOutcome }
   references: ThreadReference[]
   updatedAt: number
   settled?: { by: string; at: number; outcome: ThreadOutcome; answerId?: string; summary?: string }
@@ -59,7 +61,7 @@ export interface ThreadSnapshot {
   me: string
   canSend: boolean
   canAskAgent: boolean
-  members: { id: string; name: string }[]
+  members: { id: string; name: string; canRespond?: boolean }[]
   threads: TeamThread[]
   plans: ThreadPlan[]
   threadId?: string
@@ -88,6 +90,7 @@ export interface ThreadAction {
   roomId: string
   threadId?: string
   version?: string
+  at?: string
   messageId?: string
   text?: string
   requested?: string[]

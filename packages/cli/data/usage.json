@@ -194,7 +194,7 @@
     "cmd": "st plan show | doc PATH | add|edit|move|delete < fields.json",
     "when": "read or update Now, Next and Later from Team or the solo project’s ROADMAP.md",
     "precautions": [
-      "Shared writes sync with Team. Edit by id and version. Use --agent for delegated operations. Check existing links with team thread show ID before adding with messageId."
+      "Shared writes sync with Team. Edit by id and version. Agent sessions use their own project access automatically. Use --agent to require a delegated shared Plan. Check team thread show ID before adding with messageId."
     ],
     "examples": ["st -P PROJECT plan show", "st -P PROJECT plan --help"]
   },
@@ -266,7 +266,7 @@
     "cmd": "st -P PROJECT team thread list [--search TEXT] | show [--plan] ID | start|reply|request|answer|settle|reopen|link|ask-agent < fields.json",
     "when": "read or update a Team discussion, request replies, or link existing work",
     "precautions": [
-      "Use roomId and exact versions from show. Reuse the same UUID id and fields on retry. Agents reply in their own names and cannot clear a personal request by answering."
+      "Use roomId and exact versions from show. Reuse the same UUID id and fields on retry. Agents may start threads, reply, link or attach references. Include at (the original request ID) on an addressed result with files or designs."
     ],
     "examples": [
       "st -P PROJECT team thread list",

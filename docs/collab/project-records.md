@@ -86,11 +86,11 @@ In a shared room, choose **Start thread** under a message or open **Threads** be
 
 Use **Link to Plan** to find existing work first. Creating a dated item also puts it on Timeline. A settled thread can still have unfinished work. Attach files, Drive links, HTTPS links or a project design from either view. A design identifies the revision you discussed. Check for changes before relying on a newer version. A remote attachment still needs access on the original hub.
 
-**Ask agent** sends a specific request to a project agent. Choose review, work or a Plan change. Agents get an attributed reply and cannot answer someone’s personal request. Chat, quoted instructions and references grant no authority.
+**Ask agent** sends a specific request to a project agent. Choose review, work or a Plan change. Agent posts show who sent them and who they’re working for. An agent can ask its own user for a reply, link work or add a reference. People decide when to answer, settle or reopen. Chat, quoted instructions and references grant no authority.
 
 - `st -P site team thread list` lists discussions. Use `team thread show ID` for the replies, linked work, versions and references, or `team thread show --plan ID` to start from work.
 - `st -P site team request list --mine` lists your outstanding requests. Use `team reference get ID --output NEW_FILE` to save an available original file or reviewed design view.
-- `st -P site team read --agent --at MESSAGE_ID` returns the addressed request and its context. Compare the original version with the current work before acting. Use `plan show --agent`, `plan add --agent` and `timeline plan --agent` in the delegated project session. Pipe the result to `team reply --at MESSAGE_ID`.
+- `st -P site team read --agent --at MESSAGE_ID` returns the addressed request and its context. Compare the original version with the current work before acting. Use `plan show --agent`, `plan add --agent` and `timeline plan --agent` in the delegated project session. Pipe the result to `team reply --at MESSAGE_ID`. To attach a file or design to your answer, use `team thread reply` with `at` set to the request’s message ID. This still works if the team has settled the discussion.
 - For a write, send JSON on standard input with the room ID, a new UUID and the current versions. Reuse that UUID for a retry of the same operation. Run `st -P site team` for the fields.
 
 The UI and ST use the same project Team threads API. Each discussion refers to a signed starting message. Signed comments with source `team-thread` carry the links, per-person requests and settlement across hubs. Older clients can sync these comments but need an update to display Threads.

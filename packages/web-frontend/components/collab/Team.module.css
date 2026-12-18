@@ -173,7 +173,7 @@
   font: 600 12px / 20px var(--font-ui);
 }
 .planLink {
-  min-height: 30px;
+  min-height: 44px;
   font-size: 13px;
 }
 .planLink[data-start="true"] {
@@ -1120,6 +1120,7 @@
 
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
@@ -1135,15 +1136,15 @@
   .toolbar .planTrigger {
     gap: 4px;
     padding: 5px;
-    min-height: 40px;
+    min-height: 44px;
   }
   .toolbar > button:first-child {
-    min-height: 40px;
+    min-height: 44px;
+    min-width: 44px;
+    flex: 1 1 44px;
     gap: 3px;
     padding-inline: 5px;
   }
-}
-@container chat (max-width: 360px) {
   .toolbar .planTrigger svg {
     display: none;
   }

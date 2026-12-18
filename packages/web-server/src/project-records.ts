@@ -167,6 +167,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const requested = new Set<string>()
   let onChat: ((project: string, change: ChatChange) => void) | undefined
   let started = false
+  let batching = false
   let generation = 0
   let timer: ReturnType<typeof setInterval> | undefined
 
@@ -232,9 +233,17 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         detail: blocked ? unavailable().message : 'Project sharing is off.',
       }
     const { scope } = current.project
-    const rows = store.projectRecords(scope, 'records').filter((row) => {
+    const all = store.projectRecords(scope, 'records')
+    // An older peer may edit/remove a comment. Keep its descendants out of Shared too.
+    const internal = new Set(
+      all.flatMap((row) => {
+        const c = decodeChange(row.document)
+        return isThreadRecord(c) ? [c.id] : []
+      }),
+    )
+    const rows = all.filter((row) => {
       const change = decodeChange(row.document)
-      if (isThreadRecord(change)) return false
+      if (change.kind === 'comment' && internal.has(change.id)) return false
       const { kind } = change
       return kind !== 'message' && (kind !== 'review' || canViewChanges(user))
     })
@@ -426,8 +435,12 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     } else {
       store.appendProjectRecord(cfg.scope, prepare)
     }
-    onChat?.(cfg.id, 'saved')
-    if (started) void sync(cfg.id, true)
+    if (!batching) announce(cfg.id)
+  }
+
+  function announce(id: string) {
+    onChat?.(id, 'saved')
+    if (started) void sync(id, true)
   }
 
   const route = '/api/projects/:id/records'
@@ -480,7 +493,9 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   async function caller(ctx: RequestContext) {
     if (!ctx.query.has('session')) return ctx.user
     if (!sessionUser) throw denied()
-    return sessionUser(ctx, ctx.params.id)
+    const user = await sessionUser(ctx, ctx.params.id)
+    if (user.role === 'collaborator' && !project(ctx.params.id)) throw denied()
+    return user
   }
   router.on('GET', route, async (ctx) => status(ctx.params.id, await caller(ctx)), access)
   router.on(
@@ -524,6 +539,18 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     actor,
     onSessionUser(resolve: NonNullable<typeof sessionUser>) {
       sessionUser = resolve
+    },
+    // Publish and notify only after the message and transition commit together.
+    threadWrite<T>(id: string, write: () => T) {
+      batching = true
+      let result: T
+      try {
+        result = store.inTransaction(write)
+      } finally {
+        batching = false
+      }
+      announce(id)
+      return result
     },
     threadEvent(id: string, user: RequestUser | undefined, operation: string, body: string) {
       const who = actor(id, user)

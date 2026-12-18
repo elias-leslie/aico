@@ -5,7 +5,14 @@ import { MessageText } from './TeamConversation'
 import { driveText } from './TeamDriveLinks'
 import css from './TeamThreads.module.css'
 import type { ThreadChange } from './ThreadForms'
-import { byline, face, RequestStatus, timestamp, title } from './ThreadList'
+import {
+  byline,
+  face,
+  RequestStatus,
+  timestamp,
+  title,
+  useThreadScroll,
+} from './ThreadList'
 import { planInfo } from './ThreadPlanLink'
 import { discussionReferences, ThreadReferences } from './ThreadReferences'
 
@@ -25,7 +32,9 @@ export function ThreadDetail({
   busy,
   draft,
   setDraft,
+  positions,
 }: {
+  positions: Map<string, number>
   thread: TeamThread
   snapshot: ThreadSnapshot
   go: (view: 'ask' | 'reference' | 'request' | 'link' | 'settle') => void
@@ -35,8 +44,8 @@ export function ThreadDetail({
   draft: string
   setDraft: (text: string) => void
 }) {
-  const { root, settled } = thread
-  const discussion = useRef<HTMLDivElement>(null)
+  const { root, settled, conflict } = thread
+  const discussion = useThreadScroll(positions, thread.id)
   const last = thread.replies.at(-1)
   const previous = useRef(last?.id)
   useLayoutEffect(() => {
@@ -49,7 +58,7 @@ export function ThreadDetail({
     )
       area.scrollTop = area.scrollHeight
     previous.current = last?.id
-  }, [last, snapshot.me])
+  }, [last, snapshot.me, discussion])
   const write = snapshot.canSend && !settled
   const needs = thread.requested.includes(snapshot.me)
   const linked = snapshot.plans.filter((item) =>
@@ -70,6 +79,15 @@ export function ThreadDetail({
             <MessageText text={title(root)} />
           </div>
           <small>{timestamp(root.at)}</small>
+          {conflict && (
+            <p role="alert">
+              A decision made offline couldn’t be applied.{' '}
+              {snapshot.members.find((m) => m.id === conflict.by)?.name ??
+                conflict.by}{' '}
+              chose “{outcomes[conflict.outcome]}” at {timestamp(conflict.at)}.
+              Review the latest discussion before settling.
+            </p>
+          )}
           {settled && (
             <p className={css.outcome}>
               <strong>{outcomes[settled.outcome]}</strong>

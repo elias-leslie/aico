@@ -135,7 +135,19 @@ it('projects agent-read context with versions and file IDs and strips private fi
       roomId,
       mode: 'plan',
       source: { ...work, requester: 'sam', threadVersion: 'earlier', extra: 'private' },
-      thread: { ...thread, secret: 'private' },
+      thread: {
+        ...thread,
+        secret: 'private',
+        conflict: { by: 'sam', at: 5, outcome: 'answered', secret: 'private' },
+      },
+      related: [
+        {
+          ...thread,
+          id: 'other',
+          settled: { outcome: 'noted', by: 'sam', at: 5 },
+          target: 'private',
+        },
+      ],
       plans: [plan],
       target: 'private',
     },
@@ -145,15 +157,21 @@ it('projects agent-read context with versions and file IDs and strips private fi
     roomId,
     mode: 'plan',
     source: { ...work, requester: 'sam', threadVersion: 'earlier' },
-    thread: { references: [{ fileId }], requested: ['sam'], version: source.version },
+    thread: {
+      references: [{ fileId }],
+      requested: ['sam'],
+      version: source.version,
+      conflict: { by: 'sam', at: 5, outcome: 'answered' },
+    },
+    related: [{ id: 'other', settled: { outcome: 'noted' }, replies: thread.replies }],
     plans: [plan],
   })
   expect(JSON.stringify(h.result())).not.toContain('private')
 })
 
 it.each([
-  ['start', { messageId: root, requested: ['sam'] }],
-  ['start', { text: 'Review this?', ...work, requested: ['alex'] }],
+  ['start', { messageId: root }],
+  ['start', { text: 'Review this?', ...work }],
   ['reply', { ...source, text: 'Checking' }],
   ['request', { ...source, requested: [] }],
   ['link', { ...source, ...work }],
@@ -163,7 +181,7 @@ it.each([
   ['ask-agent', { ...work, target: { kind: 'fresh' }, mode: 'review', text: 'Check the map' }],
 ] as const)('posts %s with exact identity, retry key and versions', async (op, fields) => {
   const h = setup({ ...snapshot, threadId: root })
-  const human = op === 'answer' || op === 'ask-agent'
+  const human = !['start', 'reply', 'link'].includes(op)
   const input = { ...fields, roomId, id }
   expect(await h.run(['thread', op], input, human ? env : agent)).toBe(0)
   expect(h.urls()).toEqual([`${team}/threads`])
@@ -177,10 +195,16 @@ it('blocks agent answers, unauthorized dispatch, ambiguous actions, missing vers
   for (const [op, data] of [
     ['answer', { ...source, text: 'Yes' }],
     ['ask-agent', { ...source, text: 'Work', mode: 'work', target: { kind: 'fresh' } }],
+    ['settle', { ...source, outcome: 'noted' }],
+    ['reopen', source],
+    ['request', { ...source, requested: [] }],
+    ['request', { ...source, requested: ['alex'] }],
     ['link', { ...source, planId: plan.id }],
     ['reopen', { threadId: root }],
     ['reply', { ...source, text: 'Hi', session: 'spoof' }],
+    ['reply', { ...source, text: 'Hi', at: 'invalid' }],
     ['start', { messageId: root, text: 'other' }],
+    ['start', { messageId: root, requested: ['sam'] }],
     ['settle', { ...source, outcome: 'noted', action: 'reply' }],
   ] as const)
     expect(await h.run(['thread', op], { ...data, roomId })).toBe(2)
@@ -190,6 +214,44 @@ it('blocks agent answers, unauthorized dispatch, ambiguous actions, missing vers
   expect(await h.run(['thread', 'list'], undefined, { ...env, AICO_WIDGET_ID: 'bad' })).toBe(2)
   expect(await h.run(['request', 'list'])).toBe(2)
   expect(h.request).not.toHaveBeenCalled()
+})
+
+it('allows an agent to ask only its own user when starting a discussion', async () => {
+  const h = setup(snapshot, snapshot, { ...snapshot, threadId: root })
+  const start = (requested: string[]) =>
+    h.run(['thread', 'start'], { roomId, text: 'Review?', requested })
+  expect(await start(['alex'])).toBe(2)
+  expect(await start(['sam'])).toBe(0)
+  expect(h.urls()).toEqual([
+    `${team}/threads?session=${session}`,
+    `${team}/threads?session=${session}`,
+    `${team}/threads`,
+  ])
+  expect(h.sent()).toMatchObject({ session, requested: ['sam'] })
+})
+
+it('passes the addressed post with a result in a settled discussion', async () => {
+  const h = setup(catalog, {
+    ...snapshot,
+    threadId: root,
+    threads: [{ ...thread, settled: { outcome: 'noted', by: 'sam', at: 3 } }],
+  })
+  const result = {
+    roomId,
+    id,
+    ...source,
+    text: 'Done',
+    at: thread.replies[0].id,
+    references: [{ kind: 'design', id: design.id }],
+  }
+  expect(await h.run(['thread', 'reply'], result, env)).toBe(2)
+  expect(await h.run(['thread', 'reply'], result)).toBe(0)
+  expect(h.sent()).toMatchObject({
+    ...result,
+    session,
+    references: [{ kind: 'design', ...design }],
+  })
+  expect(h.result().thread.settled.outcome).toBe('noted')
 })
 
 it('uploads with the exact audience and returns identifiers for retry if the discussion changed', async () => {
@@ -274,6 +336,39 @@ it('retrieves bytes only from approved local routes and refuses an unavailable o
   ])
   expect(h.request.mock.calls.every(([, opts]) => opts?.redirect === 'error')).toBe(true)
   expect(h.urls().join()).not.toContain('private')
+})
+
+it('checks a reviewed design revision even when reading metadata alone', async () => {
+  const ref = {
+    kind: 'design',
+    id: 'design',
+    designId: design.id,
+    updatedAt: design.updatedAt,
+    host: design.host,
+    available: true,
+  }
+  const room = { ...snapshot, threads: [{ ...thread, references: [ref] }] }
+  const h = setup(
+    room,
+    catalog,
+    room,
+    { ...catalog, items: [{ ...catalog.items[0], updatedAt: '2026-12-18T01:00:00Z' }] },
+    room,
+    { ...catalog, items: [] },
+  )
+  for (const [available, newerVersionAvailable] of [
+    [true, false],
+    [false, true],
+    [false, false],
+  ]) {
+    expect(await h.run(['reference', 'get', 'design'])).toBe(0)
+    expect(h.result().reference).toMatchObject({
+      available,
+      newerVersionAvailable,
+      updatedAt: design.updatedAt,
+    })
+  }
+  expect(h.urls().join()).not.toContain('/view')
 })
 
 it('normalizes shared Drive and Workbench URLs before attaching without forwarding query strings', async () => {

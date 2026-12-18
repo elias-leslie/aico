@@ -68,7 +68,7 @@ const time = new Intl.DateTimeFormat(undefined, {
 export function dayStamp(at: number) {
   return day.format(at)
 }
-export function dayLabel(at: number) {
+export function teamDayLabel(at: number) {
   const today = new Date()
   if (dayStamp(at) === dayStamp(+today)) return 'Today'
   today.setDate(today.getDate() - 1)

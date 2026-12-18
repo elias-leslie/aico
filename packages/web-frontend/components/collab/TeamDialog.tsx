@@ -41,7 +41,7 @@ import { TeamAvatar } from './TeamConversation'
 import { TeamMessages } from './TeamMessages'
 import { TeamReview } from './TeamReview'
 import type { ReviewVersion } from './TeamReviewData'
-import { TeamThreads, type ThreadEntry } from './TeamThreads'
+import { TeamThreads, type ThreadEntry, type ThreadMemory } from './TeamThreads'
 import { splitTopic, TeamTopics, validTopic } from './TeamTopics'
 import { activeWork, TeamWork } from './TeamWork'
 import { extractClipboardFiles } from './team-clipboard'
@@ -262,7 +262,12 @@ export function TeamView({
   const reply = replies[draftKey]
   const [searching, setSearching] = useState(false)
   const [hidePeople, setHidePeople] = useState(false)
+  const threadMemory = useMemo<ThreadMemory>(
+    () => ({ room: key, scroll: new Map(), forms: new Map() }),
+    [key],
+  )
   const hasDraft =
+    threadMemory.forms.size > 0 ||
     Object.values(drafts).some(
       (d) =>
         d.text || d.files.length || d.notify.length || d.sending || d.reviewPin,
@@ -309,6 +314,7 @@ export function TeamView({
     for (const thread of snapshot?.threads ?? []) {
       for (const post of [thread.root, ...thread.replies])
         byMessage.set(post.id, thread)
+      for (const id of thread.filePostIds ?? []) byMessage.set(id, thread)
     }
     return byMessage
   }, [snapshot])
@@ -321,6 +327,7 @@ export function TeamView({
     entryId?: number
     focusItem?: string
     retainPlan?: boolean
+    fromPlan?: boolean
   }>()
   const narrow = useMediaQuery('(max-width: 780px)', true)
   const panelId = useId()
@@ -337,7 +344,7 @@ export function TeamView({
     setPeople(false)
     setPanel({ key, expanded: current?.expanded ?? false, request, focusItem })
   }
-  function discuss(entry: ThreadEntry) {
+  function discuss(entry: ThreadEntry, fromPlan = false) {
     if (entry.action === 'plan') return openPlan(undefined, entry.plan)
     setPeople(false)
     threads.update.reset()
@@ -346,12 +353,15 @@ export function TeamView({
       expanded: current?.expanded ?? false,
       entry,
       entryId: ++nextEntry.current,
+      fromPlan,
       retainPlan: !!current && (!current.entry || current.retainPlan),
     })
   }
   useLayoutEffect(() => {
-    if (!incoming) return
+    if (!incoming || incoming === consumed.current) return
     consumed.current = incoming
+    // A second click on the same Needs you entry must navigate this window again.
+    if (standalone) selectTopic?.(topic)
     setPeople(false)
     setPanel({
       key,
@@ -360,14 +370,13 @@ export function TeamView({
         ? { focusItem: incoming.plan }
         : { entry: incoming, entryId: ++nextEntry.current }),
     })
-  }, [incoming, key])
+  }, [incoming, key, selectTopic, topic, standalone])
   const opened = !!current
   const covered = !!(current || incoming) && (narrow || !!current?.expanded)
   const plan = current?.entry ? undefined : current
   const work = plan ? activeWork(records.snapshot?.records ?? []) : []
   const closePanel = () => {
     setPanel(undefined)
-    if (standalone && destination) selectTopic?.(topic)
   }
   const kind = current?.entry ? 'threads' : plan ? 'plan' : undefined
   const previous = useRef<typeof kind>(undefined)
@@ -447,6 +456,16 @@ export function TeamView({
   const conversation = (
     <div className={styles.surface} inert={covered}>
       <header className={styles.top}>
+        {standalone && narrow && (
+          <a
+            href="/needs-you"
+            className={styles.back}
+            aria-label="Back to Needs you"
+          >
+            <ChevronLeft size={18} aria-hidden />
+            Needs you
+          </a>
+        )}
         <MessageCircle className={styles.chatIcon} size={20} aria-hidden />
         {standalone ? (
           <h1>Team chat</h1>
@@ -845,6 +864,8 @@ export function TeamView({
               threads={threads}
               records={records}
               header={panelHeader}
+              memory={threadMemory}
+              fromPlan={current.fromPlan}
               openPlan={(id) => openPlan(undefined, id)}
               drafts={threadDrafts}
               saveDraft={(id, text) =>
@@ -859,7 +880,7 @@ export function TeamView({
                 project={project.id}
                 request={current.request}
                 focusItem={current.focusItem}
-                onDiscuss={discuss}
+                onDiscuss={(entry) => discuss(entry, true)}
                 discussionSnapshot={snapshot ?? null}
                 activity={{
                   count: work.length,

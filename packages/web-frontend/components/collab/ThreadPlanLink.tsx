@@ -16,7 +16,7 @@ import { PlanEditor } from '../projects/PlanEditor'
 import type { usePlanRecords } from '../projects/use-plan'
 import { planTitle } from './TeamConversation'
 import css from './TeamThreads.module.css'
-import { title } from './ThreadList'
+import { byline, title } from './ThreadList'
 
 export function planInfo(item: ThreadPlan) {
   return [item.done ? 'Completed' : laneNames[item.lane], item.target]
@@ -38,7 +38,12 @@ export function ThreadPlanLink({
   records: ReturnType<typeof usePlanRecords>
   settle: boolean
   busy: boolean
-  link: (id: string, version: string) => void
+  link: (
+    id: string,
+    version: string,
+    answerId?: string,
+    summary?: string,
+  ) => void
   cancel: () => void
 }) {
   const source = thread.root.id
@@ -53,6 +58,8 @@ export function ThreadPlanLink({
     (item.title.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(
       (word) => words.has(word),
     ).length
+  const [answer, setAnswer] = useState('')
+  const [summary, setSummary] = useState('')
   const choices = snapshot.plans
     .filter((plan) => settle || !thread.planIds.includes(plan.id))
     .sort(
@@ -61,6 +68,14 @@ export function ThreadPlanLink({
         Number(a.done) - Number(b.done) ||
         score(b) - score(a),
     )
+  // The record write can arrive before the refreshed discussion projection.
+  if (
+    settle &&
+    exact &&
+    !exact.conflict &&
+    !choices.some((item) => item.id === exact.id)
+  )
+    choices.unshift({ ...exact, references: [] })
   const [selection, setSelection] = useState<ThreadPlan | undefined>(choices[0])
   const [editing, setEditing] = useState(false)
   const picked = selection ?? choices[0]
@@ -69,6 +84,14 @@ export function ThreadPlanLink({
     !choices.some(
       (plan) => plan.id === picked.id && plan.version === picked.version,
     )
+  function apply(item: Pick<ThreadPlan, 'id' | 'version'>) {
+    link(
+      item.id,
+      item.version,
+      answer || undefined,
+      summary.trim() || undefined,
+    )
+  }
   const update = records.update
   return (
     <>
@@ -109,6 +132,12 @@ export function ThreadPlanLink({
                     )
                   }
                 >
+                  {changed &&
+                    !choices.some((item) => item.id === picked.id) && (
+                      <option value={picked.id} disabled>
+                        {picked.title}
+                      </option>
+                    )}
                   {choices.map((item) => (
                     <option key={item.id} value={item.id}>
                       {item.title} · {planInfo(item)}
@@ -145,10 +174,37 @@ export function ThreadPlanLink({
             </p>
           )}
           {settle && (
-            <p>
-              Settling closes all outstanding requests. The Plan item keeps its
-              current status.
-            </p>
+            <>
+              {!!thread.replies.length && (
+                <label>
+                  Chosen answer · optional
+                  <select
+                    value={answer}
+                    onChange={(event) => setAnswer(event.target.value)}
+                  >
+                    <option value="">No answer selected</option>
+                    {thread.replies.map((reply) => (
+                      <option key={reply.id} value={reply.id}>
+                        {byline(reply, snapshot.me)} · {reply.text}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label>
+                Decision summary · optional
+                <textarea
+                  value={summary}
+                  rows={2}
+                  maxLength={500}
+                  onChange={(event) => setSummary(event.target.value)}
+                />
+              </label>
+              <p>
+                Settling closes all outstanding requests. The Plan item keeps
+                its current status.
+              </p>
+            </>
           )}
         </div>
       </div>
@@ -160,7 +216,7 @@ export function ThreadPlanLink({
           type="button"
           className={css.primary}
           disabled={!picked || changed || busy}
-          onClick={() => link(picked.id, picked.version)}
+          onClick={() => apply(picked)}
         >
           {settle ? 'Link & settle' : 'Link to Plan'}
         </button>
@@ -204,8 +260,10 @@ export function ThreadPlanLink({
                   if (!item) return
                   setEditing(false)
                   // The signed message ID already links newly created work.
-                  if (settle) link(item.id, item.version)
-                  else cancel()
+                  if (settle) {
+                    setSelection({ ...item, references: [] })
+                    apply(item)
+                  } else cancel()
                 },
               },
             )

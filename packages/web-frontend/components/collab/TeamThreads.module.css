@@ -271,8 +271,6 @@
   flex: none;
   padding: 10px 14px;
   border-top: 1px solid var(--paper-veil);
-  overflow: auto;
-  max-height: 46%;
 }
 .scene button.primary {
   color: var(--ink);
@@ -300,7 +298,11 @@
   border: none;
   outline: none;
   padding: 4px;
-  max-height: 125px;
+  max-height: min(
+    125px,
+    20dvh,
+    calc(var(--terminal-viewport-height, 100dvh) * 0.2)
+  );
   field-sizing: content;
 }
 .editor .tools {
@@ -365,14 +367,10 @@
 .recipients label {
   display: flex;
   align-items: center;
-  min-height: 38px;
+  min-height: 44px;
 }
 .recipients input {
   accent-color: var(--beacon);
   width: 18px;
   height: 18px;
-}
-
-.scene[hidden] {
-  display: none;
 }

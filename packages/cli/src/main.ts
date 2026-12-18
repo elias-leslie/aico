@@ -859,7 +859,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       (verb === 'team' &&
         (['reply', 'post', 'thread', 'reference', 'request'].includes(rest[0]) ||
           (rest[0] === 'read' && rest.includes('--agent')))) ||
-      (['plan', 'roadmap', 'timeline'].includes(verb) && rest.includes('--agent'))
+      ['plan', 'roadmap', 'timeline'].includes(verb)
     ) {
       cli.selectedEnv = (options.ownEnv ?? withOwnWidget)(cli.selectedEnv)
     }

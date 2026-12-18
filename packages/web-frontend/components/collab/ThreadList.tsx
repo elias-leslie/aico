@@ -5,9 +5,9 @@ import type {
 } from '@aico/shared/team-threads'
 import { threadList } from '@aico/shared/team-threads'
 import { Bot, Check, ChevronRight, Plus, Search, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import styles from './Team.module.css'
-import { dayLabel, SentAt, TeamAvatar } from './TeamConversation'
+import { SentAt, TeamAvatar, teamDayLabel } from './TeamConversation'
 import css from './TeamThreads.module.css'
 import { splitTopic } from './TeamTopics'
 
@@ -28,7 +28,7 @@ export function face(post: ThreadPost, me: string) {
 }
 
 export function timestamp(at: number) {
-  const day = dayLabel(at)
+  const day = teamDayLabel(at)
   return (
     <>
       {day !== 'Today' && day + ' · '}
@@ -73,20 +73,48 @@ export function RequestStatus({
   )
 }
 
+export function useThreadScroll(
+  positions: Map<string, number> | undefined,
+  key: string,
+) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (!node || !positions) return
+    node.scrollTop = positions.get(key) ?? 0
+    return () => {
+      positions.set(key, node.scrollTop)
+    }
+  }, [positions, key])
+  return ref
+}
+export type ThreadListMemory = {
+  scroll: Map<string, number>
+  list?: { search: string | null; mine: boolean; expanded: boolean }
+}
+
 export function ThreadList({
   snapshot,
   show,
   start,
   link,
+  memory,
 }: {
+  memory?: ThreadListMemory
   snapshot: ThreadSnapshot
   show: (thread: TeamThread) => void
   start?: () => void
   link?: { id: string; title: string }
 }) {
-  const [filter, setFilter] = useState('')
-  const [mine, setMine] = useState(false)
-  const [searching, setSearching] = useState(false)
+  const [filter, setFilter] = useState(memory?.list?.search ?? '')
+  const [mine, setMine] = useState(memory?.list?.mine ?? false)
+  const [searching, setSearching] = useState(memory?.list?.search != null)
+  const [expanded, setExpanded] = useState(memory?.list?.expanded ?? false)
+  const scroll = useThreadScroll(memory?.scroll, 'list')
+  useLayoutEffect(() => {
+    if (memory)
+      memory.list = { search: searching ? filter : null, mine, expanded }
+  }, [memory, searching, filter, mine, expanded])
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (searching) input.current?.focus()
@@ -164,7 +192,7 @@ export function ThreadList({
           />
         </div>
       )}
-      <div className={css.scroll}>
+      <div ref={scroll} className={css.scroll}>
         {rows.map(row)}
         {!rows.length && (mine || !query || !settled.length) && (
           <p className={css.empty}>
@@ -176,7 +204,13 @@ export function ThreadList({
           </p>
         )}
         {!mine && !!settled.length && (
-          <details className={css.settled} open={!!query}>
+          <details
+            className={css.settled}
+            open={expanded || !!query}
+            onToggle={(e) => {
+              if (!query) setExpanded(e.currentTarget.open)
+            }}
+          >
             <summary>
               Settled · {settled.length} <Check size={16} aria-hidden />
             </summary>

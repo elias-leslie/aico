@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
+import { driveText } from '@aico/shared/team-drive-links'
 import { registryProjects } from '@aico/tasks'
 import { type DeployExecutor, deployCli } from './deploy'
 import { commonDir, repoRoot } from './git'
@@ -455,7 +456,7 @@ function sanitizeTeamRead(
       at: row.at,
       time: row.time,
       state: row.state,
-      text: row.text,
+      text: driveText(row.text, 'href'),
       ...(typeof row.agent === 'string' && /^[\p{L}\p{N} ._()-]{1,80}$/u.test(row.agent)
         ? {
             agent: row.agent,
@@ -538,7 +539,7 @@ export async function teamRequest(
     (at !== undefined && !TEAM_MESSAGE_ID.test(at)) ||
     (topic !== undefined && !validTeamTopic(topic)) ||
     (id !== undefined && (action !== 'post' || id.length !== 36 || !TEAM_MESSAGE_ID.test(id))) ||
-    (agent && !/^[0-9a-f]{8}$/.test(session)) ||
+    (agent && !session) ||
     (action === 'post' ? at !== undefined || values.agent : agent && !at)
   )
     throw new TeamUsageError('Invalid arguments')

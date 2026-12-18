@@ -1748,6 +1748,13 @@ it('links current Plan records and original Team files without sharing private a
   })
   expect(remote.plans[0]).toMatchObject({ id, title: 'Check hours', target: '2027-01-01' })
   expect(JSON.stringify(remote)).not.toContain('map.png')
+  const copy = await beta.request(
+    { action: 'start', id: randomUUID(), text: 'Use the same photo', references: [reference] },
+    localOwner,
+    200,
+    path,
+  )
+  expect(copy.threads[0].references).toMatchObject([{ fileId: file.id, available: false }])
 })
 
 it('delivers a Plan request once and attaches the authorized agent response after a decision', async () => {
@@ -1773,7 +1780,9 @@ it('delivers a Plan request once and attaches the authorized agent response afte
     request: transport as unknown as TeamAgentTether['request'],
   }
   let verified = false
-  const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => verified })
+  const { hub } = fixture()
+  const alpha = await hub('alpha', { agentTether, agentCaller: async () => verified })
+  const beta = await hub('beta')
   const path = '/projects/app/team/threads'
   const call = (body?: unknown, status = 200) => alpha.request(body, localOwner, status, path)
   const id = randomUUID()
@@ -1815,6 +1824,14 @@ it('delivers a Plan request once and attaches the authorized agent response afte
     planVersion: item.version,
     references: [{ kind: 'file', id: upload.id }, resource],
   })
+  const related = await call({
+    id: randomUUID(),
+    action: 'start',
+    text: 'Existing discussion',
+    planId: id,
+    planVersion: item.version,
+  })
+  alpha.advance(1)
   const snap = await call(ask)
   await call(ask)
   expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
@@ -1859,18 +1876,52 @@ it('delivers a Plan request once and attaches the authorized agent response afte
         ]),
       },
     ],
+    related: [{ id: related.threadId }],
     source: { requester: 'alex', planId: id, planVersion: item.version },
     mode: 'review',
   })
   const { version } = snap.threads[0]
-  await call({ threadId: read.at, version, id: randomUUID(), action: 'settle', outcome: 'noted' })
+  const decision = {
+    threadId: read.at,
+    version,
+    id: randomUUID(),
+    action: 'settle',
+    outcome: 'noted',
+  }
+  await call({ ...decision, session: session.id }, 403)
+  await call({ ...decision, session: session.id, action: 'request', requested: [] }, 403)
+  await call(
+    { session: session.id, id: randomUUID(), action: 'start', text: 'Hello', requested: ['beck'] },
+    403,
+  )
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  await beta.request(decision, localOwner, 200, path)
   const reply = { ...read, text: 'Verified.' }
   await alpha.request(reply, localOwner, 200, '/projects/app/team/agent-reply', 'POST')
   await alpha.request(reply, localOwner, 200, '/projects/app/team/agent-reply', 'POST')
-  expect((await call()).threads[0]).toMatchObject({
-    settled: { outcome: 'noted' },
+  await beta.syncRecords()
+  await alpha.syncRecords()
+  const [merged] = (await call()).threads
+  expect(merged).toMatchObject({
+    settled: { outcome: 'noted', by: 'beck' },
     replies: [{ text: reply.text, author: 'alex', agent: expect.stringMatching(/^Codex /) }],
   })
+  const result = {
+    roomId: snap.roomId,
+    ...read,
+    threadId: read.at,
+    version: merged.version,
+    action: 'reply',
+    id: randomUUID(),
+    text: 'Here is the result.',
+    references: [{ kind: 'file', id: upload.id }],
+  }
+  const late = await call(result)
+  expect(late.threads[0].settled.by).toBe('beck')
+  expect(late.threads[0].references[0].fileId).toBe(upload.id)
+  expect((await call(result)).threads[0].replies).toHaveLength(2)
+  await call({ ...result, id: randomUUID(), threadId: related.threadId }, 403)
   const agent = await call({
     session: session.id,
     id: randomUUID(),
@@ -1928,6 +1979,7 @@ it('does not silently settle over a concurrent request and refreshes a quiet Tea
   await beta.syncRecords()
   const [current] = (await alpha.request(undefined, localOwner, 200, path)).threads
   expect(current.settled).toBeUndefined()
+  expect(current.conflict).toMatchObject({ by: 'alex', outcome: 'noted' })
   expect(current.requested).toEqual(['alex'])
   expect((await beta.request(undefined, localOwner, 200, path)).threads[0].version).toEqual(
     current.version,
@@ -1946,4 +1998,42 @@ it('does not silently settle over a concurrent request and refreshes a quiet Tea
   alpha.local()
   await alpha.request(undefined, localOwner, 409, path)
   expect((await alpha.request(undefined, localOwner, 200, '/team/requests')).requests).toEqual([])
+})
+
+it('keeps attachment carriers out of replies and atomically rolls back a failed thread start', async () => {
+  const alpha = await fixture().hub('alpha')
+  const path = '/projects/app/team/threads'
+  const drive = 'https://docs.google.com/document/d/1xExampleFile22446/edit'
+  const data = { action: 'start', id: randomUUID(), requested: ['alex'], text: 'Read ' + drive }
+  const spy = vi.spyOn(alpha.store, 'appendProjectRecord').mockImplementationOnce(() => {
+    throw new Error('Fixture disk failure')
+  })
+  await alpha.request(data, localOwner, 500, path)
+  spy.mockRestore()
+  expect((await alpha.request()).messages).toHaveLength(0)
+  const start = await alpha.request(data, localOwner, 200, path)
+  expect(start.threads[0].root.text).toBe(data.text)
+  const form = new FormData()
+  form.append('file', new Blob(['new']), 'note.txt')
+  const file = await alpha.request(form, localOwner, 200, '/projects/app/team/files')
+  const msg = (
+    await alpha.request({ action: 'send', id: randomUUID(), text: '[#Map]\nWhich map?' })
+  ).messages.find((m: { text: string }) => m.text.includes('Which map?'))
+  const { threads } = await alpha.request(
+    {
+      action: 'start',
+      id: randomUUID(),
+      messageId: msg.id,
+      references: [{ kind: 'file', id: file.id }],
+    },
+    localOwner,
+    200,
+    path,
+  )
+  expect(threads.find((t: { id: string }) => t.id === msg.id)).toMatchObject({
+    root: { text: 'Which map?' },
+    replies: [],
+    filePostIds: [expect.any(String)],
+    references: [{ fileId: file.id }],
+  })
 })

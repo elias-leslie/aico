@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { PlanItem } from '@aico/shared/project-plan'
+import { driveLink, driveText } from '@aico/shared/team-drive-links'
 import type {
   TeamRequest,
   TeamThread,
@@ -96,7 +97,8 @@ function reference(raw: unknown): ThreadReferenceInput {
   if (r.kind === 'file') return { kind: 'file', id: requiredString(r, 'id', { pattern: recordId }) }
   const title = optionalString(r, 'title', { max: 240 })?.trim()
   if (r.kind === 'link') {
-    const url = requiredString(r, 'url', { max: 2048 }).trim()
+    const input = requiredString(r, 'url', { max: 2048 }).trim()
+    const url = driveLink(input)?.wire ?? input
     if (!URL.canParse(url) || !url.startsWith('https://') || /[\s"'<>]/u.test(url))
       throw bad('Use an HTTPS link.')
     plainText(url)
@@ -184,7 +186,8 @@ function add(refs: ThreadReference[], ref: ThreadReference) {
   if (!refs.some((r) => r.id === ref.id)) refs.push(ref)
 }
 function post(source: Message, refs: ThreadReference[]): ThreadPost {
-  const { attachments, remoteFiles, id, name, text, author, at, agent, agentRole } = source
+  const { attachments, remoteFiles, id, name, author, at, agent, agentRole } = source
+  const text = driveText(source.text, 'href').replace(/^\[#([^\]\r\n]+)\]\r?\n/u, '')
   const p = { id, name, text, author, at, agent, agentRole }
 
   for (const file of attachments)
@@ -244,16 +247,19 @@ function addRefs(ctx: Context, entry: Entry, refs: ThreadReference[]) {
   }
   const { at, author, device } = entry
   for (const ref of entry.references ?? []) {
-    if (ref.kind === 'link')
+    if (ref.kind === 'link') {
+      const drive = driveLink(ref.url)
+      const url = drive?.href ?? ref.url
       add(refs, {
-        id: hash(ref.url),
+        id: hash(url),
         kind: 'link',
-        title: ref.title || new URL(ref.url).hostname,
-        url: ref.url,
+        title: ref.title || drive?.kind || new URL(url).hostname,
+        url,
         at,
         author,
         available: true,
       })
+    }
     if (ref.kind === 'design') {
       const origin = ctx.origin(device)
       const query = new URLSearchParams({ project: ctx.team.id })
@@ -302,9 +308,13 @@ export function threadState(ctx: Context) {
         references: [],
       })
   }
+  // An attributed result may arrive after a human decision or at the
+  // same sequence on another hub. It cannot change decision state.
+  const result = (e: Entry) => e.action === 'reply' && e.post && read(e.post)?.agent
   const competing = new Set<string>()
   const seen = new Set<string>()
   for (const e of rows) {
+    if (result(e)) continue
     const key = e.threadId + ':' + e.seq
     if (seen.has(key)) competing.add(key)
     seen.add(key)
@@ -343,7 +353,10 @@ export function threadState(ctx: Context) {
     if (p && !t.planIds.includes(p.id)) t.planIds.push(p.id)
     if (m && m.author === e.author && m.id !== t.id) {
       const reply = post(m, t.references)
-      if (e.action !== 'reference' && !t.replies.some((x) => x.id === m.id)) {
+      if (e.action === 'reference' || e.action === 'start') {
+        t.filePostIds ??= []
+        t.filePostIds.push(m.id)
+      } else if (!t.replies.some((x) => x.id === m.id)) {
         if (e.action === 'answer' && !reply.agent) {
           reply.answer = true
           const current = waiting.get(e.author)
@@ -374,8 +387,14 @@ export function threadState(ctx: Context) {
         summary: e.summary,
       }
       waiting.clear()
-    } else if (e.action === 'reopen') delete t.settled
-    t.version = hash([t.version, e.version])
+      delete t.conflict
+    } else if (e.action === 'settle' && e.outcome) {
+      t.conflict = { by: e.author, at: e.at, outcome: e.outcome }
+    } else if (e.action === 'reopen') {
+      delete t.settled
+      delete t.conflict
+    }
+    if (!result(e)) t.version = hash([t.version, e.version])
     t.updatedAt = Math.max(t.updatedAt, e.at)
     t.requested = [...waiting.keys()]
   }
@@ -396,9 +415,11 @@ export function threadState(ctx: Context) {
     me: team.me,
     canSend: team.canSend,
     canAskAgent: ctx.canAskAgent,
-    members: [...team.names]
-      .filter(([id]) => ctx.respondents.has(id))
-      .map(([id, name]) => ({ id, name })),
+    members: [...team.names].map(([id, name]) => ({
+      id,
+      name,
+      canRespond: ctx.respondents.has(id),
+    })),
     threads: [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt),
     plans: [...linked.values()],
     untrusted: true,
@@ -419,7 +440,10 @@ export function threadState(ctx: Context) {
                 projectName: name,
                 threadId: t.id,
                 title: t.root.text,
-                from: team.names.get(e.author) ?? e.author,
+                from:
+                  t.root.agent && e.post === t.id
+                    ? t.root.agent + ' · Agent for ' + t.root.name
+                    : (team.names.get(e.author) ?? e.author),
                 at: e.at,
               },
             ]
@@ -441,6 +465,9 @@ export function threadState(ctx: Context) {
           threadVersion: event.base,
         },
         plans: snapshot.plans.filter((p) => thread.planIds.includes(p.id)),
+        related: event.planId
+          ? snapshot.threads.filter((t) => t.id !== thread.id && t.planIds.includes(event.planId!))
+          : undefined,
       }
     },
   }
@@ -457,17 +484,26 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
   const { action, planId, requested, answerId, outcome, references } = edit
   const id = requiredString(body, 'id', { pattern: recordId })
   const messageId = optionalString(body, 'messageId', { pattern: version })
-  const text = optionalString(body, 'text', { max: 3600 })?.trim()
+  const supplied = optionalString(body, 'text', { max: 3600 })?.trim()
+  const text = supplied ? driveText(supplied, 'wire') : undefined
+  const at = optionalString(body, 'at', { pattern: version })
   const intent = hash([
     edit,
     text,
     messageId,
     body.target,
+    at,
     body.session,
     body.version,
     body.planVersion,
   ])
-  if (!team.canSend || (body.session && ['answer', 'ask-agent'].includes(action)))
+  if (
+    !team.canSend ||
+    (body.session &&
+      (['answer', 'ask-agent', 'settle', 'reopen', 'request'].includes(action) ||
+        requested?.some((m) => m !== team.me) ||
+        (requested?.length && messageId)))
+  )
     throw new HttpError(403, 'You cannot do this in Team.')
   if (team.roomId !== body.roomId) throw stale()
   const state = threadState(ctx)
@@ -477,6 +513,11 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
     return prior
   }
   const thread = edit.threadId ? state.byId.get(edit.threadId) : undefined
+  if (
+    at &&
+    (!body.session || action !== 'reply' || !thread || state.context(at)?.thread.id !== thread.id)
+  )
+    throw new HttpError(403, 'Reply to the addressed discussion.')
   if (edit.threadId && (!thread || thread.version !== body.version)) throw stale()
   if (planId && state.linked.get(planId)?.version !== (body.planVersion ?? '')) throw stale()
   if (requested?.some((m) => !team.names.has(m) || !ctx.respondents.has(m)))
@@ -487,7 +528,9 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
       messageId &&
       (!ctx.message(messageId) ||
         state.byId.has(messageId) ||
-        state.snapshot.threads.some((t) => t.replies.some((r) => r.id === messageId)))
+        state.snapshot.threads.some(
+          (t) => t.filePostIds?.includes(messageId) || t.replies.some((r) => r.id === messageId),
+        ))
     )
       throw stale()
   } else if (action === 'reference' || action === 'ask-agent') {
@@ -501,7 +544,7 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
   )
     throw bad()
   if (action !== 'settle' && (answerId || edit.summary)) throw bad()
-  if ((action === 'reopen') !== !!thread?.settled) throw stale()
+  if (!at && (action === 'reopen') !== !!thread?.settled) throw stale()
   if (action === 'request' && !requested) throw bad()
   if (action === 'reference' && !references?.length) throw bad('Choose a reference.')
   if ((action === 'link' && !planId) || (outcome === 'planned' && !planId))

@@ -28,7 +28,6 @@ import type { PlanRequest } from '../projects/Plan'
 import styles from './Team.module.css'
 import {
   agentByline,
-  dayLabel,
   dayStamp,
   MessageActions,
   MessageText,
@@ -36,6 +35,7 @@ import {
   SentAt,
   senderName,
   TeamAvatar,
+  teamDayLabel,
 } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
 import { driveLinks, driveText } from './TeamDriveLinks'
@@ -879,7 +879,9 @@ export function TeamMessages({
             return (
               <div key={message.id}>
                 {newDay && (
-                  <div className={styles.dateLine}>{dayLabel(message.at)}</div>
+                  <div className={styles.dateLine}>
+                    {teamDayLabel(message.at)}
+                  </div>
                 )}
                 {boundary && <div className={styles.newLine}>New messages</div>}
                 <article
