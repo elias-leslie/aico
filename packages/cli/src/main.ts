@@ -121,6 +121,7 @@ const CORE = new Set([
   ...NATIVE,
   ...Object.keys(ALIASES),
   'collab-release',
+  'protection',
   'declare',
   'notify',
   'aico',
@@ -184,7 +185,7 @@ function rootHelp(cli: Cli): string {
   } catch {}
   if (cli.name === 'st') {
     const commands =
-      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|protection|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
         .split('|')
         .filter((c) => listed(cli, c))
     return [
@@ -717,6 +718,24 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       out(rootHelp(cli))
       return verb ? 0 : 2
     }
+    if (verb === 'protection' && rest[0] === 'machines') {
+      if (rest.length > 1) {
+        if (rest.length !== 2 || !['--help', '-h'].includes(rest[1] ?? ''))
+          throw new Error('Use st protection machines.')
+        out(
+          'st protection machines shows the last reported inventory. An offline machine may have changed.',
+        )
+        return 0
+      }
+      const response = await (options.fetcher ?? fetch)(
+        `${apiBase(root, env)}/collab/releases/peers`,
+        { redirect: 'error' },
+      )
+      if (!response.ok) throw new Error('Could not read the owner’s linked installs.')
+      const result = (await response.json()) as { local: unknown; peers: unknown[] }
+      out(json(result))
+      return 0
+    }
     if (verb === 'collab-release')
       return execute(['python3', join(root, 'scripts/collab-release.py'), ...rest], env)
     // -P wins; else the registered project holding cwd; else the id this session inherited.
@@ -736,6 +755,21 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       cli.selectedEnv = { ...env, AICO_PROJECT_ID: projectId, ST_PROJECT_ID: projectId }
     cli.projectId = projectId
     cli.output = output
+    if (verb === 'protection' || (verb === 'backup' && rest[0] === 'project')) {
+      const command = verb === 'backup' ? rest.slice(1) : rest
+      if (command.some((value) => value === '--project' || value.startsWith('--project=')))
+        throw new Error('Choose the project with st -P PROJECT protection.')
+      return execute(
+        [
+          'python3',
+          '-B',
+          join(root, 'packages/ops/scripts/project_protection.py'),
+          ...(projectId ? ['--project', projectId] : []),
+          ...command,
+        ],
+        env,
+      )
+    }
     const aicoOnly = name === 'aico' && AICO_ONLY.has(verb)
     if (verb in config.removed && !aicoOnly) {
       err(`${name} ${verb}: ${config.removed[verb as keyof typeof config.removed]}.`)

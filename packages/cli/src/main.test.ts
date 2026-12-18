@@ -1423,3 +1423,51 @@ it('uses the local guest identity for private operations and respects explicit o
   expect(apiBase(root, { HOME: home })).toBe('http://127.0.0.1:4231/api')
   expect(apiBase(root, { HOME: home, AICO_WEB_PORT: '4444' })).toBe('http://127.0.0.1:4444/api')
 })
+
+it('exposes project protection on guests without enabling personal backup administration', async () => {
+  const h = harness({ HOME: temp(), AICO_HOST_NAME: 'collab-office' })
+  expect(await h.go(['-P', 'test', 'protection', 'status'])).toBe(0)
+  expect(h.calls[0]?.argv).toEqual([
+    'python3',
+    '-B',
+    join(root, 'packages/ops/scripts/project_protection.py'),
+    '--project',
+    'test',
+    'status',
+  ])
+  expect(
+    await h.go(['-P', 'test', 'backup', 'project', 'verify', 'latest', '--target', 'replica']),
+  ).toBe(0)
+  expect(h.calls[1]?.argv.slice(-6)).toEqual([
+    '--project',
+    'test',
+    'verify',
+    'latest',
+    '--target',
+    'replica',
+  ])
+  expect(await h.go(['-P', 'test', 'protection', '--project=other', 'run'])).toBe(2)
+  expect(h.calls.length).toBe(2)
+  expect(await h.go(['tools', 'manifest', '--surface', 'st.protection', '--format', 'json'])).toBe(
+    0,
+  )
+})
+it('reports the owner machine view and keeps unknown receipt ages unknown', async () => {
+  const result = {
+    local: { health: null },
+    peers: [{ name: 'laptop', hostState: 'offline', observedAt: null, health: null }],
+  }
+  const data: string[] = []
+  const code = await main(['protection', 'machines'], {
+    root,
+    env: { AICO_API_BASE: 'http://localhost/api' },
+    out: (v) => data.push(v),
+    fetcher: async (url, options) => {
+      expect(String(url)).toBe('http://localhost/api/collab/releases/peers')
+      expect(options?.redirect).toBe('error')
+      return Response.json(result)
+    },
+  })
+  expect(code).toBe(0)
+  expect(JSON.parse(data[0] ?? '{}')).toEqual(result)
+})

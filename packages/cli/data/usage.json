@@ -116,6 +116,27 @@
     "task_types": ["devops", "backup"]
   },
   {
+    "surface": "st.protection",
+    "tier": "reference",
+    "cmd": "st -P PROJECT protection status | plan --file FILE | list | run | verify SNAPSHOT | restore SNAPSHOT --to NEW_FOLDER | retention",
+    "when": "inspect project protection, preview retention, check a restore or protect enrolled project changes",
+    "precautions": [
+      "Use --target replica for a secondary repository. Only an enrolled project can run or schedule transfers."
+    ]
+  },
+  {
+    "surface": "st.protection.machines",
+    "tier": "reference",
+    "cmd": "st protection machines",
+    "when": "read owner-linked machine versions, last signed guest inventory and project recovery status"
+  },
+  {
+    "surface": "st.backup.retention",
+    "tier": "reference",
+    "cmd": "st backup retention SOURCE --target native|drive|append --json",
+    "when": "preview retention and capacity without deleting snapshots"
+  },
+  {
     "surface": "st.backup.restore",
     "tier": "reference",
     "cmd": "st backup restore SOURCE SNAPSHOT PATH --to /srv/scratch/NEW_FOLDER [--target native|drive|append]",

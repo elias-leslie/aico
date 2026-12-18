@@ -191,6 +191,10 @@
       "commands": [
         ["service", "build, restart and check a project's services (service rebuild)"],
         ["deploy", "deploy a managed service or follow a job with deploy wait JOB"],
+        [
+          "protection",
+          "project copies, recovery, retention previews and last known machine health"
+        ],
         ["collab-release", "check and manage signed Collab Aico releases"],
         ["logs", "a unit's or a project's logs"],
         ["jobs", "Aico's scheduler: list, run"],
