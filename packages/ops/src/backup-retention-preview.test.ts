@@ -154,3 +154,18 @@ it('does not guess savings or project growth from logical sizes when storage met
   expect(report.reclaimableBytes).toBeNull()
   expect(run).not.toHaveBeenCalled()
 })
+
+it('rolls over days, Monday weeks and months at UTC midnight across device time zones', () => {
+  const times = [
+    '2027-02-01T00:00:00+01:00',
+    '2027-01-31T18:59:59-05:00',
+    '2027-01-31T19:00:00-05:00',
+  ]
+  const midnight = Date.parse('2027-02-01T00:00:00Z')
+  const points = times.map((time, index) => ({ ...point(index), time }))
+  expect(previewPoints(points, 'drive', midnight).map((p) => [p.time, p.keepFor])).toEqual([
+    [times[2], ['day', 'week', 'month']],
+    [times[1], ['day', 'week', 'month']],
+    [times[0], []],
+  ])
+})
