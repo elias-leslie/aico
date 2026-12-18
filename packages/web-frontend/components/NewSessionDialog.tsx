@@ -714,8 +714,10 @@ export function NewSessionDialog({
                           machine.state === 'identity_changed'
                         }
                         aria-pressed={machine.name === selectedName}
+                        aria-description={machine.location}
                         onClick={() => pickMachine(machine.name)}
-                        className="lantern-tool min-w-0 disabled:opacity-70"
+                        className="lantern-tool min-h-11 min-w-0 disabled:opacity-70"
+                        style={{ height: 'auto', paddingBlock: '6px' }}
                         title={[
                           machine.name === localName
                             ? 'Serving this page'
@@ -729,11 +731,19 @@ export function NewSessionDialog({
                           .join(' · ')}
                       >
                         <span className="flex min-w-0 flex-1 flex-col leading-tight">
-                          <span className="truncate">{machine.label}</span>
+                          <span className="wrap-anywhere">{machine.label}</span>
                           {(machine.detail ||
                             machine.state !== 'connected') && (
                             <span className="truncate text-xs text-(--mist)">
                               {status}
+                            </span>
+                          )}
+                          {machine.location && (
+                            <span
+                              aria-hidden="true"
+                              className="text-xs text-(--bone)"
+                            >
+                              {machine.location}
                             </span>
                           )}
                         </span>

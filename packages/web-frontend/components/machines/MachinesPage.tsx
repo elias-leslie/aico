@@ -17,6 +17,7 @@ import {
   INTENT_TIP,
   MACHINES_LEGEND,
   type Machine,
+  machineSite,
   machinesLine,
   UP_CHIP,
   UP_WORD,
@@ -284,6 +285,7 @@ function MachineRow({
   }, [selected])
   const controls = useMachineControls(machine, onChanged)
   const guest = machine.guest
+  const site = machineSite(machine.key, guest?.node)
   const name = machine.name
   const driftChip =
     machine.up === 'on' ? compactPeerDriftChip(releasePeer) : null
@@ -354,6 +356,17 @@ function MachineRow({
             </span>
           )}
         </div>
+        {site && (
+          <p className={styles.line}>
+            {[
+              name !== machine.key && machine.key,
+              site.location,
+              site.node && `Hosted on ${site.node}`,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+        )}
         {machine.purpose && <p className={styles.line}>{machine.purpose}</p>}
         {machine.facts && <p className={styles.line}>{machine.facts}</p>}
         {(machine.note || sessionsText) && (

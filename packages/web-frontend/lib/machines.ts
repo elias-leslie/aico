@@ -26,41 +26,54 @@ const WORKSTATION_MACHINE = 'davion-sidarli'
  * file). None now: the `aico` link reaches CT 190 (the aico-gem ssh alias), which is its own machine. */
 const SESSION_HOST_MACHINE: Record<string, string> = {}
 
+// Where the hardware sits. Guests inherit the physical host's office.
+const ELIAS = { owner: 'Elias', location: 'Elias’s office' }
+const NATE = { owner: 'Nate', location: 'Nate’s office' }
+const GEM = { ...ELIAS, node: 'davion-gem' }
+
 /** Stable identities across the Machines page and session rows. An unknown
  * link gets a generic network icon, never a guess from its hostname. */
 const MACHINE_INFO = {
   [WORKSTATION_MACHINE]: {
+    site: ELIAS,
     kind: 'desktop',
-    purpose: 'Runs Aico, your agents and their projects.',
+    purpose: 'Runs Aico and local project sessions.',
   },
-  'davion-gem': {
+  [GEM.node]: {
+    site: ELIAS,
     kind: 'server',
     purpose: 'Runs the VMs and containers. Its watchdog reports to Aico.',
   },
   aico: {
+    site: GEM,
     kind: 'standby',
     purpose:
       'A second Aico in its own container (CT 190) keeps working while the workstation is down.',
   },
   'collab-kasadis-gem': {
+    site: GEM,
     kind: 'vm',
-    purpose: 'A virtual machine on Gem for shared project sessions.',
+    purpose: 'Runs shared project sessions.',
   },
   'collab-nate-mbp': {
+    site: NATE,
     kind: 'laptop',
-    purpose: 'Runs shared sessions in a virtual machine on Nate’s Mac.',
+    purpose: 'Runs shared sessions in a virtual machine on this Mac.',
   },
   'agent-work': {
+    site: GEM,
     kind: 'worker',
     purpose: 'A virtual machine for agent sessions.',
   },
-  'neri-hunters': { kind: 'hunt', purpose: 'The security hunt.' },
+  'neri-hunters': { site: GEM, kind: 'hunt', purpose: 'The security hunt.' },
   'ominull-hub': {
+    site: GEM,
     kind: 'server',
     purpose: 'Detection and paging (OmniNull).',
   },
-  apps: { kind: 'server', purpose: 'Portfolio and other apps.' },
+  apps: { site: ELIAS, kind: 'server', purpose: 'Portfolio and other apps.' },
   jobinator: {
+    site: GEM,
     kind: 'server',
     purpose: 'Job scans and screening (Jobinator).',
   },
@@ -73,11 +86,20 @@ function machineInfo(key: string) {
 }
 const SESSION_HOST_PURPOSE = 'Runs sessions away from the workstation.'
 
+export function machineSite(name: string, node?: string) {
+  const site = machineInfo(name)?.site
+  const physical = node || (site && 'node' in site ? site.node : undefined)
+  const office = physical ? machineInfo(physical)?.site : site
+  if (!office) return undefined
+  return { owner: office.owner, location: office.location, node: physical }
+}
+
 export function sessionMachine(host?: string, localMachine?: string) {
   const name = host || localMachine
   const info = name ? machineInfo(name) : undefined
   return {
     name: name ?? 'This server',
+    site: name ? machineSite(name) : undefined,
     kind: info?.kind ?? (host ? 'remote' : 'server'),
     purpose:
       info?.purpose ??

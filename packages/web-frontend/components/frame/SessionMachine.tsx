@@ -10,6 +10,7 @@ import {
   Keyboard,
   Laptop,
   LockKeyhole,
+  MapPin,
   Monitor,
   Network,
   Server,
@@ -89,14 +90,14 @@ export function InputBadge({
 }
 
 const MARKS = {
-  desktop: [Monitor, 'var(--helm)', 'Workstation'],
-  vm: [Server, '#c19cff', 'Collaboration VM'],
-  laptop: [Laptop, '#67d7bb', 'Mac laptop'],
-  standby: [Box, '#f3ad83', 'Standby'],
-  worker: [Cpu, '#89d5f3', 'Agent VM'],
-  hunt: [Shield, '#f2a4bf', 'Security VM'],
+  desktop: [Monitor, 'var(--helm)', 'workstation'],
+  vm: [Server, '#c19cff', 'collaboration VM'],
+  laptop: [Laptop, '#67d7bb', 'Mac'],
+  standby: [Box, '#f3ad83', 'standby'],
+  worker: [Cpu, '#89d5f3', 'agent VM'],
+  hunt: [Shield, '#f2a4bf', 'security VM'],
   server: [HardDrive, 'var(--bone)', 'Aico server'],
-  remote: [Network, 'var(--mist)', 'Linked machine'],
+  remote: [Network, 'var(--mist)', 'linked machine'],
 } as const
 
 export function SessionMachine({
@@ -120,6 +121,8 @@ export function SessionMachine({
 }) {
   const machine = sessionMachine(host, localMachine)
   const [Icon, color, kind] = MARKS[machine.kind]
+  const site = machine.site
+  const title = site ? `${site.owner}’s ${kind}` : kind
   const online = !state || state === 'connected'
   const trigger = useRef<HTMLButtonElement>(null)
   const tooltip = useId()
@@ -129,7 +132,9 @@ export function SessionMachine({
     setView(null)
   }, [view])
   const preview = view === 'preview' && !mobile
-  const label = `Machine for ${name} · ${machine.name}`
+  const label = [`Machine for ${name}`, machine.name, title, site?.location]
+    .filter(Boolean)
+    .join(' · ')
   return (
     <span
       className={styles.wrap}
@@ -175,8 +180,8 @@ export function SessionMachine({
               <div className={styles.head}>
                 <Icon size={21} style={{ color }} aria-hidden="true" />
                 <div>
-                  <strong>{machine.name}</strong>
-                  <p>{kind}</p>
+                  <strong>{title}</strong>
+                  <p>{machine.name}</p>
                 </div>
                 {!preview && (
                   <button
@@ -189,6 +194,15 @@ export function SessionMachine({
                   </button>
                 )}
               </div>
+              {site && (
+                <div className={styles.location}>
+                  <MapPin size={15} aria-hidden="true" />
+                  <span>
+                    {site.location}
+                    {site.node && ` · Hosted on ${site.node}`}
+                  </span>
+                </div>
+              )}
               <p>{machine.purpose}</p>
               {!preview && (
                 <p className={styles.detail}>

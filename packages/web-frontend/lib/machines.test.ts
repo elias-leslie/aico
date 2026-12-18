@@ -6,8 +6,10 @@ import { rememberWorkstation } from './machine-name'
 import {
   autostartHint,
   buildMachines,
+  machineSite,
   machinesLine,
   sessionHostLabel,
+  sessionMachine,
 } from './machines'
 import type { StatusRow, StatusView } from './status'
 
@@ -281,6 +283,21 @@ describe('served from the standby', () => {
     expect(
       list.machines.filter((m) => m.isWorkstation).map((m) => m.key),
     ).toEqual(['davion-sidarli'])
+  })
+})
+
+describe('machine locations', () => {
+  it('uses the physical host for guests and leaves unknown locations unspecified', () => {
+    expect(machineSite('new-vm', 'davion-gem')).toEqual({
+      owner: 'Elias',
+      location: 'Elias’s office',
+      node: 'davion-gem',
+    })
+    expect(machineSite('collab-kasadis-gem', 'new-node')).toBeUndefined()
+    expect(sessionMachine('new-peer', 'davion-sidarli').site).toBeUndefined()
+    expect(sessionMachine(undefined, 'collab-nate-mbp').site?.owner).toBe(
+      'Nate',
+    )
   })
 })
 

@@ -257,6 +257,9 @@ describe('MachinesPage', () => {
     data.restartService.mockClear()
     renderPage()
     const workstation = screen.getByTestId('machine-davion-sidarli')
+    expect(
+      within(workstation).getByText('davion-sidarli · Elias’s office'),
+    ).toBeVisible()
     expect(within(workstation).getByText('Failed')).toBeTruthy()
     fireEvent.click(
       within(workstation).getByRole('button', { name: 'Restart' }),

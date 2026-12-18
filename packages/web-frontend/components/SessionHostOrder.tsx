@@ -136,6 +136,7 @@ export function SessionHostOrder({
                   : machine
                     ? machineStatus(machine)
                     : 'No longer available'}
+              {machine?.location && ` · ${machine.location}`}
               {machine?.detail && ` · ${machine.detail}`}
             </span>
           </span>

@@ -559,6 +559,11 @@ describe('NewSessionDialog', () => {
       const machines = within(screen.getByRole('group', { name: 'Runs on' }))
       const first = machines.getAllByRole('button')[0]
       expect(first).toHaveAccessibleName(/collab-nate-mbp/)
+      expect(first).toHaveTextContent('Nate’s office')
+      expect(first).toHaveAccessibleDescription('Nate’s office')
+      expect(
+        machines.getByRole('button', { name: /collab-kasadis-gem/ }),
+      ).toHaveTextContent('Elias’s office')
       expect(first).toHaveAttribute('aria-pressed', 'true')
       expect(screen.queryByRole('link')).toBeNull()
       fireEvent.click(

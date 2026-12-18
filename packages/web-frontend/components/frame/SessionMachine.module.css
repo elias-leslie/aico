@@ -36,13 +36,23 @@
   align-items: center;
   gap: 10px;
 }
+.location {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.location svg,
 .head svg {
   flex: none;
 }
 .head strong {
   font-size: 15px;
 }
-.head p,
+.head p {
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
 .detail {
   font-size: 13px;
   color: color-mix(in srgb, var(--mist) 60%, var(--bone));

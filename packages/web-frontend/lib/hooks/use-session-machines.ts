@@ -8,11 +8,13 @@ import {
   useHosts,
 } from '@/lib/hooks/use-hosts'
 import { useMachineGuests } from '@/lib/hooks/use-machine-guests'
+import { machineSite } from '@/lib/machines'
 
 export interface SessionMachine {
   name: string
   label: string
   detail?: string
+  location?: string
   state: HostChoice['state'] | 'unlinked'
   canWake?: boolean
   wake?: HostChoice['wake']
@@ -109,6 +111,10 @@ export function useSessionMachines(open: boolean, starting = false) {
       guests?.find(
         (g) => g.machine === machine.label || g.machine === machine.name,
       )
+    machine.location = machineSite(
+      machine.label,
+      guest ? guest.node : undefined,
+    )?.location
     if (guest)
       machine.detail = `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
     else if (machine.name === localName) machine.detail = 'Serving this page'
