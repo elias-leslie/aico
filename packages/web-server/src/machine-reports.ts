@@ -4,11 +4,15 @@
 import { createHash, type KeyObject, sign, verify } from 'node:crypto'
 import {
   accessSync,
+  closeSync,
   constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readFileSync,
   readlinkSync,
   realpathSync,
   statSync,
@@ -19,7 +23,7 @@ import type { MachineHealth, ProjectCopy, ProjectHealth } from '@aico/shared/bac
 import { writeFileDurable } from '@aico/shared/durable-file'
 import { type PeerReleaseSnapshot, sanitizePeerReleaseSnapshot } from './collab-release'
 import type { WebStore } from './db'
-import { active, configContents, type RecordProject } from './project-record-config'
+import { active, type RecordProject } from './project-record-config'
 
 export type Report = MachineHealth<PeerReleaseSnapshot>
 type Device = RecordProject['devices'] extends Map<string, infer D> ? D : never
@@ -42,23 +46,49 @@ const optionalTime = (v: unknown) => v === null || time(v)
 
 function json(path: string) {
   try {
-    const info = lstatSync(path, { throwIfNoEntry: false })
-    if (!info || info.mode & 0o077 || info.size > MAX_BYTES || realpathSync(path) !== path) return
-    const value = configContents(path)
-    if (value) return JSON.parse(value)
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile() || realpathSync(path) !== path) return
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = fstatSync(fd)
+      if (
+        !info.isFile() ||
+        info.uid !== process.getuid?.() ||
+        info.mode & 0o077 ||
+        info.size > MAX_BYTES
+      )
+        return
+      return JSON.parse(readFileSync(fd, 'utf8'))
+    } finally {
+      closeSync(fd)
+    }
   } catch {
     /* Missing or malformed optional inventory never blocks a session. */
+  }
+}
+
+// Do not follow a redirected receipts directory or replace an unexpected
+// file when persisting the latest report. The service already owns dataDir.
+function receiptFolder(dataDir: string, dir: string, create: boolean) {
+  try {
+    if (realpathSync(dataDir) !== dataDir) return false
+    if (!lstatSync(dir, { throwIfNoEntry: false }) && create) mkdirSync(dir, { mode: 0o700 })
+    const info = lstatSync(dir, { throwIfNoEntry: false })
+    return info?.isDirectory() && info.uid === process.getuid?.() && !(info.mode & 0o077)
+  } catch {
+    return false
   }
 }
 
 function copy(value: ProjectCopy | null, observed: number): ProjectCopy | null {
   if (
     !value ||
-    !['local', 'protected', 'failed', 'pending'].includes(value.state) ||
+    !['local', 'protected', 'replicated', 'failed', 'pending'].includes(value.state) ||
     !count(value.pending) ||
     ![value.capturedAt, value.uploadedAt, value.verifiedAt].every(
       (v) => optionalTime(v) && (!v || v <= observed),
     ) ||
+    (value.replicaAt != null && (!time(value.replicaAt) || value.replicaAt > observed)) ||
+    (value.state === 'replicated' && (!value.replicaAt || value.pending || value.uploadedAt)) ||
     (value.state === 'protected' && (!value.uploadedAt || value.pending))
   )
     return null
@@ -77,6 +107,8 @@ function copy(value: ProjectCopy | null, observed: number): ProjectCopy | null {
     ...(count(intervalMinutes) && intervalMinutes ? { intervalMinutes } : {}),
     ...(count(targetMinutes) && targetMinutes ? { targetMinutes } : {}),
     ...(pending && time(oldestPendingAt) && oldestPendingAt <= observed ? { oldestPendingAt } : {}),
+    // Omit absent fields to preserve the exact signed layout of earlier receipts.
+    ...(value.replicaAt ? { replicaAt: value.replicaAt } : {}),
   }
 }
 
@@ -211,34 +243,38 @@ export class MachineReports {
 
   local(projects: { id: string; config?: RecordProject }[]): Report {
     const { home, dataDir, now } = this.options
-    const observedAt = now()
     const { snapshot, toolkit } = this.options.release()
     const release = sanitizePeerReleaseSnapshot(snapshot)
     if (!release) throw new Error('Invalid release')
+    const tools = launchersAt(home, this.options.path ?? process.env.PATH ?? '')
+    const samples = projects.flatMap(({ id: project, config }) => {
+      if (!validId.test(project)) return []
+      const status = json(join(dataDir, 'project-protection', project, 'status.json'))
+      if (!config && !status) return []
+      const activity = config ? this.options.store.projectRecordActivity(config.scope) : null
+      return [{ project, status, activity }]
+    })
+    // Sample the clock after the reads. A backup committed during tool
+    // discovery must not appear to be in the future and vanish from the report.
+    const observedAt = now()
     return {
       observedAt,
       release,
       platform: platform(),
-      ...launchersAt(home, this.options.path ?? process.env.PATH ?? ''),
+      ...tools,
       toolkit,
-      projects: projects.flatMap(({ id: project, config }): ProjectHealth[] => {
-        if (!validId.test(project)) return []
-        const status = json(join(dataDir, 'project-protection', project, 'status.json'))
-        if (!config && !status) return []
-        const activity = config ? this.options.store.projectRecordActivity(config.scope) : null
-        return [
-          {
-            project,
-            observedAt,
-            pending: activity?.pending ?? null,
-            lastSyncAt: activity?.lastSyncAt ?? null,
-            lastPublishedAt: activity?.lastPublishedAt ?? null,
-            lastReceivedAt: activity?.lastReceivedAt ?? null,
-            backup:
-              status?.schema === 1 && status.project === project ? copy(status, observedAt) : null,
-          },
-        ]
-      }),
+      projects: samples.map(
+        ({ project, status, activity }): ProjectHealth => ({
+          project,
+          observedAt,
+          pending: activity?.pending ?? null,
+          lastSyncAt: activity?.lastSyncAt ?? null,
+          lastPublishedAt: activity?.lastPublishedAt ?? null,
+          lastReceivedAt: activity?.lastReceivedAt ?? null,
+          backup:
+            status?.schema === 1 && status.project === project ? copy(status, observedAt) : null,
+        }),
+      ),
     }
   }
 
@@ -261,6 +297,7 @@ export class MachineReports {
       return
     try {
       const report = this.local([{ id: cfg.id, config: cfg }])
+      if (!active(sender, report.observedAt) || !active(recipient, report.observedAt)) return
       const signature = sign(
         null,
         input(cfg.scope, sender.id, recipient.id, report),
@@ -284,15 +321,13 @@ export class MachineReports {
       .update(JSON.stringify([cfg.scope, pin, recipient.id]))
       .digest('hex')
     const path = join(dir, key + '.json')
+    const next = packet === undefined ? null : validate(packet, cfg, sender, recipient)
+    const fresh = next && Math.abs(now() - next.report.observedAt) <= MAX_SKEW_MS
+    if (!receiptFolder(dataDir, dir, !!fresh)) return
+    const entry = lstatSync(path, { throwIfNoEntry: false })
+    if (entry && (!entry.isFile() || entry.uid !== process.getuid?.() || entry.mode & 0o077)) return
     const prior = validate(json(path), cfg, sender, recipient)
-    if (packet === undefined) return prior?.report
-    const next = validate(packet, cfg, sender, recipient)
-    if (
-      !next ||
-      Math.abs(now() - next.report.observedAt) > MAX_SKEW_MS ||
-      next.report.observedAt <= (prior?.report.observedAt ?? 0)
-    )
-      return prior?.report
+    if (!fresh || next.report.observedAt <= (prior?.report.observedAt ?? 0)) return prior?.report
     // Presence may refresh every few seconds. A receipt shows minute
     // precision. Persist any changed fact immediately, but avoid repeated
     // durable writes just to move its timestamp within that same minute.
@@ -308,7 +343,6 @@ export class MachineReports {
       }
       if (JSON.stringify(comparable) === JSON.stringify(prior.report)) return prior.report
     }
-    mkdirSync(dir, { mode: 0o700, recursive: true })
     writeFileDurable(path, JSON.stringify(next), { mode: 0o600 })
     return next.report
   }

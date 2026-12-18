@@ -15,6 +15,7 @@ import {
   releaseStateBadge,
   sanitizePinReason,
   shortCommit,
+  updateModeLabel,
 } from '@/lib/api/aico-release'
 import { useAicoRelease, useLinkedReleases } from '@/lib/hooks/use-aico-release'
 import { MachineHealthDetails } from '../machines/MachineHealthDetails'
@@ -624,6 +625,13 @@ export function AicoReleasePanel({
                   ? peer.activeOp.detail || 'Update didn’t finish.'
                   : null)
               const versionText = peerVersionText(peer)
+              const lastMode =
+                !peer.mode &&
+                peer.health &&
+                peer.drift !== 'checking' &&
+                peer.hostState !== 'identity_changed'
+                  ? peer.health.release.mode
+                  : null
               const showRemoteTrigger =
                 peer.canRemoteUpdate && peer.managedByOwner
               return (
@@ -651,6 +659,12 @@ export function AicoReleasePanel({
                     </div>
                     <div className={styles.peerMeta}>
                       <span className={styles.mono}>{versionText}</span>
+                      {peer.mode && <span>· {updateModeLabel[peer.mode]}</span>}
+                      {lastMode && (
+                        <span>
+                          · Last reported mode · {updateModeLabel[lastMode]}
+                        </span>
+                      )}
                       {peer.teamVersion !== null && (
                         <span>· rules v{peer.teamVersion}</span>
                       )}

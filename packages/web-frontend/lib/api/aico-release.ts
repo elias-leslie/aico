@@ -323,10 +323,22 @@ export function peerKindLabel(kind: LinkedPeerRelease['kind']): string {
   }
 }
 
+export const updateModeLabel: Record<AicoUpdateMode, string> = {
+  auto: 'Automatic updates',
+  disabled: 'Updates disabled',
+  manual: 'Manual updates',
+  pinned: 'Version pinned',
+}
+
 export function peerVersionText(
   peer: Pick<
     LinkedPeerRelease,
-    'installedCommit' | 'installedSequence' | 'drift' | 'online' | 'hostState'
+    | 'installedCommit'
+    | 'installedSequence'
+    | 'drift'
+    | 'online'
+    | 'hostState'
+    | 'health'
   >,
 ): string {
   if (peer.drift === 'checking') return 'Waiting for the next version report.'
@@ -338,6 +350,13 @@ export function peerVersionText(
   }
   if (peer.installedSequence !== null) {
     return `release #${peer.installedSequence}`
+  }
+  const last = peer.hostState !== 'identity_changed' && peer.health?.release
+  if (last && (last.sequence || last.commit)) {
+    const version = last.sequence
+      ? `Aico ${last.sequence}`
+      : shortCommit(last.commit)
+    return `Last confirmed · ${version}`
   }
   if (!peer.online) {
     return peer.hostState === 'powered_off' ? 'Powered off' : 'Offline'

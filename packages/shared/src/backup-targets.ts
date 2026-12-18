@@ -17,8 +17,11 @@ export function backupTargetName(target: string): string {
 /** Explicit project copies only. A synchronized record or a staged local export
  * does not imply that another machine can recover the project. */
 export interface ProjectCopy {
-  state: 'protected' | 'pending' | 'failed' | 'local'
+  state: 'protected' | 'replicated' | 'pending' | 'failed' | 'local'
   capturedAt: number | null
+  /** Snapshot time covered by a second copy. Its location may be unknown. */
+  replicaAt?: number
+  /** Completion time only on new receipts with separate replica coverage. */
   uploadedAt: number | null
   verifiedAt: number | null
   verifiedTarget?: 'local' | 'replica'

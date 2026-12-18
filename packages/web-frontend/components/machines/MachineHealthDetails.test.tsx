@@ -66,7 +66,9 @@ it('keeps project sync, staging, independent recovery, and tool discovery separa
   )
   expect(screen.getByText('Last backup and sync report')).toBeVisible()
   expect(screen.getByText(/Offline · Last report/)).toBeVisible()
-  expect(screen.queryByText(/Time Machine/)).toBeNull()
+  expect(screen.getByText(/Time Machine/)).toBeVisible()
+  expect(screen.getByText('Local backup on guest')).toBeVisible()
+  expect(screen.getByText(/Manual updates/)).toBeVisible()
   expect(screen.getByText('Stored locally')).toBeVisible()
   expect(screen.getByText('Unconfirmed')).toBeVisible()
   rerender(<MachineHealthDetails name="guest" />)
@@ -113,4 +115,49 @@ it('shows the last checked schedule and oldest queued change without warning on 
   expect(screen.getByText('Last backup and sync report')).toBeVisible()
   expect(screen.queryByText('Backup past target')).toBeNull()
   expect(screen.queryByText('Check backup schedule')).toBeNull()
+})
+
+it('distinguishes replica coverage, legacy reports, verified uploads and a previous failure while offline', () => {
+  const base = {
+    capturedAt: 123,
+    uploadedAt: null,
+    verifiedAt: null,
+    pending: 0,
+  }
+  const project = {
+    ...health.projects[0],
+    lastPublishedAt: 120,
+    lastReceivedAt: 100,
+  }
+  const view = (
+    backup: NonNullable<(typeof project)['backup']>,
+    offline = false,
+  ) => (
+    <MachineHealthDetails
+      name="guest"
+      offline={offline}
+      health={{ ...health, projects: [{ ...project, backup }] }}
+    />
+  )
+  const { rerender } = render(
+    view({ ...base, state: 'replicated', replicaAt: 123 }),
+  )
+  fireEvent.click(screen.getByText('Second copy · Off-site unconfirmed'))
+  expect(screen.getByText('Location unconfirmed')).toBeVisible()
+  expect(screen.getByText('Second copy through')).toBeVisible()
+  expect(screen.getByText('Last sent record')).toBeVisible()
+  expect(screen.getByText('Last received record')).toBeVisible()
+  rerender(view({ ...base, state: 'protected', uploadedAt: 123 }))
+  expect(screen.getByText('Location unconfirmed')).toBeVisible()
+  expect(screen.queryByText(/Uploaded/)).toBeNull()
+  rerender(
+    view({ ...base, state: 'protected', uploadedAt: 456, replicaAt: 123 }),
+  )
+  expect(screen.getByText(/Uploaded/)).toBeVisible()
+  rerender(view({ ...base, state: 'failed' }, true))
+  expect(
+    screen.getByText('Last report · Backup needed attention'),
+  ).toBeVisible()
+  expect(screen.getByText('Last check unsuccessful')).toBeVisible()
+  expect(screen.queryByRole('alert')).toBeNull()
 })

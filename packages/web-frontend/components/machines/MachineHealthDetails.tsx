@@ -3,7 +3,10 @@ import type {
   ProjectCopy,
   ProjectHealth,
 } from '@aico/shared/backup-targets'
-import type { PeerReleaseSnapshot } from '@/lib/api/aico-release'
+import {
+  type PeerReleaseSnapshot,
+  updateModeLabel,
+} from '@/lib/api/aico-release'
 import styles from './MachineHealthDetails.module.css'
 
 type Report = MachineHealth<PeerReleaseSnapshot>
@@ -54,27 +57,45 @@ function delayed({ backup, observedAt }: ProjectHealth) {
 }
 
 function summary(report: Report, offline: boolean) {
-  if (offline) return 'Last backup and sync report'
   const copies = report.projects.map((p) => p.backup)
-  if (copies.some((c) => c?.state === 'failed')) return 'Backup needs attention'
+  if (copies.some((c) => c?.state === 'failed'))
+    return offline
+      ? 'Last report · Backup needed attention'
+      : 'Backup needs attention'
+  if (offline) return 'Last backup and sync report'
   const late = report.projects.map(delayed).find(Boolean)
   if (late) return late
   if (copies.some((c) => c?.state === 'pending' || c?.pending))
     return 'Backup pending'
   if (copies.some((c) => c?.state === 'local')) return 'Local copy only'
+  if (
+    copies.some(
+      (c) =>
+        c?.state === 'replicated' || (c?.state === 'protected' && !c.replicaAt),
+    )
+  )
+    return 'Second copy · Off-site unconfirmed'
   if (copies.includes(null)) return 'Project backup unconfirmed'
   if (report.projects.some((p) => p.pending)) return 'Project sync pending'
   return 'Backup and sync details'
 }
 
-function offSite(copy: ProjectCopy | null) {
+function offSite(copy: ProjectCopy | null, offline: boolean) {
   if (!copy) return 'No project backup report'
-  const prior = copy.uploadedAt ? ` · Last copy ${date(copy.uploadedAt)}` : ''
-  if (copy.state === 'failed') return 'Failed' + prior
+  // Older signed receipts used uploadedAt for snapshot coverage and didn't
+  // distinguish a remote server from a verified off-site destination.
+  const prior =
+    copy.replicaAt && copy.uploadedAt
+      ? ` · Last upload ${date(copy.uploadedAt)}`
+      : ''
+  if (copy.state === 'failed')
+    return (offline ? 'Last check unsuccessful' : 'Check failed') + prior
   if (copy.state === 'local') return 'Stored locally' + prior
   if (copy.state === 'pending' || copy.pending)
     return (copy.pending ? `${copy.pending} pending` : 'Pending') + prior
-  return copy.uploadedAt ? date(copy.uploadedAt) : 'Unconfirmed'
+  return copy.replicaAt && copy.uploadedAt
+    ? `Uploaded ${date(copy.uploadedAt)}`
+    : 'Location unconfirmed'
 }
 
 function projectSync(p: ProjectHealth) {
@@ -121,18 +142,24 @@ export function MachineHealthDetails({
               <dd>{projectSync(p)}</dd>
               {p.lastPublishedAt && (
                 <>
-                  <dt>Last sent edit</dt>
+                  <dt>Last sent record</dt>
                   <dd>{date(p.lastPublishedAt)}</dd>
                 </>
               )}
               {p.lastReceivedAt && (
                 <>
-                  <dt>Last received edit</dt>
+                  <dt>Last received record</dt>
                   <dd>{date(p.lastReceivedAt)}</dd>
                 </>
               )}
               <dt>Off-site backup</dt>
-              <dd>{offSite(p.backup)}</dd>
+              <dd>{offSite(p.backup, offline)}</dd>
+              {p.backup && (p.backup.replicaAt || p.backup.uploadedAt) && (
+                <>
+                  <dt>Second copy through</dt>
+                  <dd>{date(p.backup.replicaAt ?? p.backup.uploadedAt!)}</dd>
+                </>
+              )}
               {p.backup?.oldestPendingAt && (
                 <>
                   <dt>Waiting since</dt>
@@ -193,6 +220,8 @@ export function MachineHealthDetails({
               release.state !== 'Current' &&
               ` · Offered ${release.available}`}
             {' · '}
+            {updateModeLabel[release.mode]}
+            {' · '}
             {release.teamVersion !== null
               ? `Team rules v${release.teamVersion}`
               : 'No team rules reported'}
@@ -215,10 +244,8 @@ export function MachineHealthDetails({
           )}
         </section>
         <section>
-          <h5>Local backup</h5>
-          <p>
-            Separate disk unverified.{local && ` ${advice[health.platform]}`}
-          </p>
+          <h5>{local ? 'Local backup' : `Local backup on ${name}`}</h5>
+          <p>Separate disk unverified. {advice[health.platform]}</p>
         </section>
       </div>
     </details>

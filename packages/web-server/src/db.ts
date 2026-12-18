@@ -457,6 +457,8 @@ CREATE TABLE IF NOT EXISTS project_records (
 CREATE INDEX IF NOT EXISTS project_records_message_id
   ON project_records(scope, json_extract(document, '$.change.id'))
   WHERE json_extract(document, '$.change.kind') = 'message';
+CREATE INDEX IF NOT EXISTS project_records_activity
+  ON project_records(scope, state, json_extract(document, '$.change.at') DESC);
 
 -- Chat and per-reader acknowledgments stay local. Only the signed team text
 -- and opaque file IDs in project_records travel through the records channel.
@@ -2685,16 +2687,18 @@ export class WebStore {
   }
 
   // Record timestamps are the signed change times, not transfer receipts.
-  // Keep documents and author information out of machine reports.
+  // The expression index lets each poll count just the queue and look up
+  // the two newest changes without parsing every signed record again.
   projectRecordActivity(scope: string) {
     const activity = this.db
       .prepare(
-        `SELECT count(*) FILTER (WHERE state='saved') AS pending,
-                max(json_extract(document, '$.change.at')) FILTER (WHERE state='published') AS lastPublishedAt,
-                max(json_extract(document, '$.change.at')) FILTER (WHERE state='applied') AS lastReceivedAt
-         FROM project_records WHERE scope=?`,
+        `SELECT (SELECT count(*) FROM project_records WHERE scope=$scope AND state='saved') AS pending,
+                (SELECT max(json_extract(document, '$.change.at')) FROM project_records
+                 WHERE scope=$scope AND state='published') AS lastPublishedAt,
+                (SELECT max(json_extract(document, '$.change.at')) FROM project_records
+                 WHERE scope=$scope AND state='applied') AS lastReceivedAt`,
       )
-      .get(scope) as {
+      .get({ $scope: scope }) as {
       pending: number
       lastPublishedAt: number | null
       lastReceivedAt: number | null

@@ -555,6 +555,7 @@ describe('AicoReleasePanel', () => {
     // Collaborator VM: strictly zero remote Update button even when behind
     const nateRow = within(list).getByTestId('linked-peer-collab-nate-mbp')
     expect(nateRow).toHaveTextContent('Collaborator VM')
+    expect(nateRow).toHaveTextContent('Manual updates')
     expect(
       within(nateRow).queryByTestId('linked-peer-update-collab-nate-mbp'),
     ).toBeNull()
@@ -573,6 +574,45 @@ describe('AicoReleasePanel', () => {
     const offRow = within(list).getByTestId('linked-peer-agent-work')
     expect(offRow).toHaveTextContent('Off')
     expect(offRow).not.toHaveTextContent(/failed|late/i)
+  })
+
+  it('uses a signed last confirmation when the live version is absent, never the offer', async () => {
+    const linked = makeLinkedPeers()
+    const worker = linked.peers.find((p) => p.name === 'agent-work')!
+    worker.health = {
+      observedAt: 1731234567000,
+      platform: 'linux',
+      toolkit: false,
+      agents: [],
+      skills: {},
+      projects: [],
+      release: {
+        commit: null,
+        sequence: 9,
+        available: '11-aaaaaaaaaaaa',
+        mode: 'manual',
+        teamVersion: 3,
+        state: 'Deferred',
+      },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        Response.json(
+          String(input) === '/api/collab/releases/peers'
+            ? linked
+            : makeGuestRelease(),
+        ),
+      ),
+    )
+    render(<AicoReleasePanel open />)
+    const row = await screen.findByTestId('linked-peer-agent-work')
+    expect(within(row).getByText('Last confirmed · Aico 9')).toBeVisible()
+    expect(
+      within(row).getByText(/Last reported mode · Manual updates/),
+    ).toBeVisible()
+    expect(row).not.toHaveTextContent('Last confirmed · Aico 11')
+    expect(within(row).queryByRole('button', { name: 'Update' })).toBeNull()
   })
 
   it('does not show the pre-update version or offer a second update while awaiting a fresh report', async () => {
