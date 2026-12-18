@@ -11,7 +11,7 @@ const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/
 // A Tether instance's tmux socket under the host user's state dir; the
 // host's $HOME is not known here, so any ordinary home qualifies.
-const REMOTE_STATE = '(?:/home/[a-z_][a-z0-9_-]{0,31}|/root)/\\.local/state'
+const REMOTE_STATE = '(?:/home/[a-z_][a-z0-9._-]{0,31}|/root)/\\.local/state'
 const SOCKET_TAIL = '/tether/[a-z0-9_-]+/tmux/[0-9a-f]{32}/server\\.sock$'
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

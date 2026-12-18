@@ -137,6 +137,18 @@ describe('remote attach target', () => {
     ])
   })
 
+  it('accepts a Lima guest home with a dotted account and still rejects traversal', () => {
+    const guest = (name: string) => ({
+      ...answer,
+      argv: answer.argv.map((word) => word.replace('/kasadis/', `/${name}/`)),
+    })
+    expect(ownAttachTarget(guest('person.guest'), runtime).argv).toContain(
+      remoteSocket.replace('kasadis', 'person.guest'),
+    )
+    expect(() => ownAttachTarget(guest('person/../root'), runtime)).toThrow(TetherUnavailable)
+    expect(() => ownAttachTarget(guest('..'), runtime)).toThrow(TetherUnavailable)
+  })
+
   it("takes the host's state dir when the hub names one", () => {
     const socket = `/srv/state/tether/default/tmux/${hex}/server.sock`
     const target = ownAttachTarget(
