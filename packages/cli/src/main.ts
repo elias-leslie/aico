@@ -857,7 +857,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
     if (
       (verb === 'team' &&
-        (['reply', 'post', 'thread', 'reference', 'request'].includes(rest[0]) ||
+        (['reply', 'post', 'thread', 'reference', 'request', 'work'].includes(rest[0]) ||
           (rest[0] === 'read' && rest.includes('--agent')))) ||
       ['plan', 'roadmap', 'timeline'].includes(verb)
     ) {
