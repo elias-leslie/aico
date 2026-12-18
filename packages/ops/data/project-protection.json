@@ -1,0 +1,12 @@
+{
+  "everyMinutes": 5,
+  "targetMinutes": 15,
+  "sampleDays": 7,
+  "retention": {
+    "project": { "recentHours": 48, "hourlyDays": 7, "daily": 30, "weekly": 12, "monthly": 12 },
+    "personal": { "recentHours": 48, "hourlyDays": 0, "daily": 30, "weekly": 0, "monthly": 0 },
+    "drive": { "daily": 30, "weekly": 12, "monthly": 12 },
+    "native": { "recentHours": 48, "daily": 14 },
+    "append": { "hourlyDays": 2, "daily": 30, "weekly": 12 }
+  }
+}
