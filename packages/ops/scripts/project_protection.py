@@ -210,7 +210,7 @@ class Store:
     def replay(self, point, folder, destination):
         path = folder / ARCHIVE
         with path.open('xb') as target:
-            self.command('dump', '--no-lock', point['id'], '/' + ARCHIVE, output=target)
+            self.command('dump', '--no-lock', '--no-cache', point['id'], '/' + ARCHIVE, output=target)
         return archive.restore(path, destination)
 
 
@@ -304,6 +304,18 @@ def deliver(cfg, base, record, store):
     return replica, selected
 
 
+def check_latest(store, point, base, record):
+    try:
+        proof = verify_copy(store, point, base)
+        require(proof['sha256'] == record['snapshot'], 'The restored manifest does not match.')
+    except Exception:
+        record.update(state='failed', verificationFailedAt=now())
+        raise
+    record.update(verifiedAt=now(), verifiedTarget='replica' if store.replica else 'local',
+                  verifiedId=point['id'], verificationFailedAt=None)
+    return proof
+
+
 def run(cfg, base, record):
     store = Store(cfg, base)
     profile_hash = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
@@ -319,16 +331,14 @@ def run(cfg, base, record):
                 raise
             # Keep delivering earlier good captures even when a new source is unavailable.
             failure = error
-        check_due = now() - (record.get('verifiedAt') or 0) >= POLICY['sampleDays'] * 86_400_000
+        check_due = (record.get('verificationFailedAt') or
+                     now() - (record.get('verifiedAt') or 0) >= POLICY['sampleDays'] * 86_400_000)
         if record['state'] in ('protected', 'local') and not check_due and not record['pending']:
             return record
         target, selected = deliver(cfg, base, record, store)
         record.update(state='protected' if target.remote else 'local', pending=0, oldestPendingAt=None)
         if check_due:
-            proof = verify_copy(target, selected, base)
-            require(proof['sha256'] == record['snapshot'], 'The restored manifest does not match.')
-            record.update(verifiedAt=now(), verifiedTarget='replica' if target.replica else 'local',
-                          verifiedId=selected['id'])
+            check_latest(target, selected, base, record)
         if failure is not None:
             raise failure
         return record
@@ -421,13 +431,14 @@ def execute(args):
         if args.file:
             return verify_copy(store, point, None)
         with locked(base):
-            result = verify_copy(store, point, base)
             record = read_status(base, project)
-            if point['original'] == record.get('localId') and (args.target == 'replica' or 'replica' not in cfg):
-                require(result['sha256'] == record['snapshot'], 'The restored manifest does not match.')
-                record.update(verifiedAt=now(), verifiedTarget=args.target, verifiedId=point['id'])
-                save_status(base, record)
-            return result
+            if point['original'] != record.get('localId') or (args.target == 'local' and 'replica' in cfg):
+                return verify_copy(store, point, base)
+            try:
+                return check_latest(store, point, base, record)
+            finally:
+                # Manual checks never refresh the scheduled capture heartbeat.
+                write(base / 'status.json', record)
     with locked(base):
         if args.verb == 'enroll':
             result = enroll(cfg, profile, base)

@@ -95,6 +95,25 @@ class ProtectionTests(unittest.TestCase):
                 p.run(dict(self.cfg, device='other'), self.base, record)
             self.assertEqual(record['state'], 'failed')
 
+    def test_bad_replay_cannot_clear_on_unchanged_input(self):
+        self.base.mkdir(parents=True)
+        record = p.read_status(self.base, 'example')
+        prior = p.now()
+        record.update(verifiedAt=prior, snapshot='old', state='local')
+        point = {'id': 'a'*64}
+        store = p.Store(self.cfg, self.base)
+        with patch.object(p, 'verify_copy', return_value={'sha256': 'mismatch'}), self.assertRaises(p.Problem):
+            p.check_latest(store, point, self.base, record)
+        self.assertEqual(record['state'], 'failed')
+        self.assertEqual(record['verifiedAt'], prior)
+        self.assertTrue(record['verificationFailedAt'])
+        with patch.object(p, 'capture_changes'), patch.object(p, 'deliver',return_value=(store,point)), \
+                patch.object(p, 'verify_copy',return_value={'sha256': 'old'}) as check:
+            p.run(self.cfg, self.base, record)
+            check.assert_called_once()
+        self.assertEqual(record['state'], 'local')
+        self.assertIsNone(record['verificationFailedAt'])
+
     def test_receipts_require_matching_tree_and_origin(self):
         row = {'id':'a'*64, 'tree':'b'*64, 'at':1}
         for field in ('tree','original'):
