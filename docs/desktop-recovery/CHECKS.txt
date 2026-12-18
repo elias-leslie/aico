@@ -1,0 +1,59 @@
+SeeYouSunday   /   From checkout to handback
+
+Confirm your starting point
+
+Use a trusted local workspace. Keep the original folder intact. Check
+git status -sb and git log -1 --oneline. With network access, git fetch
+origin refreshes remote references. Compare git branch -a and recent history.
+The default branch can lag the working branches. Identify your own preview
+branch from the project documentation and your task. A review or deployment
+repository is not a substitute for the source. Do not assume the newest
+commit belongs to your work. If unclear, ask which work to pick up.
+
+For a clean clone create a new, unique local branch from the confirmed base.
+In an existing checkout with changes, use a separate worktree for a published
+base and reconcile any needed local edits deliberately. Never reset, clean,
+overwrite, auto-merge or force-push someone else's work. Coordinate scope
+with the other contributor before working on the same files.
+
+Start small
+
+Read README.md, ROADMAP.md if present, and the instructions for this branch.
+Use the checkout's own tool versions and lockfiles. The last observed hints
+from the maintained checkout are Node {node}, pnpm {pnpm} and Python {python}.
+Another branch can differ. Review package scripts before running them.
+Use the smallest applicable check. Without Aico on a trusted laptop, start
+in web/ with pnpm install --frozen-lockfile, then pnpm test and pnpm lint
+where the scripts exist. Keep sample data separate. If the chosen branch
+supports a sample preview, follow its local instructions. Never fake a branch
+or bypass a deployment check to force a preview build.
+
+For pipeline work, inspect pipeline/pyproject.toml and its lockfile. In
+pipeline/ use uv sync --locked --group dev if the group exists. Run only the
+relevant tests using disposable databases. Do not start imports, migrations,
+scheduled work, live writes or outbound contact just to get a working copy.
+On a managed Aico host follow its existing check and service commands instead.
+
+Know the boundary
+
+Source and example tests do not recover private records, unpublished edits,
+messages, signups, media or running agent sessions. Real directory work needs
+authorized access, a consistent snapshot with matching inputs, current usage
+rights and current holds. Follow ops/backups.md on the appropriate revision.
+Check integrity, replay and assignments in isolation before resuming. If a
+required input is missing, keep working on code or samples. Do not create a
+replacement ledger. Hosted recovery is separate. Keep live sites, DNS,
+credentials, billing, permission settings and publishing untouched unless the
+owner explicitly assigns that work. Never upload a checkout or private data
+to the coding chat or this Drive folder.
+
+Return work once
+
+Review git status and git diff. Check only intended files into a local commit.
+Record the base and resulting revisions, affected files, tests, remaining
+work and any data decisions in a private handoff. Preserve a second approved
+copy. With permission, share a separate recovery branch after checking its
+automation triggers. Otherwise keep the commit on the encrypted laptop.
+When the office returns, compare both histories and coordinate one merge.
+Reconcile any offline decisions against current records with one designated
+writer. Confirm the merged revision and test results before resuming jobs.

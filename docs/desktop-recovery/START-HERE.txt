@@ -1,0 +1,41 @@
+SeeYouSunday   /   Work from a laptop without Aico
+
+Use this when the office is unreachable. Keep a downloaded copy on an encrypted
+laptop. This kit contains directions only. It grants no access.
+
+1. Use your own GitHub and coding app sign-ins. Complete sign-in and any key or
+   phone checks yourself in the official app or browser. Keep password manager
+   access, one-time codes and recovery keys out of chat and out of this folder.
+
+2. Use an existing trusted copy of the project if available. Keep unsent work
+   intact. Otherwise use GitHub Desktop, File > Clone Repository, and choose
+   the team's seeyousunday source repository from your authorized account.
+   Clone into a new local folder outside Drive sync. If you have no GitHub
+   access but have a trusted checkout, you can still work on a local branch.
+
+3. Open that repository folder in Codex locally or in Claude Desktop's Code
+   tab with a local session. Any coding agent with local folder access can do
+   this. Give it the request below and add the task you want done.
+
+   "Help me continue SeeYouSunday on this laptop without Aico. Check the
+   checkout and latest authorized branches first. Preserve local changes.
+   Use my work branch as the base for a new local recovery branch. Read the
+   project README and current task notes. Set up the pinned tools, run the
+   relevant isolated tests and work on my task with sample data. Keep real
+   records and hosted systems untouched. Only pause for a sign-in, unclear
+   branch or missing permission that actually blocks the task. Report what
+   you verified, any missing inputs and how to return my work safely."
+
+If your agent needs more detail, give it CHECKS.txt from this kit. You can
+review code, fix bugs and work on designs without the private directory.
+Real verification, publication and account recovery have separate requirements.
+
+No checkout and no GitHub access? Use the existing authorized preview to
+collect design feedback. Keep a local list of tasks until source is available.
+No computer access? A phone can review a reachable preview. This kit needs a
+computer to actually run the project.
+
+Official help
+https://docs.github.com/en/desktop/adding-and-cloning-repositories/cloning-a-repository-from-github-to-github-desktop
+https://developers.openai.com/codex/app/
+https://code.claude.com/docs/en/desktop

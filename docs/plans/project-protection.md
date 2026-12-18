@@ -10,6 +10,7 @@ Elias approved a local implementation and isolated rehearsals on December 17. Th
 4. Preview retention without deleting anything. Aim for 48 hours of frequent project copies, hourly for 7 days, daily for 30 days, weekly for 12 weeks and monthly for 12 months. For the full Drive set aim for 30 daily, 12 weekly and 12 monthly after a capacity check. Check T7 space before expanding to 48 hours of four-hour copies and 14 daily. Shorter personal-data and license rules take precedence.
 5. Show operators the last confirmed guest version, project sync, tools, skills, shared context, local backup advice and off-site status. Preserve manual mode and local choices. Never mix a received message, an offered release and a verified installation. Keep private accounts and secrets local.
 6. Check results with Gemini 4 Neon, address reproducible issues, rerun focused tests and record evidence and limits here.
+7. Provide an independent desktop route for SeeYouSunday. The owner authorized a nonsensitive instructions-only ZIP in the existing Team Drive folder, and automatic refresh as part of routine backups. Use reviewed text and numeric tool versions only. Verify the remote copy, skip unchanged content, preserve the link and never change sharing. These instructions are the only authorized live addition.
 
 ## Live checks outside this local rollout
 
