@@ -1,7 +1,7 @@
 'use client'
 
 import { Check } from 'lucide-react'
-import { type PointerEvent, useRef, useState } from 'react'
+import { type PointerEvent, type ReactNode, useRef, useState } from 'react'
 import { formatDateLong } from '@/lib/api/time'
 import css from './MilestoneTimeline.module.css'
 
@@ -16,6 +16,8 @@ interface Props {
   milestones: readonly Item[]
   today: string
   shared?: boolean
+  renderLabel?: (id: string, date: string) => ReactNode
+  onPick?: (id: string) => void
   onMove: (id: string, target: string) => void
   disabled: boolean
 }
@@ -32,6 +34,8 @@ export function MilestoneTimeline({
   milestones,
   today,
   shared = false,
+  renderLabel,
+  onPick,
   onMove,
   disabled,
 }: Props) {
@@ -47,13 +51,18 @@ export function MilestoneTimeline({
   const start = Math.max(day('0001-01-01'), first - pad)
   const end = Math.min(day('9999-12-31'), last + pad)
   return (
-    <figure className={css.chart} aria-label="Milestone timeline">
+    <figure
+      className={css.chart}
+      data-plan={!!renderLabel}
+      aria-label={renderLabel ? 'Plan timeline' : 'Milestone timeline'}
+    >
       <figcaption>
         <span>
           {shared ? 'As of ' : 'Today · '}
           {formatDateLong(today)}
         </span>
-        {rows.some((row) => !row.done) &&
+        {!renderLabel &&
+          rows.some((row) => !row.done) &&
           (shared
             ? 'Drag a marker or use the arrow keys to suggest a date.'
             : 'Drag a marker or use arrow keys. Confirmed dates open for review.')}
@@ -72,6 +81,8 @@ export function MilestoneTimeline({
           now={now}
           disabled={disabled}
           onMove={onMove}
+          renderLabel={renderLabel}
+          onPick={onPick}
         />
       ))}
     </figure>
@@ -86,7 +97,9 @@ function Marker({
   now,
   disabled,
   onMove,
-}: Pick<Props, 'disabled' | 'onMove' | 'shared'> & {
+  renderLabel,
+  onPick,
+}: Pick<Props, 'disabled' | 'onMove' | 'shared' | 'renderLabel' | 'onPick'> & {
   item: Item & { target: string }
   start: number
   end: number
@@ -133,7 +146,8 @@ function Marker({
     if (!finish) setPreview(next)
     else {
       cancel()
-      move(next)
+      if (Math.abs(dx) < 4 && onPick) onPick(item.id)
+      else move(next)
     }
   }
   const date = iso(value)
@@ -141,19 +155,23 @@ function Marker({
   const label = formatDateLong(date)
   return (
     <div className={css.row} data-confirmed={confirmed} data-done={item.done}>
-      <div className={css.label} data-shared={shared}>
-        <span title={item.title}>{item.title}</span>
-        <time dateTime={date}>
-          {item.done
-            ? 'Done · '
-            : shared
-              ? confirmed
-                ? 'Confirmed · '
-                : 'Tentative · '
-              : ''}
-          {label}
-        </time>
-      </div>
+      {renderLabel ? (
+        renderLabel(item.id, date)
+      ) : (
+        <div className={css.label} data-shared={shared}>
+          <span title={item.title}>{item.title}</span>
+          <time dateTime={date}>
+            {item.done
+              ? 'Done · '
+              : shared
+                ? confirmed
+                  ? 'Confirmed · '
+                  : 'Tentative · '
+                : ''}
+            {label}
+          </time>
+        </div>
+      )}
       <div className={css.track} ref={track}>
         <span
           className={css.today}

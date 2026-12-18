@@ -432,7 +432,7 @@ export function ProjectDetail({
               }
               onClick={() => setRequestedTab('roadmap')}
             >
-              Roadmap
+              Plan
             </button>
             {!project.archived && (
               <button
@@ -491,7 +491,7 @@ export function ProjectDetail({
             <Timeline
               project={project}
               now={now}
-              canEdit={isOwner && !project.archived}
+              canEdit={auth.status === 'ready' && isOwner && !project.archived}
             />
           )}
           {activeTab === 'workflows' && (
@@ -507,6 +507,7 @@ export function ProjectDetail({
                 key={JSON.stringify([project.id, auth.email])}
                 project={project.id}
                 viewer={auth.email}
+                openPlan={() => setRequestedTab('roadmap')}
                 owner={auth.status === 'ready' && isOwner}
               />
             </Suspense>

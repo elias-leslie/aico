@@ -2667,9 +2667,20 @@ export class WebStore {
   }
 
   // Each scope binds a project to one immutable GitHub repository ID.
-  projectRecords(scope: string): ProjectRecordRow[] {
+  projectRecords(scope: string, view?: 'milestones' | 'records'): ProjectRecordRow[] {
+    // Leave chat documents in SQLite when reading the plan, especially for the live Team count.
+    const filter =
+      view === 'milestones'
+        ? " AND json_extract(document, '$.change.kind')='milestone'"
+        : view === 'records'
+          ? " AND json_extract(document, '$.change.kind')!='message'"
+          : ''
     return this.db
-      .prepare('SELECT version, document, state FROM project_records WHERE scope=? ORDER BY rowid')
+      .prepare(
+        'SELECT version, document, state FROM project_records WHERE scope=?' +
+          filter +
+          ' ORDER BY rowid',
+      )
       .all(scope) as unknown as ProjectRecordRow[]
   }
 

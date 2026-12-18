@@ -3,7 +3,6 @@ Aico is a Linux companion for people working with terminal AI tools. Agent sessi
 
 ## Now
 - Project backups, older restores and collaborator sync checks (plan: docs/plans/project-protection.md)
-- Shared plan in Team and Projects (plan: docs/plans/team-plan.md)
 - Cover Aico workflows in ST, including private project plans and milestones (plan: docs/plans/st-coverage.md)
 - Direct Aico remote control, guest access and recovery checks (plan: docs/plans/remote-control.md)
 - Collab Aico: enroll Nate’s Mac and the hosted guest, verify live project sync in both directions and activate private delivery with scoped logins (plan: docs/plans/collab-aico.md)

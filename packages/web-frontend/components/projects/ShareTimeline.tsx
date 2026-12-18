@@ -186,7 +186,7 @@ export function ShareTimeline({
       if (input.action === 'apply') {
         await refresh()
         setNotice(
-          'Applied to your private roadmap. Share an update to show the change.',
+          'Applied to your private milestones. Share an update to show the change.',
         )
       }
       if (input.action === 'revoke') setNotice('Timeline link revoked.')
@@ -352,8 +352,8 @@ export function ShareTimeline({
             </p>
           ) : (
             <p>
-              Only <strong>{recipient}</strong> can open this copy on their Aico
-              Roadmap after signing in.{' '}
+              Only <strong>{recipient}</strong> can open this copy from Plan
+              after signing in to Aico.{' '}
               {active && 'Each update replaces the previous link.'}
             </p>
           )}

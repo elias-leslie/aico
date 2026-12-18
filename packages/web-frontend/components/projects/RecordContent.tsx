@@ -1,3 +1,4 @@
+import { isPlanStatus, laneNames, planMeta } from '@aico/shared/project-plan'
 import { type ReactNode, useState } from 'react'
 import type {
   Content,
@@ -61,6 +62,16 @@ export function statusLabel(value: string) {
     : value
 }
 
+// Plan owns these fields. Resolution starts from the selected signed version.
+function managedField(key: Field, data?: RecordNote | SharedMilestone) {
+  if (!data || !('done' in data)) return false
+  return (
+    key === 'target' ||
+    (key === 'status' && isPlanStatus(data)) ||
+    (key === 'source' && data.source?.startsWith('roadmap:'))
+  )
+}
+
 export function RecordContent({ data }: { data: Content }) {
   if ('steps' in data)
     return (
@@ -79,6 +90,7 @@ export function RecordContent({ data }: { data: Content }) {
         )}
       </div>
     )
+  const plan = 'done' in data && isPlanStatus(data) ? planMeta(data) : null
   return (
     <>
       {'done' in data ? (
@@ -90,8 +102,18 @@ export function RecordContent({ data }: { data: Content }) {
         data.body && <p className={css.text}>{data.body}</p>
       )}
       <dl className={css.facts}>
+        {plan && (
+          <div>
+            <dt>Plan</dt>
+            <dd>
+              {[laneNames[plan.lane], plan.phase, plan.priorStatus]
+                .filter(Boolean)
+                .join(' · ')}
+            </dd>
+          </div>
+        )}
         {keys.map((key) => {
-          if (key === 'target' && 'done' in data) return null
+          if (managedField(key, data)) return null
           const value = data[key]
           if (!value?.length) return null
           return (
@@ -137,8 +159,7 @@ function MetadataFields({
         : []
   const extra: Field[] = []
   for (const key of keys) {
-    if (primary.includes(key) || (kind === 'milestone' && key === 'target'))
-      continue
+    if (primary.includes(key) || managedField(key, item)) continue
     if (item?.[key]?.length) primary.push(key)
     else extra.push(key)
   }
@@ -271,7 +292,7 @@ function readFields(
           body: read('body'),
         }
   for (const key of keys) {
-    if (key === 'target' && kind === 'milestone') continue
+    if (managedField(key, item)) continue
     const raw = String(form.get(key) ?? '')
     if (raw === fieldText(item[key])) continue
     const value = raw.trim()

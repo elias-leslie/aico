@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { Timeline } from './Timeline'
@@ -81,3 +87,106 @@ it.each([
     ).toBeNull()
   },
 )
+
+function sharedPlan(owner: boolean) {
+  const demo = {
+    ...project,
+    sharedPlan: true,
+    now: [
+      {
+        text: 'Dec 17–18 · Finish the homepage preview and review both forms',
+        source: 'roadmap:one',
+      },
+      { text: 'Prepare the launch', source: 'roadmap:two' },
+    ],
+    later: [{ text: 'Dec 25 · Check site links', source: 'roadmap:three' }],
+  }
+  const privateItem = {
+    id: 'private',
+    title: 'Finish the homepage preview',
+    target: '2026-12-16',
+    confirmed: false,
+    done: false,
+    version: 'old',
+    scope: 'Confidential notes',
+  }
+  const api = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/auth/session')
+      return Response.json({
+        enabled: true,
+        role: owner ? 'owner' : 'collaborator',
+      })
+    if (url.endsWith('/milestones'))
+      return Response.json({
+        today: '2026-12-17',
+        milestones: [privateItem],
+      })
+    if (url.includes('/timeline')) return Response.json({ days: [], end: true })
+    if (url.endsWith('/records') && !init?.method)
+      return Response.json({
+        enabled: true,
+        canEdit: owner,
+        state: 'published',
+        detail: 'Published.',
+        pending: 0,
+        lastSyncAt: null,
+        records: [
+          {
+            kind: 'milestone',
+            id: 'item',
+            heads: [
+              {
+                version: 'v1',
+                state: 'published',
+                author: 'Lee',
+                at: 0,
+                parents: [],
+                data: {
+                  title: 'Schedule launch',
+                  done: false,
+                  target: '2026-12-25',
+                  confirmed: true,
+                  source: 'roadmap:two',
+                },
+              },
+            ],
+          },
+        ],
+      })
+    return new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', api)
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Timeline project={demo} now={Date.now()} canEdit={owner} />
+    </QueryClientProvider>,
+  )
+  return api
+}
+
+it('shows the shared plan to collaborators without reading private items or the file checklist', async () => {
+  const api = sharedPlan(false)
+  expect(await screen.findByText('Schedule launch')).toBeVisible()
+  expect(screen.queryByText('Prepare the launch')).toBeNull()
+  expect(screen.queryByText(/Review earlier entries/)).toBeNull()
+  expect(api.mock.calls.some(([url]) => url.endsWith('/milestones'))).toBe(
+    false,
+  )
+})
+
+it('flags different dates and only offers drafts for unmatched Git lines', async () => {
+  const api = sharedPlan(true)
+  fireEvent.click(await screen.findByText(/Review earlier entries/))
+  expect(screen.getByText(/Compare dates/)).toBeVisible()
+  expect(screen.getByText(/Private · Dec 16, 2026/)).toBeVisible()
+  expect(screen.getByText(/Team · Dec 25, 2026/)).toBeVisible()
+  expect(screen.queryByText('Confidential notes')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Draft in Plan' }))
+  expect(await screen.findByLabelText('Title')).toHaveValue('Check site links')
+  expect(screen.getByLabelText(/Due date/)).toHaveValue('')
+  expect(
+    screen.getByRole('button', { name: 'Later', pressed: true }),
+  ).toBeVisible()
+  expect(api.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+})

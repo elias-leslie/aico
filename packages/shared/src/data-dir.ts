@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 /** Aico's data folder on this machine: `AICO_DATA_DIR`, else `aico` under the XDG state folder
  * (`~/.local/state`). The Status outbox, job runs, secrets and Aico's own databases live here,
@@ -25,4 +26,41 @@ export function localBackendPort(env: NodeJS.ProcessEnv, fallback?: string): num
   } catch {
     return null
   }
+}
+
+/** Web service on this machine, even when AICO_WEB_URL points at another hub. */
+export function localWebUrl(env: NodeJS.ProcessEnv) {
+  let port = localBackendPort(env)
+  if (!port) {
+    let dir = dirname(fileURLToPath(import.meta.url))
+    for (;;) {
+      const file = join(dir, 'project.identity.json')
+      if (existsSync(file)) {
+        port = localBackendPort(env, file)
+        break
+      }
+      if (dirname(dir) === dir) break
+      dir = resolve(dir, '..')
+    }
+  }
+  return port ? `http://127.0.0.1:${port}` : null
+}
+
+export function recordConfigPath(env = process.env) {
+  return (
+    env.AICO_PROJECT_RECORDS_CONFIG ||
+    join(
+      env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config'),
+      'aico',
+      'project-records.json',
+    )
+  )
+}
+
+export function recordConfigContents(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false })
+  if (!info) return
+  if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o022)
+    throw new Error('Check the project records configuration.')
+  return readFileSync(path, 'utf8')
 }

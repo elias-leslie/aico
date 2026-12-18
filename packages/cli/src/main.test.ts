@@ -76,6 +76,9 @@ describe('CLI cutover', () => {
       expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
       expect(h.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('shared')
     }
+    expect(await h.go(['-P', 'shared', 'plan', 'show'])).toBe(0)
+    expect(h.calls.at(-1)?.argv).toEqual([web, 'roadmap', 'show'])
+    expect(h.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('shared')
     expect(await h.go(['-P', 'shared', 'collab-release', 'status'])).toBe(0)
     expect(h.calls.at(-1)).toEqual({
       argv: ['python3', join(root, 'scripts/collab-release.py'), 'status'],
@@ -86,6 +89,7 @@ describe('CLI cutover', () => {
       'delivery',
       'records',
       'milestones',
+      'plan',
       'roadmap',
       'timeline',
       'time',

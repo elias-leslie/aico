@@ -53,6 +53,7 @@ export const run: Run = (argv, env) =>
   })
 const ALIASES: Record<string, string[]> = {
   backup: ['backups'],
+  plan: ['roadmap'],
   snap: ['snapshots', 'take'],
   snaps: ['snapshots', 'list'],
   rollback: ['snapshots', 'restore'],
@@ -108,6 +109,7 @@ const OWN_SUBCOMMAND_HELP = new Set([
   'elevate',
   'backups',
   'backup',
+  'plan',
   'delivery',
   'records',
   'milestones',
@@ -185,7 +187,7 @@ function rootHelp(cli: Cli): string {
   } catch {}
   if (cli.name === 'st') {
     const commands =
-      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|protection|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|plan|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|protection|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
         .split('|')
         .filter((c) => listed(cli, c))
     return [

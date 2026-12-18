@@ -1,5 +1,6 @@
 'use client'
 
+import { isPlanStatus } from '@aico/shared/project-plan'
 import { localTime } from '@aico/shared/time'
 import {
   onlineManager,
@@ -100,7 +101,9 @@ function RecordRow({
   editable,
   edit,
   remove,
+  openPlan,
 }: {
+  openPlan?: () => void
   record: SharedRecord
   editable: boolean
   edit: (editor: Editor) => void
@@ -116,6 +119,7 @@ function RecordRow({
       : undefined
   const Icon = icons[kind]
   const history = record.history
+  const inPlan = first.data && 'done' in first.data && isPlanStatus(first.data)
   const editButton = (data: Content | null) =>
     editable &&
     data && (
@@ -179,7 +183,12 @@ function RecordRow({
             first.data && <RecordContent data={first.data} />
           )}
           <div className={css.row}>
-            {!conflict && editButton(first.data)}
+            {!conflict && kind === 'milestone' && openPlan && (
+              <button type="button" className="lantern-btn" onClick={openPlan}>
+                Open Plan
+              </button>
+            )}
+            {!conflict && !inPlan && editButton(first.data)}
             {!!history?.length && (
               <details className={css.history}>
                 <summary>Earlier versions ({history.length})</summary>
@@ -217,7 +226,9 @@ export default function ProjectRecords({
   project,
   viewer,
   owner,
+  openPlan,
 }: {
+  openPlan?: () => void
   project: string
   viewer: string | null
   owner: boolean
@@ -302,6 +313,8 @@ export default function ProjectRecords({
     onSuccess: async (snapshot, action) => {
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, snapshot)
+      if ('kind' in action && action.kind === 'milestone')
+        void client.invalidateQueries({ queryKey: ['projects', 'overview'] })
       if (snapshot.pending) void refetch()
       if (action.action === 'save' || action.action === 'share') {
         setFilter('')
@@ -440,6 +453,9 @@ export default function ProjectRecords({
           connected={async (result) => {
             await client.cancelQueries({ queryKey })
             client.setQueryData(queryKey, result)
+            void client.invalidateQueries({
+              queryKey: ['projects', 'detail', project],
+            })
             top.current?.focus({ preventScroll: true })
           }}
         />
@@ -493,6 +509,7 @@ export default function ProjectRecords({
               <RecordRow
                 key={record.kind + record.id}
                 record={record}
+                openPlan={openPlan}
                 editable={
                   writable &&
                   !busy &&
@@ -520,7 +537,8 @@ export default function ProjectRecords({
           </div>
           <div className={css.types}>
             {kinds.map((kind) => {
-              if (kind === 'review' && !canReview) return null
+              if (kind === 'milestone' || (kind === 'review' && !canReview))
+                return null
               const Icon = icons[kind]
               return (
                 <button

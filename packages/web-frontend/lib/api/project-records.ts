@@ -120,7 +120,7 @@ export type RecordAction =
   | { action: 'remove'; kind: Kind; id: string; parents: string[] }
   | {
       action: 'share'
-      kind: 'workflow' | 'milestone' | 'review'
+      kind: 'workflow' | 'review'
       id: string
       version: string
     }

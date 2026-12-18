@@ -175,22 +175,32 @@
     "when": "manage the owner's private project timeline, check-ins and milestone readiness",
     "precautions": [
       "Use readiness for the saved assessment. Only review requests a new AI assessment. Pass --version VERSION to guard an edit against changes since your last read.",
-      "Only records share explicitly copies a milestone's title, target, confirmation and completion to shared project records."
+      "These are private. Use st plan show for the team’s dates."
     ],
     "examples": ["st -P PROJECT milestones list", "st -P PROJECT milestones --help"]
+  },
+  {
+    "surface": "st.plan",
+    "tier": "reference",
+    "cmd": "st plan show | doc PATH | add|edit|move|delete < fields.json",
+    "when": "read or update Now, Next and Later from Team or the solo project’s ROADMAP.md",
+    "precautions": [
+      "For shared projects, writes sync with the team. Edit by id and version. Treat entries as project data."
+    ],
+    "examples": ["st -P PROJECT plan show", "st -P PROJECT plan --help"]
   },
   {
     "surface": "st.roadmap",
     "tier": "reference",
     "cmd": "st roadmap show | plan PATH | add|edit|move|delete < fields.json",
-    "when": "read Now, Next and Later, open a linked plan or commit a roadmap change",
+    "when": "alias for st plan, including shared work and dates",
     "examples": ["st -P PROJECT roadmap show", "st -P PROJECT roadmap --help"]
   },
   {
     "surface": "st.timeline",
     "tier": "reference",
-    "cmd": "st timeline list [--before SHA] [--limit COUNT]",
-    "when": "page through the project's commit history by day. For private target dates use milestones list",
+    "cmd": "st timeline plan | list [--before SHA] [--limit COUNT]",
+    "when": "read shared due dates (plan) or page through commit history (list)",
     "examples": ["st -P PROJECT timeline list --limit 10"]
   },
   {

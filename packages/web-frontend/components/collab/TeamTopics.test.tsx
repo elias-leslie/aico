@@ -13,6 +13,8 @@ import { TeamView } from './TeamDialog'
 import { TeamTopics } from './TeamTopics'
 import type { TeamAct } from './use-team'
 
+vi.mock('@/lib/hooks/use-media-query', () => ({ useMediaQuery: () => false }))
+
 const home = 'Home page design'
 const launch = 'Launch prep'
 const origin = 'https://team.example.org'

@@ -197,7 +197,7 @@ it('switches project views by URL and returns to the selected overview and tab',
     'href',
     '/projects?id=portfolio&tab=roadmap&view=services',
   )
-  expect(await screen.findByRole('tab', { name: 'Roadmap' })).toBeVisible()
+  expect(await screen.findByRole('tab', { name: 'Plan' })).toBeVisible()
   expect(
     await screen.findByText('No environments or managed services.'),
   ).toBeVisible()
@@ -211,7 +211,7 @@ it('switches project views by URL and returns to the selected overview and tab',
     '/projects?id=portfolio&tab=roadmap',
   )
   expect(screen.getByRole('searchbox', { name: /address/ })).toBeVisible()
-  expect(screen.queryByRole('tab', { name: 'Roadmap' })).toBeNull()
+  expect(screen.queryByRole('tab', { name: 'Plan' })).toBeNull()
   view.rerender(page(false))
   expect(await screen.findByRole('tab', { name: 'Changes' })).toBeVisible()
 })
@@ -367,11 +367,11 @@ describe('detail', () => {
     expect(await screen.findByText(/Start of history/)).toBeInTheDocument()
   })
 
-  it('says No roadmap yet when all three lists are empty', async () => {
+  it('says No plan yet when all three lists are empty', async () => {
     routes['/api/projects/portfolio'] = () =>
       Response.json({ ...DETAIL, now: [], next: [], later: [] })
     show('portfolio')
-    expect(await screen.findByText(/^No roadmap yet\./)).toBeInTheDocument()
+    expect(await screen.findByText(/^No plan yet\./)).toBeInTheDocument()
   })
 
   it('shows can’t reach Proxmox as an indicator with its time', async () => {
@@ -450,7 +450,7 @@ describe('detail', () => {
     ).toBeNull()
   })
 
-  it('says No roadmap yet when the project has no ROADMAP.md, and keeps raw lines visible', async () => {
+  it('says No plan yet when the project has no ROADMAP.md, and keeps raw lines visible', async () => {
     routes['/api/projects/portfolio'] = () =>
       Response.json({
         ...DETAIL,
@@ -460,7 +460,7 @@ describe('detail', () => {
         roadmap: { found: false },
       })
     show('portfolio')
-    expect(await screen.findByText(/^No roadmap yet\./)).toBeInTheDocument()
+    expect(await screen.findByText(/^No plan yet\./)).toBeInTheDocument()
   })
 
   it('shows lines that did not follow the roadmap format as written', async () => {
@@ -474,7 +474,7 @@ describe('detail', () => {
     expect(
       await screen.findByText('free text without a dash'),
     ).toBeInTheDocument()
-    expect(screen.queryByText(/No roadmap yet/)).toBeNull()
+    expect(screen.queryByText(/No plan yet/)).toBeNull()
   })
 
   it('says a project without a git folder has no history, and tolerates no activity time', async () => {

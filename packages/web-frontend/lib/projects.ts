@@ -38,6 +38,7 @@ export interface ProjectSummary {
 
 export interface RoadmapItem {
   text: string
+  source?: string
   plan?: string
   /** The reason, or true when no reason was written. */
   blocked?: string | boolean
@@ -189,6 +190,7 @@ export interface ProjectDetail {
   name: string
   archived?: boolean
   overview: string | null
+  sharedPlan?: boolean
   now: RoadmapItem[]
   next: RoadmapItem[]
   later: RoadmapItem[]
@@ -624,8 +626,8 @@ export const LANES = [
 /** What an empty roadmap says, and what would fill it. */
 export function emptyRoadmapText(found: boolean): string {
   return found
-    ? 'The roadmap has nothing under Now, Next or Later yet. Add “- item” lines under those headings in ROADMAP.md.'
-    : 'No roadmap yet. Add a ROADMAP.md to the project folder with Now, Next and Later headings and “- item” lines under them; they show up here.'
+    ? 'The plan has nothing under Now, Next or Later yet. Add “- item” lines under those headings in ROADMAP.md.'
+    : 'No plan yet. Add a ROADMAP.md to the project folder with Now, Next and Later headings and “- item” lines under them.'
 }
 
 /** A power button's words: what tapping it offers for this place. */

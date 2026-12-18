@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { planData, planMeta } from '@aico/shared/project-plan'
 import { openTasksDb, Registry } from '@aico/tasks'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { main } from './main'
@@ -179,7 +180,8 @@ it('selects roadmap lanes only, reads linked paths through Aico and guards quick
   const lanes = { now: [{ text: 'Pilot', plan: 'docs/a&b.md' }], next: [], later: [] }
   const info = { found: true, editedAt: null }
   const plan = { path: 'docs/a&b.md', content: 'Plan' }
-  const h = fixture({ ...lanes, roadmap: info, billing: 'Private' }, plan, {
+  const solo = { enabled: false, state: 'off', records: [] }
+  const h = fixture(solo, { ...lanes, roadmap: info, billing: 'Private' }, plan, solo, {
     changed: true,
     commit: 'abc',
     detail: { billing: 'Private' },
@@ -211,4 +213,110 @@ it('preserves paging even on a timeline page with no visible subjects', async ()
     redirect: 'error',
   })
   expect(h.result().end).toBe(true)
+})
+
+const launch = planData(
+  {
+    title: 'Launch',
+    target: '2027-01-07',
+    confirmed: true,
+    lane: 'now',
+    rank: 0,
+    phase: 'Pilot',
+    messageId: 'post',
+    done: false,
+  },
+  {
+    title: 'Launch',
+    target: null,
+    confirmed: false,
+    done: false,
+    files: ['docs/plans/pilot.md', 'src/a.ts'],
+    blocker: 'Approval',
+  },
+)
+const shared = {
+  enabled: true,
+  state: 'applied',
+  canEdit: true,
+  pending: 0,
+  records: [
+    { kind: 'milestone', id: 'one', heads: [{ version: 'v1', data: launch }] },
+    { kind: 'work', id: 'coding', heads: [{ version: 'w1', data: { title: 'Other work' } }] },
+    {
+      kind: 'milestone',
+      id: 'two',
+      heads: [
+        { version: 'v2', data: { ...launch, target: null, confirmed: false, status: undefined } },
+      ],
+    },
+    { kind: 'milestone', id: 'three', heads: [{ version: 'v3', data: { ...launch, done: true } }] },
+  ],
+}
+
+it('reads the same signed records for the shared plan and its date view, including offline', async () => {
+  const h = fixture(shared, { ...shared, state: 'off' }, { ...shared, records: [] })
+  expect(await h.run('roadmap', ['show'])).toBe(0)
+  const first = h.result().now[0]
+  expect(first).toMatchObject({
+    ...ref,
+    text: 'Launch',
+    phase: 'Pilot',
+    plan: 'docs/plans/pilot.md',
+    blocked: 'Approval',
+  })
+  expect(h.result().completed[0].id).toBe('three')
+  expect(JSON.stringify(h.result())).not.toMatch(/Private|Other work/)
+  expect(await h.run('timeline', ['plan'])).toBe(0)
+  expect(h.result().dated).toEqual([first])
+  expect(h.result().undated[0].id).toBe('two')
+  expect(await h.run('roadmap', ['show'])).toBe(0)
+  expect(h.result()).toMatchObject({ now: [], next: [], later: [], shared: true })
+  for (const call of h.request.mock.calls)
+    expect(call).toEqual([base + '/records', { redirect: 'error' }])
+})
+
+it('saves one current head, preserving message links, private metadata boundaries and date semantics', async () => {
+  const h = fixture(shared, shared, shared, shared, shared, shared)
+  expect(
+    await h.run('roadmap', ['edit'], { ...ref, target: '2027-01-08', done: true, plan: null }),
+  ).toBe(0)
+  expect(h.body()).toMatchObject({
+    action: 'save',
+    kind: 'milestone',
+    id: 'one',
+    parents: ['v1'],
+    data: { files: ['src/a.ts'], target: '2027-01-08', done: true, confirmed: false },
+  })
+  expect(planMeta(h.body().data)).toEqual(planMeta(launch))
+  expect(await h.run('roadmap', ['move'], { ...ref, to: 'next', toIndex: 0 })).toBe(0)
+  expect(planMeta(h.body().data)).toMatchObject({ lane: 'next', messageId: 'post' })
+  expect(h.body().data).toMatchObject({ target: launch.target, confirmed: true })
+  expect(await h.run('roadmap', ['add'], { text: 'Next', lane: 'now', phase: 'Pilot' })).toBe(0)
+  expect(h.body()).toMatchObject({
+    kind: 'milestone',
+    id: expect.any(String),
+    data: { title: 'Next', target: null },
+  })
+  expect(h.result().id).toBe(h.body().id)
+  expect(planMeta(h.body().data)).toMatchObject({ lane: 'now', phase: 'Pilot' })
+  expect(h.request.mock.calls.every(([url]) => url === base + '/records')).toBe(true)
+})
+
+it('never writes a stale, conflicting, blocked or read-only shared plan to either store', async () => {
+  const [first] = shared.records
+  const conflict = { ...first, heads: [...first.heads, { version: 'v3', data: null }] }
+  const h = fixture(
+    shared,
+    { ...shared, records: [conflict] },
+    { ...shared, canEdit: false },
+    { ...shared, enabled: false, state: 'blocked' },
+    { ...shared, enabled: false, state: 'off' },
+  )
+  for (const version of ['stale', 'v1', 'v1', 'v1'])
+    expect(await h.run('roadmap', ['edit'], { ...ref, version, done: true })).toBe(1)
+  expect(await h.run('roadmap', ['edit'], { ...ref, done: true })).toBe(2)
+  expect(
+    h.request.mock.calls.every(([url, init]) => url === base + '/records' && !init?.method),
+  ).toBe(true)
 })

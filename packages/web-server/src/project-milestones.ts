@@ -73,9 +73,7 @@ export function projectMilestones(store: WebStore, projectId: string): Milestone
     )
 }
 
-// The same small public projection is used for a named timeline invitation
-// and for an explicitly shared team copy. Reminders, assessments and notes
-// stay in the original private row.
+// Named timeline invitations omit private reminders, assessments and notes.
 export function milestoneSummary({ id, title, target, confirmed, done }: Milestone) {
   return { id, title, target, confirmed, done }
 }
@@ -166,7 +164,7 @@ function reminder(row: Row, project: Project, day: string, host: string | null):
     .join(' ')
   return {
     origin: 'notice',
-    requester: 'Aico Roadmap',
+    requester: 'Aico Plan',
     question: clip(title, ASK_LIMITS.question - suffix.length) + suffix,
     body: clip(plain(body), ASK_LIMITS.body),
     open: host

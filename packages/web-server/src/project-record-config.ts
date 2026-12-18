@@ -1,10 +1,10 @@
 // A deployment chooses the audience and pins the repository, signers and
 // permitted author aliases. Git data can never grant or extend access.
 import { createPublicKey, type KeyObject } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fingerprint, loadIdentity, publicKeyOf } from '@aico/fleet/identity'
+import { recordConfigContents } from '@aico/shared/data-dir'
 import { validateStateRepoUrl } from './collab-state-sync'
 import { objectBody, requiredString } from './http'
 import { canAccessProject, type RequestUser, type UserDirectory } from './users'
@@ -36,16 +36,8 @@ export interface RecordProject {
 
 const alias = /^[a-z0-9][a-z0-9_-]{0,62}$/
 const invalid = () => new Error('Check the project records configuration.')
-export function recordConfigPath(env = process.env) {
-  return (
-    env.AICO_PROJECT_RECORDS_CONFIG ||
-    join(
-      env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config'),
-      'aico',
-      'project-records.json',
-    )
-  )
-}
+
+export { recordConfigContents as configContents, recordConfigPath } from '@aico/shared/data-dir'
 
 export function recordIdentity(dataDir: string, name: string) {
   if (!existsSync(join(dataDir, 'fleet-key.pem')) || !existsSync(join(dataDir, 'fleet-cert.pem')))
@@ -150,15 +142,8 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
 }
 
 export function recordProjects(path: string, local = false) {
-  const raw = configContents(path)
+  const raw = recordConfigContents(path)
   return parseRecordProjects(raw === undefined ? { projects: {} } : JSON.parse(raw), local)
-}
-
-export function configContents(path: string) {
-  const info = lstatSync(path, { throwIfNoEntry: false })
-  if (!info) return
-  if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o022) throw invalid()
-  return readFileSync(path, 'utf8')
 }
 
 export function parseRecordProjects(input: unknown, local = false) {

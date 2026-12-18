@@ -25,7 +25,7 @@ import {
 
 /** Places and counts move on their own; both reads refresh at these paces. */
 const OVERVIEW_POLL_MS = 30_000
-const DETAIL_POLL_MS = 15_000
+export const DETAIL_POLL_MS = 15_000
 
 export function useProjectOverview(live = true) {
   return useQuery({

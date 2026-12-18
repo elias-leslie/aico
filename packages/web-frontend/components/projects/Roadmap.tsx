@@ -249,7 +249,7 @@ function RoadmapLine({
             ref={inputRef}
             type="text"
             className={`${styles.input} ${styles.inputCompact}`}
-            aria-label={`Edit roadmap line in ${LANE_LABEL[lane]}`}
+            aria-label={`Edit plan item in ${LANE_LABEL[lane]}`}
             value={editing.value}
             maxLength={1000}
             disabled={busy}
@@ -341,7 +341,7 @@ function RoadmapLine({
             aria-label={`Read the plan for “${item.text}”`}
             onClick={() => onPlan(item.plan as string)}
           >
-            plan
+            Doc
           </button>
         )}
         {editable && (
@@ -445,7 +445,7 @@ export function Roadmap({
   const found = project.roadmap ? project.roadmap.found : false
 
   return (
-    <section className={styles.roadmap} aria-label="Roadmap">
+    <section className={styles.roadmap} aria-label="Project plan">
       {error && (
         <div className={styles.errorBanner} role="alert">
           <span>{error}</span>

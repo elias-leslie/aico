@@ -245,7 +245,7 @@ export function useProjectPresence(
             client.invalidateQueries({ queryKey: key }),
             client.invalidateQueries({ queryKey: ['team-projects', actor] }),
             client.invalidateQueries({
-              queryKey: ['team-work', project, actor],
+              queryKey: ['project-records', project],
             }),
           ])
         }

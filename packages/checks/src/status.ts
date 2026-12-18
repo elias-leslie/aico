@@ -2,10 +2,8 @@
 // failed quick or working-tree check (work in progress), red for a failed acceptance (which alerts
 // the phone). Posting is best effort: a check never fails because aico-web is down.
 
-import { existsSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { localBackendPort } from '@aico/shared/data-dir'
+import { basename } from 'node:path'
+import { localWebUrl } from '@aico/shared/data-dir'
 import { machineId, postStatusRows, type StatusRow } from '@aico/status'
 import { registryProjects } from '@aico/tasks'
 import type { StepResult } from './run'
@@ -56,20 +54,7 @@ export function checkRow(project: string, summary: CheckSummary, now = new Date(
 /** aico-web's base URL: AICO_WEB_URL, else loopback on AICO_WEB_PORT or the identity file's backend port. */
 export function webUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   if (env.AICO_WEB_URL?.trim()) return env.AICO_WEB_URL.trim()
-  let port = localBackendPort(env)
-  if (!port) {
-    let dir = dirname(fileURLToPath(import.meta.url))
-    for (;;) {
-      const file = join(dir, 'project.identity.json')
-      if (existsSync(file)) {
-        port = localBackendPort(env, file)
-        break
-      }
-      if (dirname(dir) === dir) break
-      dir = resolve(dir, '..')
-    }
-  }
-  return port ? `http://127.0.0.1:${port}` : null
+  return localWebUrl(env)
 }
 
 export async function postCheckRow(

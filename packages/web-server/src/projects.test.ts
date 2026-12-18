@@ -575,6 +575,32 @@ describe('ProjectsService', () => {
     await expect(service.power('one', 5, 'start')).rejects.toMatchObject({ status: 404 })
   })
 
+  it('uses the shared Plan in the overview, keeping old Git entries available for owner review only', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'shared-plan-'))
+    writeFileSync(join(dir, 'ROADMAP.md'), '# Old plan\n## Now\n- Older title\n')
+    const registry = new Registry(openTasksDb(':memory:'))
+    registry.register({ id: 'one', root: dir, name: 'One' })
+    const { p, status } = places(guests().source)
+    const service = new ProjectsService({
+      registry,
+      status,
+      places: p,
+      tether: { listSessions: async () => [] },
+      asks: { list: async () => [] },
+      git: async () => '',
+      activityMs: 1000,
+      plan: { enrolled: () => true, planTop: () => 'Team title' },
+    })
+    expect((await service.overview())[0].top).toBe('Team title')
+    expect(await service.detail('one')).toMatchObject({
+      sharedPlan: true,
+      now: [{ text: 'Older title', source: expect.stringMatching(/^roadmap:[a-f0-9]{64}$/) }],
+    })
+    await expect(
+      service.editRoadmap('one', { op: 'add', lane: 'now', text: 'Duplicate' }),
+    ).rejects.toMatchObject({ status: 409 })
+  })
+
   it('opens only the plans the roadmap links, inside the project folder, with secrets hidden', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'plan-'))
     mkdirSync(join(dir, 'docs'))

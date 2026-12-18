@@ -1,6 +1,10 @@
 # Shared project records
 
-Open a project's **Shared records** view to create a team item or copy a workflow or milestone. Preview the copy first. A workflow copy contains the diagram, summary and questions. A milestone copy contains its title, target date, confirmation and completion. Both leave the private original in place. Later edits to the team copy sync automatically. Check the text before sharing. Aico rejects unknown fields, many credential patterns, HTML, unsafe links and local paths, but cannot identify every private detail in prose.
+Open **Plan** in Team chat or Projects to work from the same list. Set a due date to put an item on **Timeline**. Moving the date keeps its priority. If two people edit the same item offline, compare their versions in **Projects → Shared** and choose what to keep.
+
+The owner can compare earlier entries from ROADMAP.md with private milestones and the shared list in Projects. Check for overlapping work and different dates before adding anything. Private notes, reminders and assessments stay private. When you add a Team message to Plan, the message links to the item.
+
+Use **Projects → Shared** to create other records or share a workflow. Preview the diagram, summary and questions before sharing. Changes to the shared copy leave the private workflow alone. Aico rejects unknown fields, many credential patterns, HTML, unsafe links and local paths, but cannot identify every private detail in prose.
 
 ## Connect a project
 

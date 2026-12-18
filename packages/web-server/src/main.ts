@@ -460,7 +460,15 @@ function serve(): void {
     pollMs: config.projects.pollMs,
     busyMs: config.projects.busyMs,
   })
+  const projectRecords = registerProjectRecords(api, {
+    dataDir: config.dataDir,
+    hostName: config.hostName,
+    users: () => users,
+    registry,
+    store,
+  })
   const projects = new ProjectsService({
+    plan: projectRecords,
     registry,
     status,
     tether,
@@ -496,13 +504,6 @@ function serve(): void {
       publicHost: config.publicHost,
       browserProjectRoot: registry.get('browser-automation')?.root_path ?? null,
     }),
-  })
-  const projectRecords = registerProjectRecords(api, {
-    dataDir: config.dataDir,
-    hostName: config.hostName,
-    users: () => users,
-    registry,
-    store,
   })
   registerSetupAssist(api, {
     registry,

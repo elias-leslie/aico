@@ -1809,3 +1809,48 @@
     font-size: 12px;
   }
 }
+
+.extraPlan {
+  margin-top: 12px;
+  border-top: 1px solid var(--frame-edge);
+  font: 14px / 1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+
+.extraPlan > summary {
+  min-height: 44px;
+  padding: 12px 0;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.extraPlan > summary strong,
+.extraPlan > ul strong {
+  color: var(--lantern);
+}
+
+.extraPlan > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.extraPlan > ul > li {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--frame-edge);
+}
+
+.extraPlan > p,
+.extraPlan > ul small {
+  color: var(--mist);
+}
+
+.extraPlan > ul p,
+.extraPlan > p {
+  margin: 4px 0;
+}
+
+.extraPlan > ul button {
+  margin: 6px 6px 0 0;
+  min-height: 44px;
+}

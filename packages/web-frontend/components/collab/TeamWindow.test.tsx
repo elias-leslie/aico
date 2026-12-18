@@ -5,6 +5,8 @@ import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
 import { TeamWindow } from './TeamWindow'
 import { extractClipboardFiles, validateIncomingFiles } from './team-clipboard'
 
+vi.mock('@/lib/hooks/use-media-query', () => ({ useMediaQuery: () => false }))
+
 const nav = vi.hoisted(() => ({
   params: new URLSearchParams('project=app'),
   push: vi.fn(),

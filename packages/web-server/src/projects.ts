@@ -13,6 +13,7 @@
 // git, Status rows, Tether sessions and Aico asks.
 
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -931,6 +932,7 @@ function parseRoadmapEditBody(body: Record<string, unknown>): RoadmapEdit {
 // -- The service --------------------------------------------------------------------------
 
 export interface ProjectsDeps {
+  plan?: { enrolled(id: string): boolean; planTop(id: string, user?: RequestUser): string | null }
   registry: Pick<Registry, 'list' | 'get'> &
     Partial<
       Pick<
@@ -1155,13 +1157,16 @@ export class ProjectsService {
     ])
     const result = await Promise.all(
       projects.map(async (project): Promise<OverviewRow> => {
-        const roadmap = project.root_path ? readRoadmap(project.root_path) : null
+        const top =
+          !project.retired_at && this.deps.plan?.enrolled(project.id)
+            ? this.deps.plan.planTop(project.id, user)
+            : ((project.root_path ? readRoadmap(project.root_path)?.now[0]?.text : null) ?? null)
         const settings = settingsByProject?.get(project.id)
         return {
           id: project.id,
           name: project.name,
           archived: project.retired_at !== null,
-          top: roadmap?.now[0]?.text ?? null,
+          top,
           waiting: waiting.get(project.id) ?? null,
           runState: runStateOf(this.views(project, user, expectedOff)),
           problems: problemsOf(rows, project.id).map(({ kind, count, worst }) => ({
@@ -1192,6 +1197,17 @@ export class ProjectsService {
     const project = this.project(id)
     const isOwner = !user?.multiUser || user.role === 'owner'
     const roadmap = project.root_path ? readRoadmap(project.root_path) : null
+    const sharedPlan = project.retired_at === null && !!this.deps.plan?.enrolled(id)
+    const original = (items: Roadmap['now'] = []) => {
+      if (!sharedPlan) return items
+      // The original entries are owner-only review material, never a second editable Plan.
+      return isOwner
+        ? items.map((item) => ({
+            ...item,
+            source: 'roadmap:' + createHash('sha256').update(item.text).digest('hex'),
+          }))
+        : []
+    }
     const views = this.views(project, user)
     const environments = (project.environments ?? []).map(({ machineKey, ...env }) => {
       const linked = machineKey && views.find((p) => p.key === machineKey)
@@ -1223,15 +1239,16 @@ export class ProjectsService {
       name: project.name,
       archived: project.retired_at !== null,
       overview: roadmap?.overview ?? readmeIntro(project.root_path),
-      now: roadmap?.now ?? [],
-      next: roadmap?.next ?? [],
-      later: roadmap?.later ?? [],
+      sharedPlan,
+      now: original(roadmap?.now),
+      next: original(roadmap?.next),
+      later: original(roadmap?.later),
       roadmap: {
         found: roadmap !== null,
         editedAt: roadmapEdited,
         // Lines that do not follow the format; the items above already carry them as raw.
-        problems: roadmap?.problems ?? [],
-        other: roadmap?.other ?? [],
+        problems: sharedPlan && !isOwner ? [] : (roadmap?.problems ?? []),
+        other: sharedPlan && !isOwner ? [] : (roadmap?.other ?? []),
       },
       environments,
       places: isOwner
@@ -1414,6 +1431,8 @@ export class ProjectsService {
 
   async editRoadmap(id: string, edit: RoadmapEdit, user?: RequestUser) {
     return this.withRoadmapLock(id, async () => {
+      if (this.deps.plan?.enrolled(id))
+        throw new HttpError(409, 'This project uses a shared Plan. Open Plan to edit it.')
       const project = this.project(id)
       if (project.retired_at !== null)
         throw new HttpError(

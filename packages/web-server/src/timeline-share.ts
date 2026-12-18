@@ -183,7 +183,7 @@ export function registerTimelineShare(router: Router, deps: Deps) {
         const title = 'Review timeline feedback for ' + p.name
         const notice = await asks.create({
           origin: 'notice',
-          requester: 'Aico Roadmap',
+          requester: 'Aico Plan',
           options: [],
           command: null,
           question: title.slice(0, ASK_LIMITS.question - suffix.length - 1) + '?' + suffix,

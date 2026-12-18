@@ -19,7 +19,7 @@ import {
   render,
   roleOf,
 } from './pulse'
-import { roadmapBrief } from './roadmap-brief'
+import { projectBrief } from './roadmap-brief'
 
 export interface PulseIo {
   out(line: string): void
@@ -28,7 +28,7 @@ export interface PulseIo {
 
 const USAGE = `Usage: aico pulse [--brief] [--json]
   (no option)  live sessions per project, leases, open handshakes and what Status says is wrong
-  --brief      the startup brief for this session: the project's roadmap (Now, Next) and the Status problems it concerns, by role
+  --brief      the startup brief for this session: the project's plan (Now, Next) and the Status problems it concerns, by role
   --json       the same data as JSON
 Children: sessions a coordinator started; vanished ones are gone without ending.
 Handshakes: messages between sessions waiting on an answer or a close (aico sessions inbox, aico sessions confirm). An ack whose sender has ended waits on nobody; it clears within 24 hours.
@@ -142,7 +142,8 @@ export async function runPulse(
         ? new BriefLedger(ledgerPath(statusDbPath(dataDir(deps.env))))
         : undefined,
     })
-    for (const line of [...roadmapBrief(here?.root_path ?? null), ...lines]) io.out(line)
+    const plan = here ? await projectBrief(here.id, here.root_path, deps.env) : []
+    for (const line of [...plan, ...lines]) io.out(line)
     return 0
   }
   const pulse: Pulse = await collect(sources)

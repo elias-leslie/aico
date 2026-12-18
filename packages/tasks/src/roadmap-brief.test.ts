@@ -1,11 +1,12 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { planData } from '@aico/shared/project-plan'
+import { describe, expect, it, vi } from 'vitest'
 import { openTasksDb } from './db'
 import { Registry } from './projects'
 import { runPulse } from './pulse-cli'
-import { roadmapBrief } from './roadmap-brief'
+import { projectBrief, roadmapBrief } from './roadmap-brief'
 
 const ROADMAP = `# Demo
 A small demo project that does one thing well.
@@ -48,7 +49,10 @@ describe('startup roadmap brief', () => {
     new Registry(db).register({ id: 'demo', root, name: 'Demo' })
     const out: string[] = []
     const io = { out: (l: string) => out.push(l), err: (l: string) => out.push(`ERR ${l}`) }
-    const env = { AICO_DATA_DIR: mkdtempSync(join(tmpdir(), 'pulse-data-')) } as NodeJS.ProcessEnv
+    const env = {
+      HOME: root,
+      AICO_DATA_DIR: mkdtempSync(join(tmpdir(), 'pulse-data-')),
+    } as NodeJS.ProcessEnv
     const sources = {
       now: () => Date.now(),
       sessions: async () => [],
@@ -70,4 +74,59 @@ describe('startup roadmap brief', () => {
     ).toBe(0)
     expect(out).toEqual([])
   })
+})
+
+it('uses local enrollment and signed open milestones for startup without a parallel file fallback', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'plan-brief-'))
+  const config = join(root, 'records.json')
+  const env = {
+    AICO_PROJECT_RECORDS_CONFIG: config,
+    AICO_WEB_PORT: '4123',
+    AICO_WEB_URL: 'https://elsewhere.invalid',
+  }
+  writeFileSync(join(root, 'ROADMAP.md'), ROADMAP)
+  writeFileSync(config, JSON.stringify({ projects: { demo: {} } }), { mode: 0o600 })
+  const data = planData({
+    title: 'Review',
+    phase: 'Pilot',
+    lane: 'now',
+    rank: 0,
+    target: '2027-04-18',
+    confirmed: false,
+    done: false,
+  })
+  data.files = ['docs/plans/pilot.md']
+  const snapshot = {
+    enabled: true,
+    state: 'applied',
+    records: [
+      { kind: 'milestone', id: 'a', heads: [{ version: 'v1', data }] },
+      {
+        kind: 'milestone',
+        id: 'b',
+        heads: [{ version: 'v2', data: { ...data, title: 'Done', done: true } }],
+      },
+    ],
+  }
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(snapshot))
+    .mockResolvedValueOnce(Response.json({ ...snapshot, records: [] }))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+    .mockRejectedValueOnce(new Error('offline'))
+  const output = async (project = 'demo') =>
+    (await projectBrief(project, root, env, request)).join('\n')
+  expect(await output('solo')).toContain('Ship the thing')
+  expect(request).not.toHaveBeenCalled()
+  const lines = await output()
+  expect(request).toHaveBeenCalledWith('http://127.0.0.1:4123/api/projects/demo/records', {
+    redirect: 'error',
+  })
+  expect(lines).toContain('st -P demo plan show')
+  expect(lines).toContain('Review')
+  expect(lines).toContain('2027-04-18 · Pilot · docs/plans/pilot.md')
+  expect(lines).not.toMatch(/Ship the thing|Done/)
+  expect(await output()).toContain('Now: nothing listed')
+  expect(await output()).toContain('Shared Plan unavailable')
+  expect(await output()).toContain('Shared Plan unavailable')
 })

@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { fingerprint, type Identity } from '@aico/fleet/identity'
+import { planItems } from '@aico/shared/project-plan'
 import { DEFAULT_SYNC_INTERVAL_SECONDS, defaultSecretsProvider } from './collab-state-sync'
 import { changeReviewVersion, type ProjectRecordRow, type WebStore } from './db'
 import { objectBody, optionalString, type Router, requiredString } from './http'
-import { milestoneSummary, projectMilestones } from './project-milestones'
 import {
   active,
   configContents,
@@ -122,11 +122,9 @@ function selectedCopy(
   }
   if (user && user.role !== 'owner') throw denied()
   if (kind === 'workflow') return selectedWorkflow(store, project, id, version)
-  if (kind !== 'milestone') throw new HttpError(422, 'Choose a workflow, milestone or review.')
-  const milestone = projectMilestones(store, project).find((m) => m.id === id)
-  if (!milestone || milestone.version !== version) throw changed()
-  const { id: _id, ...copy } = milestoneSummary(milestone)
-  return copy
+  if (kind === 'milestone')
+    throw new HttpError(409, 'Private milestones stay private. Open Plan to review shared items.')
+  throw new HttpError(422, 'Choose a workflow or review.')
 }
 
 type ChatChange = 'saved' | 'published' | 'received' | 'unchanged' | 'failed'
@@ -227,7 +225,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         detail: blocked ? unavailable().message : 'Project sharing is off.',
       }
     const { scope } = current.project
-    const rows = store.projectRecords(scope).filter((row) => {
+    const rows = store.projectRecords(scope, 'records').filter((row) => {
       const { kind } = decodeChange(row.document)
       return kind !== 'message' && (kind !== 'review' || canViewChanges(user))
     })
@@ -505,6 +503,26 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   }
   return {
     actor,
+    enrolled(id: string) {
+      try {
+        return projects().has(id)
+      } catch {
+        // Never switch to writing a second list during a configuration failure.
+        return true
+      }
+    },
+    planTop(id: string, user?: RequestUser) {
+      try {
+        const current = actor(id, user)
+        if (!current) return null
+        const rows = store.projectRecords(current.project.scope, 'milestones')
+        const items = planItems([...summarize(rows).items.values()])
+        return items.find((x) => !x.done && !x.conflict)?.title ?? null
+      } catch (error) {
+        if (error instanceof RecordsBlocked || error instanceof HttpError) return null
+        throw error
+      }
+    },
     // Only for a single synchronous directory listing. Keep mutations and
     // asynchronous operations on the current project and user grants.
     directory() {

@@ -1,3 +1,4 @@
+import { planData } from '@aico/shared/project-plan'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -8,6 +9,7 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { RecordsSnapshot } from '@/lib/api/project-records'
 import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
 import { TeamActivity, TeamButton, TeamPresence } from './TeamPresence'
 
@@ -22,7 +24,17 @@ vi.mock('@/lib/hooks/use-auth-session', () => ({
 
 afterEach(() => vi.unstubAllGlobals())
 
+function viewport(narrow: boolean) {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches:
+      narrow && ['(pointer: coarse)', '(max-width: 780px)'].includes(query),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }))
+}
+
 function fixture(sessionProject = 'app') {
+  viewport(false)
   const openWindow = vi.fn(() => null)
   vi.stubGlobal('open', openWindow)
   const projects: TeamProject[] = [
@@ -90,6 +102,16 @@ function fixture(sessionProject = 'app') {
       },
     ],
   }
+  const records: RecordsSnapshot = {
+    author: 'me',
+    enabled: true,
+    canEdit: true,
+    state: 'published',
+    detail: 'Up to date.',
+    lastSyncAt: null,
+    pending: 0,
+    records: [],
+  }
   const actions: TeamAction[] = []
   const uploads: string[] = []
   const openedInApp: string[] = []
@@ -100,6 +122,7 @@ function fixture(sessionProject = 'app') {
     new Response(JSON.stringify(arg), { status })
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/team/unread') return respond({ projects })
+    if (url.endsWith('/records') && !init?.body) return respond(records)
     if (url.includes('/history?'))
       return respond({
         messages: [
@@ -162,6 +185,7 @@ function fixture(sessionProject = 'app') {
     open,
     onSession,
     team,
+    records,
     actions,
     uploads,
     openedInApp,
@@ -254,9 +278,7 @@ it('shows one in-app alert for a new mention and never presents a composer to a 
   expect(screen.queryByLabelText('Attach files')).toBeNull()
 })
 
-it('acknowledges only messages visible in the chat, never the sidebar alone', async () => {
-  const { open, actions, team } = fixture('private')
-  team.messages[0].unread = true
+function watchUnreadMessage() {
   let entered: () => void = () => {}
   vi.stubGlobal(
     'IntersectionObserver',
@@ -269,9 +291,16 @@ it('acknowledges only messages visible in the chat, never the sidebar alone', as
       disconnect() {}
     },
   )
+  return () => act(() => entered())
+}
+
+it('acknowledges only messages visible in the chat, never the sidebar alone', async () => {
+  const { open, actions, team } = fixture('private')
+  team.messages[0].unread = true
+  const markVisible = watchUnreadMessage()
   await open()
   expect(actions.some((a) => a.action === 'read')).toBe(false)
-  act(() => entered())
+  markVisible()
   await waitFor(() =>
     expect(actions).toContainEqual({
       action: 'read',
@@ -279,6 +308,134 @@ it('acknowledges only messages visible in the chat, never the sidebar alone', as
       ids: ['first'],
     }),
   )
+})
+
+it('keeps the chat draft, scroll position and unread messages while Plan covers the phone', async () => {
+  const { open, actions, team } = fixture()
+  viewport(true)
+  team.messages[0].unread = true
+  const markVisible = watchUnreadMessage()
+  await open()
+  const draft = screen.getByLabelText('Message the team')
+  const log = screen.getByRole('log')
+  log.scrollTop = 135
+  fireEvent.change(draft, { target: { value: 'Hang on…' } })
+  const trigger = await screen.findByRole('button', { name: 'Plan 0' })
+  fireEvent.click(trigger)
+  const pane = screen.getByRole('complementary', { name: 'Project plan' })
+  expect(log.closest('[inert]')).not.toBeNull()
+  expect(within(pane).queryByLabelText('Expand plan')).toBeNull()
+  const back = within(pane).getByLabelText('Back to chat')
+  expect(back).toHaveFocus()
+  markVisible()
+  expect(actions.some((action) => action.action === 'read')).toBe(false)
+  fireEvent.click(back)
+  expect(trigger).toHaveFocus()
+  expect(log.closest('[inert]')).toBeNull()
+  expect(log.scrollTop).toBe(135)
+  expect(draft).toHaveValue('Hang on…')
+  markVisible()
+  await waitFor(() =>
+    expect(actions.some((action) => action.action === 'read')).toBe(true),
+  )
+})
+
+it('shows linked items in place, expands beside chat and respects read-only records', async () => {
+  const { open, records, team } = fixture()
+  records.canEdit = false
+  const head = {
+    version: 'v1',
+    parents: [],
+    state: 'published' as const,
+    author: 'nate',
+    at: 10_000,
+  }
+  const data = planData({
+    lane: 'now',
+    rank: 1,
+    phase: '',
+    title: 'Check the map',
+    done: false,
+    target: null,
+    confirmed: false,
+    messageId: team.messages[0].id,
+  })
+  records.records.push(
+    { id: 'a', kind: 'milestone', heads: [{ ...head, data }] },
+    {
+      id: 'b',
+      kind: 'milestone',
+      heads: [
+        {
+          ...head,
+          data: {
+            title: 'Earlier',
+            target: null,
+            done: true,
+            confirmed: false,
+          },
+        },
+      ],
+    },
+    {
+      id: 'c',
+      kind: 'work',
+      heads: [
+        {
+          ...head,
+          data: {
+            title: 'Update widget',
+            body: 'Header',
+            source: 'team-work',
+            status: 'active',
+          },
+        },
+      ],
+    },
+  )
+  team.messages.push({
+    ...team.messages[0],
+    id: 'second',
+    text: 'Another idea',
+  })
+  await open()
+  expect(await screen.findByRole('button', { name: 'Plan 1' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: /Add to plan/ })).toBeNull()
+  fireEvent.click(screen.getByText('View in plan'))
+  const log = screen.getByRole('log')
+  expect(log.closest('[inert]')).toBeNull()
+  expect(await screen.findByText('Check the map')).toBeVisible()
+  fireEvent.click(screen.getByLabelText('Expand plan'))
+  expect(log.closest('[inert]')).not.toBeNull()
+  fireEvent.click(screen.getByLabelText('Show chat beside plan'))
+  expect(log.closest('[inert]')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: /Active work/ }))
+  expect(await screen.findByText('Update widget')).toBeVisible()
+  fireEvent.keyDown(screen.getByLabelText('Back to chat'), { key: 'Escape' })
+  expect(screen.queryByLabelText('Project plan')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Plan 1' })).toHaveFocus()
+})
+
+it('opens a new item from the chat message without including quoted text or sending it', async () => {
+  const { open, team, fetch } = fixture()
+  viewport(true)
+  team.messages[0].text = '> Alex: a prior suggestion\n\nHello team'
+  await open()
+  const actions = await screen.findByLabelText('Message actions for Alex')
+  fireEvent.click(actions)
+  expect(await screen.findByText('Add to plan')).toBeVisible()
+  fireEvent.keyDown(actions, { key: 'Escape' })
+  expect(actions.closest('details')).not.toHaveAttribute('open')
+  fireEvent.click(actions)
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Add to plan from Alex' }),
+  )
+  expect(await screen.findByDisplayValue('Hello team')).toBeVisible()
+  expect(
+    fetch.mock.calls.filter(
+      ([url, init]) => url.endsWith('/records') && init?.body,
+    ),
+  ).toHaveLength(0)
 })
 
 it('uses authenticated local file URLs and only secure original-hub links', async () => {
@@ -637,9 +794,7 @@ it('opens authorized Team session links in the source Aico frame', async () => {
 
 it('keeps Team inside the mobile frame without trying to open a browser window', async () => {
   const { openWindow, open } = fixture()
-  vi.stubGlobal('matchMedia', (query: string) => ({
-    matches: query === '(pointer: coarse)',
-  }))
+  viewport(true)
   await open()
   expect(openWindow).not.toHaveBeenCalled()
   expect(
@@ -907,4 +1062,5 @@ it('refreshes once more after a burst while the current Team snapshot loads', as
     await first
   })
   expect(refresh).toHaveBeenCalledTimes(6)
+  expect(refresh).toHaveBeenCalledWith({ queryKey: ['project-records', 'app'] })
 })

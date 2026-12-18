@@ -3,16 +3,31 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import {
   ArrowUpRight,
+  ChevronLeft,
+  ClipboardList,
+  Maximize,
   MessageCircle,
+  Minimize,
   Search,
   SquareArrowOutUpRight,
   Users,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import type { Team, TeamMessage, TeamProject } from '@/lib/api/project-team'
+import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { shortWhen } from '@/lib/short-when'
 import { canOpenSideWindow } from '@/lib/utils/device'
+import { Plan, type PlanRequest } from '../projects/Plan'
+import { usePlanRecords } from '../projects/use-plan'
 import styles from './Team.module.css'
 import {
   emptyDraft,
@@ -25,7 +40,7 @@ import { TeamMessages } from './TeamMessages'
 import { TeamReview } from './TeamReview'
 import type { ReviewVersion } from './TeamReviewData'
 import { splitTopic, TeamTopics, validTopic } from './TeamTopics'
-import { TeamWork } from './TeamWork'
+import { activeWork, TeamWork } from './TeamWork'
 import { extractClipboardFiles } from './team-clipboard'
 import { openTeamWindow, type TeamAct } from './use-team'
 
@@ -257,9 +272,48 @@ export function TeamView({
     .map((m) => m.name)
   const showPopOut = !standalone && !!onPopOut && canOpenSideWindow()
   const canPaste = !local && Boolean(team?.canSend)
+  const remote = team?.remote && !local && !error
+  const records = usePlanRecords(
+    remote ? project.id : undefined,
+    team?.heartbeatMs,
+  )
+  const canPlan = remote && records.snapshot?.enabled !== false
+  const linked = useMemo(
+    () =>
+      new Set(
+        records.items.flatMap((item) =>
+          item.messageId ? [item.messageId] : [],
+        ),
+      ),
+    [records.items],
+  )
+  const [panel, setPanel] = useState<{
+    key: string
+    expanded: boolean
+    request?: PlanRequest
+  }>()
+  const narrow = useMediaQuery('(max-width: 780px)', true)
+  const panelId = useId()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const back = useRef<HTMLButtonElement>(null)
+  const plan = canPlan && panel?.key === key ? panel : undefined
+  const covered = !!plan && (narrow || plan.expanded)
+  const work = plan ? activeWork(records.snapshot?.records ?? []) : []
+  const openPlan = (request?: PlanRequest) => {
+    setPeople(false)
+    setPanel({ key, expanded: false, request })
+  }
+  const closePlan = () => setPanel(undefined)
+  const opened = !!plan
+  const wasOpen = useRef(false)
+  useLayoutEffect(() => {
+    if (opened) back.current?.focus({ preventScroll: true })
+    else if (wasOpen.current) trigger.current?.focus({ preventScroll: true })
+    wasOpen.current = opened
+  }, [opened])
 
   useEffect(() => {
-    if (!canPaste) return
+    if (!canPaste || covered) return
     const onPaste = (event: ClipboardEvent) => {
       if (event.defaultPrevented) return
       const pasted = extractClipboardFiles(event.clipboardData)
@@ -270,10 +324,10 @@ export function TeamView({
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [canPaste])
+  }, [canPaste, covered])
 
-  return (
-    <div className={styles.surface}>
+  const conversation = (
+    <div className={styles.surface} inert={covered}>
       <header className={styles.top}>
         <MessageCircle className={styles.chatIcon} size={20} aria-hidden />
         {standalone ? (
@@ -285,7 +339,10 @@ export function TeamView({
           <select
             aria-label="Project"
             value={project.id}
-            onChange={(event) => select(event.target.value)}
+            onChange={(event) => {
+              closePlan()
+              select(event.target.value)
+            }}
           >
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
@@ -326,7 +383,7 @@ export function TeamView({
             </button>
           </>
         )}
-        {showPopOut && (
+        {showPopOut && !plan && (
           <button
             type="button"
             className="lantern-icon-btn"
@@ -387,7 +444,7 @@ export function TeamView({
             className={styles.body}
             key={draftKey}
             data-people={people}
-            data-collapsed={hidePeople}
+            data-collapsed={hidePeople || opened}
           >
             <Members team={team} act={act} onSession={onSession} />
             <section
@@ -447,12 +504,19 @@ export function TeamView({
                       }}
                     />
                   )}
-                  {team.remote && (
-                    <TeamWork
-                      project={project.id}
-                      topic={topic}
-                      heartbeatMs={team.heartbeatMs}
-                    />
+                  {canPlan && (
+                    <button
+                      type="button"
+                      ref={trigger}
+                      className={styles.planTrigger}
+                      aria-expanded={opened}
+                      aria-controls={opened ? panelId : undefined}
+                      onClick={() => (plan ? closePlan() : openPlan())}
+                    >
+                      <ClipboardList size={16} aria-hidden />
+                      Plan
+                      {records.snapshot && <b>{records.openCount}</b>}
+                    </button>
                   )}
                 </div>
               )}
@@ -460,7 +524,10 @@ export function TeamView({
                 <button
                   type="button"
                   className="lantern-btn small ghost"
-                  onClick={() => setArchive(local ? null : roomId)}
+                  onClick={() => {
+                    closePlan()
+                    setArchive(local ? null : roomId)
+                  }}
                 >
                   {local ? 'Back to team chat' : 'Earlier messages on this hub'}
                 </button>
@@ -471,7 +538,17 @@ export function TeamView({
                 local={local}
                 team={team}
                 project={project.id}
-                visible={visible}
+                visible={visible && !covered}
+                plan={
+                  canPlan && records.snapshot
+                    ? {
+                        open: openPlan,
+                        compact: narrow,
+                        canAdd: records.snapshot.canEdit && team.canSend,
+                        linked,
+                      }
+                    : undefined
+                }
                 read={read}
                 topic={topic}
                 choose={choose}
@@ -588,6 +665,87 @@ export function TeamView({
       )}
     </div>
   )
+  return (
+    <div
+      className={styles.room}
+      data-team-plan-open={opened}
+      onKeyDown={(event) => {
+        if (
+          plan &&
+          event.key === 'Escape' &&
+          !event.nativeEvent.isComposing &&
+          event.currentTarget.contains(event.target as Node)
+        ) {
+          event.stopPropagation()
+          closePlan()
+        }
+      }}
+    >
+      {conversation}
+      {plan && (
+        <aside
+          className={styles.planPane}
+          id={panelId}
+          aria-label="Project plan"
+          onPaste={(event) => event.stopPropagation()}
+        >
+          <header className={styles.top}>
+            <h2>Plan</h2>
+            <strong title={project.name}>{project.name}</strong>
+            {!narrow && (
+              <button
+                type="button"
+                className="lantern-icon-btn"
+                title={plan.expanded ? 'Show chat beside plan' : 'Expand plan'}
+                aria-label={
+                  plan.expanded ? 'Show chat beside plan' : 'Expand plan'
+                }
+                onClick={() => setPanel({ ...plan, expanded: !plan.expanded })}
+              >
+                {plan.expanded ? (
+                  <Minimize size={17} />
+                ) : (
+                  <Maximize size={17} />
+                )}
+              </button>
+            )}
+            <button
+              ref={back}
+              type="button"
+              className={narrow ? styles.back : 'lantern-icon-btn'}
+              aria-label="Back to chat"
+              title="Back to chat"
+              onClick={closePlan}
+            >
+              {narrow ? (
+                <>
+                  <ChevronLeft size={18} aria-hidden /> Chat
+                </>
+              ) : (
+                <X size={18} aria-hidden />
+              )}
+            </button>
+          </header>
+          <Plan
+            project={project.id}
+            request={plan.request}
+            activity={{
+              count: work.length,
+              content: (
+                <TeamWork
+                  key={draftKey}
+                  project={project.id}
+                  topic={topic}
+                  records={records}
+                  work={work}
+                />
+              ),
+            }}
+          />
+        </aside>
+      )}
+    </div>
+  )
 }
 
 export function TeamDialog({
@@ -642,7 +800,10 @@ export function TeamDialog({
           onEscapeKeyDown={(event) => {
             if (
               event.target instanceof HTMLElement &&
-              (event.target.dataset.teamMentionOpen === 'true' ||
+              (event.target.closest(
+                '[data-team-plan-open="true"], details[name="team-message-actions"][open]',
+              ) ||
+                event.target.dataset.teamMentionOpen === 'true' ||
                 event.target.dataset.teamSearch === 'true')
             )
               event.preventDefault()

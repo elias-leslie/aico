@@ -7,7 +7,13 @@ import {
   useQueryClient,
 } from '@tanstack/react-query'
 import { Check, ChevronRight, Plus, Sparkles } from 'lucide-react'
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import {
+  type FormEvent,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
 import { formatDateLong as date } from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import css from './Milestones.module.css'
@@ -365,7 +371,14 @@ function MilestoneRow({
   )
 }
 
-export function Milestones({ project }: { project: string }) {
+export function Milestones({
+  project,
+  compare,
+}: {
+  project: string
+  compare?: (milestones: Milestone[]) => ReactNode
+}) {
+  const privatePanel = useRef<HTMLDetailsElement>(null)
   const section = useRef<HTMLElement>(null)
   const client = useQueryClient()
   const queryKey = ['projects', 'milestones', project]
@@ -433,6 +446,7 @@ export function Milestones({ project }: { project: string }) {
         (m) => due(m, m.checkOn, data.today) || due(m, m.target, data.today),
       )
       setExpanded(pending?.id)
+      if (privatePanel.current) privatePanel.current.open = true
       section.current?.focus({ preventScroll: true })
       section.current?.scrollIntoView?.({ block: 'start' })
       window.history.replaceState(
@@ -503,7 +517,7 @@ export function Milestones({ project }: { project: string }) {
       />
     )
   }
-  return (
+  const panel = (
     <section
       id="milestones"
       ref={section}
@@ -513,7 +527,7 @@ export function Milestones({ project }: { project: string }) {
     >
       <div className={shared.laneHeadRow}>
         <h2 className={shared.laneHead}>
-          Milestones<span className={shared.laneHint}>Private plan</span>
+          Milestones<span className={shared.laneHint}>Only you</span>
         </h2>
         {data && editing === undefined && (
           <button
@@ -611,5 +625,16 @@ export function Milestones({ project }: { project: string }) {
         </>
       )}
     </section>
+  )
+  return compare ? (
+    <>
+      {data && compare(active)}
+      <details className={shared.extraPlan} ref={privatePanel}>
+        <summary>Private milestones{data ? ` · ${active.length}` : ''}</summary>
+        {panel}
+      </details>
+    </>
+  ) : (
+    panel
   )
 }

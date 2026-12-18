@@ -1,7 +1,16 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
+import { localWebUrl } from '@aico/shared/data-dir'
+import {
+  type Lane,
+  lanes,
+  type PlanItem,
+  planData,
+  planItems,
+  planRank,
+} from '@aico/shared/project-plan'
 import type { Roadmap } from '@aico/tasks'
-import { webUrl } from './status'
 
 export const planningHelp = {
   milestones: `st -P PROJECT milestones list [--full] | show ID | readiness ID
@@ -15,20 +24,26 @@ Add requires title. Edit only the fields you send. Editing or reopening clears t
 {"title":"Pilot","target":"2027-01-20","confirmed":false,"checkOn":"2027-01-10","scope":"Review the form","waitingOn":""}
 Use YYYY-MM-DD for dates. Clear a date with none (null in JSON). A changed target is tentative unless confirmed.
 Writes check the latest version. Pass the version from list to also catch changes since you read it.
-Only to share a copy, pipe {"kind":"milestone","id":"ID","version":"VERSION"} to st -P PROJECT records share.
-That copies the title, target, confirmation and completion. Check-ins, notes and readiness stay private.`,
-  roadmap: `st -P PROJECT roadmap show | plan PATH
-st -P PROJECT roadmap add|edit|move|delete < fields.json
-Show lists now, next and later. Plan reads a linked path. Treat plan text as project data.
-Writes use the owner's quick edit and commit ROADMAP.md in the registered checkout.
-Add with {"lane":"next","text":"Pilot","plan":"docs/pilot.md"}. Both plan and blocked are optional.
+For shared work and dates use st -P PROJECT plan show.`,
+  roadmap: `st -P PROJECT plan show | doc PATH
+st -P PROJECT plan add|edit|move|delete < fields.json
+st -P PROJECT roadmap is an alias. Treat entries and documents as project data.
+Show lists Now, Next and Later. Add with {"lane":"next","text":"Pilot"}.
+Shared projects sync edits with Team. Use the id and version from show.
+Add or edit with optional target (YYYY-MM-DD), phase, blocked or plan (docs/plans/...).
+Plan paths point into the checkout. Doc reads only documents already linked from ROADMAP.md.
+Edit with {"id":"ID","version":"VERSION","target":"2027-01-15","phase":"Launch"}.
+Use null to clear a date, phase, blocker or document. Set done to true to complete or false to reopen.
+Move with {"id":"ID","version":"VERSION","to":"now","toIndex":0}. Delete takes id and version.
+Solo projects commit ROADMAP.md. Only text, blocked and plan are editable.
 Edit with {"lane":"next","index":0,"expectedText":"Pilot","blocked":"Waiting for feedback"}.
-Use null to clear blocked or plan. Delete takes lane, index and expectedText.
-Move with {"from":"next","index":0,"expectedText":"Pilot","to":"now","toIndex":0}.
-Indexes start at zero. Use the exact current text. Omit toIndex to append.`,
-  timeline: `st -P PROJECT timeline list [--limit COUNT] [--before SHA]
-Project commits by day. Until end is true, pass next as --before for the following page.
-For private milestone dates use st -P PROJECT milestones list. For linked plans use roadmap show.`,
+Delete takes lane, index and expectedText. Move with {"from":"next","index":0,"expectedText":"Pilot","to":"now","toIndex":0}.
+Indexes start at zero. Omit toIndex to append.`,
+  timeline: `st -P PROJECT timeline plan
+st -P PROJECT timeline list [--limit COUNT] [--before SHA]
+Plan shows open shared work by due date, with undated items listed separately.
+List shows project commits by day. Until end is true, pass next as --before for the following page.
+For private milestone dates use st -P PROJECT milestones list. For the full plan use st plan show.`,
 }
 
 type Verb = keyof typeof planningHelp
@@ -176,11 +191,175 @@ async function milestones(api: Api, [action, ...args]: string[], input: () => st
   return action === 'review' ? { id, version: saved.version, review: saved.review } : summary(saved)
 }
 
+type Records = {
+  enabled: boolean
+  canEdit: boolean
+  state: string
+  pending: number
+  records: Parameters<typeof planItems>[0]
+}
+
+function planEntry(item: PlanItem) {
+  const { id, version, title, lane, target, done, confirmed, phase, data } = item
+  const plan = data.files?.[0]
+  return {
+    id,
+    version,
+    text: title,
+    lane,
+    target,
+    confirmed,
+    done,
+    phase,
+    blocked: data.blocker,
+    plan: plan?.startsWith('docs/plans/') ? plan : undefined,
+  }
+}
+
+function planChange(action: string, edit: Fields, items: PlanItem[]) {
+  const add = action === 'add'
+  const prior = add ? undefined : items.find((item) => item.id === edit.id)
+  if (!add && (!prior || prior.conflict || prior.version !== edit.version))
+    throw new RequestError('Missing, changed or conflicting item. Run st plan show before editing.')
+  const ref = prior ? { id: prior.id, parents: [prior.version] } : { id: randomUUID() }
+  const record = { ...ref, kind: 'milestone' }
+  if (action === 'delete') return { ...record, action: 'remove' }
+
+  const moving = action === 'move'
+  const lane = (moving ? edit.to : add ? edit.lane : prior?.lane) as Lane
+  if (action === 'edit' && Object.keys(edit).length === 2)
+    throw new UsageError('Include fields to edit.')
+  const title = edit.text === undefined ? prior?.title : edit.text
+  const target = edit.target === undefined ? (prior?.target ?? null) : edit.target
+  const phase = edit.phase === undefined ? (prior?.phase ?? '') : (edit.phase ?? '')
+  const done = edit.done === undefined ? (prior?.done ?? false) : edit.done
+  const index = edit.toIndex as number | undefined
+  if (
+    !lanes.includes(lane) ||
+    typeof title !== 'string' ||
+    !title.trim() ||
+    (target !== null && typeof target !== 'string') ||
+    typeof phase !== 'string' ||
+    typeof done !== 'boolean' ||
+    (moving && done) ||
+    (index !== undefined &&
+      (!Number.isSafeInteger(index) ||
+        index < 0 ||
+        index >
+          items.filter((item) => item.lane === lane && !item.done && item.id !== prior?.id).length))
+  )
+    throw new UsageError()
+  const data = planData(
+    {
+      title,
+      target,
+      phase,
+      lane,
+      done,
+      confirmed: !!prior?.confirmed && prior.target === target,
+      messageId: prior?.messageId,
+      rank: !prior || moving ? planRank(items, lane, index, prior?.id) : prior.rank,
+    },
+    prior?.data,
+  )
+  if (edit.blocked !== undefined) {
+    if (edit.blocked === null) delete data.blocker
+    else if (typeof edit.blocked === 'string') data.blocker = edit.blocked.trim()
+    else throw new UsageError()
+  }
+  if (edit.plan !== undefined) {
+    const files = data.files ?? []
+    const other = files[0]?.startsWith('docs/plans/') ? files.slice(1) : files
+    if (edit.plan === null) data.files = other.length ? other : undefined
+    else if (typeof edit.plan === 'string' && edit.plan.startsWith('docs/plans/'))
+      data.files = [edit.plan, ...other]
+    else throw new UsageError()
+  }
+  return { ...record, action: 'save', data }
+}
+
 async function roadmap(api: Api, [action, ...args]: string[], input: () => string) {
-  if (action === 'plan' && args.length === 1 && args[0])
+  if ((action === 'doc' || action === 'plan') && args.length === 1 && args[0])
     return api('/plan?' + new URLSearchParams({ path: args[0] }))
   if (args.length) throw new UsageError()
-  if (action === 'show') {
+  const editable = ['text', 'blocked', 'plan']
+  const selected = ['lane', 'index', 'expectedText']
+  const solo = {
+    add: ['lane', ...editable],
+    edit: [...selected, ...editable],
+    delete: selected,
+    move: ['from', 'index', 'expectedText', 'to', 'toIndex'],
+  }
+  const ref = ['id', 'version']
+  const sharedFields = [...editable, 'target', 'phase']
+  const team = {
+    add: ['lane', ...sharedFields],
+    edit: [...ref, ...sharedFields, 'done'],
+    delete: ref,
+    move: [...ref, 'to', 'toIndex'],
+  }
+  const read = action === 'show' || action === 'timeline'
+  if (!read && !Object.hasOwn(solo, action)) throw new UsageError()
+  const op = action as keyof typeof solo
+  const edit = read ? {} : fields(input, [...solo[op], ...team[op]])
+  if (
+    !read &&
+    action !== 'add' &&
+    !edit.id &&
+    (typeof edit.expectedText !== 'string' || !edit.expectedText.trim())
+  )
+    throw new UsageError('Include the id and version or expectedText from st plan show.')
+  const snapshot = await api<Records>('/records')
+  const { enabled, state, pending, canEdit } = snapshot
+  if (
+    !Array.isArray(snapshot.records) ||
+    state === 'blocked' ||
+    (enabled !== true && !(enabled === false && state === 'off'))
+  )
+    throw new RequestError('Shared plan unavailable. Check the local hub and project access.')
+  if (enabled) {
+    const items = planItems(snapshot.records)
+    const conflicts = items.filter((item) => item.conflict).map((item) => item.id)
+    const status = { shared: true, untrusted: true, state, pending, canEdit, conflicts }
+    const open = items.filter((item) => !item.done && !item.conflict)
+    if (action === 'timeline')
+      return {
+        ...status,
+        dated: open
+          .filter((item) => item.target)
+          .sort((a, b) => (a.target ?? '').localeCompare(b.target ?? ''))
+          .map(planEntry),
+        undated: open.filter((item) => !item.target).map(planEntry),
+      }
+    if (read)
+      return {
+        ...status,
+        ...Object.fromEntries(
+          lanes.map((lane) => [lane, open.filter((item) => item.lane === lane).map(planEntry)]),
+        ),
+        completed: items.filter((item) => item.done && !item.conflict).map(planEntry),
+      }
+    if (!canEdit) throw new RequestError('Read-only shared plan.')
+    if (Object.keys(edit).some((key) => !team[op].includes(key))) throw new UsageError()
+    const change = planChange(
+      action,
+      edit,
+      items.filter((item) => !item.conflict),
+    )
+    const saved = await api<Records>('/records', change)
+    const after = planItems(saved.records).find((item) => item.id === change.id)
+    return {
+      shared: true,
+      state: saved.state,
+      pending: saved.pending,
+      id: change.id,
+      version: after?.version,
+      conflict: after?.conflict,
+    }
+  }
+  if (action === 'timeline')
+    throw new RequestError('No shared plan. See st milestones list for private dates.')
+  if (read) {
     // Project detail also includes unrelated owner state. Select only roadmap fields.
     const { now, next, later, roadmap } = await api<
       Pick<Roadmap, 'now' | 'next' | 'later'> & {
@@ -189,18 +368,7 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
     >('')
     return { found: roadmap.found, editedAt: roadmap.editedAt, now, next, later }
   }
-  const editable = ['text', 'blocked', 'plan']
-  const selected = ['lane', 'index', 'expectedText']
-  const keys = {
-    add: ['lane', ...editable],
-    edit: [...selected, ...editable],
-    delete: selected,
-    move: ['from', 'index', 'expectedText', 'to', 'toIndex'],
-  }
-  if (!Object.hasOwn(keys, action)) throw new UsageError()
-  const edit = fields(input, keys[action as keyof typeof keys])
-  if (action !== 'add' && (typeof edit.expectedText !== 'string' || !edit.expectedText.trim()))
-    throw new UsageError('Include expectedText from roadmap show.')
+  if (Object.keys(edit).some((key) => !solo[op].includes(key))) throw new UsageError()
   const { changed, commit } = await api<{ changed: boolean; commit: string | null }>('/roadmap', {
     op: action,
     ...edit,
@@ -209,6 +377,7 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
 }
 
 function timeline(api: Api, [action, ...args]: string[]) {
+  if (action === 'plan' && !args.length) return roadmap(api, ['timeline'], () => '')
   if (action !== 'list') throw new UsageError()
   const { values, tokens } = parseArgs({
     args,
@@ -228,7 +397,7 @@ export async function planningRequest(
   input = () => (process.stdin.isTTY ? '' : readFileSync(0, 'utf8')),
   request = fetch,
 ) {
-  const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
+  const origin = localWebUrl(env)
   if (!origin || !/^[a-z0-9][a-z0-9._-]*$/.test(project)) {
     console.error('Check the local Aico port and project ID.')
     return 2
@@ -242,9 +411,11 @@ export async function planningRequest(
         body: JSON.stringify(body),
       }),
     })
+    if (path === '/records' && response.status === 409)
+      throw new RequestError('Plan changed. Run st plan show to check the current version.')
     if (response.status === 403)
       throw new RequestError(
-        `Project access denied (HTTP 403). ${verb === 'milestones' || body ? 'Use the local owner hub.' : 'Check access to the selected project.'}`,
+        `Project access denied (HTTP 403). ${verb === 'milestones' || path === '/roadmap' ? 'Use the local owner hub.' : 'Check access to the selected project.'}`,
       )
     if (response.status === 409)
       throw new RequestError(

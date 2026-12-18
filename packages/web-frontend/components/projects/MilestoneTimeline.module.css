@@ -125,3 +125,11 @@
     gap: 2px;
   }
 }
+@container (max-width: 680px) {
+  .chart[data-plan="true"] .row {
+    display: block;
+  }
+  .chart[data-plan="true"] .axis {
+    margin-left: 22px;
+  }
+}

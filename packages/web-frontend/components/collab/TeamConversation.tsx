@@ -1,4 +1,4 @@
-import { Bot, Check, Copy, Reply } from 'lucide-react'
+import { Bot, Check, Copy, Ellipsis, ListPlus, Reply } from 'lucide-react'
 import { Fragment, useEffect, useState } from 'react'
 import type { TeamMessage } from '@/lib/api/project-team'
 import styles from './Team.module.css'
@@ -117,8 +117,14 @@ function Inline({ text }: { text: string }) {
   )
 }
 
+const replyQuote = /^> ([^\n]{1,240})\n\n/
+
+export function planTitle(text: string) {
+  return text.replace(replyQuote, '').replace(/\s+/g, ' ').trim()
+}
+
 export function MessageText({ text }: { text: string }) {
-  const quote = /^> ([^\n]{1,240})\n\n/.exec(text)
+  const quote = replyQuote.exec(text)
   const rest = quote ? text.slice(quote[0].length) : text
   let offset = 0
   const chunks = rest.split(/(```[\s\S]*?```)/g).map((chunk) => {
@@ -148,11 +154,15 @@ export function MessageActions({
   sender,
   project,
   reply,
+  addToPlan,
+  compact,
 }: {
   message: TeamMessage
   sender: string
   project?: string
   reply?: (message: TeamMessage) => void
+  addToPlan?: () => void
+  compact?: boolean
 }) {
   const [copy, setCopy] = useState<'copied' | 'agent' | 'failed' | null>(null)
   useEffect(() => {
@@ -161,8 +171,8 @@ export function MessageActions({
     return () => window.clearTimeout(t)
   }, [copy])
   const reference = project ? teamReference(project, '', message.id) : ''
-  if (!reply && !message.text && !reference) return null
-  return (
+  if (!reply && !message.text && !reference && !addToPlan) return null
+  const actions = (
     <div className={styles.messageActions} data-feedback={!!copy}>
       {copy && (
         <span role="status">
@@ -207,6 +217,21 @@ export function MessageActions({
           <Bot size={16} />
         </button>
       )}
+      {addToPlan && (
+        <button
+          type="button"
+          title="Add to plan"
+          className={styles.addToPlan}
+          aria-label={`Add to plan from ${sender}`}
+          onClick={(event) => {
+            event.currentTarget.closest('details')?.removeAttribute('open')
+            addToPlan()
+          }}
+        >
+          <ListPlus size={17} aria-hidden />
+          {compact && 'Add to plan'}
+        </button>
+      )}
       {reply && (
         <button
           type="button"
@@ -218,5 +243,28 @@ export function MessageActions({
         </button>
       )}
     </div>
+  )
+  if (!compact) return actions
+  return (
+    <details
+      className={styles.messageMenu}
+      name="team-message-actions"
+      onToggle={(event) => {
+        if (event.currentTarget.open)
+          event.currentTarget.scrollIntoView?.({ block: 'nearest' })
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' && event.currentTarget.open) {
+          event.stopPropagation()
+          event.currentTarget.open = false
+          event.currentTarget.querySelector('summary')?.focus()
+        }
+      }}
+    >
+      <summary aria-label={`Message actions for ${sender}`}>
+        <Ellipsis size={19} aria-hidden />
+      </summary>
+      {actions}
+    </details>
   )
 }

@@ -207,7 +207,7 @@ it('shares, updates and revokes an in-app timeline without Gmail or email conten
       Response.json({ ...defaults, sender: null, version: 'v4' }),
     )
   await openShare()
-  expect(screen.getByText(/Aico Roadmap/)).toBeVisible()
+  expect(screen.getByText(/open this copy from Plan/)).toBeVisible()
   expect(screen.getByText('Shares without email')).toBeVisible()
   fill('Subject', 'Private draft')
   fill('Message', 'Not ready to send')
@@ -347,7 +347,7 @@ it('shows feedback with the email collapsed and applies a tentative suggestion o
   expect(button(/Share timeline/)).toHaveAttribute('aria-expanded', 'false')
   expect(change).not.toHaveBeenCalled()
   fireEvent.click(button('Apply'))
-  await screen.findByText(/Applied to your private roadmap/)
+  await screen.findByText(/Applied to your private milestones/)
   expect(button(/January pilot/)).toHaveTextContent(/Tentative.*Jan 22/)
   expect(change).toHaveBeenCalledWith({
     action: 'apply',

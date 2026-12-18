@@ -63,7 +63,7 @@ it('opens settings, keeps the project tabs after closing and starts new sessions
   fireEvent.click(within(settings).getByRole('button', { name: 'Close' }))
   expect(nav.replace).toHaveBeenCalledWith('/projects/window?id=pilot')
   expect(screen.queryByRole('dialog')).toBeNull()
-  for (const name of ['Roadmap', 'Changes', 'Billing']) {
+  for (const name of ['Plan', 'Changes', 'Billing']) {
     expect(screen.getByRole('tab', { name })).toBeVisible()
   }
   fireEvent.click(screen.getByRole('button', { name: 'New session' }))

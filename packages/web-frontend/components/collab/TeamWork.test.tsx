@@ -17,7 +17,8 @@ import type {
   RecordsSnapshot,
   SharedRecord,
 } from '@/lib/api/project-records'
-import { TeamWork } from './TeamWork'
+import { usePlanRecords } from '../projects/use-plan'
+import { activeWork, TeamWork } from './TeamWork'
 
 vi.mock('@/lib/hooks/use-auth-session', () => ({
   useAuthSession: () => ({
@@ -93,9 +94,20 @@ function fixture(
   })
   vi.stubGlobal('fetch', fetch)
   const client = new QueryClient()
+  function Activity({ project }: { project: string }) {
+    const records = usePlanRecords(project)
+    return (
+      <TeamWork
+        project={project}
+        topic={topic}
+        records={records}
+        work={activeWork(records.snapshot?.records ?? [])}
+      />
+    )
+  }
   const view = (project: string) => (
     <QueryClientProvider client={client}>
-      <TeamWork project={project} topic={topic} />
+      <Activity key={project} project={project} />
     </QueryClientProvider>
   )
   const { rerender } = render(view('site'))
@@ -114,14 +126,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-const open = () => fireEvent.click(screen.getByRole('button', { name: 'Work' }))
 const change = (label: string, value: string) =>
   fireEvent.change(screen.getByLabelText(label), { target: { value } })
 
-it('loads only on open and reads work across topics without starting sync or showing another project’s work', async () => {
+it('reads work across topics without starting sync or showing another project’s work', async () => {
   const { get, save, showProject } = fixture()
-  expect(get).not.toHaveBeenCalled()
-  open()
   expect(await screen.findByText('Map listing')).toBeVisible()
   expect(screen.getByText(/nate · Map planning/)).toBeVisible()
   expect(screen.getByText(/^Last sync/)).toBeVisible()
@@ -138,7 +147,6 @@ it('loads only on open and reads work across topics without starting sync or sho
 
 it('warns for same branch and overlapping folder segments and starts signed work for the selected topic', async () => {
   const { save } = fixture()
-  open()
   await screen.findByText('Map listing')
   change('Work title', 'Map interactions')
   change('Branch', 'map')
@@ -184,7 +192,6 @@ it('shows conflicted versions by author and finishes only your active work with 
     data: { ...peerNote, title: 'Version B' },
   } satisfies Head)
   const { save } = fixture(snapshot([own, conflict]))
-  open()
   const list = await screen.findByRole('list', { name: 'Active work' })
   expect(within(list).getByText('Version A')).toBeVisible()
   expect(within(list).getByText('Version B')).toBeVisible()
@@ -204,26 +211,19 @@ it('shows conflicted versions by author and finishes only your active work with 
   })
 })
 
-it('shows that work is local while offline, honors read-only access, and keeps focus on close', async () => {
+it('shows that work is local while offline and honors read-only access', async () => {
   onlineManager.setOnline(false)
   const { save } = fixture(snapshot([work('one', 'nate')], { canEdit: false }))
-  open()
   expect(
     await screen.findByText('Offline · showing work saved on this device.'),
   ).toBeVisible()
   expect(await screen.findByText('Read only')).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Start work' })).toBeNull()
   expect(save).not.toHaveBeenCalled()
-  const close = screen.getByRole('button', { name: 'Close shared work' })
-  fireEvent.click(close)
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: 'Work' })).toHaveFocus(),
-  )
 })
 
 it('does not show cached work after the project withdraws access', async () => {
   const { get } = fixture()
-  open()
   expect(await screen.findByText('Map listing')).toBeVisible()
   get.mockReturnValueOnce(Response.json({}, { status: 403 }))
   fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
@@ -240,7 +240,6 @@ it.each([409, 422, 503])(
     save.mockReturnValueOnce(
       Response.json({ detail: 'Save failed.' }, { status }),
     )
-    open()
     await screen.findByLabelText('Work title')
     change('Work title', 'Fresh work')
     change('Repository paths', '../private')

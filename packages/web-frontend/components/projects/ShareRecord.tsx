@@ -4,7 +4,6 @@ import { useState } from 'react'
 import { fetchChanges } from '@/lib/api/changes'
 import {
   type RecordAction,
-  type SharedMilestone,
   type SharedRecord,
   sharedReview,
 } from '@/lib/api/project-records'
@@ -13,10 +12,7 @@ import css from './ProjectRecords.module.css'
 import shared from './ProjectsPage.module.css'
 import { RecordContent } from './RecordContent'
 
-type Source = 'workflow' | 'milestone' | 'review'
-type Milestones = {
-  milestones: (SharedMilestone & { id: string; version: string })[]
-}
+type Source = 'workflow' | 'review'
 
 // Project the preview onto the same fields the team will see. The POST
 // references the exact original, so a refresh can never swap in newer text.
@@ -57,22 +53,12 @@ async function sources(
   }
   const url = `/api/projects/${encodeURIComponent(project)}/${kind}s`
   const options = { signal, cache: 'no-store' } as const
-  if (kind === 'workflow') {
-    const list = await apiFetch<WorkflowList>(url, options)
-    return list.workflows.map(
-      ({ id, version, title, summary, steps, questions }) => ({
-        id,
-        version,
-        data: { title, summary, steps, questions },
-      }),
-    )
-  }
-  const list = await apiFetch<Milestones>(url, options)
-  return list.milestones.map(
-    ({ id, version, title, target, confirmed, done }) => ({
+  const list = await apiFetch<WorkflowList>(url, options)
+  return list.workflows.map(
+    ({ id, version, title, summary, steps, questions }) => ({
       id,
       version,
-      data: { title, target, confirmed, done },
+      data: { title, summary, steps, questions },
     }),
   )
 }
@@ -144,7 +130,6 @@ export function ShareRecord({
             }}
           >
             {owner && <option value="workflow">Workflows</option>}
-            {owner && <option value="milestone">Private milestones</option>}
             {canReview && <option value="review">My commit reviews</option>}
           </select>
         </label>
@@ -196,11 +181,9 @@ export function ShareRecord({
       )}
       {!existing && item && query.isSuccess && (
         <>
-          {kind !== 'review' && (
+          {kind === 'workflow' && (
             <small>
-              {kind === 'workflow'
-                ? 'Notes, source and editor access stay with the original.'
-                : 'Notes, reminders and assessments stay private.'}
+              Notes, source and editor access stay with the original.
             </small>
           )}
           <div className={css.version}>

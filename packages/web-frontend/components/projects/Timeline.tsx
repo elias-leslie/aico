@@ -3,16 +3,18 @@
 import { useQuery } from '@tanstack/react-query'
 import { CalendarDays } from 'lucide-react'
 import Link from 'next/link'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useProjectTimeline } from '@/lib/hooks/use-projects'
 import { clip, joinDays, type ProjectDetail, timelineDay } from '@/lib/projects'
 import { Milestones } from './Milestones'
+import { Plan, type PlanRequest } from './Plan'
 import styles from './ProjectsPage.module.css'
+import { Reconcile } from './Reconcile'
 import { Roadmap } from './Roadmap'
 
-/** The roadmap, then the git days under "Done", newest first, earlier ones as the reader reaches them. */
+/** Git activity stays separate from the plan and its completed items. */
 export function Timeline({
   project,
   now,
@@ -47,16 +49,19 @@ export function Timeline({
 
   return (
     <>
-      {canEdit && <Milestones key={project.id} project={project.id} />}
+      {project.sharedPlan && !project.archived ? (
+        <SharedPlan key={project.id} project={project} owner={canEdit} />
+      ) : (
+        <>
+          {canEdit && <Milestones key={project.id} project={project.id} />}
+          <Roadmap project={project} canEdit={canEdit} />
+        </>
+      )}
       {!canEdit && !project.archived && (
         <TimelineInvitation key={project.id} project={project.id} />
       )}
-      <Roadmap project={project} canEdit={canEdit} />
-      <h2 className={styles.laneHead}>
-        Done
-        <span className={styles.laneHint}>from the project’s git history</span>
-      </h2>
-      <ul className={styles.tl} aria-label="Done, newest first">
+      <h2 className={styles.laneHead}>Git history</h2>
+      <ul className={styles.tl} aria-label="Commits, newest first">
         {days.map((day) => (
           <DayBlock key={day.date} day={day} now={now} />
         ))}
@@ -121,6 +126,33 @@ export function Timeline({
           </li>
         )}
       </ul>
+    </>
+  )
+}
+
+function SharedPlan({
+  project,
+  owner,
+}: {
+  project: ProjectDetail
+  owner: boolean
+}) {
+  const [request, setRequest] = useState<PlanRequest>()
+  return (
+    <>
+      <Plan project={project.id} request={request} />
+      {owner && (
+        <Milestones
+          project={project.id}
+          compare={(privateItems) => (
+            <Reconcile
+              project={project}
+              privateItems={privateItems}
+              draft={setRequest}
+            />
+          )}
+        />
+      )}
     </>
   )
 }

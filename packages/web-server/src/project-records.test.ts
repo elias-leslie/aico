@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
 import { parseNotice } from '@aico/notify'
+import { planData, planItems } from '@aico/shared/project-plan'
 import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { CollabStateSync } from './collab-state-sync'
@@ -332,13 +333,14 @@ it('imports only explicitly selected versioned public fields, never private bill
   await a.call({ ...share, id: 'another' }, owner, 'app', 409)
   await a.call(share, editor, 'app', 403)
   await a.call(share)
-  await a.call({ ...share, kind: 'milestone', id: mile })
+  await a.call({ ...share, kind: 'milestone', id: mile }, owner, 'app', 409)
+  expect(a.store.ownerBilling('project-milestone:' + mile)).toContain('private-scope')
   expect((await a.call(sync)).pending).toBe(0)
   const output = await b.call(sync)
-  expect(output.records).toHaveLength(2)
+  expect(output.records).toHaveLength(1)
   const files = git(repo, 'ls-tree', '--name-only', ref).split('\n')
   const content = files.map((name) => git(repo, 'show', ref + ':' + name)).join('')
-  expect(content).toContain('Launch')
+  expect(content).not.toContain('Launch')
   expect(content).toContain('Ask before sending')
   expect(content).not.toMatch(
     /private-|@example|local-only|fixture-login|editors|notes|feedback|billing|scope|checkOn|alpha/,
@@ -1581,4 +1583,38 @@ it('finds signed discussion headers even before the current page, without readin
     count: 2,
     unread: 1,
   })
+})
+
+it('round trips one ordered Plan through two hubs, including dates cleared by an editor', async () => {
+  const { hub } = fixture()
+  const a = hub('alpha')
+  const b = hub('beta')
+  const id = randomUUID()
+  const data = planData({
+    title: 'Review launch',
+    done: false,
+    target: '2027-01-02',
+    confirmed: false,
+    lane: 'now',
+    rank: 1,
+    phase: 'Launch',
+    messageId: 'a'.repeat(64),
+  })
+  await a.call(save('milestone', data, id), editor)
+  expect(a.controls.planTop('app', reader)).toBe('Review launch')
+  expect(a.controls.planTop('app', stranger)).toBeNull()
+  await a.call(sync)
+  const [remote] = planItems((await b.call(sync)).records)
+  expect(remote).toMatchObject({ id, lane: 'now', phase: 'Launch', target: '2027-01-02' })
+  await b.call(
+    save('milestone', planData({ ...remote, target: null }, remote.data), id, [remote.version]),
+  )
+  await b.call(sync)
+  const [revised] = planItems((await a.call(sync)).records)
+  expect(revised).toMatchObject({ id, phase: 'Launch', messageId: 'a'.repeat(64), target: null })
+  const finish = save('milestone', { ...revised.data, done: true }, id, [revised.version])
+  await a.call(finish, reader, 'app', 403)
+  await a.call({ ...finish, parents: [remote.version] }, editor, 'app', 409)
+  await a.call(finish, editor)
+  expect(a.controls.planTop('app', owner)).toBeNull()
 })

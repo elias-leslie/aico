@@ -1,3 +1,4 @@
+import { planData } from '@aico/shared/project-plan'
 import {
   onlineManager,
   QueryClient,
@@ -91,12 +92,18 @@ function show(overrides: Partial<RecordsSnapshot> = {}, owner = true) {
     return action.action === 'sync' ? sync() : submit(action)
   })
   const client = new QueryClient()
+  const openPlan = vi.fn()
   render(
     <QueryClientProvider client={client}>
-      <ProjectRecords project="atlas" viewer="lee@example.org" owner={owner} />
+      <ProjectRecords
+        project="atlas"
+        viewer="lee@example.org"
+        owner={owner}
+        openPlan={openPlan}
+      />
     </QueryClientProvider>,
   )
-  return { snapshot, actions, read, sync, submit, sources, requests }
+  return { snapshot, actions, read, sync, submit, sources, requests, openPlan }
 }
 afterEach(() => {
   cleanup()
@@ -189,6 +196,7 @@ it('keeps one id and the form on rejection, then refreshes a pending save', asyn
   await screen.findByText(note.title)
   expect(screen.queryByRole('button', { name: 'Share a copy' })).toBeNull()
   click('New record')
+  expect(screen.queryByRole('button', { name: 'Milestone' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Review' })).toBeNull()
   click('Handoff')
   change('Title', 'Beta')
@@ -279,42 +287,39 @@ it('keeps a draft on stale save until the new version is explicitly considered',
   )
 })
 
-it.each(['workflow', 'milestone'] as const)(
-  'previews and shares only the selected private %s version',
-  async (kind) => {
-    const { sources, submit } = show()
-    const data = kind === 'workflow' ? workflow : milestone
-    sources.workflows = { workflows: [] }
-    sources[`${kind}s`] = {
-      [`${kind}s`]: [
-        {
-          ...data,
-          id: 'original',
-          version: 'exact',
-          notes: 'Private',
-          scope: 'Private',
-          source: 'Private',
-        },
-      ],
-    }
-    await screen.findByText(note.title)
-    click('Share a copy')
-    if (kind === 'milestone') change('Copy from', kind)
-    await screen.findByLabelText('Original')
-    change('Original', 'original:exact')
-    expect(screen.queryByText('Private')).toBeNull()
-    expect(screen.getByRole('heading', { name: data.title })).toBeVisible()
-    click('Share this copy')
-    await waitFor(() =>
-      expect(submit).toHaveBeenCalledWith({
-        action: 'share',
-        kind,
+it('previews only the selected workflow and never offers a detached milestone copy', async () => {
+  const { sources, submit } = show()
+  sources.workflows = {
+    workflows: [
+      {
+        ...workflow,
         id: 'original',
         version: 'exact',
-      }),
-    )
-  },
-)
+        notes: 'Private',
+        scope: 'Private',
+        source: 'Private',
+      },
+    ],
+  }
+  await screen.findByText(note.title)
+  click('Share a copy')
+  await screen.findByLabelText('Original')
+  expect(
+    screen.queryByRole('option', { name: 'Private milestones' }),
+  ).toBeNull()
+  change('Original', 'original:exact')
+  expect(screen.queryByText('Private')).toBeNull()
+  expect(screen.getByRole('heading', { name: workflow.title })).toBeVisible()
+  click('Share this copy')
+  await waitFor(() =>
+    expect(submit).toHaveBeenCalledWith({
+      action: 'share',
+      kind: 'workflow',
+      id: 'original',
+      version: 'exact',
+    }),
+  )
+})
 
 it('edits a published workflow with the step editor and sends only workflow content', async () => {
   const { submit } = show({
@@ -480,6 +485,51 @@ it('shows the delivery environment and status up front and round-trips shared me
         data: { ...data, risk: 'Medium' },
       }),
     ),
+  )
+})
+
+it('opens Plan instead of showing a second editor for a plan item', async () => {
+  const data = planData({ ...milestone, lane: 'now', rank: 1, phase: 'Launch' })
+  const { openPlan } = show({
+    records: [{ ...record, kind: 'milestone', heads: [head('1', data)] }],
+  })
+  fireEvent.click(await screen.findByText(data.title))
+  await screen.findByText('Now · Launch')
+  expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+  click('Open Plan')
+  expect(openPlan).toHaveBeenCalledOnce()
+})
+
+it('protects priority, phase and links when resolving a Plan conflict', async () => {
+  const data = planData(
+    { ...milestone, lane: 'now', rank: 2, phase: 'Opening', messageId: 'msg' },
+    { ...milestone, source: 'roadmap:line', status: 'On track' },
+  )
+  const { submit } = show({
+    records: [
+      {
+        ...record,
+        kind: 'milestone',
+        heads: [head('one', data), head('two', null)],
+      },
+    ],
+  })
+  fireEvent.click(await screen.findByText(data.title))
+  await screen.findByText('Now · Opening · On track')
+  expect(screen.queryByText(/roadmap:line|plan:\{/)).toBeNull()
+  click('Start with this version')
+  expect(screen.queryByLabelText('Status')).toBeNull()
+  expect(screen.queryByLabelText('Source')).toBeNull()
+  change('Title', 'Opening day')
+  click('Save resolution')
+  await waitFor(() =>
+    expect(submit).toHaveBeenCalledWith({
+      action: 'save',
+      kind: 'milestone',
+      id: 'doc',
+      parents: ['one', 'two'],
+      data: { ...data, title: 'Opening day' },
+    }),
   )
 })
 

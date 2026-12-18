@@ -4,6 +4,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
   ArrowDown,
   Bot,
+  ClipboardList,
   Download,
   ExternalLink,
   FileText,
@@ -21,6 +22,7 @@ import {
   teamHistory,
 } from '@/lib/api/project-team'
 import { canOpenSideWindow } from '@/lib/utils/device'
+import type { PlanRequest } from '../projects/Plan'
 import styles from './Team.module.css'
 import {
   agentByline,
@@ -28,6 +30,7 @@ import {
   dayStamp,
   MessageActions,
   MessageText,
+  planTitle,
   SentAt,
   senderName,
   TeamAvatar,
@@ -386,6 +389,7 @@ export function TeamMessages({
   choose,
   visible,
   read,
+  plan,
   reply,
   addPin,
   revise,
@@ -393,6 +397,12 @@ export function TeamMessages({
   searching,
   closeSearch,
 }: {
+  plan?: {
+    open: (request: PlanRequest) => void
+    compact: boolean
+    canAdd: boolean
+    linked: ReadonlySet<string>
+  }
   reply?: (message: TeamMessage) => void
   addPin?: (pin: ReviewPin, comment: string, subject: string) => void
   revise?: (version: ReviewVersion, subject: string) => void
@@ -598,6 +608,11 @@ export function TeamMessages({
   useLayoutEffect(() => {
     const view = log.current
     if (!view || !latestId || filtered) return
+    if (view.closest('[inert]')) {
+      nearEnd.current = false
+      setAway(true)
+      return
+    }
     const firstUnread = view.querySelector<HTMLElement>('[data-unread]')
     if (!initialized.current && firstUnread) {
       view.scrollTop = firstUnread.offsetTop
@@ -622,6 +637,8 @@ export function TeamMessages({
       return
     const observer = new IntersectionObserver(
       (entries) => {
+        // The browser may have queued a callback before Plan covered chat.
+        if (view.closest('[inert]')) return
         const ids: string[] = []
         for (const entry of entries) {
           if (!entry.isIntersecting || document.hidden) continue
@@ -806,6 +823,9 @@ export function TeamMessages({
             const mine = message.author === team.me
             const { topic: subject } = message.subject
             const { prose: text, version, pins } = message.review
+            const linked = plan?.linked.has(message.id)
+            const openPlan = () =>
+              plan?.open({ messageId: message.id, title: planTitle(text) })
             const versions =
               version &&
               reviews.versions.get(JSON.stringify([subject, version.id]))
@@ -974,11 +994,22 @@ export function TeamMessages({
                     {remoteFiles && remoteFiles.count > 0 && (
                       <RemoteFiles files={remoteFiles} />
                     )}
+                    {linked && (
+                      <button
+                        type="button"
+                        className={styles.planLink}
+                        onClick={openPlan}
+                      >
+                        <ClipboardList size={15} aria-hidden /> View in plan
+                      </button>
+                    )}
                   </div>
                   <MessageActions
                     message={message}
                     sender={message.byline}
                     reply={reply}
+                    compact={plan?.compact}
+                    addToPlan={plan?.canAdd && !linked ? openPlan : undefined}
                     project={local ? undefined : project}
                   />
                 </article>

@@ -111,12 +111,83 @@
   font: 14px / 1.45 var(--font-ui);
   --quiet: color-mix(in srgb, var(--mist) 76%, var(--bone));
 }
+.room {
+  display: flex;
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
 .surface {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+}
+.planPane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: min(46%, 455px);
+  border-left: 1px solid var(--paper-veil);
+  background: var(--rim);
+}
+.surface[inert] {
+  visibility: hidden;
+}
+.surface[inert] + .planPane {
+  position: absolute;
+  inset: 0;
+  width: auto;
+  border-left: 0;
+}
+.room[data-team-plan-open="true"] .showPeople {
+  display: none;
+}
+.planTrigger,
+.planLink,
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  color: var(--beacon);
+  font-weight: 600;
+}
+.planTrigger {
+  flex: none;
+  padding: 5px 9px;
+  min-height: 32px;
+  background: var(--beacon-tint);
+}
+.planTrigger b {
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: 20px;
+  color: var(--ink);
+  background: var(--beacon);
+  font: 600 12px / 20px var(--font-ui);
+}
+.planLink {
+  min-height: 30px;
+  font-size: 13px;
+}
+.back {
+  order: -1;
+  margin-left: -6px;
+  min-height: 44px;
+  gap: 2px;
+}
+.planTrigger:hover,
+.planLink:hover,
+.back:hover {
+  background: var(--paper-veil);
+}
+@media (min-width: 781px) {
+  .sheet:has(.planPane) {
+    width: min(calc(100vw - 40px), 1100px);
+  }
 }
 .popOutAlert {
   margin: 0;
@@ -960,6 +1031,7 @@
 @media (hover: none), (pointer: coarse) {
   .messageActions {
     opacity: 1;
+    flex-wrap: wrap;
     pointer-events: auto;
     position: static;
     grid-column: 2;
@@ -981,10 +1053,63 @@
   }
 }
 
+.thread article:has(.messageMenu) {
+  min-height: 44px;
+}
+.thread article:has(.messageMenu) .messageBody {
+  padding-inline-end: 36px;
+}
+.messageMenu {
+  grid-column: 2;
+}
+.messageMenu:not([open]) {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+.messageMenu summary {
+  position: absolute;
+  top: 0;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--quiet);
+}
+.messageMenu summary::-webkit-details-marker {
+  display: none;
+}
+.messageMenu summary:focus-visible,
+.messageMenu[open] summary {
+  color: var(--beacon);
+  background: var(--paper-veil);
+}
+.messageMenu .messageActions {
+  position: static;
+  pointer-events: auto;
+  opacity: 1;
+  margin: 0;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+.messageMenu .messageActions button {
+  display: flex;
+  justify-content: center;
+  gap: 4px;
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 13px;
+}
+.messageMenu .messageActions .addToPlan {
+  color: var(--beacon);
+}
+
 .toolbar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--paper-veil);
@@ -993,6 +1118,7 @@
 .toolbar > button:first-child {
   flex: 0 1 auto;
   max-width: min(52%, 320px);
+  overflow: hidden;
 }
 .subject {
   display: inline-block;

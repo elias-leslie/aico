@@ -367,7 +367,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const team = room(id)
       if (change === 'failed') announcedTips.delete(team.scope)
       if (change !== 'unchanged') deliver(team, true)
-      if (change === 'published' || change === 'received') events.notify(team.scope)
+      if (change === 'saved' || change === 'published' || change === 'received')
+        events.notify(team.scope)
       if (change === 'published') relay.publish(id)
       // Reuse the project sync cadence even when no Team tab is open.
       if (deps.reports && change !== 'saved') refreshRoom(team, false)
