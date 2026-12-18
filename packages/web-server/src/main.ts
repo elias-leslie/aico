@@ -518,6 +518,7 @@ function serve(): void {
     store,
     tether,
     agentTether: tether,
+    sessionControl,
     users: () => users,
     dataDir: config.dataDir,
     maxBytes: config.uploads.maxBytes,

@@ -2037,3 +2037,212 @@ it('keeps attachment carriers out of replies and atomically rolls back a failed 
     references: [{ fileId: file.id }],
   })
 })
+
+async function teamAgentHub() {
+  const member = {
+    ...editor,
+    email: editor.email!,
+    permissions: {
+      ...editor.permissions,
+      hosts: ['workstation', 'collab-app', 'alias'],
+      interactiveTerminals: true,
+      yourSessionsByProject: { app: 'watch' as const },
+    },
+  }
+  const directory = new UserDirectory({
+    users: [{ ...owner, email: owner.email! }, member, { ...reader, email: reader.email! }],
+  })
+  const descriptor = (id: string, host?: string) =>
+    ({
+      id,
+      host,
+      projectId: 'app',
+      generation: 'g',
+      tool: 'codex',
+      name: 'Private opening prompt',
+      available: true,
+      status: 'running',
+      visibility: host ? 'collaborator' : 'owner',
+    }) as SessionDescriptor & { visibility: string }
+  const coordinator = { ...descriptor('aabb1133'), coordinator: true }
+  const other = descriptor('aabb1134')
+  const remote = descriptor('aabb1135', 'collab-app')
+  const sessions = [
+    coordinator,
+    other,
+    remote,
+    { ...descriptor('aabb1136'), coordinator: true, projectId: 'other' },
+  ]
+  const peer = { name: 'collab-app', hostname: 'collab-app', state: 'connected' } as Awaited<
+    ReturnType<TeamAgentTether['hostRoster']>
+  >['items'][number]
+  const transport = vi.fn(async (method: string, path: string, _body?: unknown) => {
+    if (method === 'GET' && path.startsWith('/v1/tools'))
+      return { body: { items: [{ slug: 'codex', deliveries: true }] } }
+    if (path === '/v1/sessions') {
+      const session = descriptor('aabb1140', peer.name)
+      sessions.push(session)
+      return { body: session }
+    }
+    const session = sessions.find((s) => s.id === path.split('/')[3])
+    return { body: { id: '123456abcdef', sessionId: session?.id, host: session?.host } }
+  })
+  const agentTether: TeamAgentTether = {
+    hostRoster: async () => ({
+      hostname: 'workstation',
+      items: [
+        peer,
+        { ...peer, name: 'alias', hostname: 'davion-gem' },
+        { ...peer, name: 'unrelated' },
+      ],
+    }),
+    projects: async (_, host) => [
+      { id: 'app', name: 'App', root: host ? '/guest/app' : '/owner/app' },
+    ],
+    listSessions: async () => sessions,
+    getSession: async (id) => sessions.find((s) => s.id === id)!,
+    request: transport as unknown as TeamAgentTether['request'],
+  }
+  const alpha = await fixture('workstation').hub('alpha', {
+    users: directory,
+    agentTether,
+    agentCaller: async () => true,
+  })
+  for (const s of sessions) {
+    const author = s.host ? member : owner
+    alpha.store.setSessionOwner(s.id, author.email!, author.name)
+  }
+  const { roomId } = await alpha.request(undefined, member)
+  const endpoint = '/projects/app/team'
+  const picker = () => alpha.request(undefined, member, 200, endpoint + '/agents?roomId=' + roomId)
+  const ask = (target: unknown) => ({
+    roomId,
+    id: randomUUID(),
+    action: 'ask-agent',
+    text: 'Synthetic user instructions.',
+    target,
+  })
+  const target = (s: SessionDescriptor) => ({
+    kind: 'session',
+    id: s.id,
+    generation: s.generation,
+    host: s.host,
+  })
+  return {
+    alpha,
+    member,
+    peer,
+    transport,
+    coordinator,
+    other,
+    remote,
+    endpoint,
+    picker,
+    ask,
+    target,
+  }
+}
+
+it('lets an editor ask a visible project coordinator without taking over or writing as the owner', async () => {
+  const { alpha, member, peer, transport, coordinator, other, endpoint, picker, ask, target } =
+    await teamAgentHub()
+  peer.state = 'offline'
+  expect((await alpha.request(undefined, member)).canAskAgent).toBe(true)
+  const threads = endpoint + '/threads'
+  expect((await alpha.request(undefined, member, 200, threads)).canAskAgent).toBe(true)
+  expect((await alpha.request(undefined, reader)).canAskAgent).toBeUndefined()
+  expect(await picker()).toMatchObject({
+    canStart: false,
+    sessions: [{ id: coordinator.id, requestOnly: true, name: 'via owner' }],
+  })
+  await alpha.request(ask({ kind: 'fresh' }), member, 403)
+  await alpha.request(ask(target(other)), member, 403)
+  await alpha.request(ask({ ...target(coordinator), id: 'aabb1136' }), member, 403)
+  expect((await alpha.request(undefined, member)).messages).toHaveLength(0)
+  const input = ask(target(coordinator))
+  const started = await alpha.request(
+    { id: randomUUID(), action: 'start', text: 'Help with testing' },
+    member,
+    200,
+    threads,
+  )
+  alpha.advance(1)
+  const thread = await alpha.request(
+    { ...input, threadId: started.threadId, version: started.threads[0].version },
+    member,
+    200,
+    threads,
+  )
+  const delivery = transport.mock.calls.find(([method]) => method === 'POST')
+  expect(delivery).toEqual([
+    'POST',
+    '/v1/sessions/' + coordinator.id + '/deliveries',
+    expect.objectContaining({ line: expect.stringContaining('collaborator ali') }),
+  ])
+  expect(JSON.stringify(delivery)).not.toContain(input.text)
+  const read = { at: thread.threads[0].replies[0].id, session: coordinator.id }
+  const result = await alpha.request(read, localOwner, 200, endpoint + '/agent-read', 'POST')
+  expect(result.notice).toContain('no owner approval')
+  expect(result.messages.at(-1)).toMatchObject({ author: 'ali', text: input.text })
+  const reply = await alpha.request(
+    { ...read, text: 'Synthetic reply.' },
+    localOwner,
+    200,
+    endpoint + '/agent-reply',
+    'POST',
+  )
+  expect((await alpha.request(undefined, member)).messages).toContainEqual(
+    expect.objectContaining({ id: reply.message, author: 'alex', agentRole: 'coordinator' }),
+  )
+  coordinator.coordinator = false
+  await alpha.request(read, localOwner, 403, endpoint + '/agent-read', 'POST')
+})
+
+it('binds existing and new agent requests to a permitted online VM, with no fallback or local proof', async () => {
+  const { alpha, member, peer, transport, remote, endpoint, picker, ask, target } =
+    await teamAgentHub()
+  expect(await picker()).toMatchObject({
+    canStart: false,
+    startOn: [peer.name],
+    sessions: [{ requestOnly: true }, { id: remote.id, host: peer.name }],
+  })
+  for (const host of ['alias', 'unrelated', undefined])
+    await alpha.request(ask({ ...target(remote), host }), member, 403)
+  const input = ask(target(remote))
+  const [message] = (await alpha.request(input, member)).messages
+  expect(message.agentTarget).toMatchObject({ host: peer.name })
+  await alpha.request(input, member)
+  await alpha.request(
+    { session: remote.id, at: message.id },
+    localOwner,
+    403,
+    endpoint + '/agent-read',
+    'POST',
+  )
+  await alpha.request(ask({ kind: 'fresh', host: peer.name }), member)
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toEqual([
+    [
+      'POST',
+      '/v1/sessions/' + remote.id + '/deliveries',
+      expect.objectContaining({ source: 'team:' + message.id }),
+    ],
+    [
+      'POST',
+      '/v1/sessions',
+      expect.objectContaining({
+        host: peer.name,
+        projectRoot: '/guest/app',
+        tool: 'codex',
+        ownerEmail: editor.email,
+        allowedProjects: ['app'],
+        visibility: 'collaborator',
+      }),
+      expect.anything(),
+    ],
+    ['POST', '/v1/sessions/aabb1140/deliveries', expect.anything()],
+  ])
+  peer.state = 'offline'
+  await alpha.request(ask(target(remote)), member, 403)
+  await alpha.request(ask({ kind: 'fresh', host: peer.name }), member, 403)
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(3)
+})
