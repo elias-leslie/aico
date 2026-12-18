@@ -528,13 +528,18 @@ export function useSessionView({
   )
 
   const handleStatusChange = useCallback(
-    (sessionId: string, status: ConnectionStatus) =>
+    (sessionId: string, status: ConnectionStatus) => {
       setTerminalStatuses((prev) =>
         prev.get(sessionId) === status
           ? prev
           : new Map(prev).set(sessionId, status),
-      ),
-    [],
+      )
+      // The owner or a remote host may have ended or unshared this run.
+      // Refresh both lists without guessing which rows the viewer can see.
+      if (status === 'session_dead' || status === 'access_denied')
+        invalidatePanesAndSessions(queryClient)
+    },
+    [queryClient],
   )
   // The open session's terminal, else the first mounted one, so typing is
   // never dropped while the view catches up.

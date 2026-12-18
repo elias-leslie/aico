@@ -146,6 +146,14 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it('reports a confirmed chat end separately from revoked access', () => {
+    const chat = view({ state: 'ended' })
+    show(chat)
+    const badge = renderHook(() => useShownSessionInput(chat.id)).result
+    expect(badge.current).toBe('ended')
+    expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
   it.each([
     [403, 'unavailable'],
     [404, 'unavailable'],

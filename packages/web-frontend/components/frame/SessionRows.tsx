@@ -124,11 +124,14 @@ export function SessionRow({
   const teamOpen = isTeam && folds.isOpen(sessionKey)
   const sessionId = getSlotSessionId(slot)
   const shownInput = useShownSessionInput(sessionId, slot.liveGeneration)
+  // The active terminal can close before the next session list arrives.
+  // Its result wins over cached activity for this run alone.
+  const closed = shownInput === 'ended' || shownInput === 'unavailable'
   const reach = useServerReach()
   const offline =
     reach.down || (slot.hostState && slot.hostState !== 'connected')
   const input = sessionId
-    ? offline && shownInput !== 'unavailable'
+    ? offline && !closed
       ? 'offline'
       : (shownInput ?? slot.inputAccess)
     : undefined
@@ -166,7 +169,7 @@ export function SessionRow({
   const rawNeeds =
     entry.state?.group === 'needs-you' ||
     (isTeam && !teamOpen && row.group === 'needs-you')
-  const needs = rawNeeds && !askShownInNeedsYou
+  const needs = !closed && rawNeeds && !askShownInNeedsYou
   const chip =
     offline || input === 'offline'
       ? { kind: 'off', text: 'Offline' }
@@ -178,8 +181,9 @@ export function SessionRow({
             ? { kind: 'running', text: entry.state.workerActivity }
             : CHIP[state.tone]
   const name = lead ? laneTitle(label, lead.entry.label) : label
-  const chat = slot.chatSummary
+  const chat = closed ? undefined : slot.chatSummary
   const doing =
+    !closed &&
     !entry.state?.workerActivity &&
     (state.tone === 'work' || state.tone === 'quiet')
       ? slot.doing
@@ -193,8 +197,8 @@ export function SessionRow({
   const context = [
     showProject && slot.projectLabel,
     role,
-    state.quiet !== null && `quiet ${state.quiet} min`,
-    askText(entry.asks),
+    !closed && state.quiet !== null && `quiet ${state.quiet} min`,
+    !closed && askText(entry.asks),
     isTeam && row.summary,
     row.orphaned && 'coordinator ended',
     chat?.role,
@@ -210,9 +214,8 @@ export function SessionRow({
     .filter(Boolean)
     .join(' · ')
   const paneId = paneIdOf(slot)
-  const joinSession = menuAnchor
-    ? sessionJoinTarget(auth, slot, name)
-    : undefined
+  const joinSession =
+    menuAnchor && !closed ? sessionJoinTarget(auth, slot, name) : undefined
   const canShare = !!joinSession
   const canRename =
     !isCollaborator && Boolean((slot.can?.rename && sessionId) || paneId)
@@ -523,17 +526,21 @@ export function SessionRow({
               <CheckInBadge checkIns={checkIns} compact />
             </span>
             <span className="meta">
-              <span className={`status-chip ${chip.kind}`}>
-                <span>{chip.text}</span>
-              </span>
+              {closed ? (
+                <InputBadge input={shownInput} />
+              ) : (
+                <span className={`status-chip ${chip.kind}`}>
+                  <span>{chip.text}</span>
+                </span>
+              )}
               {context.length > 0 && (
                 <span className="session-context" title={context.join(' · ')}>
                   {context[0]}
                 </span>
               )}
               <span className="when">
-                {entry.state?.age}
-                {input && input !== 'offline' && (
+                {!closed && entry.state?.age}
+                {!closed && input && input !== 'offline' && (
                   <InputBadge input={input} compact />
                 )}
               </span>

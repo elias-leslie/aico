@@ -7,6 +7,7 @@ export type SessionInput =
   | NonNullable<TerminalSession['input_access']>
   | 'checking'
   | 'offline'
+  | 'ended'
   | 'unavailable'
 
 // Join is local to the open view in this tab. Never persist it or infer it

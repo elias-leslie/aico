@@ -2,6 +2,7 @@
 
 import {
   Box,
+  CircleStop,
   CloudOff,
   Cpu,
   Ellipsis,
@@ -51,6 +52,11 @@ const INPUT = {
     icon: Ellipsis,
     label: 'Checking',
     tip: 'Checking your access to this session.',
+  },
+  ended: {
+    icon: CircleStop,
+    label: 'Ended',
+    tip: 'This session has ended.',
   },
   unavailable: {
     icon: LockKeyhole,

@@ -452,6 +452,7 @@ describe('buildActiveSessions and selectors', () => {
       { as: 'adhoc', place: 'free' },
     )
     expect(getShownSession([external, own], 'ext')?.sessionId).toBe('ext')
+    expect(getShownSession([external, own], 'missing-child')).toBeUndefined()
     expect(getShownSession([external, own], undefined)?.sessionId).toBe('s1')
     expect(getShownSession([external], undefined)).toBeUndefined()
     expect(getShownSession([external, own], null)).toBeUndefined()

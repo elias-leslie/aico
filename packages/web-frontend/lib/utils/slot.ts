@@ -483,11 +483,10 @@ export function getShownSession(
   activeSessionId?: string | null,
 ): ActiveSession | undefined {
   if (activeSessionId === null) return undefined
-  const active = activeSessionId
-    ? sessions.find((s) => (s.sessionId || null) === activeSessionId)
-    : undefined
-  // A free-standing View opens only when chosen: it may be another agent's live session.
-  return active ?? sessions.find((s) => Boolean(s.paneId))
+  // A stale link must not attach to another person's session or another host.
+  if (activeSessionId)
+    return sessions.find((s) => s.sessionId === activeSessionId)
+  return sessions.find((s) => Boolean(s.paneId))
 }
 
 /** Where a header rename writes: Tether when the backend allows it, else its container. */

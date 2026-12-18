@@ -95,8 +95,8 @@ function terminalInput(
   canType: boolean,
   access: AccessModeState | null,
 ): SessionInput {
-  if (status === 'access_denied' || status === 'session_dead')
-    return 'unavailable'
+  if (status === 'session_dead') return 'ended'
+  if (status === 'access_denied') return 'unavailable'
   if (!status || status === 'connecting') return 'checking'
   if (status !== 'connected' || away) return 'offline'
   if (canType) return 'type'
@@ -520,8 +520,9 @@ export function SessionView({
       : null
   // Each connection to a shared hub starts with fresh permissions. Wait for
   // this terminal's own mode before offering input, even after a redraw.
+  const closed = status === 'session_dead' || status === 'access_denied'
   const readOnly =
-    status === 'access_denied' ||
+    closed ||
     access?.mode === 'watch' ||
     (authStatus === 'checking' && !access) ||
     (multiUser && !!sessionId && (status !== 'connected' || !access))
@@ -612,7 +613,9 @@ export function SessionView({
     />
   )
 
-  const joinSession = sessionJoinTarget(auth, session, session.title)
+  const joinSession = closed
+    ? undefined
+    : sessionJoinTarget(auth, session, session.title)
 
   if (session.chat && sessionId)
     return (

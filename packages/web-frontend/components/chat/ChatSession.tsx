@@ -111,17 +111,17 @@ function ChatSessionBody({
   useReportSessionInput(
     id,
     generation,
-    revoked ||
-      chat?.state === 'ended' ||
-      (opened.error instanceof ApiError && opened.error.status === 404)
+    revoked || (opened.error instanceof ApiError && opened.error.status === 404)
       ? 'unavailable'
-      : disconnected || opened.isError
-        ? 'offline'
-        : !chat
-          ? 'checking'
-          : shared && !joined
-            ? 'join'
-            : 'type',
+      : chat?.state === 'ended'
+        ? 'ended'
+        : disconnected || opened.isError
+          ? 'offline'
+          : !chat
+            ? 'checking'
+            : shared && !joined
+              ? 'join'
+              : 'type',
   )
   const scroll = useChatScroll(chat)
   const { draft, setDraft, files, savingDraft, saveDraft } = useChatDraft(

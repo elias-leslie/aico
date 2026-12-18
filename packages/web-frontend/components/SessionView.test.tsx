@@ -5,6 +5,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openFiles } from '@/lib/files-opener'
@@ -24,6 +25,8 @@ import {
   SESSION_BASE,
   TETHER_CAN,
 } from '@/test-stubs/session-fixtures'
+import { SessionRow } from './frame/SessionRows'
+import { foldSessionEntries, sortSessionEntries } from './frame/session-entries'
 import { SessionView, type SessionViewProps } from './SessionView'
 import type { AccessModeState } from './terminal.types'
 
@@ -256,6 +259,46 @@ describe('SessionView', () => {
 
   afterEach(() => {
     resetWorkbenchDockForTest()
+  })
+
+  it('matches the terminal for a remote child still in the sidebar after its run ends', () => {
+    auth.multiUser = true
+    const slots = [
+      session('lead', { is_coordinator: true }),
+      session('review', {
+        coordinator_id: 'lead',
+        host: 'collab-nate-mbp',
+        generation: 'run-1',
+        input_access: 'join',
+      }),
+    ].map((item) => fromSession(item, { as: 'adhoc', place: 'free' }))
+    const [lead] = foldSessionEntries(sortSessionEntries(slots))
+    const view = (status: 'session_dead' | 'access_denied') => (
+      <>
+        <SessionView
+          sessions={slots}
+          activeSessionId="review"
+          fontSize={14}
+          terminalStatuses={new Map([['review', status]])}
+        />
+        <SessionRow
+          row={lead.children[0]}
+          lead={lead.item}
+          ctx={{ onSelect: vi.fn() }}
+        />
+      </>
+    )
+    const { rerender } = render(view('session_dead'))
+    const row = within(screen.getByTestId('project-session'))
+    expect(screen.getByText('Session ended')).toBeVisible()
+    expect(row.getByText('Ended')).toBeVisible()
+    expect(row.queryByText('Idle')).toBeNull()
+    expect(row.queryByText('Unavailable')).toBeNull()
+    rerender(view('access_denied'))
+    expect(screen.getByText('No access to this session')).toBeVisible()
+    expect(row.getByText('Unavailable')).toBeVisible()
+    expect(row.queryByText('Ended')).toBeNull()
+    expect(row.queryByText('Idle')).toBeNull()
   })
 
   it('keeps a typing path on landscape Android even when no coarse pointer is reported', async () => {

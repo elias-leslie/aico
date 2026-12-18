@@ -1,4 +1,4 @@
-import { cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useNewSessionRequests } from '@/lib/frame/new-session-request'
 import { SESSION_BASE } from '@/test-stubs/session-fixtures'
@@ -18,6 +18,7 @@ const auth = {
   permissions: { interactiveTerminals: true },
 }
 const sessions: TerminalSession[] = []
+const invalidate = vi.hoisted(() => vi.fn())
 const create = vi.fn().mockResolvedValue({ sessions: [] })
 const open = vi.fn()
 const router = { replace: vi.fn(), push: vi.fn() }
@@ -31,6 +32,7 @@ vi.mock('./use-auth-session', () => ({ useAuthSession: () => auth }))
 vi.mock('./use-media-query', () => ({ useMediaQuery: () => false }))
 vi.mock('./use-terminal-sessions', () => ({
   useTerminalSessions: () => ({ sessions }),
+  invalidatePanesAndSessions: invalidate,
 }))
 vi.mock('./use-project-settings', () => ({
   useProjectSettings: () => ({ projects: [project] }),
@@ -62,6 +64,19 @@ beforeEach(() => {
   auth.permissions.interactiveTerminals = true
 })
 afterEach(cleanup)
+
+it.each(['session_dead', 'access_denied'] as const)(
+  'refreshes the session list and panes on %s without routing to another host',
+  (status) => {
+    const { result } = renderHook(() => useSessionView({}))
+    act(() => result.current.handleStatusChange('child', 'disconnected'))
+    expect(invalidate).not.toHaveBeenCalled()
+    act(() => result.current.handleStatusChange('child', status))
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(router.push).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  },
+)
 
 it('opens the project picker once for a collaborator instead of starting implicitly on the owner host', async () => {
   const { rerender } = renderLink('/owner/path')
