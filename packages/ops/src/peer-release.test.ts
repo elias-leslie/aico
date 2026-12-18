@@ -505,7 +505,7 @@ echo "$active" >> "$HOME/applies"
 [[ ! -f $HOME/fail-apply ]]
 `
 
-function autoGuest(installed = false) {
+function autoGuest(installed = false, managed = false) {
   const dir = mkdtempSync(join(tmpdir(), 'peer-cache-'))
   dirs.push(dir)
   const sha = 'f'.repeat(40)
@@ -519,6 +519,9 @@ function autoGuest(installed = false) {
   mkdirSync(releases, { recursive: true })
   mkdirSync(peerHome, { recursive: true })
   mkdirSync(workDir, { recursive: true })
+  if (!installed) mkdirSync(join(dir, '.git'))
+  const serviceRoot = installed ? dir : join(releases, sha)
+  mkdirSync(serviceRoot, { recursive: true })
   writeFileSync(join(releases, '.accepted'), `${sha}\n`)
   writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
   chmodSync(join(workDir, 'peer-release.sh'), 0o755)
@@ -636,7 +639,7 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
           HOME: dir,
           PATH: `${bin}:/usr/bin:/bin`,
           AICO_RELEASES_DIR: releases,
-          AICO_REPO_ROOT: installed ? undefined : dir,
+          AICO_REPO_ROOT: managed ? serviceRoot : installed ? undefined : dir,
           AICO_COLLAB_TEAM_PROJECT: project,
           TETHER_BIN: join(bin, 'tether'),
         },
@@ -807,6 +810,14 @@ it('runs installed packers with the registered source checkout when the job has 
   const { build } = autoGuest(true)
   expect(existsSync(join(build('site'), 'team/toolkit/manifest.json'))).toBe(true)
 })
+
+it.each([true, false])(
+  'ignores the CLI installation root when packing Team tools (installed=%s)',
+  (installed) => {
+    const { build } = autoGuest(installed, true)
+    expect(existsSync(join(build('site'), 'team/toolkit/manifest.json'))).toBe(true)
+  },
+)
 
 it('keeps Team files private after checkout and cache hits without chmod on other links', () => {
   const { build, config, peerHome, run } = autoGuest(true)

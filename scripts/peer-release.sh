@@ -407,8 +407,11 @@ prepare_collab_build() {
   # source objects from the registered checkout.
   local pack_root repo_root
   pack_root="$(cd "$HERE/.." && pwd -P)"
+  # st tools run exports the CLI installation as AICO_REPO_ROOT. A release
+  # archive contains neither Git objects nor sibling tool checkouts.
   repo_root="${AICO_REPO_ROOT:-$pack_root}"
-  if [[ -z ${AICO_REPO_ROOT:-} && ! -e $pack_root/.git ]]; then
+  if [[ ! -e $repo_root/.git ]]; then repo_root="$pack_root"; fi
+  if [[ ! -e $repo_root/.git ]]; then
     repo_root=$("$pack_root/packages/web-server/scripts/aico" projects show aico |
       jq -er 'select(.id == "aico") | .root_path | select(type == "string" and startswith("/"))')
     [[ -e $repo_root/.git ]] || { echo "peer-release: missing registered Aico checkout" >&2; return 1; }
