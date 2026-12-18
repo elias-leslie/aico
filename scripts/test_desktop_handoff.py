@@ -64,13 +64,24 @@ class Handoff(unittest.TestCase):
         writes = []
 
         def run(cmd, **kwargs):
+            config_copy = Path(kwargs["env"]["RCLONE_CONFIG"])
+            self.assertNotEqual(config_copy, config)
+            self.assertEqual(config_copy.stat().st_mode & 0o777, 0o600)
+            config_copy.write_text("changed by provider")
             if cmd[1] == "copyto":
                 writes.append(cmd)
                 data[0] = Path(cmd[2]).read_bytes()
             output = json.dumps([{"ID": "zip", "Path": h.POLICY["name"]}]).encode() if cmd[1] == "lsjson" else data[0]
             return CompletedProcess(cmd, 0, stdout=output)
 
-        with patch.object(Path, "home", return_value=self.root), patch("subprocess.run", run):
+        config = self.root / "fake.conf"
+        config.touch(mode=0o600)
+        config.write_text("test-only")
+        real_sync = h.sync
+        def isolated(data, folder, file_id, root, original):
+            return real_sync(data, folder, file_id, root, config)
+        with patch.object(Path, "home", return_value=self.root), patch("subprocess.run", run), \
+                patch.object(h, "sync", isolated):
             for pair in [("team", "different"), ("changed", "zip")]:
                 with self.assertRaises(ValueError):
                     h.refresh(b"new", *pair)
@@ -79,6 +90,7 @@ class Handoff(unittest.TestCase):
             self.assertEqual(h.refresh(b"new", "team", "zip"), "updated")
             self.assertEqual(h.refresh(b"new", "team", "zip"), "unchanged")
             self.assertEqual(len(writes), 1)
+            self.assertEqual(config.read_text(), "test-only")
 
 
 if __name__ == "__main__":

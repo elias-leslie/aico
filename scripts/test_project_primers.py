@@ -38,12 +38,15 @@ class Catalog(unittest.TestCase):
         self.assertEqual(p.catalogue(rows, {"new"}, self.library, self.local)["review"], ["new"])
         local = self.local / "new.md"
         local.write_text("Manual edits")
-        with self.assertRaises(ValueError):
-            p.catalogue(rows, {"new"}, self.library, self.local)
+        before = (self.library / "guides/new.md").read_bytes()
+        result = p.catalogue([*rows, {"id":"another"}], {"another"}, self.library, self.local)
+        self.assertIn("new", result["review"])
+        self.assertTrue((self.local/"another.md").exists())
+        self.assertEqual(before, (self.library / "guides/new.md").read_bytes())
         self.assertEqual(local.read_text(), "Manual edits")
         local.unlink()
         local.symlink_to(self.library / "guides.json")
-        with self.assertRaises(ValueError):
-            p.catalogue(rows, {"new"}, self.library, self.local)
+        self.assertIn("new", p.catalogue(rows, {"new"}, self.library, self.local)["review"])
+        self.assertTrue(local.is_symlink())
         with self.assertRaises(ValueError):
             p.catalogue([{"id":"../escape"}], {"../escape"}, self.library, self.local)

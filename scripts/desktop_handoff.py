@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,10 @@ def require(condition):
 
 
 def git(project, *args):
+    require(not (project/".git").is_symlink())
     return subprocess.run(["git", "-C", str(project), *args], check=True, capture_output=True,
+                          env={"PATH":os.environ["PATH"], "GIT_CONFIG_NOSYSTEM":"1",
+                               "GIT_CONFIG_GLOBAL":os.devnull, "GIT_OPTIONAL_LOCKS":"0"},
                           stdin=subprocess.DEVNULL).stdout
 
 
@@ -38,16 +43,16 @@ def versions(project):
     for key, value in pins.items():
         pattern = r"[0-9]{1,3}\.(?:x|[0-9]{1,3}\.[0-9]{1,3})" if key == "node" else r"[0-9]{1,3}(?:\.[0-9]{1,3}){2}"
         require(re.fullmatch(pattern, value))
-    return pins
+    return commit, pins
 
 
 def build(project, docs=DOCS):
-    pins = versions(project)
+    commit, pins = versions(project)
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as package:
         for name in ("START-HERE.txt", "PROJECT-PRIMER.md", "CHECKS.txt"):
             if name == "PROJECT-PRIMER.md":
-                text = git(project, "show", "HEAD:docs/PROJECT-PRIMER.md")
+                text = git(project, "show", commit + ":docs/PROJECT-PRIMER.md")
             else:
                 path = docs / name
                 require(path.resolve() == path)
@@ -69,8 +74,21 @@ def refresh(data, folder, file_id):
     drive = next(b["config"] for b in settings["backends"] if b["config"].get("engine") == "restic")
     remote = drive["restic_remote_repository"].split(":")
     require(remote[0] == "rclone" and re.fullmatch(r"[A-Za-z0-9_-]+", remote[1]))
-    env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"],
-           "RCLONE_CONFIG": drive["restic_rclone_config"]}
+    return sync(data, folder, file_id, remote[1] + ":", Path(drive["restic_rclone_config"]).expanduser())
+
+
+def sync(data, folder, file_id, root, config):
+    info = config.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    with tempfile.TemporaryDirectory() as temp:
+        copy = Path(temp) / "drive.conf"
+        copy.touch(mode=0o600)
+        shutil.copyfile(config, copy)
+        env = {"HOME": str(Path.home()), "PATH": os.environ["PATH"], "RCLONE_CONFIG": str(copy)}
+        return exchange(data, folder, file_id, root, env)
+
+
+def exchange(data, folder, file_id, root, env):
 
     def run(*args):
         return subprocess.run(["rclone", *args, "--drive-root-folder-id", folder, "--drive-skip-shortcuts"],
@@ -78,7 +96,6 @@ def refresh(data, folder, file_id):
 
     name = POLICY["name"]
     require(re.fullmatch(r"[A-Za-z0-9_-]+\.zip", name))
-    root = remote[1] + ":"
 
     def read():
         rows = json.loads(run("lsjson", root, "--max-depth", "1", "--files-only", "--include", "/" + name))
@@ -112,6 +129,7 @@ def main():
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     try:
         main()
     except (KeyError, OSError, ValueError, StopIteration, TypeError, subprocess.CalledProcessError):

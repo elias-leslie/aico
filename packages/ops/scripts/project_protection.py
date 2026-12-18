@@ -15,7 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -190,9 +190,17 @@ class Store:
             env['RESTIC_REST_PASSWORD'] = account['password']
         if args[0] == 'copy':
             env['RESTIC_FROM_PASSWORD_FILE'] = str(private_file(self.cfg['passwordFile']))
-        result = subprocess.run(['restic', '-r', self.location, *args], env=env, check=False,
-                                stdin=source if source else subprocess.DEVNULL,
-                                stdout=output if output else subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with (tempfile.TemporaryDirectory() if 'RCLONE_CONFIG' in env else nullcontext()) as folder:
+            if folder:
+                # Reads and copies alike can trigger an OAuth refresh. Never
+                # race an office backup over its writable configuration.
+                copied = Path(folder) / 'drive.conf'
+                copied.touch(mode=0o600)
+                shutil.copyfile(env['RCLONE_CONFIG'], copied)
+                env['RCLONE_CONFIG'] = str(copied)
+            result = subprocess.run(['restic', '-r', self.location, *args], env=env, check=False,
+                                    stdin=source if source else subprocess.DEVNULL,
+                                    stdout=output if output else subprocess.PIPE, stderr=subprocess.DEVNULL)
         require(result.returncode == 0, 'Restic could not ' + args[0] + ' the ' +
                 ('replica.' if self.replica else 'local recovery point.'))
         return result.stdout

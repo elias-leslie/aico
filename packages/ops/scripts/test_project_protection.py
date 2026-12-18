@@ -75,6 +75,9 @@ class ProtectionTests(unittest.TestCase):
                 store.points()
             self.assertNotIn('RESTIC_PASSWORD_COMMAND', call.call_args.kwargs['env'])
             self.assertNotIn(str(config), call.call_args.args[0])
+            temporary = Path(call.call_args.kwargs['env']['RCLONE_CONFIG'])
+            self.assertNotEqual(temporary, config)
+            self.assertFalse(temporary.exists())
         config.write_text('[dedicated]\ntype = local\n')
         with self.assertRaises(p.Problem):
             store.points()

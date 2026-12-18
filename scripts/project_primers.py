@@ -1,5 +1,6 @@
 """Maintain the private project primer catalogue from the active Aico registry."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -35,13 +36,18 @@ def read(path):
     return path.read_bytes()
 
 
-def update(path, data, prior=None):
+def unchanged(path, data, prior):
     if os.path.lexists(path):
         current = read(path)
-        if current == data:
+        return current == data or digest(current) == prior
+    return True
+
+
+def update(path, data, prior=None):
+    if os.path.lexists(path):
+        if read(path) == data:
             return False
-        # Never overwrite a manually supplied or locally edited primer.
-        require(prior is None or digest(current) == prior)
+        require(prior is None or unchanged(path, data, prior))
     with tempfile.TemporaryDirectory(dir=path.parent) as folder:
         temp = Path(folder) / "out"
         with temp.open("xb") as out:
@@ -60,6 +66,12 @@ def digest(data):
 def catalogue(all_rows, active, library, local):
     private(library)
     private(local)
+    with os.fdopen(os.open(library / "refresh.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "r+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return refresh(all_rows, active, library, local)
+
+
+def refresh(all_rows, active, library, local):
     guides = json.loads(read(library / "guides.json"))
     output = library / "guides"
     private(output)
@@ -83,8 +95,11 @@ def catalogue(all_rows, active, library, local):
         present = []
         inspected = False
         stamp = None
-        if name in active and root and root.is_absolute() and root.resolve() == root and (root/".git").exists():
+        if (name in active and root and root.is_absolute() and root.resolve() == root
+                and not (root/".git").is_symlink() and (root/".git").exists()):
             tree = subprocess.run(["git", "-C", str(root), "ls-tree", "-z", "HEAD", "--", *paths],
+                                  env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM":"1",
+                                       "GIT_CONFIG_GLOBAL":os.devnull, "GIT_OPTIONAL_LOCKS":"0"},
                                   stdin=subprocess.DEVNULL, capture_output=True, check=False)
             if tree.returncode == 0:
                 inspected = True
@@ -121,12 +136,21 @@ def catalogue(all_rows, active, library, local):
         data = ("\n\n".join(body) + "\n").encode()
         require(len(data) <= 65536 and not re.search(rb"[\x00-\x08\x0b-\x1f\x7f]", data))
         old_hash = prior.get("content", "")
-        edited = update(output / (name + ".md"), data, old_hash)
-        installed = update(local / (name + ".md"), data, old_hash)
+        paths_to_write = [directory / (name + ".md") for directory in (output, local)]
+        # Check both before replacing either. Persist progress across unrelated
+        # local overrides, interrupted runs or an unavailable destination.
+        try:
+            if not all(unchanged(path, data, old_hash) for path in paths_to_write):
+                raise ValueError("Local override")
+            edited, installed = [update(path, data, old_hash) for path in paths_to_write]
+        except (OSError, ValueError):
+            if name not in flagged:
+                flagged.append(name)
+            continue
         changed += int(edited or installed)
         state[name] = {"active": name in active, "guide": guide_id, "baseline": baseline,
                        "observed": stamp, "content": digest(data)}
-    update(state_file, (json.dumps(state, sort_keys=True, indent=2) + "\n").encode())
+        update(state_file, (json.dumps(state, sort_keys=True, indent=2) + "\n").encode())
     return {"active": len(active), "archived": len(names - active), "changed": changed, "review": flagged}
 
 
