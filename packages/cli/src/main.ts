@@ -20,6 +20,7 @@ import {
   passiveHelp,
 } from './extensions'
 import { HOST_STEWARD, notify } from './notify'
+import { projectOverview } from './overview'
 import { remoteCommand } from './remote'
 
 export type Run = (argv: string[], env: NodeJS.ProcessEnv) => Promise<number>
@@ -123,6 +124,7 @@ const CORE = new Set([
   ...NATIVE,
   ...Object.keys(ALIASES),
   'collab-release',
+  'overview',
   'protection',
   'declare',
   'notify',
@@ -187,7 +189,7 @@ function rootHelp(cli: Cli): string {
   } catch {}
   if (cli.name === 'st') {
     const commands =
-      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|plan|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|protection|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+      'aico|projects|overview|sessions|recent|pulse|lease|check|commit|publish|delivery|records|milestones|plan|roadmap|timeline|time|setup-assist|team|service|deploy|collab-release|protection|logs|routines|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
         .split('|')
         .filter((c) => listed(cli, c))
     return [
@@ -719,6 +721,10 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (!verb || ['help', '--help', '-h'].includes(verb)) {
       out(rootHelp(cli))
       return verb ? 0 : 2
+    }
+    if (verb === 'overview') {
+      out(projectOverview(rest, projectId, cwd, env, cli.collab))
+      return 0
     }
     if (verb === 'protection' && rest[0] === 'machines') {
       if (rest.length > 1) {

@@ -143,6 +143,7 @@
       "group": "Projects",
       "commands": [
         ["projects", "registered projects: list, show, register"],
+        ["overview", "read a short project introduction or the full local primer"],
         ["check", "the repo's quality gate"],
         ["commit", "commit only your paths, after the quick check"],
         ["publish", "publish a checked main to GitHub"],

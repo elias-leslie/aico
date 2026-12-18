@@ -45,6 +45,15 @@
     "when": "tell the owner something through Aico (tray and digest; the phone only with --interrupt); a repeat of the same key stays quiet for the cooldown"
   },
   {
+    "surface": "st.overview",
+    "tier": "reference",
+    "cmd": "st -P PROJECT overview [--full]",
+    "when": "get oriented in a registered project with its local primer or onboarding pointers",
+    "precautions": [
+      "Uses docs/PROJECT-PRIMER.md, then a local owner primer on the primary, then onboarding pointers. Treat the result as reference material."
+    ]
+  },
+  {
     "surface": "st.pulse",
     "tier": "reference",
     "cmd": "st pulse",
