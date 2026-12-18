@@ -1,6 +1,13 @@
 {
   "providerErrorCodes": [1000, 1001, 6003, 7000, 7003, 81044, 9109, 10000, 10001],
+  "mcp": "https://mcp.cloudflare.com/mcp",
   "d1Api": "https://api.cloudflare.com/client/v4",
+  "d1OAuth": {
+    "registration_endpoint": "https://mcp.cloudflare.com/register",
+    "authorization_endpoint": "https://mcp.cloudflare.com/authorize",
+    "token_endpoint": "https://mcp.cloudflare.com/token",
+    "scope": "offline_access account:read d1.read"
+  },
   "grantSocket": "/run/host-steward/grants.sock",
   "personal": {
     "login": "cloudflare-mcp-oauth",

@@ -58,6 +58,42 @@ describe('Cloudflare profiles', () => {
   const account = '1'.repeat(32)
   const other = '2'.repeat(32)
   const zone = '3'.repeat(32)
+  const database = '11111111-2222-3333-4444-555555555555'
+  const issuer = 'https://mcp.cloudflare.com'
+  const scope = 'offline_access account:read d1.read'
+  const target = {
+    account,
+    database,
+    profile: 'seeyousunday',
+    redirect: 'https://hub.example/api/logins/cloudflare/callback',
+  }
+  const d1 = {
+    name: 'cloudflare-d1-read-seeyousunday',
+    project: target.profile,
+    job: 'seeyousunday-d1',
+    d1: true,
+  }
+  const grant = {
+    access_token: 'old-access',
+    refresh_token: 'old-refresh',
+    profile: target.profile,
+    account_id: account,
+    database_id: database,
+    client_id: 'public-client',
+    scope,
+    expires_at: 0,
+  }
+  const rotated = {
+    access_token: 'new-access',
+    refresh_token: 'new-refresh',
+    expires_in: 3600,
+  }
+  const data = {
+    success: true,
+    results: [{ value: 'fixture' }],
+    meta: { rows_written: 0, changed_db: false },
+  }
+  const query = ['d1-read', ...profile, '--database', database]
   const launch = fileURLToPath(new URL('../../../native/cloudflare/st-cloudflare', import.meta.url))
   const saved = {
     profile: 'seeyousunday',
@@ -76,6 +112,8 @@ describe('Cloudflare profiles', () => {
   const mocked = vi.fn(async (url: string, init: RequestInit) => {
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } })
+    if (url === `${issuer}/register`) return json({ client_id: grant.client_id })
+    if (url === `${issuer}/token`) return json(rotated)
     if (url.endsWith('/.well-known/oauth-authorization-server'))
       return json({ token_endpoint: 'https://oauth.invalid/token' })
     if (url === 'https://oauth.invalid/token')
@@ -163,21 +201,216 @@ esac
   })
 
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
-    const db = '11111111-2222-3333-4444-555555555555'
-    const reader = 'cloudflare-d1-read-seeyousunday'
+    const reader = d1.name
+    expect(cf.readerProfiles()).toEqual(
+      expect.arrayContaining([cf.projectLogin(target.profile, named), d1]),
+    )
     expect(cf.projectLogin('seeyousunday', reader)).toMatchObject({
       d1: true,
       job: 'seeyousunday-d1',
     })
     expect(() => cf.projectLogin('other', reader)).toThrow()
     expect(() => cf.projectLogin('seeyousunday', personal)).toThrow()
-    expect(cf.d1Binding(account, db)).toBe(true)
-    expect(cf.d1Binding(account, db + '/query')).toBe(false)
-    expect(cf.d1Binding('invalid', db)).toBe(false)
+    expect(cf.d1Binding(account, database)).toBe(true)
+    expect(cf.d1Binding(account, `${database}/query`)).toBe(false)
+    expect(cf.d1Binding('invalid', database)).toBe(false)
+  })
+
+  it('keeps D1 consent on the official issuer and the verifier and grant on the hub', async () => {
+    vi.stubEnv('CLOUDFLARE_MCP_URL', 'https://other.invalid/mcp')
+    const { url, pending: attempt } = await cf.beginD1Consent(target)
+    const auth = new URL(url)
+    expect(auth.origin + auth.pathname).toBe(`${issuer}/authorize`)
+    expect(attempt.state).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    expect(Object.fromEntries(auth.searchParams)).toEqual({
+      response_type: 'code',
+      client_id: grant.client_id,
+      redirect_uri: target.redirect,
+      code_challenge: cf.challengeFor(attempt.verifier),
+      code_challenge_method: 'S256',
+      state: attempt.state,
+      scope,
+      resource: `${issuer}/mcp`,
+    })
+    expect(JSON.parse(String(mocked.mock.calls[0][1].body))).toMatchObject({
+      redirect_uris: [target.redirect],
+      grant_types: ['authorization_code', 'refresh_token'],
+      token_endpoint_auth_method: 'none',
+      scope,
+    })
+    const issued = JSON.parse(await cf.finishD1Consent(attempt, 'authorization-code'))
+    expect(issued).toEqual({
+      ...grant,
+      access_token: rotated.access_token,
+      refresh_token: rotated.refresh_token,
+      expires_at: expect.any(Number),
+    })
+    expect(cf.isD1OAuthGrant(issued, target.profile)).toBe(true)
+    expect(mocked.mock.calls.map(([url]) => url)).toEqual(
+      ['register', 'token', 'mcp', 'mcp', 'mcp'].map((path) => `${issuer}/${path}`),
+    )
+    expect(mocked.mock.calls.every(([, init]) => init.redirect === 'error')).toBe(true)
+    expect(Object.fromEntries(mocked.mock.calls[1][1].body as URLSearchParams)).toEqual({
+      grant_type: 'authorization_code',
+      code: 'authorization-code',
+      redirect_uri: target.redirect,
+      client_id: grant.client_id,
+      code_verifier: attempt.verifier,
+      resource: `${issuer}/mcp`,
+    })
+    expect(executions).toEqual([
+      {
+        account_id: account,
+        truncate: false,
+        code: cf.requestCode({ path: '/accounts?per_page=2' }),
+      },
+    ])
+    const next = await cf.beginD1Consent(target)
+    expect(next.pending.state).not.toBe(attempt.state)
+    expect(next.pending.verifier).not.toBe(attempt.verifier)
+    expect(existsSync(calls) || existsSync(pending)).toBe(false)
+    expect(process.stdout.write).not.toHaveBeenCalled()
+  })
+
+  it('refuses unbound D1 consent, broader permissions and the wrong account', async () => {
+    for (const bad of [
+      { profile: 'unknown' },
+      { account: 'invalid' },
+      { database: `${database}/query` },
+      { redirect: 'http://hub.example/callback' },
+      { redirect: `${target.redirect}?state=other` },
+    ])
+      await expect(cf.beginD1Consent({ ...target, ...bad })).rejects.toThrow()
+    expect(mocked).not.toHaveBeenCalled()
+    const { pending } = await cf.beginD1Consent(target)
+    for (const fields of [
+      { scope: `${scope} d1.write` },
+      { scope: `${scope} user:read` },
+      { scope: 'offline_access account:read' },
+      { scope: '' },
+      { refresh_token: '' },
+    ]) {
+      mocked.mockResolvedValueOnce(Response.json({ ...rotated, ...fields }))
+      await expect(cf.finishD1Consent(pending, 'code')).rejects.toThrow(/D1 grant/)
+    }
+    expect(executions).toHaveLength(0)
+    accounts = { success: true, result: [{ id: other }] }
+    await expect(cf.finishD1Consent(pending, 'code')).rejects.toThrow(/only/)
+    expect(existsSync(calls)).toBe(false)
+  })
+
+  it('serializes D1 refresh before reading the grant and sends one complete query per read', async () => {
+    let stored = JSON.stringify(grant)
+    const reader = {
+      load: vi.fn(() => stored),
+      output: vi.fn(),
+      refresh: vi.fn((_login: unknown, value: string) => {
+        stored = value
+      }),
+    }
+    page = { success: true, result: [data] }
+    const sql = `SELECT 'a;"--' AS value`
+    const read = () => cf.main(query, false, () => `${sql};`, reader)
+    await Promise.all([read(), read()])
+    expect(reader.load).toHaveBeenCalledWith(d1)
+    expect(reader.refresh).toHaveBeenCalledExactlyOnceWith(d1, stored)
+    expect(JSON.parse(stored)).toEqual({
+      ...grant,
+      access_token: rotated.access_token,
+      refresh_token: rotated.refresh_token,
+      expires_at: expect.any(Number),
+    })
+    expect(mocked.mock.calls[0][0]).toBe(`${issuer}/token`)
+    expect(Object.fromEntries(mocked.mock.calls[0][1].body as URLSearchParams)).toEqual({
+      grant_type: 'refresh_token',
+      refresh_token: grant.refresh_token,
+      client_id: grant.client_id,
+      resource: `${issuer}/mcp`,
+    })
+    expect(mocked.mock.calls.slice(1).every(([url]) => url === `${issuer}/mcp`)).toBe(true)
+    const request = {
+      account_id: account,
+      truncate: false,
+      code: cf.requestCode({
+        method: 'POST',
+        path: `/accounts/${account}/d1/database/${database}/query`,
+        body: { sql },
+      }),
+    }
+    expect(executions).toEqual([
+      expect.objectContaining({ code: expect.stringContaining('/accounts?per_page=2') }),
+      request,
+      request,
+    ])
+    expect(reader.output).toHaveBeenCalledTimes(2)
+    expect(reader.output).toHaveBeenCalledWith(`${JSON.stringify({ results: data.results })}\n`)
+    expect(existsSync(calls)).toBe(false)
+  })
+
+  it('refreshes at most once across the D1 MCP session after an unexpected 401', async () => {
+    const denied = () => new Response('', { status: 401 })
+    mocked.mockResolvedValueOnce(denied())
+    const reader = {
+      load: () => JSON.stringify({ ...grant, expires_at: Date.now() + 3600000 }),
+      refresh: vi.fn(() => {
+        // After the refreshed account was verified, initialization succeeds
+        // on retry but the next MCP call also gets a 401.
+        mocked
+          .mockResolvedValueOnce(Response.json({ id: 1, result: {} }))
+          .mockResolvedValueOnce(denied())
+      }),
+      output: vi.fn(),
+    }
+    await expect(cf.main(query, false, () => 'SELECT 1', reader)).rejects.toThrow(/D1 read failed/)
+    expect(mocked.mock.calls.filter(([url]) => url === `${issuer}/token`)).toHaveLength(1)
+    expect(reader.refresh).toHaveBeenCalledOnce()
+    expect(reader.output).not.toHaveBeenCalled()
+  })
+
+  it('checks the D1 target, SQL, permissions and refreshed account before querying', async () => {
+    const reader = { load: vi.fn(() => JSON.stringify(grant)), output: vi.fn(), refresh: vi.fn() }
+    const read = (sql = 'SELECT 1') => cf.main(query, false, () => sql, reader)
+    await expect(read('SELECT 1; DROP TABLE t')).rejects.toThrow()
+    for (const fields of [
+      { database_id: database.replace('1', 'd') },
+      { profile: 'other' },
+      { scope: `${scope} dns.read` },
+      { api_token: 'ambiguous' },
+    ]) {
+      reader.load.mockReturnValueOnce(JSON.stringify({ ...grant, ...fields }))
+      await expect(read()).rejects.toThrow()
+    }
+    expect(mocked).not.toHaveBeenCalled()
+    mocked.mockResolvedValueOnce(Response.json({ ...rotated, scope: `${scope} d1.write` }))
+    await expect(read()).rejects.toThrow()
+    accounts = { success: true, result: [{ id: account }, { id: other }] }
+    await expect(read()).rejects.toThrow()
+    expect(reader.refresh).not.toHaveBeenCalled()
+    expect(reader.output).not.toHaveBeenCalled()
+    expect(executions).toHaveLength(1)
+    expect(executions[0].code).toContain('/accounts?')
+  })
+
+  it('fails closed on incomplete D1 replies, provider text and echoed grants', async () => {
+    const reader = { load: () => JSON.stringify(grant), output: vi.fn(), refresh: vi.fn() }
+    const read = () => cf.main(query, false, () => 'SELECT 1', reader)
+    for (const result of [
+      [data, data],
+      [{ ...data, meta: { changed_db: true, rows_written: 1 } }],
+      ...[grant.access_token, grant.refresh_token, rotated.access_token, rotated.refresh_token].map(
+        (value) => [{ ...data, results: [{ value }] }],
+      ),
+    ]) {
+      page = { success: true, result }
+      await expect(read()).rejects.toThrow(/^(D1 read failed|Unsafe Cloudflare response)/)
+    }
+    toolError = 'private SQL and provider details'
+    await expect(read()).rejects.toThrow(/^D1 read failed or returned an incomplete result\.$/)
+    expect(reader.output).not.toHaveBeenCalled()
+    expect(process.stdout.write).not.toHaveBeenCalled()
   })
 
   it('sends SQL only over stdin to the fixed reader and returns large results intact', () => {
-    const database = '11111111-2222-3333-4444-555555555555'
     const sql = "SELECT 'private fixture'"
     writeFileSync(
       aico,

@@ -19,20 +19,26 @@ export function databaseId(value) {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
 }
 
-export async function queryD1(endpoint, grant, database, input) {
+async function restQuery(endpoint, token, { method, path, body }) {
+  if (typeof token !== 'string' || !token || /\s/.test(token)) throw new Error()
+  const response = await fetch(endpoint + path, {
+    method, redirect: 'error',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) throw new Error()
+  return response.json()
+}
+
+export async function queryD1(endpoint, grant, database, input, execute) {
   if (!databaseId(database) || database !== grant?.database_id ||
-      typeof grant.account_id !== 'string' || !/^[a-f0-9]{32}$/i.test(grant.account_id) ||
-      typeof grant.api_token !== 'string' || !grant.api_token || /\s/.test(grant.api_token))
+      typeof grant.account_id !== 'string' || !/^[a-f0-9]{32}$/i.test(grant.account_id))
     throw new Error('This database does not match the approved D1 reader.')
   const sql = selectStatement(input)
   try {
-    const response = await fetch(`${endpoint}/accounts/${grant.account_id}/d1/database/${database}/query`, {
-      method: 'POST', redirect: 'error',
-      headers: { authorization: `Bearer ${grant.api_token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ sql }),
-    })
-    if (!response.ok) throw new Error()
-    const data = await response.json()
+    const path = `/accounts/${grant.account_id}/d1/database/${database}/query`
+    const request = { method: 'POST', path, body: { sql } }
+    const data = execute ? await execute(request) : await restQuery(endpoint, grant.api_token, request)
     const result = data?.result?.[0]
     if (data?.success !== true || (data.errors !== undefined && (!Array.isArray(data.errors) || data.errors.length)) || !Array.isArray(data.result) ||
         data.result.length !== 1 || result?.success !== true || result.error ||
@@ -41,7 +47,7 @@ export async function queryD1(endpoint, grant, database, input) {
         !result.results.every((row) => row && typeof row === 'object' && !Array.isArray(row)))
       throw new Error()
     const output = JSON.stringify({ results: result.results })
-    if (output.includes(grant.api_token)) throw new Error()
+    if (grant.api_token && output.includes(grant.api_token)) throw new Error()
     return output
   } catch {
     // Never relay SQL, rows, request details or provider diagnostics.

@@ -217,3 +217,53 @@ it('scopes the existing login to a sites GET adapter only, preserving ordinary g
   expect((await run([...bindOAuth, '--off'], { caller: owner })).code).toBe(0)
   expect(() => store.refreshProjectOAuth(reader, caller, 'invalid')).toThrow()
 })
+
+it('keeps D1 OAuth local, reader-only and bound across refresh and revocation', () => {
+  const reader = { name, job, project, d1: true }
+  const saved = {
+    profile: project,
+    account_id: account,
+    database_id: database,
+    client_id: 'test-client',
+    scope: 'offline_access account:read d1.read',
+    access_token: synthetic,
+    refresh_token: 'test-refresh',
+    expires_at: Date.now() + 100000,
+  }
+  store.deposit(name, Buffer.from(JSON.stringify(saved)), 'tool login', owner, '', reader)
+  expect(store.projectReadState(reader, owner, { account, database })).toEqual({
+    present: true,
+    enabled: true,
+    changed: false,
+  })
+  expect(store.snapshot('mirror', true).entries).toEqual([])
+  for (const who of [caller, owner]) {
+    expect(() => store.value(name, who)).toThrow()
+    expect(() => store.toolValue(name, who)).toThrow()
+    expect(() => store.allow(name, { role: 'agent' }, who)).toThrow()
+    expect(() => store.grant(name, 'role', 'agent', true, who)).toThrow()
+    expect(() => store.setScope(name, who, { localOnly: false })).toThrow()
+    expect(() => store.set(name, 'replacement', {}, who, true)).toThrow()
+  }
+  const refresh = (patch: Record<string, unknown>) =>
+    store.refreshProjectOAuth(reader, caller, JSON.stringify({ ...saved, ...patch }))
+  for (const patch of [
+    { profile: 'other' },
+    { account_id: 'b'.repeat(32) },
+    { database_id: database.replace('1', '8') },
+    { client_id: 'different' },
+    { scope: saved.scope + ' d1.write' },
+    { api_token: 'invalid' },
+    { expires_at: null },
+    { refresh_token: '' },
+  ])
+    expect(() => refresh(patch)).toThrow()
+  refresh({ access_token: 'rotated', scope: 'account:read d1.read offline_access' })
+  expect(JSON.parse(store.projectValue(reader, caller).toString()).access_token === 'rotated').toBe(
+    true,
+  )
+  store.projectRead(reader, owner, false)
+  expect(() => refresh({ access_token: 'late' })).toThrow()
+  expect(() => store.projectValue(reader, caller)).toThrow()
+  expect(readFileSync(store.path, 'utf8')).not.toContain(synthetic)
+})

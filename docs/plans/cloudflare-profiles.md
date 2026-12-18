@@ -50,8 +50,29 @@ Host attribution identifies an Aico agent from process ancestry. The kernel peer
 ## Local project backup readers
 
 The SeeYouSunday backup runs on the owner hub. Its two readers are off until the
-owner enables them. From a local owner terminal outside an agent session, run
-the applicable commands after installing the Aico release.
+owner enables them. After deployment, open **Logins → Cloudflare backups** on
+the signed-in owner hub. Check the SeeYouSunday account and the database
+bound to `DB`. **Metadata** enables the existing project login for the
+site settings backup. **D1** opens Cloudflare consent on the first connection.
+Select only the displayed account and approve offline access, account read and
+D1 read. Aico checks the account, saves the grant locally and restricts queries
+to the displayed database. No token copying or terminal commands are needed.
+
+Each switch shows permission on this hub. A successful backup still needs
+separate verification by the project job. Switching off stops new reads and
+cancels pending D1 consent for that reader. It leaves the provider grant intact.
+If the project target changes, stop old access. Aico refuses to reuse the old
+login for another account or database.
+
+A local or unverified page cannot authorize a reader. The callback must return
+to the same signed-in owner and browser. Aico keeps the one-use state and PKCE
+verifier in memory. After a restart or failed consent, start again from Logins.
+The fixed job names and scopes live in `native/cloudflare/profiles.json`.
+The hub resolves the configured DB from the registered project using
+`packages/web-server/data/cloudflare-readers.json`.
+
+For the existing terminal alternative, use the applicable commands in a local
+owner terminal outside an agent session.
 
 ```sh
 st logins project-read cloudflare-mcp-oauth-seeyousunday --project seeyousunday

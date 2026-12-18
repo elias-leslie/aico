@@ -1,0 +1,9 @@
+{
+  "projects": [
+    {
+      "project": "seeyousunday",
+      "config": "web/preview/service/wrangler.jsonc",
+      "binding": "DB"
+    }
+  ]
+}

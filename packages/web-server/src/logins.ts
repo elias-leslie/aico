@@ -45,7 +45,7 @@ export function registerLoginRoutes(
         readOnly = client.offline
       const assignments = await client.assignments(owner)
       return {
-        entries,
+        entries: entries.filter((entry) => !entry.readerOnly),
         machine: loginMachine(),
         assignments,
         revealSeconds: loginPolicy.revealSeconds,

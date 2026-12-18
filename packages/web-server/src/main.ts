@@ -39,6 +39,7 @@ import { registerChangeRoutes } from './changes'
 import { chatStarter, setChatActivityHook } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
+import { registerCloudflareReaders } from './cloudflare-readers'
 import { type HubFleetIdentity, registerCollabRoutes } from './collab'
 import { createCollabCloudflareClient, loadCollabCloudflareConfig } from './collab-cloudflare'
 import {
@@ -623,6 +624,10 @@ function serve(): void {
   registerUsageRoutes(api, {
     dataDir: config.dataDir,
     projects: () => registry.list().map((project) => ({ id: project.id, name: project.name })),
+  })
+  registerCloudflareReaders(api, {
+    publicHost: config.publicHost,
+    project: (id) => registry.get(id),
   })
   registerLoginRoutes(api, process.env, tether, config.dataDir)
   registerMockupRoutes(api, {

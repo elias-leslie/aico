@@ -15,7 +15,7 @@ import { databaseId, queryD1 } from './d1-read.mjs'
 
 const accountId = (value) => typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value)
 const loginHint = (profile) => `st cloudflare login${profile.name ? ` --profile ${profile.name} --account ID` : ''}`
-const DEFAULT_MCP_URL = 'https://mcp.cloudflare.com/mcp'
+const DEFAULT_MCP_URL = profiles.mcp
 export const DEFAULT_SCOPES = profiles.personal.scopes
 
 function checkScopes(profile, scopes) {
@@ -25,7 +25,7 @@ function checkScopes(profile, scopes) {
     throw new Error('The selected profile accepts only its approved read permissions.')
 }
 
-const mcpUrl = () => process.env.CLOUDFLARE_MCP_URL || DEFAULT_MCP_URL
+const mcpUrl = (profile) => profile?.d1 ? DEFAULT_MCP_URL : process.env.CLOUDFLARE_MCP_URL || DEFAULT_MCP_URL
 const origin = () => new URL(mcpUrl()).origin
 const pendingFile = (profile) => join(process.env.XDG_RUNTIME_DIR || tmpdir(), profile.file)
 
@@ -149,8 +149,33 @@ export function projectLogin(project, name) {
   throw new Error('No matching project reader.')
 }
 
+export function readerProfiles() {
+  return profiles.named.flatMap((p) => [
+    ...(p.metadataJob ? [projectLogin(p.name, p.login)] : []),
+    ...(p.d1Job ? [projectLogin(p.name, p.d1Login)] : []),
+  ])
+}
+
 export function d1Binding(account, database) {
   return accountId(account) && databaseId(database)
+}
+
+function d1Profile(project) {
+  const reader = readerProfiles().find((p) => p.project === project && p.d1)
+  if (!reader) throw new Error('No matching D1 reader.')
+  return { name: project, login: reader.name, d1: true }
+}
+
+const opaque = (s) => typeof s === 'string' && /^[!-~]+$/.test(s)
+
+export function isD1OAuthGrant(grant, project) {
+  const scopes = typeof grant?.scope === 'string' ? grant.scope.split(/\s+/) : []
+  const required = profiles.d1OAuth.scope.split(' ')
+  return readerProfiles().some((p) => p.project === project && p.d1) &&
+    grant?.profile === project && d1Binding(grant.account_id, grant.database_id) &&
+    !Object.hasOwn(grant, 'api_token') && Number.isFinite(grant.expires_at) &&
+    [grant.client_id, grant.access_token, grant.refresh_token].every(opaque) &&
+    scopes.length === required.length && required.every((scope) => scopes.includes(scope))
 }
 
 function readJson(raw) {
@@ -159,6 +184,10 @@ function readJson(raw) {
 }
 
 function checkProfile(profile, data, flags) {
+  if (profile.d1) {
+    if (!isD1OAuthGrant(data, profile.name)) throw new Error('Expected a read-only D1 grant.')
+    return
+  }
   if (!data || data.profile !== profile.name || (profile.name && !accountId(data.account_id)))
     throw new Error(`Wrong or unbound Cloudflare profile. Run: ${loginHint(profile)}`)
   checkScopes(profile, data.scope)
@@ -218,9 +247,9 @@ function grantFrom(tokens, previous) {
   return {
     ...previous,
     access_token: tokens.access_token,
-    refresh_token: tokens.refresh_token || previous.refresh_token,
+    refresh_token: tokens.refresh_token === undefined ? previous.refresh_token : tokens.refresh_token,
     expires_at: Date.now() + (tokens.expires_in ?? 3600) * 1000,
-    scope: tokens.scope || previous.scope,
+    scope: tokens.scope === undefined ? previous.scope : tokens.scope,
   }
 }
 
@@ -228,24 +257,29 @@ function exchange(profile, pending, code) {
   return locked(profile, () => exchangeLocked(profile, pending, code))
 }
 
-async function exchangeLocked(profile, pending, code) {
-  const meta = await metadata()
+async function exchangeCode(profile, pending, code, meta) {
   const tokens = await tokenRequest(meta, {
     grant_type: 'authorization_code',
     code,
     redirect_uri: pending.redirect_uri,
     client_id: pending.client_id,
     code_verifier: pending.verifier,
-    resource: mcpUrl(),
+    resource: mcpUrl(profile),
   })
   const grant = grantFrom(tokens, {
     profile: profile.name,
     client_id: pending.client_id,
     account_id: pending.account_id,
     scope: pending.scope,
+    ...(profile.d1 ? { database_id: pending.database_id } : {}),
   })
   checkProfile(profile, grant, {})
   if (profile.name) await verifyAccount(profile, grant)
+  return grant
+}
+
+async function exchangeLocked(profile, pending, code) {
+  const grant = await exchangeCode(profile, pending, code, await metadata())
   const exists = await run(process.env.AICO_BIN || 'aico', ['logins', 'show', profile.login], '').then(
     () => true,
     () => false,
@@ -279,13 +313,65 @@ function codeFromUrl(pending, urlText) {
   return code
 }
 
+async function registerClient(meta, client_name, redirect_uri, scope, resource, state) {
+  const reg = await json(meta.registration_endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      client_name,
+      redirect_uris: [redirect_uri],
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: 'none',
+      scope,
+    }),
+  })
+  if (!opaque(reg?.client_id)) throw new Error('Cloudflare did not register a client.')
+  const verifier = b64url(randomBytes(48))
+  const auth = new URL(meta.authorization_endpoint)
+  for (const [k, v] of Object.entries({
+    response_type: 'code',
+    client_id: reg.client_id,
+    redirect_uri,
+    code_challenge: challengeFor(verifier),
+    code_challenge_method: 'S256',
+    state,
+    scope,
+    resource,
+  }))
+    auth.searchParams.set(k, v)
+  return { url: auth.href, pending: { client_id: reg.client_id, redirect_uri, verifier, state, scope } }
+}
+
+// The hub keeps the PKCE verifier and binding in memory, consumes the state
+// once on callback, and stores the resulting grant directly in the local login.
+export async function beginD1Consent({ profile, account, database, redirect }) {
+  d1Profile(profile)
+  const callback = URL.parse(redirect)
+  if (!d1Binding(account, database) || callback?.protocol !== 'https:' ||
+      callback.origin + callback.pathname !== redirect)
+    throw new Error('Invalid D1 reader or callback.')
+  const meta = profiles.d1OAuth
+  const client = `Aico D1 reader (${profile})`
+  const { url, pending } = await registerClient(meta, client, redirect, meta.scope, DEFAULT_MCP_URL, b64url(randomBytes(32)))
+  return { url, pending: { ...pending, profile, account_id: account, database_id: database } }
+}
+
+export async function finishD1Consent(pending, code) {
+  const profile = d1Profile(pending?.profile)
+  if (!d1Binding(pending.account_id, pending.database_id) || pending.scope !== profiles.d1OAuth.scope ||
+      ![pending.client_id, pending.verifier, pending.state, code].every(opaque))
+    throw new Error('Invalid D1 consent.')
+  const grant = await exchangeCode(profile, pending, code, profiles.d1OAuth)
+  return JSON.stringify(grant)
+}
+
 async function login(profile, flags) {
   if (profile.name && !flags.account) throw new Error(`The named profile requires --account ID. Run: ${loginHint(profile)}`)
   const scope = flags.scopes || profile.scopes
   checkScopes(profile, scope)
   const meta = await metadata()
-  const verifier = b64url(randomBytes(48))
-  const state = b64url(randomBytes(16))
+  const state = b64url(randomBytes(32))
   let finish
   const done = new Promise((resolve, reject) => {
     finish = { resolve, reject }
@@ -302,35 +388,13 @@ async function login(profile, flags) {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const redirect_uri = `http://127.0.0.1:${server.address().port}/callback`
-  const reg = await json(meta.registration_endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      client_name: profile.name ? `Aico st cloudflare (${profile.name})` : 'Aico st cloudflare',
-      redirect_uris: [redirect_uri],
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
-      token_endpoint_auth_method: 'none',
-      scope,
-    }),
-  })
-  const pending = { profile: profile.name, client_id: reg.client_id, redirect_uri, verifier, state, scope, account_id: flags.account }
+  const client = profile.name ? `Aico st cloudflare (${profile.name})` : 'Aico st cloudflare'
+  const consent = await registerClient(meta, client, redirect_uri, scope, mcpUrl(), state)
+  const pending = { ...consent.pending, profile: profile.name, account_id: flags.account }
   writeFileSync(pendingFile(profile), JSON.stringify(pending), { mode: 0o600 })
   chmodSync(pendingFile(profile), 0o600)
-  const auth = new URL(meta.authorization_endpoint)
-  for (const [k, v] of Object.entries({
-    response_type: 'code',
-    client_id: reg.client_id,
-    redirect_uri,
-    code_challenge: challengeFor(verifier),
-    code_challenge_method: 'S256',
-    state,
-    scope,
-    resource: mcpUrl(),
-  }))
-    auth.searchParams.set(k, v)
   const instruction = profile.name ? `Select only the ${profile.label} account and approve the read permissions.` : 'Approve in your browser.'
-  process.stdout.write(`${instruction}\n${auth}\n\nWaiting for approval (Ctrl-C to stop)...\n`)
+  process.stdout.write(`${instruction}\n${consent.url}\n\nWaiting for approval (Ctrl-C to stop)...\n`)
   const timer = setTimeout(() => finish.reject(new Error('No approval within 60 minutes')), 3600_000)
   try {
     const url = await done
@@ -359,12 +423,13 @@ async function accessToken(state) {
   const grant = state.grant
   if (grant.access_token && grant.expires_at - Date.now() > 60_000 && !state.forceRefresh) return grant.access_token
   if (!grant.refresh_token || state.verifying) throw new Error(`The grant expired. Run: ${loginHint(state.profile)}`)
-  const meta = await metadata()
+  if (state.profile.d1 && (state.refreshed || !state.refresh)) throw new Error('Cannot refresh D1 grant.')
+  const meta = state.profile.d1 ? profiles.d1OAuth : await metadata()
   const tokens = await tokenRequest(meta, {
     grant_type: 'refresh_token',
     refresh_token: grant.refresh_token,
     client_id: grant.client_id,
-    resource: mcpUrl(),
+    resource: mcpUrl(state.profile),
   }).catch((e) => {
     throw new Error(`${e.message}. Run: ${loginHint(state.profile)}`)
   })
@@ -373,6 +438,7 @@ async function accessToken(state) {
   if (state.profile.name) await verifyAccount(state.profile, refreshed)
   state.grant = refreshed
   state.forceRefresh = false
+  state.refreshed = true
   if (state.refresh) await state.refresh(JSON.stringify(state.grant))
   else await saveGrant(state.profile, state.grant, true).catch(() => {
     process.stderr.write('Warning: could not save the refreshed grant.\n')
@@ -388,7 +454,7 @@ async function rpc(state, method, params, id) {
       authorization: `Bearer ${await accessToken(state)}`,
     }
     if (state.session) headers['mcp-session-id'] = state.session
-    const res = await fetch(mcpUrl(), {
+    const res = await fetch(mcpUrl(state.profile), {
       method: 'POST',
       headers,
       redirect: 'error',
@@ -461,11 +527,43 @@ async function verifyAccount(profile, grant) {
   })
   const response = readJson(textOf(result))
   const info = response.result_info ?? {}
-  if (!response.success || !Array.isArray(response.result) || response.result.length !== 1 ||
+  if (response.success !== true || (response.errors !== undefined && (!Array.isArray(response.errors) || response.errors.length)) ||
+      !Array.isArray(response.result) || response.result.length !== 1 ||
       response.result[0]?.id !== grant.account_id || (info.total_count ?? 1) !== 1 ||
       (info.count ?? 1) !== 1 || (info.total_pages ?? 1) !== 1 || (info.page ?? 1) !== 1 ||
       (info.total_count == null && info.total_pages == null && (info.per_page ?? 2) < 2))
     throw new Error('Choose only the requested Cloudflare account. No grant was saved.')
+}
+
+function readerOutput(reader, output, ...grants) {
+  for (const grant of grants)
+    for (const secret of [grant.access_token, grant.refresh_token])
+      if (secret && (output.includes(secret) || output.includes(JSON.stringify(secret).slice(1, -1))))
+        throw new Error('Unsafe Cloudflare response.')
+  return reader.output(output + '\n')
+}
+
+async function readD1(profile, database, readInput, reader) {
+  const login = projectLogin(profile.name, profile.login)
+  const grant = readJson(reader.load(login))
+  if (grant?.profile !== profile.name) throw new Error('Wrong D1 profile.')
+  const rest = Object.hasOwn(grant, 'api_token')
+  if (rest && ('access_token' in grant || 'refresh_token' in grant || 'scope' in grant))
+    throw new Error('Ambiguous D1 grant.')
+  if (!rest) checkProfile(profile, grant, {})
+
+  // Validate the target and SELECT before connecting or rotating a grant.
+  let current = grant
+  const execute = async (request) => {
+    const state = await connect(profile, grant, false, (value) => reader.refresh(login, value))
+    const result = await callTool(state, 'execute', {
+      account_id: grant.account_id, truncate: false, code: requestCode(request),
+    })
+    current = state.grant
+    return readJson(textOf(result))
+  }
+  const output = await queryD1(profiles.d1Api, grant, database, await readInput(), rest ? undefined : execute)
+  return readerOutput(reader, output, grant, current)
 }
 
 // Only exact collection GETs. Filter even --raw and api GET results so a new
@@ -630,11 +728,8 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
       throw new Error('Use d1-read --profile NAME --database UUID with one SELECT on stdin.')
     if (launch) return projectReader(profile, argv)
     if (!reader) throw new Error('Use the Aico project reader.')
-    const login = projectLogin(profile.name, profile.d1Login)
-    const grant = readJson(reader.load(login))
-    if (grant?.profile !== profile.name) throw new Error('Wrong D1 profile.')
-    const result = await queryD1(profiles.d1Api, grant, flags.database, await readInput())
-    return reader.output(result + '\n')
+    const d1 = d1Profile(profile.name)
+    return locked(d1, () => readD1(d1, flags.database, readInput, reader))
   }
   const job = process.env.AICO_JOB_KIND
   if (reader || (launch && job && profiles.named.some((p) => p.metadataJob === job || p.d1Job === job))) {
@@ -650,9 +745,7 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
       const state = await connect(profile, grant, false, (value) => reader.refresh(login, value))
       await verifyZone(state, flags, path)
       const output = await api(state, flags, { path })
-      if ([grant, state.grant].some((g) => [g.access_token, g.refresh_token].some((s) => s && output.includes(s))))
-        throw new Error('Unsafe metadata response.')
-      return reader.output(output + '\n')
+      return readerOutput(reader, output, grant, state.grant)
     })
   }
   if (cmd === 'dns-change') return changeDns(profile, flags, rest)
