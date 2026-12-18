@@ -1,4 +1,5 @@
-"""Only the two reviewed files and validated version numbers can reach the shared handoff."""
+"""Only reviewed files and validated version numbers can reach the shared handoff."""
+import hashlib
 import io
 import json
 import shutil
@@ -20,6 +21,8 @@ class Handoff(unittest.TestCase):
         self.data = self.root / "docs"
         self.data.mkdir()
         for name in h.POLICY["files"]:
+            if name == "PROJECT-PRIMER.md":
+                continue
             shutil.copyfile(h.DOCS / name, self.data / name)
         self.pin = "12.13.0"
 
@@ -28,17 +31,20 @@ class Handoff(unittest.TestCase):
             return b"a" * 40
         if args[-1].endswith("pipeline/.python-version"):
             return b"3.14.10"
+        if args[-1].endswith("docs/PROJECT-PRIMER.md"):
+            return b"Public summary"
         self.assertTrue(args[-1].endswith(":web/package.json"))
         return json.dumps({"name": "seeyousunday-web", "packageManager": "pnpm@" + self.pin,
                            "engines": {"node": "24.x"}, "private": "unwanted"}).encode()
 
     def test_only_approved_content(self):
-        with patch.object(h, "git", self.repo):
+        digest = hashlib.sha256(b"Public summary").hexdigest()
+        with patch.object(h, "git", self.repo), patch.dict(h.POLICY["files"], {"PROJECT-PRIMER.md": digest}):
             (self.data / "extra.txt").write_text("unwanted")
             data = h.build(self.root, self.data)
             self.assertEqual(data, h.build(self.root, self.data))
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                self.assertEqual(z.namelist(), ["START-HERE.txt", "CHECKS.txt"])
+                self.assertEqual(z.namelist(), ["START-HERE.txt", "PROJECT-PRIMER.md", "CHECKS.txt"])
                 self.assertNotIn(b"unwanted", data)
             self.pin = "12.14.0"
             self.assertNotEqual(data, h.build(self.root, self.data))

@@ -45,14 +45,18 @@ def build(project, docs=DOCS):
     pins = versions(project)
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as package:
-        for name in ("START-HERE.txt", "CHECKS.txt"):
-            path = docs / name
-            require(path.resolve() == path)
-            text = path.read_bytes()
+        for name in ("START-HERE.txt", "PROJECT-PRIMER.md", "CHECKS.txt"):
+            if name == "PROJECT-PRIMER.md":
+                text = git(project, "show", "HEAD:docs/PROJECT-PRIMER.md")
+            else:
+                path = docs / name
+                require(path.resolve() == path)
+                text = path.read_bytes()
             require(hashlib.sha256(text).hexdigest() == POLICY["files"][name])
             member = zipfile.ZipInfo(name)
             member.external_attr = 0o100644 << 16
-            package.writestr(member, text.decode("utf-8").format(**pins).encode("utf-8"))
+            package.writestr(member, text.decode("utf-8").format(**pins).encode("utf-8")
+                             if name == "CHECKS.txt" else text)
     return data.getvalue()
 
 

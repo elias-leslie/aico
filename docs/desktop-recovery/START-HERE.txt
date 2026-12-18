@@ -26,7 +26,8 @@ laptop. This kit contains directions only. It grants no access.
    branch or missing permission that actually blocks the task. Report what
    you verified, any missing inputs and how to return my work safely."
 
-If your agent needs more detail, give it CHECKS.txt from this kit. You can
+Give the agent PROJECT-PRIMER.md for the site and hosting map. CHECKS.txt
+covers local tools, tests and handback. You can
 review code, fix bugs and work on designs without the private directory.
 Real verification, publication and account recovery have separate requirements.
 
