@@ -23,7 +23,9 @@ if [ ! -x "$dest/aico-hook" ] || [ "${rel%-dirty}" != "$rel" ]; then
   if [[ ${1:-} == --binary-only && ${2:-} == --prebuilt ]]; then
     install -m 0755 "${3:?missing prebuilt aico-hook}" "$dest.tmp/aico-hook"
   else
-    (cd "$here" && "${AICO_HOOK_GO:-go}" build -trimpath -o "$dest.tmp/aico-hook" .)
+    # The release ID above identifies the source. A git archive has no
+    # checkout of its own, so Go must not stamp it from a parent repository.
+    (cd "$here" && "${AICO_HOOK_GO:-go}" build -buildvcs=false -trimpath -o "$dest.tmp/aico-hook" .)
   fi
   install -m 0644 "$here"/data/*.json "$dest.tmp/data/"
   install -m 0644 "$here/pi/aico-hook.ts" "$dest.tmp/pi/"
