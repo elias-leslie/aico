@@ -4,6 +4,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readFileSync,
   readSync,
   realpathSync,
 } from 'node:fs'
@@ -19,7 +20,8 @@ const SUMMARY_LENGTH = 1200
 const END = '<!-- overview-end -->'
 const usage = `Usage: st -P PROJECT overview [--full]
 Read the local introduction in ${PRIMER} for an active registered project.
-If absent, the primary can use its private owner copy in ~/.config/aico/project-primers/PROJECT.md.
+If absent, a guest can use its shared project copy in ~/.config/aico/team-primers/PROJECT.md.
+Only the primary can use its private owner copy in ~/.config/aico/project-primers/PROJECT.md.
 The short view ends at ${END} or ${SUMMARY_LENGTH} characters. Use --full for the whole document (up to ${MAX_BYTES / 1024} KiB).
 Without -P, the current registered checkout takes precedence over the session project.
 If the primer is missing, see where to look next. No network or agent calls.`
@@ -44,7 +46,7 @@ function selection(id: string | null, cwd: string, env: NodeJS.ProcessEnv) {
   }
 }
 
-function readPrimer(path: string, privateCopy = false) {
+function readPrimer(path: string, accountCopy = false) {
   // No path arguments, includes, Git commands, or Markdown rendering. In
   // particular a symlink committed by a contributor must not expand scope.
   const parent = dirname(path)
@@ -53,7 +55,7 @@ function readPrimer(path: string, privateCopy = false) {
   if (
     !dir.isDirectory() ||
     realpathSync(parent) !== parent ||
-    (privateCopy && (dir.uid !== process.getuid?.() || dir.mode & 0o077))
+    (accountCopy && (dir.uid !== process.getuid?.() || dir.mode & 0o077))
   )
     throw new Error()
   const file = lstatSync(path, { throwIfNoEntry: false })
@@ -69,7 +71,7 @@ function readPrimer(path: string, privateCopy = false) {
       opened.size !== file.size ||
       opened.nlink !== 1 ||
       realpathSync(path) !== path ||
-      (privateCopy && (opened.uid !== process.getuid?.() || opened.mode & 0o077))
+      (accountCopy && (opened.uid !== process.getuid?.() || opened.mode & 0o077))
     )
       throw new Error()
     const buffer = Buffer.alloc(file.size + 1)
@@ -80,6 +82,29 @@ function readPrimer(path: string, privateCopy = false) {
   } finally {
     closeSync(fd)
   }
+}
+
+// A guest copy is a local file supplied by its team. Do not follow a
+// redirected config directory, including a same-device Linux bind mount.
+function sharedPrimer(home: string, path: string) {
+  if (process.platform === 'linux') {
+    for (const line of readFileSync('/proc/self/mountinfo', 'utf8').split('\n')) {
+      const mount = line
+        .split(' ', 5)[4]
+        ?.replace(/\\([0-7]{3})/g, (_, digits: string) =>
+          String.fromCharCode(Number.parseInt(digits, 8)),
+        )
+      if (mount?.startsWith(home + sep) && (path === mount || path.startsWith(mount + sep)))
+        throw new Error()
+    }
+  }
+  const config = join(home, '.config')
+  for (const parent of [home, config, join(config, 'aico')]) {
+    const dir = lstatSync(parent, { throwIfNoEntry: false })
+    if (!dir) return
+    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || dir.mode & 0o002) throw new Error()
+  }
+  return readPrimer(path, true)
 }
 
 function fallback(project: Project, root?: string) {
@@ -156,18 +181,19 @@ export function projectOverview(
         throw new Error()
       content = readPrimer(join(checkout, PRIMER))
     }
-    if (!content && !collab && !env.AICO_PRIMARY_HOST?.trim()) {
+    if (!content && (collab || !env.AICO_PRIMARY_HOST?.trim())) {
       const home = userInfo().homedir
-      const path = join(home, '.config/aico/project-primers', project.id + '.md')
+      const folder = collab ? 'team-primers' : 'project-primers'
+      const path = join(home, '.config/aico', folder, project.id + '.md')
       if (env.HOME === home && (!root || !path.startsWith(resolve(root) + sep))) {
-        source = 'Private local primer'
-        content = readPrimer(path, true)
+        source = collab ? 'Shared team primer' : 'Private local primer'
+        content = collab ? sharedPrimer(home, path) : readPrimer(path, true)
       }
     }
     if (!content) return fallback(project, checkout)
   } catch {
     throw new Error(
-      `Cannot read the project primer. Use a regular UTF-8 file up to ${MAX_BYTES / 1024} KiB without links or terminal controls. Keep local owner copies private.`,
+      `Cannot read the project primer. Use a regular UTF-8 file up to ${MAX_BYTES / 1024} KiB without links or terminal controls. Keep local copies under your account, without mounts or access by other users.`,
     )
   }
   const full = content.replace(END, '').trim()

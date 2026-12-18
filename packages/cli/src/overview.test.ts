@@ -15,7 +15,17 @@ import { openTasksDb, Registry } from '@aico/tasks'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { main } from './main'
 
-const account = vi.hoisted(() => ({ home: '' }))
+const account = vi.hoisted(() => ({ home: '', mount: '' }))
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    readFileSync: (...args: Parameters<typeof fs.readFileSync>) =>
+      account.mount && args[0] === '/proc/self/mountinfo'
+        ? '34 1 8:1 / ' + account.mount.replaceAll(' ', '\\040') + ' rw - ext4 /dev/example rw'
+        : fs.readFileSync(...args),
+  }
+})
 vi.mock('node:os', async (original) => ({
   ...(await original<typeof import('node:os')>()),
   userInfo: () => ({ homedir: account.home }),
@@ -178,3 +188,87 @@ it('offers passive help and manifest discovery without creating a project regist
   expect((await run(['overview'])).code).toBe(2)
   expect(existsSync(missing)).toBe(false)
 })
+
+it('uses only the matching shared guest primer when the checkout lacks one, including on hosted workers', async () => {
+  const { home, curated, docs, primer, run, env } = setup()
+  const folder = join(home, '.config/aico/team-primers')
+  chmodSync(join(home, '.config'), 0o775)
+  chmodSync(join(home, '.config/aico'), 0o775)
+  mkdirSync(folder, { mode: 0o700 })
+  writeFileSync(
+    join(folder, 'app.md'),
+    'Shared project intro\n<!-- overview-end -->\nMore docs\npassword: fixture-only',
+    { mode: 0o600 },
+  )
+  expect((await run(['overview'])).text).not.toContain('Shared project intro')
+  writeFileSync(join(curated, 'app.md'), 'Private local copy', { mode: 0o600 })
+  env.AICO_HOST_NAME = 'collab-guest'
+  env.AICO_PRIMARY_HOST = 'hub'
+  const short = await run(['-P', 'app', 'overview'])
+  expect(short.code).toBe(0)
+  expect(short.text).toContain('Shared team primer')
+  expect(short.text).toContain('Shared project intro')
+  expect(short.text).not.toMatch(/Private local copy|More docs/)
+  const full = await run(['overview', '--full'])
+  expect(full.text).toContain('More docs')
+  expect(full.text).not.toContain('fixture-only')
+  expect((await run(['-P', 'other', 'overview'])).text).not.toContain('Shared project intro')
+  env.HOME = join(home, 'other')
+  expect((await run(['overview'])).text).not.toContain('Shared project intro')
+  env.HOME = home
+  mkdirSync(docs)
+  writeFileSync(primer, 'Repo first')
+  expect((await run(['overview'])).text).toContain('Repo first')
+})
+
+it('rejects guest redirects, inappropriate permissions and hard links to private copies', async () => {
+  const { home, curated, run, env } = setup()
+  const folder = join(home, '.config/aico/team-primers')
+  const path = join(folder, 'app.md')
+  const privatePath = join(curated, 'app.md')
+  env.AICO_HOST_NAME = 'collab-guest'
+  writeFileSync(privatePath, 'Never display', { mode: 0o600 })
+  const denied = async () => {
+    const res = await run(['overview'])
+    expect(res.code).toBe(2)
+    expect(res.text).toBe('')
+    expect(res.errors).not.toContain('Never display')
+  }
+  symlinkSync(curated, folder)
+  await denied()
+  rmSync(folder)
+  mkdirSync(folder, { mode: 0o700 })
+  linkSync(privatePath, path)
+  await denied()
+  rmSync(path)
+  symlinkSync(privatePath, path)
+  await denied()
+  rmSync(path)
+  writeFileSync(path, 'Never display', { mode: 0o600 })
+  chmodSync(path, 0o644)
+  await denied()
+  chmodSync(path, 0o600)
+  chmodSync(folder, 0o755)
+  await denied()
+})
+
+it.runIf(process.platform === 'linux')(
+  'refuses nested mounts even when the device and ownership would match',
+  async () => {
+    const { home, run, env } = setup()
+    env.AICO_HOST_NAME = 'collab-guest'
+    const folder = join(home, '.config/aico/team-primers')
+    mkdirSync(folder, { mode: 0o700 })
+    const file = join(folder, 'app.md')
+    writeFileSync(file, 'Shared reference', { mode: 0o600 })
+    onTestFinished(() => {
+      account.mount = ''
+    })
+    for (const mount of [join(home, '.config'), folder, file]) {
+      account.mount = mount
+      expect((await run(['overview'])).code).toBe(2)
+    }
+    account.mount = join(home, '.config/aico/team-primers-sibling')
+    expect((await run(['overview'])).text).toContain('Shared reference')
+  },
+)
