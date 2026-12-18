@@ -272,6 +272,24 @@ esac
     expect(process.stdout.write).not.toHaveBeenCalled()
   })
 
+  it('accepts the required Cloudflare User Read baseline on D1 consent and refresh', async () => {
+    const returned = 'user:read account:read d1.read offline_access'
+    const { pending } = await cf.beginD1Consent(target)
+    mocked.mockResolvedValueOnce(Response.json({ ...rotated, scope: returned }))
+    const actual = JSON.parse(await cf.finishD1Consent(pending, 'code'))
+    expect(actual.scope).toBe(returned)
+    const reader = {
+      load: () => JSON.stringify({ ...actual, expires_at: 0 }),
+      refresh: vi.fn(),
+      output: vi.fn(),
+    }
+    page = { success: true, result: [data] }
+    mocked.mockResolvedValueOnce(Response.json({ ...rotated, scope: returned }))
+    await cf.main(query, false, () => 'SELECT 1', reader)
+    expect(reader.refresh).toHaveBeenCalledOnce()
+    expect(reader.output).toHaveBeenCalledOnce()
+  })
+
   it('refuses unbound D1 consent, broader permissions and the wrong account', async () => {
     for (const bad of [
       { profile: 'unknown' },
@@ -285,7 +303,10 @@ esac
     const { pending } = await cf.beginD1Consent(target)
     for (const fields of [
       { scope: `${scope} d1.write` },
-      { scope: `${scope} user:read` },
+      { scope: `${scope} user:read dns.read` },
+      { scope: `${scope} user:read user:read` },
+      { scope: `${scope} user:write` },
+      { scope: 'offline_access account:read user:read' },
       { scope: 'offline_access account:read' },
       { scope: '' },
       { refresh_token: '' },

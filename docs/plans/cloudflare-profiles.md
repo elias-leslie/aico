@@ -49,35 +49,38 @@ Host attribution identifies an Aico agent from process ancestry. The kernel peer
 
 ## Local project backup readers
 
-Open [Cloudflare backups in Logins](https://aico.summitflow.dev/logins#cloudflare-backups)
-on your usual connection. Check the project account and database. Choose
-**Connect both** or change the two switches individually.
+On the owner hub the agent starts a one-time request, checks the job results
+and verifies an isolated restore. The owner handles the signed decision and
+any Cloudflare consent. No backup panel is needed in Settings.
 
-- **Site settings** lets the scheduled site backup use the existing project
-  login for read-only settings such as DNS, Access rules and Worker metadata.
-- **Database (D1)** lets the scheduled database backup and verified local
-  project agents read the database bound to `DB`. Cloudflare grants D1 read
-  for the selected account. Aico restricts queries to the displayed database.
+```sh
+st logins request-read --project seeyousunday
+```
 
-On the local network confirm the change with a registered key in the browser,
-the Aico tray or an enrolled phone that supports approvals. Keep the Logins tab
-open. The signature authorizes one specific change. The same browser has one
-minute to claim it. The signed-in owner coming through Cloudflare Access can
-already manage these switches directly. A raw local URL links to the secure hub.
+The command checks the site login before asking the owner. It returns the
+Aico approval link without a provider code, credential or callback URL.
+Open that request in the owner's normal browser and approve with a registered
+key, desktop tray or enrolled phone. Keep the request open so that browser
+can continue directly to Cloudflare. Select **Requested scopes** and only
+the SeeYouSunday account. Cloudflare shows Background Access, User Read,
+Account Read and D1 Read. The first sign-in needs Cloudflare's own consent.
+Reject write permissions. The Aico approval signs one change. The request
+page has one minute to claim the signed decision. The browser that continues
+to Cloudflare must also receive its reply.
 
-When Cloudflare asks for consent, select only the SeeYouSunday account and
-allow account read, D1 read and offline access. Return to the same browser.
-Aico checks the account, database, owner, browser and one-use OAuth state.
-A restart or failed consent requires a fresh attempt. **Connect both** saves
-the permissions together so a failed connection leaves both unchanged.
+The site job can use the existing project login to read settings. Cloudflare
+grants D1 read on the selected account. Aico restricts database reads to the
+project's `DB` binding for the scheduled backup and verified local owner
+agents on that project. The hub checks the account, database, initiating
+browser and single-use OAuth state. Activating both saves them together.
+A failed callback saves neither. Aico reports only the failed step.
 
-Enabled access lasts until switched off. Turning a switch off stops new reads
-and cancels pending consent for that reader. It leaves the provider login
-intact. If the project target changes, stop the previous access before connecting
-the new target. Check the job results and an isolated restore separately.
-The fixed job names and scopes live in `native/cloudflare/profiles.json`.
-The hub resolves the database from the registered project using
-`packages/web-server/data/cloudflare-readers.json`.
+For separate access use `--reader metadata` or `--reader d1`. Append `--off`
+to request that one be stopped. Turning it off cancels outstanding consent
+for the reader and stops new reads while leaving the provider login intact.
+A scheduled backup reuses the saved login and does not request a daily tap.
+The fixed jobs and scopes live in `native/cloudflare/profiles.json`. The hub
+resolves the target using `packages/web-server/data/cloudflare-readers.json`.
 
 For the existing terminal alternative, use the applicable commands in a local
 owner terminal outside an agent session.

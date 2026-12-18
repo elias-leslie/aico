@@ -5,7 +5,7 @@
     "keepReleases": 3,
     "rootSources": ["package.json", "package-lock.json", "tsconfig.base.json", "vendor"],
     "unitSources": {
-      "aico-web.service": ["packages/web-frontend"],
+      "aico-web.service": ["packages/web-frontend", "native/cloudflare"],
       "aico-jobs.service": [
         "packages/web-server",
         "packages/checks",
@@ -47,7 +47,13 @@
       "AICO_DEPLOY_ROOT"
     ],
     "installedOps": "~/.local/lib/aico/ops",
-    "cliSources": ["packages", "native/st-sdk", "native/service-tools", "native/host-steward"],
+    "cliSources": [
+      "packages",
+      "native/st-sdk",
+      "native/service-tools",
+      "native/host-steward",
+      "native/cloudflare"
+    ],
     "rootInstall": {
       "sources": ["native/host-steward"],
       "installer": "/usr/local/lib/host-steward/install-signed.py",

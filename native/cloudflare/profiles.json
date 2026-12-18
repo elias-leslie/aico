@@ -6,7 +6,8 @@
     "registration_endpoint": "https://mcp.cloudflare.com/register",
     "authorization_endpoint": "https://mcp.cloudflare.com/authorize",
     "token_endpoint": "https://mcp.cloudflare.com/token",
-    "scope": "offline_access account:read d1.read"
+    "scope": "offline_access account:read d1.read",
+    "identityScope": "user:read"
   },
   "grantSocket": "/run/host-steward/grants.sock",
   "personal": {

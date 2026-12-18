@@ -142,7 +142,7 @@ async function start() {
 it('requires a registered Access owner, the correct host and origin, and a matching server-side DB binding', async () => {
   user = { ...identity, mode: 'local' }
   hostname = 'localhost'
-  expect(await list()).toEqual({ readers: [], ownerUrl: origin + '/logins' })
+  expect(await list()).toEqual({ readers: [], ownerUrl: origin + '/grants' })
   expect((await post(d1)).status).toBe(403)
   hostname = host
   expect((await post(metadata, 'https://other.test')).status).toBe(403)
@@ -197,7 +197,7 @@ it('binds the callback to the initiating owner and browser, with a one-use state
   expect(provider).toHaveBeenCalledTimes(1)
   const result = await complete()
   expect(result.status).toBe(303)
-  expect(result.headers.get('location')).toBe('/logins?cloudflare=connected')
+  expect(result.headers.get('location')).toBe('/grants?cloudflare=connected')
   expect(result.headers.get('referrer-policy')).toBe('no-referrer')
   expect((await complete()).headers.get('location')).toContain('failed')
   expect((await list()).readers).toMatchObject([{ ...destination, metadata: false, d1: true }])
@@ -227,10 +227,10 @@ it('does not store denied, replaced, widened, or retargeted approvals', async ()
   provider.mockResolvedValueOnce(
     Response.json({ ...issued, scope: 'offline_access account:read d1.read d1.write' }),
   )
-  expect((await third()).headers.get('location')).toContain('failed')
+  expect((await third()).headers.get('location')).toBe('/grants?cloudflare=failed-permissions')
   const fourth = await start()
   config(database.replace('1', '3'))
-  expect((await fourth()).headers.get('location')).toContain('failed')
+  expect((await fourth()).headers.get('location')).toBe('/grants?cloudflare=failed-target')
   expect(store.list(owner)).toEqual([])
 })
 it('a stop during registration or exchange wins and no late grant is saved', async () => {
@@ -278,6 +278,22 @@ function saveMetadata() {
     owner,
   )
 }
+it('checks the saved settings login before asking for any combined approval', async () => {
+  user = { ...identity, mode: 'local' }
+  for (const problem of ['missing', 'wrong account']) {
+    if (problem === 'wrong account')
+      store.set(
+        oauth,
+        JSON.stringify({ profile: project, account_id: 'b'.repeat(32) }),
+        { kind: 'tool login' },
+        owner,
+      )
+    expect((await list()).readers[0]).toMatchObject({ metadataReady: false })
+    expect((await post({ ...d1, reader: 'both' })).status).toBe(409)
+    expect(hostCall).not.toHaveBeenCalled()
+    expect(provider).not.toHaveBeenCalled()
+  }
+})
 it('waits for one signed decision bound to this browser and both exact readers, then requires provider consent', async () => {
   saveMetadata()
   const cookie = await localRequest()
@@ -306,9 +322,26 @@ it('waits for one signed decision bound to this browser and both exact readers, 
       redirect: 'manual',
       headers: { cookie: approved.headers.get('set-cookie')!.split(';')[0]! },
     })
+  provider.mockResolvedValueOnce(
+    Response.json({ ...issued, scope: 'offline_access user:read account:read d1.read' }),
+  )
   expect((await finish()).headers.get('location')).toContain('connected')
   expect((await finish()).headers.get('location')).toContain('failed')
   expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
+})
+it('only reports the failed step when exchange, account verification or saving fails', async () => {
+  const first = await start()
+  provider.mockRejectedValueOnce(new Error('sensitive provider details'))
+  expect((await first()).headers.get('location')).toBe('/grants?cloudflare=failed-exchange')
+  const second = await start()
+  provider.mockResolvedValueOnce(Response.json(issued)).mockRejectedValueOnce(new Error('private'))
+  expect((await second()).headers.get('location')).toBe('/grants?cloudflare=failed-account')
+  const third = await start()
+  vi.spyOn(LoginStore.prototype, 'deposit').mockImplementationOnce(() => {
+    throw new Error('private failure')
+  })
+  expect((await third()).headers.get('location')).toBe('/grants?cloudflare=failed-save')
+  expect(store.list(owner)).toEqual([])
 })
 it.each(['denied', 'expired', 'revoked', 'used', 'approved'])(
   'refuses an unconsumed or invalid host decision %s',
@@ -386,4 +419,61 @@ it('a local settings change in another tab does not overwrite a D1 callback cook
   expect(callbackResult.headers.get('set-cookie')).not.toContain(approvalCookie.split('=')[0])
   expect((await confirm(cookie)).status).toBe(200)
   expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
+})
+
+it('local ST requests only start a signed prompt, then the approving browser owns consent', async () => {
+  saveMetadata()
+  user = { ...identity, mode: 'local' }
+  const ask = (extra = {}, headers = {}) =>
+    local(base + path + '/request', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ project, reader: 'both', enabled: true, ...extra }),
+    })
+  expect((await ask()).status).toBe(403)
+  hostname = '127.0.0.1:3002'
+  expect((await ask({}, { origin })).status).toBe(403)
+  expect((await ask({}, { 'x-forwarded-for': '127.0.0.1' })).status).toBe(403)
+  expect((await ask({ account })).status).toBe(400)
+  expect((await ask({ project: 'unknown' })).status).toBe(409)
+  user = { ...identity, mode: 'local', role: 'collaborator' }
+  expect((await ask()).status).toBe(403)
+  user = { ...identity, mode: 'local' }
+  expect(hostCall).not.toHaveBeenCalled()
+  const res = await ask()
+  expect(await res.json()).toEqual({ url: origin + '/grants?request=' + id })
+  expect(res.headers.has('set-cookie')).toBe(false)
+  expect((await confirm('')).status).toBe(403)
+  hostname = host
+  user = { ...identity, email: 'second@example.test' }
+  expect((await confirm('')).status).toBe(403)
+  user = identity
+  hostCall.mockResolvedValueOnce({ state: 'pending' })
+  expect(await (await confirm('')).json()).toEqual({ pending: true })
+  expect(provider).not.toHaveBeenCalled()
+  expect((await list()).readers[0]).toMatchObject({
+    metadataReady: true,
+    metadata: false,
+    d1: false,
+  })
+  const decision = await confirm('')
+  const auth = new URL(((await decision.json()) as { authorize: string }).authorize)
+  expect((await confirm('')).status).toBe(403)
+  const finish = (cookie: string) =>
+    local(base + callback + '?state=' + auth.searchParams.get('state') + '&code=synthetic', {
+      headers: { cookie },
+      redirect: 'manual',
+    })
+  expect((await finish('')).headers.get('location')).toContain('failed-browser')
+  provider.mockResolvedValueOnce(
+    Response.json({ ...issued, scope: 'user:read offline_access d1.read account:read' }),
+  )
+  expect(
+    (await finish(decision.headers.get('set-cookie')!.split(';')[0]!)).headers.get('location'),
+  ).toBe('/grants?cloudflare=connected')
+  expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
+  hostname = 'localhost'
+  user = { ...identity, mode: 'local' }
+  expect(await (await ask()).json()).toEqual({ ok: true })
+  expect(hostCall.mock.calls.filter(([msg]) => msg.op === 'backup-approval')).toHaveLength(1)
 })

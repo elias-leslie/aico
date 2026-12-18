@@ -23,6 +23,7 @@ import {
   SectionHead,
 } from '../settings/kit'
 import { ApprovalKeySettings, GrantDecision } from './ApprovalKeys'
+import { ReaderConsent } from './ReaderConsent'
 
 const GRANTS_KEY = ['grants']
 /** A request can arrive or run out while the page is open. */
@@ -91,6 +92,7 @@ export function GrantsPage() {
       ? null
       : new URLSearchParams(window.location.search).get('request'),
   )
+  const [approvedHere, setApprovedHere] = useState<string | null>(null)
   const found = data?.requests.some((row) => row.id === linked)
   useEffect(() => {
     if (linked && found)
@@ -124,6 +126,9 @@ export function GrantsPage() {
         </button>
       </SectionHead>
 
+      <ReaderConsent
+        request={data?.requests.find((r) => r.id === (approvedHere ?? linked))}
+      />
       {query.isError && (
         <Notice
           failed
@@ -163,6 +168,7 @@ export function GrantsPage() {
                   linked={linked === item.request.id}
                   busy={revoking === item.request.id}
                   used={grantUseLine(item, uses, now)}
+                  onDecision={() => setApprovedHere(item.request.id)}
                   onEnd={() => void end(item)}
                 />
               ))
@@ -199,12 +205,14 @@ function GrantRow({
   busy,
   used,
   onEnd,
+  onDecision,
 }: {
   item: GrantItem
   linked: boolean
   busy: boolean
   /** How it was used, folded into one line. */
   used: string | null
+  onDecision?: () => void
   onEnd: () => void
 }) {
   const { request } = item
@@ -221,7 +229,14 @@ function GrantRow({
       {used && <small>{used}</small>}
       {item.live ? (
         <Actions>
-          {item.kind === 'waiting' && <GrantDecision request={request} />}
+          {item.kind === 'waiting' && (
+            <GrantDecision
+              request={request}
+              onDecision={
+                request.grant === 'cloudflare-backups' ? onDecision : undefined
+              }
+            />
+          )}
           <button
             type="button"
             className="lantern-btn small"

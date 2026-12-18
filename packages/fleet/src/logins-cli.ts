@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { fstatSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { localBackendPort } from '@aico/shared/data-dir'
 import { probeLoginPage } from './login-probe'
 import {
   LOGIN_KINDS,
@@ -67,6 +69,10 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   rotate NAME                         replace through hidden input or stdin (not a key or tool login)
   get NAME                            only to an owner-only file; never a session log
   run --with NAME[=ENV] ... -- CMD      inject into one command's environment
+  request-read --project PROJECT [--reader both|metadata|d1] [--off]
+                                      Ask the owner to approve Cloudflare backup access in Aico.
+                                      Defaults to both readers. To stop one, specify metadata or d1
+                                      with --off. No token input or direct access.
   project-read NAME --project PROJECT [--off]
                                       owner on this hub only. Enable or stop the configured Cloudflare reader.
                                       For a new D1 reader add --account ID --database UUID and enter the
@@ -711,6 +717,66 @@ function requireReaderHub({ env, io }: LoginRun) {
     throw new LoginError('Use the project reader on its owner hub')
 }
 
+async function requestReader(run: LoginRun): Promise<number> {
+  requireReaderHub(run)
+  const { rest, env, io } = run
+  const { caller } = io
+  if (
+    caller.machine !== loginMachine() ||
+    loginPolicy.restrictedRoles.includes(caller.role.trim().toLowerCase()) ||
+    (caller.owner
+      ? caller.session
+      : !caller.personalOwnerAgent || !caller.session || !io.localSession?.(caller.session, env))
+  )
+    throw new LoginError('Request backup access from a local session on your personal Aico hub.')
+  const off = rest.at(-1) === '--off'
+  const f = flags(off ? rest.slice(0, -1) : rest, ['--project', '--reader'])
+  const project = one(f, '--project')
+  const reader = one(f, '--reader') ?? 'both'
+  const profiles: ProjectReader[] = (await cloudflareAdapter()).readerProfiles()
+  const configured = (d1: boolean) => profiles.some((r) => r.project === project && r.d1 === d1)
+  if (
+    !project ||
+    !['both', 'metadata', 'd1'].includes(reader) ||
+    (off && reader === 'both') ||
+    (reader !== 'd1' && !configured(false)) ||
+    (reader !== 'metadata' && !configured(true))
+  )
+    throw new LoginError(
+      'Use a configured project and reader. To stop one, specify metadata or d1.',
+    )
+
+  // The public host only verifies the approval link. Never send the request there.
+  const identity = fileURLToPath(new URL('../../../project.identity.json', import.meta.url))
+  const port = localBackendPort(env, identity)
+  const host = JSON.parse(readFileSync(env.AICO_IDENTITY_FILE || identity, 'utf8')).hosts
+    ?.browser_frontend
+  if (!port || typeof host !== 'string' || !/^[a-z0-9.-]+$/i.test(host))
+    throw new LoginError('Check the local Aico hub configuration.')
+  const response = await fetch(`http://127.0.0.1:${port}/api/logins/cloudflare/readers/request`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    redirect: 'error',
+    body: JSON.stringify({ project, reader, enabled: !off }),
+  })
+  if (!response.ok) throw new LoginError('Aico could not request backup access. Check Logins.')
+  const result = (await response.json()) as { url?: unknown; ok?: unknown } | null
+  if (result?.ok === true && result.url === undefined) {
+    io.out('Backup access is already configured as requested.\n')
+    return 0
+  }
+  const prefix = `https://${host.toLowerCase()}/grants?request=`
+  const url = result?.url
+  if (
+    typeof url !== 'string' ||
+    !url.startsWith(prefix) ||
+    !/^[a-f0-9]{32}$/.test(url.slice(prefix.length))
+  )
+    throw new LoginError('Aico did not return a valid owner approval link.')
+  io.out(`The owner can review this backup request in Aico.\n${url}\n`)
+  return 0
+}
+
 async function configureReader(run: LoginRun): Promise<number> {
   requireReaderHub(run)
   const { rest, io, store, output } = run
@@ -999,6 +1065,7 @@ const COMMANDS = new Map<string, (run: LoginRun) => Promise<number>>([
   ['rotate', saveLogin],
   ['get', getLogin],
   ['run', runWithLogin],
+  ['request-read', requestReader],
   ['project-read', configureReader],
   ['cloudflare-read', runCloudflareReader],
   ['grant', grantLogin],

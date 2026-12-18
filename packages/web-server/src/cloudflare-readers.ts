@@ -5,6 +5,7 @@ import { LoginStore, loginMachine, type ProjectReader } from '@aico/fleet/logins
 import { loginPeers } from '@aico/fleet/logins-client'
 import policy from '../data/cloudflare-readers.json' with { type: 'json' }
 import { type GrantCall, grantCall } from './grants'
+import { fromThisMachine } from './guard'
 import { objectBody, RAW, type RequestContext, type Router } from './http'
 import { HttpError } from './tether'
 
@@ -106,7 +107,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     enabled: boolean
   }
   const pending = new Map<string, Change & Binding & { state: Pending }>()
-  const approvals = new Map<string, Change & Binding & { id: string }>()
+  const approvals = new Map<string, Change & Binding & { id: string; fromAgent: boolean }>()
   const hostGrant = opts.grant ?? grantCall
   const owner = { owner: true, role: 'owner', machine: loginMachine() }
   // A local connection has no Access assertion. Its owner identity can only
@@ -125,7 +126,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
   function posting(ctx: RequestContext) {
     const email = onHub(ctx)
     if (!email || ctx.req.headers.origin !== origin)
-      throw new HttpError(403, 'Open Logins at the secure Aico address.')
+      throw new HttpError(403, 'Open the request at the secure Aico address.')
     return email
   }
   function overlap(a: Change, b: Change) {
@@ -148,7 +149,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       const flow = await adapter()
       const items = targets(opts, flow)
       if (!items.length) return { readers: [] }
-      if (!onHub(ctx)) return { ownerUrl: origin + '/logins', readers: [] }
+      if (!onHub(ctx)) return { ownerUrl: origin + '/grants', readers: [] }
       const logins = store()
       return {
         localApproval: ctx.user.mode === 'local',
@@ -162,6 +163,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
           return {
             ...t,
             metadata: !!metadata?.enabled,
+            metadataReady: !!metadata?.ready,
             d1: !!d1?.enabled,
             changed: !!(metadata?.changed || d1?.changed),
           }
@@ -217,92 +219,117 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       )
     }
   }
-  router.on(
-    'POST',
-    path,
-    async (ctx) => {
-      const email = posting(ctx)
-      const body = objectBody(await ctx.body())
-      const both = body.reader === 'both'
-      if (
-        Object.keys(body).some(
-          (k) => !['project', 'account', 'database', 'reader', 'enabled'].includes(k),
-        ) ||
-        (body.reader !== 'metadata' && body.reader !== 'd1' && !both) ||
-        typeof body.enabled !== 'boolean' ||
-        (both && !body.enabled)
-      )
-        throw new HttpError(400, 'Choose which backup access to change.')
-      const flow = await adapter()
-      const target = targets(opts, flow).find((t) => matches(t, body))
-      const profile = (d1: boolean) =>
-        flow.readerProfiles().find((r) => r.project === target?.project && r.d1 === d1)
-      const reader = profile(body.reader !== 'metadata')
-      const metadata = both ? profile(false) : undefined
-      if (!target || !reader || (both && !metadata)) throw stale()
-      const change = { target, reader, metadata, enabled: body.enabled }
-      // Claim this change before doing any asynchronous work. A later stop
-      // by any owner supersedes a pending enable on the same reader.
-      const replaced: string[] = []
-      for (const [who, previous] of approvals) {
-        if (who !== email && !overlap(previous, change)) continue
-        approvals.delete(who)
-        if (previous.id) replaced.push(previous.id)
-      }
-      const request = { ...change, id: '', ...binding() }
-      approvals.set(email, request)
-      if (replaced.length) {
-        try {
-          await Promise.all(replaced.map((id) => hostGrant({ op: 'revoke', id })))
-        } catch {
-          if (approvals.get(email) === request) approvals.delete(email)
-          throw new HttpError(503, 'Could not withdraw the earlier approval. Refresh Logins.')
-        }
-        if (approvals.get(email) !== request) throw stale()
-      }
-      if (ctx.user?.mode === 'cloudflare-access') {
-        approvals.delete(email)
-        return apply(ctx, email, flow, change)
-      }
-      const subjects = [
-        ...(!reader.d1 || both ? ['site settings for scheduled backups'] : []),
-        ...(reader.d1
-          ? [`D1 ${target.databaseName} for backups and verified local project agents`]
-          : []),
-      ].join(' and ')
-      const reason = `${target.label} · ${target.account.slice(0, 6)}…${target.account.slice(-4)}. ${change.enabled ? 'Allow' : 'Stop'} read-only access to ${subjects}.${change.enabled ? ' Until turned off in Logins.' : ''}`
+  async function requestChange(ctx: RequestContext, fromAgent: boolean) {
+    // The CLI can only propose a change. It never receives the OAuth URL,
+    // a browser cookie or authority to confirm a decision.
+    const caller = ctx.user
+    if (
+      fromAgent &&
+      (!origin ||
+        !fromThisMachine(ctx.req) ||
+        caller?.mode !== 'local' ||
+        !caller.multiUser ||
+        caller.role !== 'owner' ||
+        !caller.email)
+    )
+      throw new HttpError(403, 'Use the owner hub for this request.')
+    const email = fromAgent ? caller!.email : posting(ctx)
+    if (!email) throw new HttpError(403, 'An owner is required.')
+    const body = objectBody(await ctx.body())
+    const allowed = fromAgent
+      ? ['project', 'reader', 'enabled']
+      : ['project', 'account', 'database', 'reader', 'enabled']
+    const both = body.reader === 'both'
+    if (
+      Object.keys(body).some((k) => !allowed.includes(k)) ||
+      (body.reader !== 'metadata' && body.reader !== 'd1' && !both) ||
+      typeof body.enabled !== 'boolean' ||
+      (both && !body.enabled)
+    )
+      throw new HttpError(400, 'Choose which backup access to change.')
+    const flow = await adapter()
+    const target = targets(opts, flow).find((t) =>
+      fromAgent ? t.project === body.project : matches(t, body),
+    )
+    const profile = (d1: boolean) =>
+      flow.readerProfiles().find((r) => r.project === target?.project && r.d1 === d1)
+    const reader = profile(body.reader !== 'metadata')
+    const metadata = both ? profile(false) : undefined
+    if (!target || !reader || (both && !metadata)) throw stale()
+    const logins = store()
+    const site = metadata ?? (!reader.d1 ? reader : undefined)
+    if (body.enabled && site && !logins.projectReadState(site, owner, target).ready)
+      throw new HttpError(409, 'Check the existing site settings login for this account.')
+    const change = { target, reader, metadata, enabled: body.enabled }
+    if (
+      fromAgent &&
+      !pending.has(email) &&
+      !approvals.has(email) &&
+      [reader, ...(metadata ? [metadata] : [])].every((r) => {
+        const current = logins.projectReadState(r, owner, target)
+        return !current.changed && current.enabled === body.enabled
+      })
+    )
+      return { ok: true }
+    // Claim this change before doing any asynchronous work. A later stop
+    // by any owner supersedes a pending enable on the same reader.
+    const replaced: string[] = []
+    for (const [who, previous] of approvals) {
+      if (who !== email && !overlap(previous, change)) continue
+      approvals.delete(who)
+      if (previous.id) replaced.push(previous.id)
+    }
+    const request = { ...change, id: '', fromAgent, ...binding() }
+    approvals.set(email, request)
+    if (replaced.length) {
       try {
-        store() // Only a full owner hub can request an approval.
-        const approval = (await hostGrant({ op: 'backup-approval', reason })) as {
-          id: string
-          state: string
-          grant: string
-          reason: string
-        }
-        if (
-          !/^[a-f0-9]{32}$/.test(approval.id) ||
-          approval.state !== 'pending' ||
-          approval.grant !== 'cloudflare-backups' ||
-          approval.reason !== reason
-        )
-          throw new Error('Invalid receipt')
-        if (approvals.get(email) !== request) {
-          await hostGrant({ op: 'revoke', id: approval.id })
-          throw new Error('Superseded')
-        }
-        request.id = approval.id
-        bind(ctx, request)
-        return { approval }
+        await Promise.all(replaced.map((id) => hostGrant({ op: 'revoke', id })))
       } catch {
         if (approvals.get(email) === request) approvals.delete(email)
-        throw new HttpError(
-          503,
-          'Aico could not request owner approval. Check the approval service.',
-        )
+        throw new HttpError(503, 'Could not withdraw the earlier approval. Open a new request.')
       }
-    },
-    { ownerOnly: true },
-  )
+      if (approvals.get(email) !== request) throw stale()
+    }
+    if (!fromAgent && ctx.user?.mode === 'cloudflare-access') {
+      approvals.delete(email)
+      return apply(ctx, email, flow, change)
+    }
+    const subjects = [
+      ...(!reader.d1 || both ? ['site settings for scheduled backups'] : []),
+      ...(reader.d1
+        ? [`D1 ${target.databaseName} for backups and verified local project agents`]
+        : []),
+    ].join(' and ')
+    const reason = `${target.label} · ${target.account.slice(0, 6)}…${target.account.slice(-4)}. ${change.enabled ? 'Allow' : 'Stop'} read-only access to ${subjects}.${change.enabled ? ' Until turned off.' : ''}`
+    try {
+      const approval = (await hostGrant({ op: 'backup-approval', reason })) as {
+        id: string
+        state: string
+        grant: string
+        reason: string
+      }
+      if (
+        !/^[a-f0-9]{32}$/.test(approval.id) ||
+        approval.state !== 'pending' ||
+        approval.grant !== 'cloudflare-backups' ||
+        approval.reason !== reason
+      )
+        throw new Error('Invalid receipt')
+      if (approvals.get(email) !== request) {
+        await hostGrant({ op: 'revoke', id: approval.id })
+        throw new Error('Superseded')
+      }
+      request.id = approval.id
+      if (fromAgent) return { url: origin + '/grants?request=' + approval.id }
+      bind(ctx, request)
+      return { approval }
+    } catch {
+      if (approvals.get(email) === request) approvals.delete(email)
+      throw new HttpError(503, 'Aico could not request owner approval. Check the approval service.')
+    }
+  }
+  router.on('POST', path, (ctx) => requestChange(ctx, false), { ownerOnly: true })
+  router.on('POST', path + '/request', (ctx) => requestChange(ctx, true), { ownerOnly: true })
   router.on(
     'POST',
     path + '/confirm',
@@ -315,12 +342,15 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       )
         throw new HttpError(400, 'Invalid approval check.')
       const request = approvals.get(email)
-      if (!request?.id || request.id !== body.id || !bound(ctx, request))
-        throw new HttpError(403, 'Open the original approval in Logins.')
+      // Legacy browser requests must come from their original tab. For an ST
+      // request this is the first owner browser. The host must still confirm
+      // the signed decision, then bind Cloudflare consent to this browser.
+      if (!request?.id || request.id !== body.id || (!request.fromAgent && !bound(ctx, request)))
+        throw new HttpError(403, 'Open the original Aico request.')
       const id = request.id
       if (body.cancel) {
         approvals.delete(email)
-        bind(ctx, request, true)
+        if (!request.fromAgent) bind(ctx, request, true)
         await hostGrant({ op: 'revoke', id })
         return { canceled: true }
       }
@@ -334,7 +364,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
           throw new HttpError(409, 'The request was declined, canceled or expired.')
         return await apply(ctx, email, flow, request)
       } finally {
-        bind(ctx, request, true)
+        if (!request.fromAgent) bind(ctx, request, true)
       }
     },
     { ownerOnly: true },
@@ -346,11 +376,12 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     async (ctx) => {
       const email = onHub(ctx)
       if (!email) throw new HttpError(403, 'Return through the signed-in owner hub.')
-      const finish = (outcome: 'connected' | 'failed' | 'denied') => {
+      type Step = 'browser' | 'exchange' | 'permissions' | 'account' | 'target' | 'save'
+      const finish = (outcome: 'connected' | `failed-${Step}` | 'denied') => {
         ctx.res.writeHead(303, {
           'Cache-Control': 'no-store',
           'Referrer-Policy': 'no-referrer',
-          Location: `/logins?cloudflare=${outcome}`,
+          Location: `/grants?cloudflare=${outcome}`,
         })
         ctx.res.end()
         return RAW
@@ -362,27 +393,31 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         ctx.query.get('state') !== current.state.state ||
         !bound(ctx, current)
       )
-        return finish('failed')
+        return finish('failed-browser')
       // Consume before the first await. A revoke/replacement during the exchange also wins.
       const { state, target, reader } = current
-      if (!state.state) return finish('failed')
+      if (!state.state) return finish('failed-browser')
       current.state = { state: '' }
       bind(ctx, current, true)
+      let step: Step = 'exchange'
       try {
-        if (ctx.query.has('error')) return finish('denied')
+        if (ctx.query.has('error'))
+          return finish(ctx.query.get('error') === 'access_denied' ? 'denied' : 'failed-exchange')
         const code = ctx.query.get('code')
-        if (!code || ctx.query.getAll('code').length !== 1) return finish('failed')
+        if (!code || ctx.query.getAll('code').length !== 1) return finish('failed-exchange')
         const flow = await adapter()
         const serialized = await flow.finishD1Consent(state, code)
         const grant = JSON.parse(serialized)
+        if (!flow.isD1OAuthGrant(grant, reader.project)) return finish('failed-permissions')
+        step = 'target'
         if (
           pending.get(email) !== current ||
           !targets(opts, flow).some((t) => matches(t, target)) ||
-          !flow.isD1OAuthGrant(grant, reader.project) ||
           grant.account_id !== target.account ||
           grant.database_id !== target.database
         )
-          return finish('failed')
+          return finish('failed-target')
+        step = 'save'
         const value = Buffer.from(serialized)
         try {
           store().deposit(reader.name, value, 'tool login', owner, '', reader, current.metadata)
@@ -390,8 +425,13 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
           value.fill(0)
         }
         return finish('connected')
-      } catch {
-        return finish('failed')
+      } catch (error) {
+        // Only fixed, local stage names may leave this callback.
+        if (step === 'exchange' && error instanceof Error && 'code' in error) {
+          if (error.code === 'D1_PERMISSIONS') return finish('failed-permissions')
+          if (error.code === 'D1_ACCOUNT') return finish('failed-account')
+        }
+        return finish(`failed-${step}`)
       } finally {
         if (pending.get(email) === current) pending.delete(email)
       }

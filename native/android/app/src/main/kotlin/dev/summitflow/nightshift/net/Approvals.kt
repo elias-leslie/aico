@@ -69,8 +69,8 @@ class Approvals(
         if (state != expected) throw ApprovalError("No confirmation. Check the request on desktop.")
         return when {
             state == "denied" -> "Access denied."
-            // The minute is for the Logins tab to redeem this decision, not the reader's lifetime.
-            item.isBackupChange -> "Return to the Logins tab to finish. Access lasts until turned off."
+            // The minute is for the approval tab to redeem this decision, not the reader's lifetime.
+            item.isBackupChange -> "Return to Aico to finish. Enabled access lasts until turned off."
             else -> "Approved for ${item.minutes} min."
         }
     }

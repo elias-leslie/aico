@@ -21,7 +21,7 @@
     "worker-scripts": "Usage: st cloudflare worker-scripts --profile seeyousunday [--raw]\nList a page of Worker script metadata. Use api GET on the collection for pagination.",
     "worker-routes": "Usage: st cloudflare worker-routes --profile seeyousunday --zone DOMAIN [--raw]\nList a page of Worker route metadata. Use api GET on the collection for pagination.",
     "r2-buckets": "Usage: st cloudflare r2-buckets --profile seeyousunday [--raw]\nList a page of R2 bucket metadata. Use api GET on the collection for pagination.",
-    "d1-read": "Usage: st -P seeyousunday cloudflare d1-read --profile seeyousunday --database UUID\nPass one plain SELECT on stdin. Capture stdout privately as JSON with a results array. Use a dedicated D1 Read token configured by the owner with st logins project-read. No SQL arguments, personal profile, generic POST or write support.",
+    "d1-read": "Usage: st -P seeyousunday cloudflare d1-read --profile seeyousunday --database UUID\nPass one plain SELECT on stdin. Capture stdout privately as JSON with a results array. For new access, use st logins request-read --project seeyousunday --reader d1 on the owner hub and hand the owner the Aico approval link. No SQL arguments, personal profile, generic POST or write support.",
     "dns-change": "Usage: st cloudflare dns-change --profile seeyousunday --account ID --zone DOMAIN --name FQDN --from OLD --to NEW\nChange only the destination of one configured CNAME. Use full lowercase hostnames. Keep this command running for Aico approval. Check DNS if confirmation is lost."
   },
   "usage": [

@@ -52,7 +52,7 @@ env = []
 [kinds.cloudflare-backups]
 approval_tier = "routine"
 label = "Cloudflare backup settings"
-what = "one change in Aico Logins. Enabled readers stay on until you turn them off"
+what = "one backup access change. Enabled readers stay on until you turn them off"
 apply_minutes = 1
 env = []
 

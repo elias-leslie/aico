@@ -142,6 +142,12 @@ describe('unit selection from package cones', () => {
     expect(selection.auto).toEqual(['tether@default.service'])
   })
 
+  it('ships dynamically imported Cloudflare changes to the web service and CLI', () => {
+    const files = ['native/cloudflare/cloudflare.mjs']
+    expect(pick(files).restart).toContain('aico-web.service')
+    expect(touches(files, ops.deploy.cliSources)).toBe(true)
+  })
+
   it('no Tether change leaves Tether running', () => {
     const selection = pick(['packages/web-frontend/app/page.tsx'])
     expect(selection).toEqual({ restart: ['aico-web.service'], auto: [], stale: [] })

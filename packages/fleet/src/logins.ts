@@ -1017,7 +1017,19 @@ export class LoginStore {
     const index = this.read()
     const entry = index.entries.find((item) => item.name === reader.name)
     const grant = index.projectReads?.[reader.name]
+    // Check the existing site credential before sending the owner to Cloudflare.
+    // The same check runs in the transaction in case it changed during consent.
+    let ready = false
+    if (entry && !reader.d1) {
+      try {
+        this.readerBinding(entry, reader, target)
+        ready = true
+      } catch {
+        /* Unavailable credentials cannot be linked. */
+      }
+    }
     return {
+      ...(!reader.d1 && { ready }),
       present: Boolean(entry),
       changed: Boolean(
         grant &&
@@ -1070,6 +1082,29 @@ export class LoginStore {
     this.setReader(index, metadata, caller, true, target)
   }
 
+  private readerBinding(
+    entry: Login,
+    reader: ProjectReader,
+    target?: { account: string; database: string },
+  ) {
+    if (!this.eligibleReader(entry, reader))
+      throw new LoginError('This login is not eligible for project reads')
+    const saved = this.readerGrant(entry)
+    if (
+      target &&
+      (saved.profile !== reader.project ||
+        saved.account_id !== target.account ||
+        (reader.d1 && saved.database_id !== target.database))
+    )
+      throw new LoginError('This login is for a different project, account or database')
+    if (
+      typeof saved.account_id !== 'string' ||
+      (reader.d1 && typeof saved.database_id !== 'string')
+    )
+      throw new LoginError('Invalid reader binding')
+    return { account_id: saved.account_id, database_id: saved.database_id }
+  }
+
   private setReader(
     index: Index,
     reader: ProjectReader,
@@ -1081,20 +1116,8 @@ export class LoginStore {
     const entry = index.entries.find((e) => e.name === name)
     if (!entry) throw new LoginError('Project reader login not found')
     if (enabled) {
-      if (!this.eligibleReader(entry, reader))
-        throw new LoginError('This login is not eligible for project reads')
-      const saved = this.readerGrant(entry)
-      if (target) {
-        if (
-          saved.profile !== project ||
-          saved.account_id !== target.account ||
-          (d1 && saved.database_id !== target.database)
-        )
-          throw new LoginError('This login is for a different project, account or database')
-      }
+      const saved = this.readerBinding(entry, reader, target)
       index.projectReads ??= {}
-      if (typeof saved.account_id !== 'string' || (d1 && typeof saved.database_id !== 'string'))
-        throw new LoginError('Invalid reader binding')
       index.projectReads[name] = {
         ...reader,
         created: entry.created,

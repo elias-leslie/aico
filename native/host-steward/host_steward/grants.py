@@ -112,7 +112,7 @@ def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
     provider = ONE_SHOTS.get(req["grant"])
     reason = provider.NOTICE if provider else req["reason"]
     if req["grant"] == BACKUP:
-        reason = "Review the backup settings in Aico Logins."
+        reason = "Review the backup request in Aico."
     body = {
         "v": 1, "source": "aico", "kind": "info", "severity": "warning",
         "title": req["title"], "body": f"{reason} {where}",
@@ -255,7 +255,7 @@ class Grants:
                         "changed": "Verified the DNS change.",
                         "deployed": "Verified the production version now serving traffic.",
                         "reviewed": "GitHub accepted the production review. Check Actions for the release result.",
-                        "used": "Aico Logins received the approval. Check the settings there.",
+                        "used": "Aico received the approval. Check the requesting session for the result.",
                         "approved": "Checking the approved request." if one_use(r["grant"])
                                     else "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),
             "last_run": core.iso_time(now), "next_run": core.iso_time(now + self.cfg["refresh_seconds"] * 2),

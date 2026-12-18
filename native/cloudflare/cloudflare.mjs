@@ -171,6 +171,9 @@ const opaque = (s) => typeof s === 'string' && /^[!-~]+$/.test(s)
 export function isD1OAuthGrant(grant, project) {
   const scopes = typeof grant?.scope === 'string' ? grant.scope.split(/\s+/) : []
   const required = profiles.d1OAuth.scope.split(' ')
+  // Cloudflare can include its mandatory User Read baseline in the response
+  // even though the client requested only offline access, account and D1 read.
+  if (scopes.includes(profiles.d1OAuth.identityScope)) required.push(profiles.d1OAuth.identityScope)
   return readerProfiles().some((p) => p.project === project && p.d1) &&
     grant?.profile === project && d1Binding(grant.account_id, grant.database_id) &&
     !Object.hasOwn(grant, 'api_token') && Number.isFinite(grant.expires_at) &&
@@ -185,7 +188,8 @@ function readJson(raw) {
 
 function checkProfile(profile, data, flags) {
   if (profile.d1) {
-    if (!isD1OAuthGrant(data, profile.name)) throw new Error('Expected a read-only D1 grant.')
+    if (!isD1OAuthGrant(data, profile.name))
+      throw Object.assign(new Error('Expected a read-only D1 grant.'), { code: 'D1_PERMISSIONS' })
     return
   }
   if (!data || data.profile !== profile.name || (profile.name && !accountId(data.account_id)))
@@ -274,7 +278,14 @@ async function exchangeCode(profile, pending, code, meta) {
     ...(profile.d1 ? { database_id: pending.database_id } : {}),
   })
   checkProfile(profile, grant, {})
-  if (profile.name) await verifyAccount(profile, grant)
+  if (profile.name) {
+    try {
+      await verifyAccount(profile, grant)
+    } catch (error) {
+      if (!profile.d1) throw error
+      throw Object.assign(new Error('Could not verify access to only the requested account.'), { code: 'D1_ACCOUNT' })
+    }
+  }
   return grant
 }
 

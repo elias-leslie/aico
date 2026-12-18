@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { type LoginCaller, LoginStore, loginMachine } from './logins'
 import { type LoginsIo, runLogins } from './logins-cli'
 import { writePrivate } from './secret-files'
+import { fleetFile } from './settings'
 
 const project = 'seeyousunday'
 const database = '11111111-2222-3333-4444-555555555555'
@@ -80,6 +81,124 @@ async function provision() {
     code: 0,
   })
 }
+
+const ask = ['request-read', '--project', project]
+const localAgent = {
+  caller: { ...caller, project: 'aico', session: 'local', personalOwnerAgent: true },
+  localSession: () => true,
+}
+const approval = `https://hub.example/grants?request=${'b'.repeat(32)}`
+function configureHub() {
+  env.AICO_IDENTITY_FILE = join(home, 'identity.json')
+  env.AICO_WEB_URL = 'https://other.example'
+  env.AICO_API_BASE = 'https://other.example/api'
+  writePrivate(
+    env.AICO_IDENTITY_FILE,
+    JSON.stringify({ runtime: { backend_port: 3456 }, hosts: { browser_frontend: 'hub.example' } }),
+  )
+}
+
+it('requests a signed owner decision through the hub itself without sending credentials', async () => {
+  configureHub()
+  const input = vi.fn(async () => synthetic)
+  for (const [reader, enabled] of [
+    ['both', true],
+    ['metadata', true],
+    ['d1', true],
+    ['metadata', false],
+    ['d1', false],
+  ] as const) {
+    const args = reader === 'both' ? ask : [...ask, '--reader', reader]
+    request.mockResolvedValueOnce(Response.json({ url: approval, extra: synthetic }))
+    const result = await run(enabled ? args : [...args, '--off'], { ...localAgent, input })
+    expect(result.code).toBe(0)
+    expect(result.out).toContain(approval)
+    expect(request).toHaveBeenLastCalledWith(
+      'http://127.0.0.1:3456/api/logins/cloudflare/readers/request',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        redirect: 'error',
+        body: JSON.stringify({ project, reader, enabled }),
+      },
+    )
+  }
+  request.mockResolvedValueOnce(Response.json({ ok: true, extra: synthetic }))
+  const already = await run([...ask, '--reader', 'both'], { caller: owner, input })
+  expect(already.code).toBe(0)
+  expect(already.out).toMatch(/already configured/i)
+  expect(input).not.toHaveBeenCalled()
+  expect(store.audit(owner)).toEqual([])
+})
+
+it('rejects invalid options, unverified callers, shared hosts and workers before making any request', async () => {
+  configureHub()
+  for (const args of [
+    ['request-read'],
+    ['request-read', '--project', 'unknown'],
+    [...ask, '--project', project],
+    [...ask, '--off'],
+    [...ask, '--reader', 'both', '--off'],
+    [...ask, '--reader', 'd1', '--off', '--off'],
+    [...ask, '--reader', 'd1', '--reader', 'metadata'],
+    [...ask, '--reader', 'write'],
+    [...ask, '--account', account],
+    [...ask, '--database', database],
+    [...ask, '--url', 'https://other.example'],
+    [...ask, '--', 'extra'],
+  ])
+    expect((await run(args, localAgent)).code).toBe(1)
+  for (const override of [
+    { ...localAgent, localSession: () => false },
+    ...[
+      { collaborator: true },
+      { personalOwnerAgent: false },
+      { session: '' },
+      { role: 'hunting' },
+      { machine: 'remote' },
+    ].map((patch) => ({ ...localAgent, caller: { ...localAgent.caller, ...patch } })),
+  ])
+    expect((await run(ask, override)).code).toBe(1)
+  writePrivate(
+    fleetFile(env),
+    JSON.stringify({
+      machine: loginMachine(),
+      stateDir: home,
+      mode: 'worker',
+      allowlist: join(home, 'pins'),
+      listen: { address: '127.0.0.1', port: 11001 },
+      peers: [],
+      syncSocket: '/sync',
+      peerRoot: `/run/user/${process.getuid?.()}/aico/fleet`,
+    }),
+  )
+  expect((await run(ask, localAgent)).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('shows only the hub approval link and never provider responses, error details or query strings', async () => {
+  configureHub()
+  expect((await run(['request-read', '--help'])).out).toContain('request-read --project')
+  for (const url of [
+    approval.replace('https:', 'http:'),
+    approval.replace('hub.example', 'other.example'),
+    approval.replace('hub.example', 'me@hub.example'),
+    approval.replace('/grants', '/other'),
+    approval.slice(0, -1),
+    `${approval}&code=${synthetic}`,
+    `${approval}#${synthetic}`,
+  ]) {
+    request.mockResolvedValueOnce(Response.json({ url }))
+    expect((await run(ask, localAgent)).code).toBe(1)
+  }
+  request.mockResolvedValueOnce(
+    Response.json({ url: approval, detail: synthetic }, { status: 403 }),
+  )
+  request.mockResolvedValueOnce(new Response(synthetic))
+  request.mockResolvedValueOnce(Response.json({ ok: false, detail: synthetic }))
+  request.mockRejectedValueOnce(new Error(synthetic))
+  for (let i = 0; i < 4; i++) expect((await run(ask, localAgent)).code).toBe(1)
+})
 
 it('saves both reader bindings with one local deposit, keeps independent revocation and private access', () => {
   store.set(oauth, JSON.stringify(siteGrant), { kind: 'tool login' }, owner)

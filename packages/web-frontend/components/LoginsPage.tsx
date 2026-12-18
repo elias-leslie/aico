@@ -18,7 +18,6 @@ import {
   type Who,
 } from '@/lib/logins'
 import { AddLogin } from './AddLogin'
-import { CloudflareReaders } from './CloudflareReaders'
 import type { AccessChoices } from './LoginAccess'
 import { LoginRow } from './LoginRow'
 import {
@@ -243,7 +242,6 @@ export function LoginsPage() {
         />
       )}
       {data && !data.readOnly && <BrowserSessions />}
-      <CloudflareReaders logins={data} />
       <Block title="Coding agents">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Quiet>Coding-agent sign-ins live in Settings → AI providers.</Quiet>

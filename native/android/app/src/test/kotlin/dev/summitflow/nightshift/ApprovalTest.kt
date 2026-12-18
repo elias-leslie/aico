@@ -186,7 +186,7 @@ class ApprovalTest {
         assertThrows(ApprovalError::class.java) { client.registration("revoke") }
     }
 
-    @Test fun backupApprovalFinishesInLoginsInsteadOfGrantingTimedAccess() {
+    @Test fun backupApprovalFinishesInAicoInsteadOfGrantingTimedAccess() {
         val backup = row.copy(grant = "cloudflare-backups", minutes = 1)
         val proof = signed.replace("owner-chrome", "cloudflare-backups").replace("\"minutes\":10", "\"minutes\":1")
         assertArrayEquals(proof.toByteArray(), backup.challengeBytes(reply(proof), phone, key, "approve", expires - 1))
@@ -196,7 +196,7 @@ class ApprovalTest {
         }
         val signature = byteArrayOf(1, 2)
         val message = client.answer(backup, "approve", signature)
-        assertTrue(message.contains("Logins tab"))
+        assertTrue(message.contains("Return to Aico"))
         assertTrue(message.contains("until"))
         assertFalse(message.contains("min."))
         assertEquals("Access denied.", client.answer(backup, "deny", signature))
