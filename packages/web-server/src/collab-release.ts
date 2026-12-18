@@ -90,6 +90,7 @@ export interface AicoReleaseStatus {
   pinnedVersion: string | null
   canRollback: boolean
   busySessions: number
+  supportsLiveUpdate?: boolean
   detail: string
   checkedAt: string | null
   team: AicoTeamBaselineStatus | null
@@ -874,6 +875,7 @@ export function collabReleaseStatus(
     pinnedVersion: pin.pinnedVersion,
     canRollback,
     busySessions,
+    supportsLiveUpdate: installKind === 'collab-guest' && Boolean(installed),
     queuedInstall: queuedInstall?.id === installed ? null : queuedInstall,
     team,
     activeOp,
@@ -1295,7 +1297,10 @@ export async function dispatchCollabReleaseOp(
   ) {
     throw new HttpError(409, 'Updates are pinned. Unpin before updating or rolling back.')
   }
-  if ((action === 'update' || action === 'rollback') && status.busySessions > 0) {
+  if (
+    (action === 'rollback' || (action === 'update' && !status.supportsLiveUpdate)) &&
+    status.busySessions > 0
+  ) {
     throw new HttpError(
       409,
       `Finish ${status.busySessions} active session${status.busySessions === 1 ? '' : 's'} before ${action === 'update' ? 'updating' : 'rolling back'}`,

@@ -123,6 +123,7 @@ function summary(data: AicoReleaseStatus) {
     availableDigest,
     checkedAt,
     busySessions,
+    supportsLiveUpdate: data.supportsLiveUpdate === true,
     queuedInstall: queuedInstall ? { id: queuedInstall.id, digest: queuedInstall.digest } : null,
     activeOp: operation(activeOp),
   }

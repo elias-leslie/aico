@@ -334,15 +334,16 @@ it('dispatches detached systemd-run with exact trusted argv, never falls back on
     detail: 'Updated cleanly.',
   })
 
-  // Busy sessions block update/rollback with 409.
+  // The signed updater checks pane isolation. Rollback can restore an older supervisor.
   await expect(
-    dispatchCollabReleaseOp('update', {
+    dispatchCollabReleaseOp('rollback', {
       home,
       hostName: 'collab-nate-mbp',
       busySessions: 2,
       runSystemd: vi.fn(),
     }),
   ).rejects.toMatchObject({ status: 409 })
+  expect(collabReleaseStatus(home, { hostName: 'collab-nate-mbp' }).supportsLiveUpdate).toBe(true)
 
   // systemd-run failure returns 503 cleanly (NO child process fallback) and marks op.json failed.
   await expect(

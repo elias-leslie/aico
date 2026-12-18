@@ -76,7 +76,12 @@ if [[ -f "$HOME/fail" ]]; then rm "$HOME/fail"; exit 1; fi
 echo '{"service":"aico-web","status":"healthy","tether":{"status":"healthy"}}'`,
   )
   const tether = `#!/bin/bash
+if [[ "$*" == "--json sessions diagnostics abcd1234" ]]; then cat "$HOME/pane"; exit; fi
 [[ "$*" == "--json sessions list" ]] || exit 2
+if [[ -f "$HOME/pane" && ! -f "$HOME/busy" ]]; then
+  echo '{"items":[{"id":"abcd1234","status":"running","tmux":{"serverId":"unit","sessionId":"$1"}}]}'
+  exit
+fi
 if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"host":"peer","status":"running"},{"host":null,"status":"ended"}]}'; fi`
   put(join(home, '.local/bin/tether'), tether, 0o755)
   const src = (name, body, mode) => put(join(repo, name), body, mode)
@@ -504,6 +509,46 @@ it('defers both before and after building and recovers on failed health without 
   expect(run('update').detail).toContain('Stale')
   renameSync(channel, channel + '-offline')
   expect(run('update')).toMatchObject({ state: 'Offline', installed: first })
+}, 15000)
+
+it('updates over independent tmux panes, rechecks before switching and respects explicit idle installs', () => {
+  const { run, pack, enable, home, log } = fixture()
+  pack(1)
+  const first = enable().installed
+  pack(2)
+  const { availableDigest } = run('check')
+  const pane = (scopeUnit) =>
+    put(
+      join(home, 'pane'),
+      JSON.stringify({
+        ownership: { launchState: 'dispatched', scopeUnit },
+        tmux: {
+          session: '$1',
+          state: 'present',
+          server: {
+            id: 'unit',
+            kind: 'managed',
+            runtimeState: 'reachable',
+            scopeUnit: 'aico-tmux-server-unit.service',
+          },
+        },
+      }),
+    )
+  pane('tether@default.service')
+  expect(run('update')).toMatchObject({ state: 'Deferred', installed: first })
+  pane('tmux-spawn-example.scope')
+  put(join(home, 'race'), '')
+  expect(run('update').detail).toContain('during the build')
+  rmSync(join(home, 'race'))
+  rmSync(join(home, 'busy'))
+  expect(run('install-when-idle', '--digest', availableDigest).state).toBe('Deferred')
+  expect(run('timer').state).toBe('Deferred')
+  run('cancel-install', '--digest', availableDigest)
+  const live = run('update', '--digest', availableDigest)
+  expect(live.state).toBe('Current')
+  expect(live.installed).not.toBe(first)
+  expect(read(log)).not.toContain('stop ')
+  expect(run('rollback').state).toBe('Deferred')
 }, 15000)
 
 it('names the inactive unit after healthy web and Tether checks and restores the original install', () => {

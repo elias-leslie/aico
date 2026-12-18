@@ -187,14 +187,14 @@ export function AicoReleaseView({
     (release.state === 'Ready to update' ||
       deferredUpdate ||
       (isPinned && hasNewerAvailable))
-  const updateBlockedByBusy = release.busySessions > 0
+  const hasSessions = release.busySessions > 0
+  const updateBlockedByBusy = hasSessions && !release.supportsLiveUpdate
   const updateDisabled =
     controlsDisabled ||
     isPinned ||
     updateBlockedByBusy ||
     !release.availableDigest
-  const queueDigest =
-    updateBlockedByBusy && !isPinned && release.availableDigest
+  const queueDigest = hasSessions && !isPinned && release.availableDigest
   const showRollbackButton = !host && release.canRollback && !isPinned
 
   const openPinForm = () => {
@@ -637,7 +637,7 @@ export function AicoReleaseView({
           {showUpdateButton && queueDigest && (
             <button
               type="button"
-              className="lantern-btn small primary"
+              className={`lantern-btn small ${updateBlockedByBusy ? 'primary' : ''}`}
               disabled={controlsDisabled}
               onClick={() => {
                 setConfirmRollback(false)
@@ -652,7 +652,7 @@ export function AicoReleaseView({
             <button
               type="button"
               className="lantern-btn small ghost"
-              disabled={controlsDisabled || updateBlockedByBusy}
+              disabled={controlsDisabled || hasSessions}
               data-testid="aico-release-rollback"
               onClick={() => setConfirmRollback((prev) => !prev)}
             >
@@ -663,7 +663,7 @@ export function AicoReleaseView({
         </div>
       )}
 
-      {updateBlockedByBusy &&
+      {hasSessions &&
         !release.queuedInstall &&
         !isPinned &&
         (showUpdateButton || showRollbackButton) && (
@@ -672,7 +672,9 @@ export function AicoReleaseView({
             {release.busySessions === 1 ? 'session' : 'sessions'} including idle
             terminals.{' '}
             {showUpdateButton && queueDigest
-              ? 'Install when idle keeps them open and updates Aico after they close.'
+              ? release.supportsLiveUpdate
+                ? 'Aico checks that tmux can keep them running. Your view may reconnect briefly.'
+                : 'Install when idle keeps them open and updates Aico after they close.'
               : showRollbackButton
                 ? 'Roll back is available after they close.'
                 : 'Aico can update after they close.'}
@@ -694,7 +696,7 @@ export function AicoReleaseView({
             <button
               type="button"
               className="lantern-btn small danger"
-              disabled={controlsDisabled || updateBlockedByBusy}
+              disabled={controlsDisabled || hasSessions}
               data-testid="aico-release-rollback-confirm-btn"
               onClick={() => {
                 setConfirmRollback(false)

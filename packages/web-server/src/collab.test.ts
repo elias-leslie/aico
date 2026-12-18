@@ -2897,9 +2897,8 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         pinReason: null,
       })
 
-      // Busy session blocks immediate update but can schedule the selected signed release.
+      // A live session doesn't override the digest check or prevent an update.
       busyCount = 1
-      expect((await call('/api/collab/release/update', { method: 'POST' })).status).toBe(409)
       expect(
         (
           await call('/api/collab/release/install-when-idle', {
@@ -2916,8 +2915,8 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           })
         ).status,
       ).toBe(409)
-      busyCount = 0
       const updRes = await call('/api/collab/release/update', { method: 'POST' })
+      busyCount = 0
       expect(updRes.status).toBe(202)
       expect(await updRes.json()).toMatchObject({ op: { action: 'update', status: 'running' } })
       expect(systemdCalls.at(-1)?.argv).toContain('--service-type=exec')

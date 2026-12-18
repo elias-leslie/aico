@@ -456,13 +456,33 @@ def systemctl(*args, error=None):
                error=error or f"User systemd {args[0]} failed.")
 
 
-def busy():
+def independent_pane(row):
+    # Restarting SERVICES detaches viewers. Tether's managed tmux server
+    # and the program in its pane both live in separate systemd units.
+    target = row.get("tmux") or {}
+    if row.get("status") != "running" or not target.get("serverId") or not target.get("sessionId"):
+        return False
+    try:
+        info = json.loads(run(HOME / ".local/bin/tether", "--json", "sessions", "diagnostics", row["id"],
+                              error="Cannot verify session ownership."))
+        pane, owner = info["tmux"], info["ownership"]
+        server = pane["server"]
+        return (pane["state"] == "present" and pane["session"] == target["sessionId"]
+                and server["kind"] == "managed" and server["runtimeState"] == "reachable"
+                and server["id"] == target["serverId"] and owner["launchState"] == "dispatched"
+                and all(unit and unit not in SERVICES for unit in (server["scopeUnit"], owner["scopeUnit"])))
+    except ERRORS:
+        return False
+
+
+def busy(*, allow_tmux=False):
     result = json.loads(run(HOME / ".local/bin/tether", "--json", "sessions", "list",
                             error="Cannot check live Tether sessions."))
     require(isinstance(result.get("items"), list), "Cannot check live Tether sessions.")
     # Fleet adds remote sessions with a host name. The local descriptor
     # carries host: null. Unknown local states count as busy.
-    return any(not row.get("host") and row.get("status") != "ended" for row in result["items"])
+    return any(not row.get("host") and row.get("status") != "ended"
+               and not (allow_tmux and independent_pane(row)) for row in result["items"])
 
 
 def port():
@@ -782,8 +802,12 @@ def follow(action, active, temp, selected_digest=None):
     if action == "update" and queued:
         require(queued["digest"] == payload_digest, "Cancel the queued install before selecting a different release.")
         resume = True
-    if busy():
-        return "Deferred", available, "Waiting for live Tether sessions to finish."
+    # Honor an explicit idle install, including later timer ticks. Only
+    # normal upgrades of an existing signed install may reconnect live panes.
+    live_update = bool(current) and action == "update" and not resume
+    if busy(allow_tmux=live_update):
+        return "Deferred", available, ("Aico could not confirm every terminal can reconnect safely."
+                                       if live_update else "Waiting for live Tether sessions to finish.")
     asset = QUEUED_ASSET if resume else temp / "payload"
     if not resume:
         fetch(f"{sha}.tar.gz", asset)
@@ -801,7 +825,7 @@ def follow(action, active, temp, selected_digest=None):
         shutil.rmtree(root)
         raise
     try:
-        if busy():
+        if busy(allow_tmux=live_update):
             return "Deferred", available, "A session started during the build. Update deferred."
         # Re-check pin right before activation under the lock.
         if enforce_pin_unlocked("update") is not None:

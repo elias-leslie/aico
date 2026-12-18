@@ -72,6 +72,7 @@ export interface AicoReleaseStatus {
   pinnedVersion: string | null
   canRollback: boolean
   busySessions: number
+  supportsLiveUpdate?: boolean
   detail: string
   checkedAt: string | null
   team: AicoTeamBaselineStatus | null
@@ -203,6 +204,7 @@ export function normalizeAicoReleaseStatus(
     pinnedVersion:
       typeof raw?.pinnedVersion === 'string' ? raw.pinnedVersion : null,
     canRollback: Boolean(raw?.canRollback),
+    supportsLiveUpdate: raw?.supportsLiveUpdate === true,
     busySessions:
       typeof raw?.busySessions === 'number' && raw.busySessions > 0
         ? Math.floor(raw.busySessions)

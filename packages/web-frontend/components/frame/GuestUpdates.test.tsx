@@ -57,6 +57,7 @@ it('uses only the selected personal VM on the hub and queues the selected releas
       if (url === base + '/b')
         return Response.json({
           ...current,
+          supportsLiveUpdate: true,
           queuedInstall: queued ? { id: available, digest } : null,
         })
       if (init?.method === 'POST') {
@@ -79,7 +80,8 @@ it('uses only the selected personal VM on the hub and queues the selected releas
   expect(screen.queryByRole('button', { name: 'Install when idle' })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'b' }))
   expect(await screen.findByText('Aico · b')).toBeVisible()
-  expect(screen.getByTestId('aico-release-update')).toBeDisabled()
+  expect(screen.getByTestId('aico-release-update')).toBeEnabled()
+  expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent('tmux')
   fireEvent.click(
     screen.getByRole('button', { name: 'Check for Aico updates' }),
   )

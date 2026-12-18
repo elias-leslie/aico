@@ -214,6 +214,7 @@ describe('Own guest release controls', () => {
         installKind: 'collab-guest',
         state: 'Deferred',
         busySessions: 2,
+        supportsLiveUpdate: true,
         installed: '9-abcd',
         queuedInstall: { id: '11-dcba', digest },
         pinReason: 'private',
@@ -224,6 +225,7 @@ describe('Own guest release controls', () => {
     const result = await (await get()).json()
     expect(result).toMatchObject({
       busySessions: 2,
+      supportsLiveUpdate: true,
       installed: '9-abcd',
       queuedInstall: { digest },
       activeOp: { status: 'running' },
