@@ -186,6 +186,23 @@ class ApprovalTest {
         assertThrows(ApprovalError::class.java) { client.registration("revoke") }
     }
 
+    @Test fun backupApprovalFinishesInLoginsInsteadOfGrantingTimedAccess() {
+        val backup = row.copy(grant = "cloudflare-backups", minutes = 1)
+        val proof = signed.replace("owner-chrome", "cloudflare-backups").replace("\"minutes\":10", "\"minutes\":1")
+        assertArrayEquals(proof.toByteArray(), backup.challengeBytes(reply(proof), phone, key, "approve", expires - 1))
+        val client = Approvals("abc".toByteArray()) { _, body ->
+            val state = if (body.str("decision") == "approve") "approved" else "denied"
+            ApiResult.Ok(parseObject("""{"state":"$state"}"""))
+        }
+        val signature = byteArrayOf(1, 2)
+        val message = client.answer(backup, "approve", signature)
+        assertTrue(message.contains("Logins tab"))
+        assertTrue(message.contains("until"))
+        assertFalse(message.contains("min."))
+        assertEquals("Access denied.", client.answer(backup, "deny", signature))
+        assertEquals("Approved for 10 min.", client.answer(row, "approve", signature))
+    }
+
     @Test fun sendsDecisionOnceAndRequiresConfirmation() {
         var calls = 0
         val client = Approvals("abc".toByteArray()) { path, body ->

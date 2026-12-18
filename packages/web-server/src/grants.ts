@@ -24,7 +24,7 @@ interface GrantView {
   labels: Record<string, string>
 }
 export type GrantCall = (msg: Record<string, unknown>) => Promise<unknown>
-const grantCall: GrantCall = (msg) =>
+export const grantCall: GrantCall = (msg) =>
   new Promise((resolve, reject) => {
     const socket = createConnection(
       process.env.AICO_GRANTS_SOCKET || '/run/host-steward/grants.sock',

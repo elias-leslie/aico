@@ -4,7 +4,7 @@ Open **Agent access requests → Approval keys and phones** at the secure Aico a
 
 | Request | Approval options |
 | --- | --- |
-| Test, Chrome, email, individual DNS changes, GitHub production reviews, Worker releases and [signed collaborator updates](../../native/host-steward/collab-release.md) | Enrolled Android biometrics, a registered passkey or security key, or the desktop tray |
+| Test, Chrome, email, individual DNS changes, a [Cloudflare backup setting change](cloudflare-profiles.md#local-project-backup-readers), GitHub production reviews, Worker releases and [signed collaborator updates](../../native/host-steward/collab-release.md) | Enrolled Android biometrics, a registered passkey or security key, or the desktop tray |
 | GitHub admin, up to five minutes | Verified YubiKey by USB or NFC in the browser, or the desktop tray |
 | Trust a new phone, passkey or YubiKey | Desktop tray only |
 

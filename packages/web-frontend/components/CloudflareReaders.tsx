@@ -1,7 +1,10 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { GrantPrompt } from '@/lib/approval-keys'
+import { SESSION_REFRESH_MS } from '@/lib/hooks/use-terminal-sessions'
 import { api, type Data } from '@/lib/logins'
+import { GrantDecision } from './grants/ApprovalKeys'
 import { Notice, Quiet, Switch } from './settings/kit'
 import kit from './settings/kit.module.css'
 
@@ -20,8 +23,18 @@ interface Project {
 interface Readers {
   readers: Project[]
   ownerUrl?: string
+  localApproval?: boolean
 }
 
+type Approval = GrantPrompt & { mobile_approval: boolean }
+type Choice = 'metadata' | 'd1' | 'both'
+type Change = { target: Project; reader: Choice; enabled: boolean }
+type Reply =
+  | { ok: true }
+  | { authorize: string }
+  | { approval: Approval }
+  | { pending: true }
+  | { canceled: true }
 function httpsUrl(value: string) {
   const url = URL.parse(value)
   return url?.protocol === 'https:' && !url.username && !url.password
@@ -58,7 +71,24 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
   const [notice, setNotice] = useState<ReturnType<typeof consentResult>>()
   const [saving, setSaving] = useState(false)
   const [loading, setLoading] = useState(true)
-  const focused = useRef<HTMLInputElement | null>(null)
+  const focused = useRef<HTMLElement | null>(null)
+  const [waiting, setWaiting] = useState<
+    (Change & { approval: Approval }) | null
+  >(null)
+  const checking = useRef(false)
+  const cancelRequested = useRef(false)
+  const section = useRef<HTMLElement>(null)
+  const linked = useRef(false)
+  useEffect(() => {
+    if (
+      data &&
+      !linked.current &&
+      (window.location.hash === '#cloudflare-backups' || notice)
+    ) {
+      linked.current = true
+      section.current?.scrollIntoView?.({ block: 'nearest' })
+    }
+  }, [data, notice])
 
   // Disabling a switch drops keyboard focus. Restore it unless the owner moved on.
   useEffect(() => {
@@ -92,53 +122,106 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
     }
   }, [logins, saving])
 
-  async function change(
-    target: Project,
-    reader: 'metadata' | 'd1',
-    enabled: boolean,
-  ) {
-    const { project, account, database } = target
-    if (document.activeElement instanceof HTMLInputElement)
-      focused.current = document.activeElement
-    setSaving(true)
-    setNotice(undefined)
-    try {
-      const result = await api<{ ok: true } | { authorize: string }>(path, {
-        project,
-        account,
-        database,
-        reader,
-        enabled,
-      })
-      if ('authorize' in result) {
-        const url = httpsUrl(result.authorize)
-        if (
-          reader === 'd1' &&
-          enabled &&
-          url?.origin === 'https://mcp.cloudflare.com' &&
-          url.pathname === '/authorize'
-        ) {
-          window.location.assign(url.href)
-          // Back from the consent page may restore this document from the browser cache.
-          window.addEventListener('pageshow', () => setSaving(false), {
-            once: true,
-          })
-          return
-        }
-        setNotice({
-          text: 'Aico blocked an unexpected Cloudflare approval link.',
-          failed: true,
+  const finish = useCallback((change: Change, result?: Reply) => {
+    if (result && 'pending' in result) return
+    if (result && 'approval' in result) {
+      setWaiting({ ...change, approval: result.approval })
+      return
+    }
+    setWaiting(null)
+    if (result && 'authorize' in result) {
+      const url = httpsUrl(result.authorize)
+      if (
+        change.reader !== 'metadata' &&
+        change.enabled &&
+        url?.origin === 'https://mcp.cloudflare.com' &&
+        url.pathname === '/authorize'
+      ) {
+        window.addEventListener('pageshow', () => setSaving(false), {
+          once: true,
         })
-      } else if (result.ok !== true) throw new Error()
-    } catch {
+        window.location.assign(url.href)
+        return
+      }
       setNotice({
-        text: `Could not confirm the change for ${target.label}. Check the saved project login and account before trying again.`,
+        text: 'Aico blocked an unexpected Cloudflare approval link.',
+        failed: true,
+      })
+    } else if (result && 'canceled' in result) {
+      setNotice({ text: 'Approval request canceled.' })
+    } else if (!result || !('ok' in result) || !result.ok) {
+      setNotice({
+        text: `Could not confirm the change for ${change.target.label}. Check the saved switches and try again.`,
         failed: true,
       })
     }
     setLoading(true)
     setSaving(false)
+  }, [])
+
+  async function change(target: Project, reader: Choice, enabled: boolean) {
+    const { project, account, database } = target
+    if (document.activeElement instanceof HTMLElement)
+      focused.current = document.activeElement
+    setSaving(true)
+    setNotice(undefined)
+    const result = await api<Reply>(path, {
+      project,
+      account,
+      database,
+      reader,
+      enabled,
+    }).catch(() => undefined)
+    finish({ target, reader, enabled }, result)
   }
+
+  // A decision can arrive from a different device. Only the initiating tab
+  // continues into Cloudflare, with the cookie set for this request.
+  const check = useCallback(
+    async (cancel = false) => {
+      if (!waiting) return
+      if (checking.current) {
+        if (cancel) cancelRequested.current = true
+        return
+      }
+      checking.current = true
+      const confirm = (stop: boolean) =>
+        api<Reply>(path + '/confirm', {
+          id: waiting.approval.id,
+          ...(stop ? { cancel: true } : {}),
+        })
+      try {
+        const result = await confirm(cancel)
+        // A click can arrive while a visibility or timer check is in flight.
+        const stop = cancelRequested.current && 'pending' in result
+        finish(waiting, stop ? await confirm(true) : result)
+      } catch {
+        setWaiting(null)
+        setNotice({
+          text: 'Approval was declined, expired or could not be verified. Check the switches before trying again.',
+          failed: true,
+        })
+        setLoading(true)
+        setSaving(false)
+      } finally {
+        cancelRequested.current = false
+        checking.current = false
+      }
+    },
+    [finish, waiting],
+  )
+  useEffect(() => {
+    if (!waiting) return
+    const refresh = () => {
+      if (!document.hidden) void check()
+    }
+    const timer = window.setInterval(refresh, SESSION_REFRESH_MS)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [check, waiting])
 
   if (!logins || logins.readOnly) return null
   if (!data)
@@ -150,20 +233,21 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
   // The unverified view receives the owner link without any project details.
   if (data.ownerUrl === undefined && !data.readers?.length) return null
   const owner = data.ownerUrl ? httpsUrl(data.ownerUrl) : null
-  // On the office network the public name can resolve to the local hub.
-  // Retrying the same origin never reaches Cloudflare Access.
   const localRoute = owner && owner.origin === window.location.origin
   return (
-    <section className={kit.group} aria-label="Cloudflare backups">
+    <section
+      ref={section}
+      id="cloudflare-backups"
+      className={kit.group}
+      aria-label="Cloudflare backups"
+    >
       <h3 className="lantern-sec">Cloudflare backups</h3>
       {data.ownerUrl !== undefined ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {localRoute ? (
             <Quiet>
-              This browser connected locally. To verify your owner sign-in, turn
-              off Wi-Fi on your phone and open{' '}
-              <strong className="break-all">{owner.host}/logins</strong> in your
-              phone browser. Choose Cloudflare backups.
+              Refresh Logins to check whether this hub can request owner
+              approval.
             </Quiet>
           ) : (
             <Quiet>
@@ -180,11 +264,40 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
         <>
           {notice && <Notice failed={notice.failed}>{notice.text}</Notice>}
           <Quiet>
-            Metadata lets scheduled backups on this hub read site settings. D1
-            lets backups and your verified local project agents run SELECT
-            queries only on the database shown. Cloudflare may ask you to
-            approve D1.
+            Scheduled backups can read DNS, access rules and Worker settings.
+            Database access lets scheduled backups and verified local project
+            agents read the D1 database shown. Both permissions stay on until
+            you switch them off.
           </Quiet>
+          {data.localApproval && !waiting && (
+            <Quiet>
+              Confirm changes here with an enrolled key, in the Aico tray or on
+              your paired phone.
+            </Quiet>
+          )}
+          {waiting && (
+            <div className="flex flex-col gap-2 px-1.5 py-2">
+              <strong role="status">Waiting for owner approval</strong>
+              <span className={kit.name}>{waiting.approval.reason}</span>
+              <Quiet>
+                Use your key here, the desktop tray or your paired phone. Keep
+                this tab open to finish.
+              </Quiet>
+              <div className="flex flex-wrap gap-2">
+                <GrantDecision
+                  request={waiting.approval}
+                  onDecision={() => void check()}
+                />
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  onClick={() => void check(true)}
+                >
+                  Cancel request
+                </button>
+              </div>
+            </div>
+          )}
           <ul className={kit.rows}>
             {data.readers.map((target) => (
               <li key={target.project} className={kit.row}>
@@ -200,7 +313,13 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
                       {' · D1 '}
                       {target.databaseName}
                     </span>
-                    <span className={kit.meta}>{target.database}</span>
+                    <details className={kit.meta}>
+                      <summary className="cursor-pointer">
+                        Account and database IDs
+                      </summary>
+                      <div>{target.account}</div>
+                      <div>{target.database}</div>
+                    </details>
                     {target.changed && (
                       <Notice failed>
                         The project target changed. Switch off the previous
@@ -210,23 +329,40 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
                   </div>
                   <fieldset
                     aria-label={target.label}
-                    className="flex flex-wrap gap-x-4"
+                    className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2"
                   >
                     <Switch
                       showLabel
-                      label="Metadata"
+                      label="Site settings"
                       checked={target.metadata}
                       busy={saving || loading}
                       onChange={(on) => void change(target, 'metadata', on)}
                     />
                     <Switch
                       showLabel
-                      label="D1"
+                      label="Database (D1)"
                       checked={target.d1}
                       busy={saving || loading}
                       onChange={(on) => void change(target, 'd1', on)}
                     />
+                    {!target.metadata && !target.d1 && !target.changed && (
+                      <button
+                        className="lantern-btn small primary"
+                        type="button"
+                        disabled={saving || loading}
+                        onClick={() => void change(target, 'both', true)}
+                      >
+                        Connect both
+                      </button>
+                    )}
                   </fieldset>
+                  {!target.d1 && !waiting && (
+                    <Quiet>
+                      Cloudflare may ask for approval. Select only the project
+                      account and allow account read, D1 read and offline
+                      access.
+                    </Quiet>
+                  )}
                 </div>
               </li>
             ))}

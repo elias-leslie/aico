@@ -67,6 +67,11 @@ class Approvals(
         val expected = if (decision == "approve") "approved" else "denied"
         val state = request("answer", item, decision, signature).str("state")
         if (state != expected) throw ApprovalError("No confirmation. Check the request on desktop.")
-        return if (state == "approved") "Approved for ${item.minutes} min." else "Access denied."
+        return when {
+            state == "denied" -> "Access denied."
+            // The minute is for the Logins tab to redeem this decision, not the reader's lifetime.
+            item.isBackupChange -> "Return to the Logins tab to finish. Access lasts until turned off."
+            else -> "Approved for ${item.minutes} min."
+        }
     }
 }

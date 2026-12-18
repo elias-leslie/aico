@@ -45,7 +45,13 @@ function shortLabel(key: ApprovalKey, fallback = 'Key') {
   return `${key.name || fallback} · ${key.fingerprint.slice(-6)}`
 }
 
-export function GrantDecision({ request }: { request: Request }) {
+export function GrantDecision({
+  request,
+  onDecision,
+}: {
+  request: Request
+  onDecision?: () => void
+}) {
   const hardware = request.approval_tier === 'hardware_key'
   const query = useKeys(request.mobile_approval === true || hardware)
   const client = useQueryClient()
@@ -97,6 +103,7 @@ export function GrantDecision({ request }: { request: Request }) {
     setBusy(decision)
     try {
       await decideInBrowser(rp, keys, prompt, decision)
+      onDecision?.()
     } catch (e) {
       setError(failure(e))
     } finally {

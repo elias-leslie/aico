@@ -58,6 +58,7 @@ data class Item(
     /** Keep the push receipt id for acknowledgements. Only navigation uses the live approval's id. */
     val openId: String get() = approvalId?.takeIf(GRANT_ID::matches)?.let { "a:$it" } ?: id
     val grantId: String? get() = if (id.startsWith("a:")) id.drop(2).takeIf(GRANT_ID::matches) else null
+    val isBackupChange: Boolean get() = grant == "cloudflare-backups"
 
     /** The encrypted push keeps its receipt id. The paired question link identifies the live card. */
     fun questionRow(origins: List<String>): String? {

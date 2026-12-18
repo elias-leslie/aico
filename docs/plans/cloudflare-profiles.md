@@ -49,29 +49,34 @@ Host attribution identifies an Aico agent from process ancestry. The kernel peer
 
 ## Local project backup readers
 
-The SeeYouSunday backup runs on the owner hub. Its two readers are off until the
-owner enables them. After deployment, open **Logins → Cloudflare backups** on
-the signed-in owner hub. Check the SeeYouSunday account and the database
-bound to `DB`. **Metadata** enables the existing project login for the
-site settings backup. **D1** opens Cloudflare consent on the first connection.
-Select only the displayed account and approve offline access, account read and
-D1 read. Aico checks the account, saves the grant locally and restricts queries
-to the displayed database. No token copying or terminal commands are needed.
+Open [Cloudflare backups in Logins](https://aico.summitflow.dev/logins#cloudflare-backups)
+on your usual connection. Check the project account and database. Choose
+**Connect both** or change the two switches individually.
 
-Each switch shows permission on this hub. A successful backup still needs
-separate verification by the project job. Switching off stops new reads and
-cancels pending D1 consent for that reader. It leaves the provider grant intact.
-If the project target changes, stop old access. Aico refuses to reuse the old
-login for another account or database.
+- **Site settings** lets the scheduled site backup use the existing project
+  login for read-only settings such as DNS, Access rules and Worker metadata.
+- **Database (D1)** lets the scheduled database backup and verified local
+  project agents read the database bound to `DB`. Cloudflare grants D1 read
+  for the selected account. Aico restricts queries to the displayed database.
 
-A local or unverified page cannot authorize a reader. If the public host resolves
-to the workstation on the office network, open the same Logins page in the
-phone browser on mobile data with Wi-Fi off. Keep that connection through
-Cloudflare consent and the return to Aico. The callback must return
-to the same signed-in owner and browser. Aico keeps the one-use state and PKCE
-verifier in memory. After a restart or failed consent, start again from Logins.
+On the local network confirm the change with a registered key in the browser,
+the Aico tray or an enrolled phone that supports approvals. Keep the Logins tab
+open. The signature authorizes one specific change. The same browser has one
+minute to claim it. The signed-in owner coming through Cloudflare Access can
+already manage these switches directly. A raw local URL links to the secure hub.
+
+When Cloudflare asks for consent, select only the SeeYouSunday account and
+allow account read, D1 read and offline access. Return to the same browser.
+Aico checks the account, database, owner, browser and one-use OAuth state.
+A restart or failed consent requires a fresh attempt. **Connect both** saves
+the permissions together so a failed connection leaves both unchanged.
+
+Enabled access lasts until switched off. Turning a switch off stops new reads
+and cancels pending consent for that reader. It leaves the provider login
+intact. If the project target changes, stop the previous access before connecting
+the new target. Check the job results and an isolated restore separately.
 The fixed job names and scopes live in `native/cloudflare/profiles.json`.
-The hub resolves the configured DB from the registered project using
+The hub resolves the database from the registered project using
 `packages/web-server/data/cloudflare-readers.json`.
 
 For the existing terminal alternative, use the applicable commands in a local

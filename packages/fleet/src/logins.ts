@@ -713,7 +713,9 @@ export class LoginStore {
     caller: LoginCaller,
     notes = '',
     reader?: ProjectReader,
+    metadata?: ProjectReader,
   ): void {
+    if (metadata && !reader) throw new LoginError('A combined approval needs a D1 reader')
     if (reader && (!caller.owner || !reader.d1 || reader.name !== name || kind === 'password'))
       throw new LoginError('Only the owner can bind a new D1 reader')
     if (
@@ -780,14 +782,19 @@ export class LoginStore {
           index.localDeposits.push(name)
           this.record(index, caller, 'deposit', name, false, 'Local, owner only')
           if (reader) {
+            const saved = this.parseReaderGrant(value)
+            if (
+              saved.profile !== reader.project ||
+              typeof saved.account_id !== 'string' ||
+              !saved.account_id ||
+              typeof saved.database_id !== 'string' ||
+              !saved.database_id
+            )
+              throw new LoginError('Invalid reader binding')
+            const target = { account: saved.account_id, database: saved.database_id }
+            if (metadata) this.addMetadata(index, caller, reader, metadata, target)
             index.projectReads ??= {}
-            const saved = JSON.parse(value.toString())
-            index.projectReads[name] = {
-              ...reader,
-              created,
-              account: saved.account_id,
-              database: saved.database_id,
-            }
+            index.projectReads[name] = { ...reader, created, ...target }
             this.record(
               index,
               caller,
@@ -1035,45 +1042,74 @@ export class LoginStore {
     caller: LoginCaller,
     enabled: boolean,
     target?: { account: string; database: string },
+    metadata?: ProjectReader,
   ) {
     this.owner(caller)
-    const { name, project, job, d1 } = reader
     if (caller.collaborator || caller.machine !== this.node)
       throw new LoginError('Use the owner hub')
     this.change((index) => {
-      const entry = index.entries.find((e) => e.name === name)
-      if (!entry) throw new LoginError('Project reader login not found')
-      if (enabled) {
-        if (!this.eligibleReader(entry, reader))
-          throw new LoginError('This login is not eligible for project reads')
-        const saved = this.readerGrant(entry)
-        if (target) {
-          if (
-            saved.profile !== project ||
-            saved.account_id !== target.account ||
-            (d1 && saved.database_id !== target.database)
-          )
-            throw new LoginError('This login is for a different project, account or database')
-        }
-        index.projectReads ??= {}
-        if (typeof saved.account_id !== 'string' || (d1 && typeof saved.database_id !== 'string'))
-          throw new LoginError('Invalid reader binding')
-        index.projectReads[name] = {
-          ...reader,
-          created: entry.created,
-          account: saved.account_id,
-          ...(d1 && { database: saved.database_id as string }),
-        }
-      } else if (index.projectReads) delete index.projectReads[name]
-      this.record(
-        index,
-        caller,
-        'scope',
-        name,
-        false,
-        `${enabled ? 'Allow' : 'Stop'} project reader ${project} for ${job}`,
-      )
+      if (metadata) {
+        if (!enabled || !target) throw new LoginError('Choose a database to enable both readers')
+        this.addMetadata(index, caller, reader, metadata, target)
+      }
+      this.setReader(index, reader, caller, enabled, target)
     })
+  }
+
+  // Pair only the saved site login on the same account. Both scopes and their audit
+  // rows share the D1 transaction, including rollback if publishing the new file fails.
+  private addMetadata(
+    index: Index,
+    caller: LoginCaller,
+    reader: ProjectReader,
+    metadata: ProjectReader,
+    target: { account: string; database: string },
+  ) {
+    if (!reader.d1 || metadata.d1 !== false || reader.project !== metadata.project)
+      throw new LoginError('Choose the D1 and settings readers for one project')
+    this.setReader(index, metadata, caller, true, target)
+  }
+
+  private setReader(
+    index: Index,
+    reader: ProjectReader,
+    caller: LoginCaller,
+    enabled: boolean,
+    target?: { account: string; database: string },
+  ) {
+    const { name, project, job, d1 } = reader
+    const entry = index.entries.find((e) => e.name === name)
+    if (!entry) throw new LoginError('Project reader login not found')
+    if (enabled) {
+      if (!this.eligibleReader(entry, reader))
+        throw new LoginError('This login is not eligible for project reads')
+      const saved = this.readerGrant(entry)
+      if (target) {
+        if (
+          saved.profile !== project ||
+          saved.account_id !== target.account ||
+          (d1 && saved.database_id !== target.database)
+        )
+          throw new LoginError('This login is for a different project, account or database')
+      }
+      index.projectReads ??= {}
+      if (typeof saved.account_id !== 'string' || (d1 && typeof saved.database_id !== 'string'))
+        throw new LoginError('Invalid reader binding')
+      index.projectReads[name] = {
+        ...reader,
+        created: entry.created,
+        account: saved.account_id,
+        ...(d1 && { database: saved.database_id as string }),
+      }
+    } else if (index.projectReads) delete index.projectReads[name]
+    this.record(
+      index,
+      caller,
+      'scope',
+      name,
+      false,
+      `${enabled ? 'Allow' : 'Stop'} project reader ${project} for ${job}`,
+    )
   }
 
   private readerEntry(index: Index, reader: ProjectReader, caller: LoginCaller): Login {
@@ -1137,12 +1173,20 @@ export class LoginStore {
     )
   }
 
+  private parseReaderGrant(value: Buffer): Record<string, unknown> {
+    try {
+      const grant = JSON.parse(value.toString())
+      if (grant && typeof grant === 'object') return grant
+    } catch {
+      // A JSON syntax error can quote the credential.
+    }
+    throw new LoginError('Invalid project reader login')
+  }
+
   private readerGrant(entry: Login): Record<string, unknown> {
     const value = privateFile(join(this.folder, entry.file))
     try {
-      return JSON.parse(value.toString())
-    } catch {
-      throw new LoginError('Invalid project reader login')
+      return this.parseReaderGrant(value)
     } finally {
       value.fill(0)
     }

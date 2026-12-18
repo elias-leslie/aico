@@ -71,6 +71,87 @@ def test_request_tap_signed_approval_use_log_and_revoke(service):
         svc.handle({"op": "use", "id": rid}, svc.owner)
 
 
+def backup(svc, reason="Allow site settings and directory reads until switched off."):
+    return svc.handle({"op": "backup-approval", "reason": reason}, svc.owner)
+
+
+def confirm(svc, rid):
+    return svc.handle({"op": "backup-confirm", "id": rid}, svc.owner)["state"]
+
+
+def test_backup_approval_is_exact_and_consumed_once_even_under_contention(service):
+    svc, key, clock, _, rows = service
+    reason = "Read site settings for " + "a" * 300 + " and the directory."
+    card = backup(svc, reason)
+    rid = card["id"]
+    assert card == {"id": rid, "title": "Change Cloudflare backup access?", "agent": "Aico Logins",
+                    "reason": reason, "grant": "cloudflare-backups", "mobile_approval": True,
+                    "minutes": 1, "state": "pending", "expires": int(clock[0] + svc.cfg["request_seconds"])}
+    assert confirm(svc, rid) == "pending"
+    assert svc.handle({"op": "ask", "id": rid}, svc.owner)["lead"] == reason
+    assert svc.handle(signed(svc, key, rid), svc.owner)["state"] == "approved"
+    svc.publish()
+    assert "open until" not in rows[-1]["meaning"]
+    assert not svc.public()["grants"]
+    assert "open until" not in grants_cli.summary(svc.public())
+    with pytest.raises(ValueError, match="no open grant"):
+        svc.handle({"op": "use", "id": rid}, svc.owner)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(confirm(svc, rid))) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(results) == ["confirmed", "used"]
+    assert [e["event"] for e in svc.public()["uses"]].count("use") == 1
+    assert confirm(grants.Grants(svc.cfg, now=svc.now), rid) == "used"
+
+
+def test_backup_request_rejects_substitution_and_test_access(service):
+    svc = service[0]
+    for reason in ("", " ", "hidden\ntext", "a\0b", "a\u202eb", None, []):
+        with pytest.raises(ValueError):
+            backup(svc, reason)
+    with pytest.raises(ValueError):
+        request(svc, "cloudflare-backups")
+    with pytest.raises(ValueError):
+        svc.handle({"op": "backup-approval", "reason": "test", "minutes": 60}, svc.owner)
+    assert not svc.public()["requests"]
+    rid = backup(svc)["id"]
+    with pytest.raises(ValueError):
+        svc.handle({"op": "test-approve", "id": rid}, 0)
+    other = request(svc, "test")
+    svc.handle({"op": "test-approve", "id": other}, 0)
+    for match in ({"id": other}, {"kind": "cloudflare-backups"}, {"id": rid, "kind": "test"}):
+        with pytest.raises(ValueError):
+            svc.handle({"op": "backup-confirm", **match}, svc.owner)
+    assert confirm(svc, rid) == "pending"
+
+
+@pytest.mark.parametrize("state", ["denied", "expired", "revoked"])
+def test_backup_confirmation_fails_closed(service, state):
+    svc, key, clock, *_ = service
+    rid = backup(svc)["id"]
+    svc.handle(signed(svc, key, rid, "deny" if state == "denied" else "approve"), svc.owner)
+    if state == "expired":
+        clock[0] += 60
+    if state == "revoked":
+        svc.handle({"op": "revoke", "id": rid}, svc.owner)
+    assert confirm(svc, rid) == state
+
+
+def test_backup_phone_approval_is_bound_to_enrollment(service):
+    svc, desktop, *_ = service
+    key = ec.generate_private_key(ec.SECP256R1())
+    fields = phone_fields(key)
+    enroll(svc, desktop, fields)
+    rid = backup(svc)["id"]
+    yes = phone_answer(svc, key, fields, rid)
+    assert phone_call(svc, fields, "answer", **yes)["state"] == "approved"
+    phone_call(svc, fields, "revoke")
+    assert confirm(svc, rid) == "revoked"
+
+
 def test_assertions_bind_request_decision_and_replay_counter(service):
     svc, key, _, _, _ = service
     a, b = request(svc), request(svc)

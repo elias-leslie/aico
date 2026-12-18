@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { type LoginCaller, LoginStore, loginMachine } from './logins'
 import { type LoginsIo, runLogins } from './logins-cli'
+import { writePrivate } from './secret-files'
 
 const project = 'seeyousunday'
 const database = '11111111-2222-3333-4444-555555555555'
@@ -20,6 +21,11 @@ const query = ['cloudflare-read', 'd1-read', '--profile', project, '--database',
 const sql =
   "SELECT name FROM sqlite_schema WHERE name = 'a;it''s--text' UNION ALL SELECT json_object('a', t.a) FROM (SELECT a FROM t ORDER BY a) t;"
 const synthetic = 'synthetic-read-token'
+const target = { account, database }
+const directory = { name, job, project, d1: true }
+const metadata = { name: oauth, project, job: 'seeyousunday-sites', d1: false }
+const siteGrant = { profile: project, account_id: account, access_token: synthetic }
+const directoryGrant = Buffer.from(JSON.stringify({ ...siteGrant, database_id: database }))
 const success = {
   success: true,
   result: [
@@ -74,6 +80,88 @@ async function provision() {
     code: 0,
   })
 }
+
+it('saves both reader bindings with one local deposit, keeps independent revocation and private access', () => {
+  store.set(oauth, JSON.stringify(siteGrant), { kind: 'tool login' }, owner)
+  store.deposit(name, directoryGrant, 'tool login', owner, '', directory, metadata)
+  for (const reader of [directory, metadata]) {
+    expect(store.projectReadState(reader, owner, target).enabled).toBe(true)
+    expect(() => store.value(reader.name, caller)).toThrow()
+    expect(store.audit(owner)).toContainEqual(
+      expect.objectContaining({ action: 'scope', name: reader.name, actor: 'owner' }),
+    )
+  }
+  expect(JSON.stringify(store.snapshot('mirror', true))).not.toContain('projectReads')
+  store.projectRead(directory, owner, false)
+  expect(store.projectReadState(metadata, owner, target).enabled).toBe(true)
+  store.projectRead(metadata, owner, false)
+  store.projectRead(directory, owner, true, target, metadata)
+  for (const reader of [directory, metadata])
+    expect(store.projectReadState(reader, owner, target).enabled).toBe(true)
+})
+
+it('leaves both readers untouched if the saved settings login is missing or for another account', async () => {
+  const deposit = () =>
+    store.deposit(name, directoryGrant, 'tool login', owner, '', directory, metadata)
+  expect(deposit).toThrow()
+  store.set(
+    oauth,
+    JSON.stringify({ ...siteGrant, account_id: 'b'.repeat(32) }),
+    { kind: 'tool login' },
+    owner,
+  )
+  expect(deposit).toThrow()
+  expect(store.projectReadState(directory, owner, target).present).toBe(false)
+  await provision()
+  store.projectRead(directory, owner, false)
+  const before = store.audit(owner)
+  expect(() => store.projectRead(directory, owner, true, target, metadata)).toThrow()
+  expect(store.audit(owner)).toEqual(before)
+  for (const reader of [directory, metadata])
+    expect(store.projectReadState(reader, owner, target).enabled).toBe(false)
+})
+
+it('requires an explicit matching D1 and settings pair for enabling only', () => {
+  store.set(oauth, JSON.stringify(siteGrant), { kind: 'tool login' }, owner)
+  expect(() =>
+    store.deposit(name, directoryGrant, 'tool login', owner, '', undefined, metadata),
+  ).toThrow()
+  for (const invalid of [directory, { ...metadata, project: 'other' }])
+    expect(() =>
+      store.deposit(name, directoryGrant, 'tool login', owner, '', directory, invalid),
+    ).toThrow()
+  const wrong = Buffer.from(
+    JSON.stringify({ ...siteGrant, profile: 'other', database_id: database }),
+  )
+  expect(() => store.deposit(name, wrong, 'tool login', owner, '', directory, metadata)).toThrow()
+  store.deposit(name, directoryGrant, 'tool login', owner, '', directory)
+  for (const invalid of [
+    () => store.projectRead(directory, owner, false, target, metadata),
+    () => store.projectRead(directory, owner, true, undefined, metadata),
+    () => store.projectRead(metadata, owner, true, target, directory),
+    () => store.projectRead(directory, owner, true, { ...target, database: 'other' }, metadata),
+    () => store.projectRead(directory, caller, true, target, metadata),
+    () => store.projectRead(directory, { ...owner, machine: 'other' }, true, target, metadata),
+  ])
+    expect(invalid).toThrow()
+  expect(store.projectReadState(directory, owner, target).enabled).toBe(true)
+  expect(store.projectReadState(metadata, owner, target).enabled).toBe(false)
+})
+
+it('rolls back both reader scopes and their audit if a new D1 file loses the publish race', () => {
+  store.set(oauth, JSON.stringify(siteGrant), { kind: 'tool login' }, owner)
+  const before = store.audit(owner)
+  const racing = new LoginStore(env, () => {
+    writePrivate(join(store.folder, `.deposit-${name}`), 'independent')
+    return '2026-12-18T00:00:00Z'
+  })
+  expect(() =>
+    racing.deposit(name, directoryGrant, 'tool login', owner, '', directory, metadata),
+  ).toThrow('never replaced')
+  expect(store.audit(owner)).toEqual(before)
+  expect(store.projectReadState(directory, owner, target).present).toBe(false)
+  expect(store.projectReadState(metadata, owner, target).enabled).toBe(false)
+})
 it('requires explicit owner setup, prompts only for a valid binding, never overwrites or repurposes a login', async () => {
   const input = vi.fn(async () => synthetic)
   for (const args of [

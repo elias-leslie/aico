@@ -49,6 +49,13 @@ label = "Cloudflare DNS"
 what = "one CNAME destination change"
 env = []
 
+[kinds.cloudflare-backups]
+approval_tier = "routine"
+label = "Cloudflare backup settings"
+what = "one change in Aico Logins. Enabled readers stay on until you turn them off"
+apply_minutes = 1
+env = []
+
 [cloudflare]
 profile = "seeyousunday"
 credential = "cloudflare-dns.json"

@@ -37,6 +37,14 @@ const identity: RequestUser = {
   permissions: resolvePermissions('owner'),
 }
 const local = globalThis.fetch
+const id = 'd'.repeat(32)
+const hostCall = vi.fn(async (msg: Record<string, unknown>) => {
+  if (msg.op === 'backup-approval')
+    return { id, state: 'pending', grant: 'cloudflare-backups', reason: msg.reason }
+  if (msg.op === 'backup-confirm') return { state: 'confirmed' }
+  if (msg.op === 'revoke') return { revoked: 1 }
+  throw new Error('unexpected call')
+})
 const token = 'test-private-fixture'
 const issued = { access_token: token, refresh_token: 'test-refresh', expires_in: 3600 }
 let home: string,
@@ -81,6 +89,7 @@ beforeEach(async () => {
   const router = new Router()
   registerCloudflareReaders(router, {
     env,
+    grant: hostCall,
     publicHost: host,
     project: (id) => (id === project ? { name: 'Example', root_path: home } : null),
   })
@@ -94,6 +103,7 @@ beforeEach(async () => {
   if (!address || typeof address === 'string') throw new Error('Missing address')
   base = 'http://127.0.0.1:' + address.port
   provider.mockReset()
+  hostCall.mockReset()
   vi.stubGlobal('fetch', provider)
 })
 afterEach(async () => {
@@ -131,8 +141,13 @@ async function start() {
 }
 it('requires a registered Access owner, the correct host and origin, and a matching server-side DB binding', async () => {
   user = { ...identity, mode: 'local' }
+  hostname = 'localhost'
   expect(await list()).toEqual({ readers: [], ownerUrl: origin + '/logins' })
   expect((await post(d1)).status).toBe(403)
+  hostname = host
+  expect((await post(metadata, 'https://other.test')).status).toBe(403)
+  expect((await post({ ...d1, reader: 'both', enabled: false })).status).toBe(400)
+  expect(hostCall).not.toHaveBeenCalled()
   user = undefined
   expect((await post(d1)).status).toBe(403)
   user = { ...identity, role: 'collaborator' }
@@ -231,4 +246,144 @@ it('a stop during registration or exchange wins and no late grant is saved', asy
   })
   expect((await complete()).headers.get('location')).toContain('failed')
   expect(store.list(owner)).toEqual([])
+})
+
+const confirm = (cookie: string, body: object = { id }) =>
+  local(base + path + '/confirm', {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/json', cookie },
+    body: JSON.stringify(body),
+  })
+async function localRequest(body: object = { ...d1, reader: 'both' }) {
+  user = { ...identity, mode: 'local' }
+  expect(await list()).toMatchObject({ localApproval: true, readers: [destination] })
+  const result = await post(body)
+  expect(result.status).toBe(200)
+  expect(await result.json()).toMatchObject({ approval: { id } })
+  expect(provider).not.toHaveBeenCalled()
+  const cookie = result.headers.get('set-cookie') || ''
+  expect(cookie).toContain('Secure; HttpOnly; SameSite=Lax; Path=/')
+  return cookie.split(';')[0]!
+}
+function saveMetadata() {
+  store.set(
+    oauth,
+    JSON.stringify({
+      profile: project,
+      account_id: account,
+      access_token: token,
+      scope: 'account:read',
+    }),
+    { kind: 'tool login' },
+    owner,
+  )
+}
+it('waits for one signed decision bound to this browser and both exact readers, then requires provider consent', async () => {
+  saveMetadata()
+  const cookie = await localRequest()
+  const reason = String(hostCall.mock.calls[0]?.[0].reason)
+  for (const fact of ['Example', 'pilot', 'D1', 'site settings', 'agents'])
+    expect(reason).toContain(fact)
+  expect((await confirm('')).status).toBe(403)
+  expect((await confirm(cookie, { id, reader: 'metadata' })).status).toBe(400)
+  expect((await confirm(cookie, { id: 'f'.repeat(32) })).status).toBe(403)
+  user = { ...identity, role: 'collaborator' }
+  expect((await confirm(cookie)).status).toBe(403)
+  user = { ...identity, mode: 'local', email: 'changed@example.test' }
+  expect((await confirm(cookie)).status).toBe(403)
+  user = { ...identity, mode: 'local' }
+  expect(hostCall).toHaveBeenCalledTimes(1)
+  hostCall.mockResolvedValueOnce({ state: 'pending' })
+  expect(await (await confirm(cookie)).json()).toEqual({ pending: true })
+  expect(provider).not.toHaveBeenCalled()
+  const approved = await confirm(cookie)
+  const url = new URL(((await approved.json()) as { authorize: string }).authorize)
+  expect((await confirm(cookie)).status).toBe(403)
+  expect((await list()).readers[0]).toMatchObject({ metadata: false, d1: false })
+  const state = url.searchParams.get('state')
+  const finish = () =>
+    local(base + callback + '?state=' + state + '&code=mock', {
+      redirect: 'manual',
+      headers: { cookie: approved.headers.get('set-cookie')!.split(';')[0]! },
+    })
+  expect((await finish()).headers.get('location')).toContain('connected')
+  expect((await finish()).headers.get('location')).toContain('failed')
+  expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
+})
+it.each(['denied', 'expired', 'revoked', 'used', 'approved'])(
+  'refuses an unconsumed or invalid host decision %s',
+  async (state) => {
+    saveMetadata()
+    const cookie = await localRequest(metadata)
+    hostCall.mockResolvedValueOnce({ state })
+    expect((await confirm(cookie)).status).toBe(409)
+    expect((await confirm(cookie)).status).toBe(403)
+    expect((await list()).readers[0]?.metadata).toBe(false)
+    expect(provider).not.toHaveBeenCalled()
+  },
+)
+it('cancels through the bound browser and rejects a changed target after approval', async () => {
+  const cookie = await localRequest(d1)
+  expect((await confirm(cookie, { id, cancel: true })).status).toBe(200)
+  expect(hostCall).toHaveBeenCalledWith({ op: 'revoke', id })
+  expect((await confirm(cookie)).status).toBe(403)
+  const next = await localRequest(d1)
+  config(database.replace('1', '3'))
+  expect((await confirm(next)).status).toBe(409)
+  expect(provider).not.toHaveBeenCalled()
+})
+it('keeps remote owner access direct, cancels a pending combined grant on either stop and leaves both off', async () => {
+  saveMetadata()
+  const res = await post({ ...d1, reader: 'both' })
+  const url = new URL(((await res.json()) as { authorize: string }).authorize)
+  expect((await post({ ...metadata, enabled: false })).status).toBe(200)
+  const finish = await local(
+    base + callback + '?state=' + url.searchParams.get('state') + '&code=mock',
+    { redirect: 'manual', headers: { cookie: res.headers.get('set-cookie')!.split(';')[0]! } },
+  )
+  expect(finish.headers.get('location')).toContain('failed')
+  expect((await list()).readers[0]).toMatchObject({ metadata: false, d1: false })
+  expect(hostCall).not.toHaveBeenCalled()
+})
+
+it('a different owner stopping site access supersedes an older combined local approval', async () => {
+  saveMetadata()
+  const cookie = await localRequest()
+  user = { ...identity, email: 'other@example.test' }
+  expect((await post({ ...metadata, enabled: false })).status).toBe(200)
+  user = { ...identity, mode: 'local' }
+  expect((await confirm(cookie)).status).toBe(403)
+  expect(provider).not.toHaveBeenCalled()
+  expect((await list()).readers[0]?.metadata).toBe(false)
+})
+it('a slower replacement cannot override a newer stop while revocation is in flight', async () => {
+  saveMetadata()
+  await localRequest(metadata)
+  hostCall.mockImplementationOnce(async () => {
+    user = identity
+    expect((await post({ ...metadata, enabled: false })).status).toBe(200)
+    return { revoked: 1 }
+  })
+  expect((await post(metadata)).status).toBe(409)
+  expect(hostCall.mock.calls.filter(([msg]) => msg.op === 'backup-approval')).toHaveLength(1)
+  expect((await list()).readers[0]?.metadata).toBe(false)
+})
+it('a local settings change in another tab does not overwrite a D1 callback cookie', async () => {
+  saveMetadata()
+  const d1Result = await post(d1)
+  const url = new URL(((await d1Result.json()) as { authorize: string }).authorize)
+  const providerCookie = d1Result.headers.get('set-cookie')!.split(';')[0]!
+  user = { ...identity, mode: 'local' }
+  const approval = await post(metadata)
+  const approvalCookie = approval.headers.get('set-cookie')!.split(';')[0]!
+  expect(providerCookie.split('=')[0]).not.toBe(approvalCookie.split('=')[0])
+  const cookie = providerCookie + '; ' + approvalCookie
+  const callbackResult = await local(
+    base + callback + '?state=' + url.searchParams.get('state') + '&code=mock',
+    { redirect: 'manual', headers: { cookie } },
+  )
+  expect(callbackResult.headers.get('location')).toContain('connected')
+  expect(callbackResult.headers.get('set-cookie')).not.toContain(approvalCookie.split('=')[0])
+  expect((await confirm(cookie)).status).toBe(200)
+  expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
 })

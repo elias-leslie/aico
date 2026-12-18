@@ -50,7 +50,13 @@ ONE_SHOTS: dict[str, Provider] = {
     worker_release.KIND: worker_release,
 }
 
+BACKUP = "cloudflare-backups"
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
+
+
+def one_use(kind: str) -> bool:
+    # Logins consumes a decision. No Cloudflare backup credentials enter this service.
+    return kind == BACKUP or kind in ONE_SHOTS
 
 
 def approval_tier(cfg: dict[str, Any], kind: str) -> str:
@@ -105,6 +111,8 @@ def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
     # Keep one-shot details on the signed card, off lock-screen previews.
     provider = ONE_SHOTS.get(req["grant"])
     reason = provider.NOTICE if provider else req["reason"]
+    if req["grant"] == BACKUP:
+        reason = "Review the backup settings in Aico Logins."
     body = {
         "v": 1, "source": "aico", "kind": "info", "severity": "warning",
         "title": req["title"], "body": f"{reason} {where}",
@@ -163,8 +171,8 @@ class Grants:
         self._waiters: dict[str, socket.socket] = {}
         self._registrations: dict[str, float] = {}
         for req in self.state["requests"]:
-            if req["grant"] in ONE_SHOTS and req["state"] in ("pending", "approved"):
-                req["state"] = "revoked"  # The original connection died with the service.
+            if one_use(req["grant"]) and req["state"] in ("pending", "approved"):
+                req["state"] = "revoked"  # Do not resume one-use decisions across a restart.
 
     def save(self) -> None:
         core.write_json(self.folder / "state.json", self.state, mode=0o600)
@@ -247,7 +255,8 @@ class Grants:
                         "changed": "Verified the DNS change.",
                         "deployed": "Verified the production version now serving traffic.",
                         "reviewed": "GitHub accepted the production review. Check Actions for the release result.",
-                        "approved": "Checking the approved request." if r["grant"] in ONE_SHOTS
+                        "used": "Aico Logins received the approval. Check the settings there.",
+                        "approved": "Checking the approved request." if one_use(r["grant"])
                                     else "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),
             "last_run": core.iso_time(now), "next_run": core.iso_time(now + self.cfg["refresh_seconds"] * 2),
             "actions": [{"kind": "detail", "ref": self.cfg["public_url"]}],
@@ -256,23 +265,27 @@ class Grants:
             self.report(rows)
 
     def public(self) -> dict[str, Any]:
-        requests = [
+        requests: list[dict[str, Any]] = [
             {**{k: v for k, v in req.items() if k not in ("challenge", "enroll", "approved_by", "op_key")},
              "approval_tier": approval_tier(self.cfg, req["grant"]),
              "mobile_approval": mobile_approval(self.cfg, req["grant"])}
             for req in self.state["requests"]
         ]
+        # The web and CLI histories reserve "approved" for open timed access.
+        for row in requests:
+            if row["grant"] == BACKUP and row["state"] == "approved":
+                row.update(state="signed", ended=row["expires"] - row["minutes"] * 60)
         uses = []
         with contextlib.suppress(FileNotFoundError), (self.folder / "uses.jsonl").open() as handle:
             uses = [json.loads(line) for line in deque(handle, maxlen=200)]
         return {"public_url": self.cfg["public_url"], "requests": requests, "grants": [
             {"id": r["id"], "kind": r["grant"], "expires": r["expires"]}
-            for r in requests if r["state"] == "approved" and r["grant"] not in ONE_SHOTS
+            for r in requests if r["state"] == "approved" and not one_use(r["grant"])
         ], "uses": list(reversed(uses)), "labels": {k: v["label"] for k, v in self.cfg["kinds"].items()}}
 
     def request(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
         kind = msg.get("kind")
-        if kind in ONE_SHOTS or kind in ENROLLMENTS or kind not in self.cfg["kinds"]:
+        if kind not in self.cfg["kinds"] or one_use(kind) or kind in ENROLLMENTS:
             raise ValueError("unknown grant kind")
         reason = " ".join(str(msg.get("reason", "")).split())[:300]
         if not reason:
@@ -305,7 +318,33 @@ class Grants:
         self.state["requests"].append(req)
         self.refresh(changed=True)
         self.audit("request", req, uid)
+        if kind == BACKUP:
+            return {**{k: req[k] for k in ("id", "grant", "title", "reason", "agent", "minutes", "state")},
+                    "expires": int(req["expires"]), "mobile_approval": mobile_approval(self.cfg, kind)}
         return {"id": req["id"], "state": req["state"], "approve_url": f"{self.cfg['public_url']}?request={req['id']}"}
+
+    def backup_consent(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
+        """Aico Logins retains the target and browser binding for the request ID we issue."""
+        if uid != self.owner:
+            raise ValueError("expected the session owner")
+        if msg["op"] == "backup-approval":
+            reason = msg.get("reason")
+            if (set(msg) != {"op", "reason"} or not isinstance(reason, str) or not reason
+                    or not reason.isprintable() or reason != reason.strip()):
+                raise ValueError("expected a single backup change")
+            return self.new_request(BACKUP, reason, self.cfg["kinds"][BACKUP]["apply_minutes"],
+                                    "Aico Logins", "Change Cloudflare backup access?", uid)
+        # Never allow the generic selector's match by kind or a different grant.
+        req = next((r for r in self.state["requests"] if r["id"] == msg.get("id") and r["grant"] == BACKUP), None)
+        if set(msg) != {"op", "id"} or req is None:
+            raise ValueError("backup request not found")
+        if req["state"] != "approved":
+            return {"state": req["state"]}
+        # Under the same lock as approvals and revocation, persist consumption before confirming.
+        req["state"] = "used"
+        self.refresh(changed=True)
+        self.audit("use", req, uid)
+        return {"state": "confirmed" if req["expires"] > self.now() else "expired"}
 
     def operation_state(self, key: str) -> str | None:
         # Decisions outlive the short-lived Status rows, including after a restart.
@@ -502,7 +541,7 @@ class Grants:
                          else "GitHub admin requires a verified YubiKey.")
                 self.new_request(f"{source}-enroll",
                                  f"Match the fingerprint {where}. Approve with a key already trusted by the tray. "
-                                 "This key can approve Chrome and email access, single DNS changes "
+                                 "This key can approve Chrome and email access, backup settings, single DNS changes "
                                  f"and individual releases. {scope}",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
                 waiting = entry
@@ -674,6 +713,8 @@ class Grants:
             return self.remote(msg, uid)
         if op == "request":
             return self.request(msg, uid)
+        if op in ("backup-approval", "backup-confirm"):
+            return self.backup_consent(msg, uid)
         selected = [r for r in self.state["requests"] if r["id"] == msg.get("id") or r["grant"] == msg.get("kind")]
         if op == "revoke":
             count = 0
@@ -701,7 +742,7 @@ class Grants:
             self.audit("approved", req, uid)
         elif op == "use":
             live = [r for r in selected if r["state"] == "approved" and r["expires"] > self.now()
-                    and r["grant"] not in ONE_SHOTS]
+                    and not one_use(r["grant"])]
             if not live:
                 raise ValueError("no open grant")
             req = max(live, key=lambda r: r["expires"])
