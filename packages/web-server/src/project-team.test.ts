@@ -2256,6 +2256,16 @@ it('allows a verified project shell to read shared work and threads, never to ac
   const { alpha, other, endpoint } = await teamAgentHub()
   other.tool = 'shell'
   const query = '?session=' + other.id
+  const form = new FormData()
+  form.append('file', new Blob(['Shared note']), 'note.txt')
+  const file = await alpha.request(form, localOwner, 200, endpoint + '/files')
+  await alpha.request({ action: 'send', id: randomUUID(), text: 'Review', attachments: [file.id] })
+  expect(
+    await alpha.request(undefined, localOwner, 200, endpoint + '/files/' + file.id + query),
+  ).toBe('Shared note')
+  await alpha.request(form, localOwner, 403, endpoint + '/files' + query, 'POST')
+  await alpha.request(undefined, localOwner, 200, '/team/requests?project=app&session=' + other.id)
+  await alpha.request(undefined, localOwner, 403, '/team/requests' + query)
   await alpha.request(undefined, localOwner, 200, endpoint + '/work' + query)
   await alpha.request(undefined, localOwner, 200, endpoint + '/threads' + query)
   await alpha.request(
@@ -2291,6 +2301,19 @@ it('checks shell membership and process proof before remote reads and rejects ad
   await alpha.request(undefined, localOwner, 200, base + 'work/check' + query, 'POST')
   await alpha.request(undefined, localOwner, 200, base + 'threads' + query)
   await alpha.request(
+    undefined,
+    localOwner,
+    200,
+    '/team/requests?project=app&session=' + session.id,
+  )
+  expect(send).toHaveBeenCalledWith({ op: 'requests', project: 'app' })
+  await alpha.request(
+    undefined,
+    localOwner,
+    403,
+    '/team/requests?project=other&session=' + session.id,
+  )
+  await alpha.request(
     { session: session.id, at: 'a'.repeat(64) },
     localOwner,
     403,
@@ -2302,7 +2325,7 @@ it('checks shell membership and process proof before remote reads and rejects ad
   agentCaller.mockResolvedValue(true)
   session.projectId = 'other'
   await alpha.request(undefined, localOwner, 403, base + 'work' + query)
-  expect(send).toHaveBeenCalledTimes(3)
+  expect(send).toHaveBeenCalledTimes(4)
 })
 
 it('uses the dedicated work snapshot for hosted tools, requiring proof for an agent', async () => {
@@ -2329,6 +2352,8 @@ it('reads shared discussions as the current dedicated worker member and refuses 
   const read = (name: string, op: string, project = 'app') =>
     alpha.team.guestTeam(name, 'worker', { op, project })
   expect(await read(peer.name, 'threads')).toMatchObject({ threads: [] })
+  expect(await read(peer.name, 'requests')).toEqual({ requests: [] })
+  await expect(read('collab-other', 'requests')).rejects.toMatchObject({ status: 403 })
   expect(await read(peer.name, 'work-list')).toMatchObject({
     hubSnapshot: true,
     enabled: true,

@@ -292,10 +292,15 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     launch: deps.launch,
     access,
     async authorize(ctx) {
-      const team = room(
-        ctx.params.id,
-        ctx.query.has('session') ? await sessionUser(ctx, ctx.params.id) : ctx.user,
-      )
+      const project = ctx.params.id
+      const session = ctx.query.get('session')
+      const user =
+        session === null
+          ? ctx.user
+          : ctx.req.method === 'GET'
+            ? await sharedReader(ctx, project)
+            : await sessionUser(ctx, project)
+      const team = room(project, user)
       if (ctx.req.method === 'POST' && !ctx.params.fileId) {
         if (!team.canSend) throw denied()
         confirmAudience(team, ctx.query.get('roomId'))
@@ -303,7 +308,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (
         ctx.params.fileId &&
         !store.teamHasFile(team.scope, ctx.params.fileId, team.viewer) &&
-        !(team.config && store.teamHasFile(localScope(team.id), ctx.params.fileId, team.viewer))
+        !(
+          team.config &&
+          (session === null || store.sessionOwner(session, true)) &&
+          store.teamHasFile(localScope(team.id), ctx.params.fileId, team.viewer)
+        )
       )
         throw denied()
       return team.scope + ':' + team.me
@@ -967,15 +976,15 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return isLocalDesktopRequest(ctx) && !ctx.req.headers.origin
   }
 
-  async function proveGuest(ctx: RequestContext, sessionId: string, sharedRead = false) {
+  async function proveGuest(ctx: RequestContext, sessionId: string, readProject?: string) {
     if (!deps.agentTether || !localTool(ctx) || !/^[a-f0-9]{8}$/.test(sessionId)) throw denied()
     const session = await deps.agentTether.getSession(sessionId)
     if (
       session.id !== sessionId ||
-      session.projectId !== ctx.params.id ||
+      session.projectId !== (readProject ?? ctx.params.id) ||
       session.host ||
       session.peer ||
-      (!sharedRead && session.tool === 'shell') ||
+      (!readProject && session.tool === 'shell') ||
       session.status !== 'running' ||
       !session.available ||
       !session.generation ||
@@ -1242,6 +1251,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       }
       return { ...records.workSnapshot(id, user), hubSnapshot: true }
     }
+    if (call.op === 'requests') {
+      const { user, team } = dedicatedMember()
+      const project = registry.get(id)
+      if (!team.canSend || !project) return { requests: [] }
+      const requests = threadState(discussion(team, user, false)).personal(project.name)
+      return { requests: requests.sort((a, b) => b.at - a.at) }
+    }
     if (call.op === 'read' || call.op === 'threads') {
       const { user, team } = dedicatedMember()
       if (call.op === 'threads') return remoteThreads(team, user).snapshot
@@ -1306,6 +1322,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       read ? 'shared' : ctx.req.method === 'GET' ? 'owner' : undefined,
     )
   }
+
   async function sessionUser(ctx: RequestContext, project: string) {
     return (await posting(ctx, project, ctx.query.get('session') ?? '')).user
   }
@@ -1480,7 +1497,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       localTool(ctx) &&
       !store.sessionOwner(ctx.query.get('session') ?? '', true)
     ) {
-      await proveGuest(ctx, ctx.query.get('session') ?? '', true)
+      await proveGuest(ctx, ctx.query.get('session') ?? '', id)
       if (!room(id, ctx.user).config) throw denied()
       return ctx.user
     }
@@ -1495,7 +1512,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (!localTool(ctx)) throw denied()
         const { id } = ctx.params
         if (deps.guestClient?.hosted) {
-          if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '', true)
+          if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '', id)
           return deps.guestClient.send({ op: check ? 'work-check' : 'work-list', project: id })
         }
         const user = await sharedReader(ctx, id)
@@ -1512,7 +1529,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     async (ctx) => {
       const { id } = ctx.params
       if (deps.guestClient?.hosted && localTool(ctx)) {
-        if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '', true)
+        if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '', id)
         return deps.guestClient.send({ op: 'threads', project: id })
       }
       const user = await sharedReader(ctx, id)
@@ -1573,8 +1590,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     async (ctx) => {
       const id = ctx.query.get('project')
       if (ctx.query.has('session') && !id) throw denied()
-      const user =
-        id && ctx.query.has('session') ? await sessionUser(ctx, id) : currentUser(ctx.user)
+      if (id && deps.guestClient?.hosted && localTool(ctx)) {
+        if (ctx.query.has('session')) await proveGuest(ctx, ctx.query.get('session') ?? '', id)
+        return deps.guestClient.send({ op: 'requests', project: id })
+      }
+      const user = id ? await sharedReader(ctx, id) : currentUser(ctx.user)
       let resolve: ReturnType<typeof records.directory>
       try {
         resolve = records.directory()
