@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -11,8 +11,10 @@ import { blobPath, sha256 } from '@aico/notes/blobs'
 import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
+import type { LinkedPeersResponse } from './collab-release'
 import { WebStore } from './db'
 import { Router } from './http'
+import { MachineReports } from './machine-reports'
 import { signedRecord } from './project-record-format'
 import { registerProjectRecords } from './project-records'
 import { registerProjectTeam } from './project-team'
@@ -85,6 +87,8 @@ function fixture(alphaMachine = 'alpha') {
     identity: 'alpha' | 'beta',
     options: {
       users?: UserDirectory
+      reports?: boolean
+      teamPeers?: Parameters<typeof registerProjectTeam>[1]['teamPeers']
       relayPort?: number
       agentTether?: TeamAgentTether
       agentCaller?: typeof teamAgentCaller
@@ -157,7 +161,27 @@ function fixture(alphaMachine = 'alpha') {
       now: () => clock,
       publicHost: 'example.test',
       notifier: { receive },
-      teamPeers: () => [],
+      teamPeers: options.teamPeers ?? (() => []),
+      reports: options.reports
+        ? new MachineReports({
+            store,
+            dataDir,
+            home: dataDir,
+            path: '',
+            hostName,
+            now: () => clock,
+            release: () => ({
+              snapshot: {
+                commit: null,
+                sequence: 11,
+                mode: 'manual',
+                teamVersion: 3,
+                state: 'Current',
+              },
+              toolkit: true,
+            }),
+          })
+        : undefined,
       tether: options.agentTether ?? { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
       agentCaller: options.agentCaller,
@@ -227,6 +251,7 @@ function fixture(alphaMachine = 'alpha') {
 
     return {
       base,
+      team,
       dataDir,
       start: () => {
         records.start()
@@ -257,6 +282,53 @@ function fixture(alphaMachine = 'alpha') {
 
   return { hub, devices, keys, fetchFn }
 }
+
+it('delivers an opted-in machine report on records sync without an open Team window and checks pin and project again offline', async () => {
+  const { hub, devices } = fixture()
+  const guest = await hub('beta', { reports: true })
+  const recipient = fingerprint(devices.alpha.publicKey)
+  const pin = fingerprint(devices.beta.publicKey)
+  const fetchReport = () => guest.team.presence('alpha', recipient, 'app', 1234)
+  expect(fetchReport()).not.toHaveProperty('inventory')
+  const folder = join(guest.dataDir, '.config/aico/project-protection')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(
+    join(folder, 'app.json'),
+    JSON.stringify({
+      schema: 1,
+      project: 'app',
+      device: 'beta',
+      reportTo: { repoId: 1234, recipient },
+    }),
+    { mode: 0o600 },
+  )
+  expect(() => guest.team.presence('alpha', pin, 'app', 1234)).toThrow()
+  expect(() => guest.team.presence('alpha', recipient, 'app', 1235)).toThrow()
+  let permitted = true
+  const read = vi.fn(async () => fetchReport())
+  const office = await hub('alpha', {
+    reports: true,
+    teamPeers: () => (permitted ? [{ name: 'beta', pin, read }] : []),
+  })
+  const linked = (hostState = 'offline') => {
+    const response = {
+      local: { name: 'alpha' },
+      peers: [{ name: 'beta', hostState }],
+    } as LinkedPeersResponse
+    office.team.addReports(response)
+    return response.peers[0].health
+  }
+  expect(linked()).toBeUndefined()
+  await office.syncRecords()
+  expect(read).toHaveBeenCalledOnce()
+  expect(linked()?.projects[0]).toMatchObject({ project: 'app', observedAt: 210000 })
+  expect(linked('identity_changed')).toBeUndefined()
+  expect(JSON.stringify(await office.request(undefined, editor))).not.toMatch(
+    /inventory|observedAt/,
+  )
+  permitted = false
+  expect(linked()).toBeUndefined()
+})
 
 it('tracks own asks with one receipt read per page, separating wait, delivery and authorized read', async () => {
   const endpoint = '/projects/app/team'

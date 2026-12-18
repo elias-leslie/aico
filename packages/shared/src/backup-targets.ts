@@ -21,6 +21,11 @@ export interface ProjectCopy {
   capturedAt: number | null
   uploadedAt: number | null
   verifiedAt: number | null
+  verifiedTarget?: 'local' | 'replica'
+  checkedAt?: number
+  intervalMinutes?: number
+  targetMinutes?: number
+  oldestPendingAt?: number
   pending: number
 }
 

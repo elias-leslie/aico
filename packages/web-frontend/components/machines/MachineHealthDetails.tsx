@@ -33,10 +33,32 @@ const date = (ms: number) =>
     minute: '2-digit',
   })
 
+// Use the machine's own observation time. A sleeping guest's evidence never
+// ages into an incident while the owner is looking at a cached receipt.
+function delayed({ backup, observedAt }: ProjectHealth) {
+  if (!backup) return
+  const { intervalMinutes, checkedAt, oldestPendingAt, targetMinutes } = backup
+  if (
+    oldestPendingAt &&
+    targetMinutes &&
+    observedAt - oldestPendingAt > targetMinutes * 60_000
+  )
+    return 'Backup past target'
+  if (
+    checkedAt &&
+    intervalMinutes &&
+    observedAt - checkedAt >
+      Math.max(intervalMinutes, targetMinutes ?? 0) * 60_000
+  )
+    return 'Check backup schedule'
+}
+
 function summary(report: Report, offline: boolean) {
   if (offline) return 'Last backup and sync report'
   const copies = report.projects.map((p) => p.backup)
   if (copies.some((c) => c?.state === 'failed')) return 'Backup needs attention'
+  const late = report.projects.map(delayed).find(Boolean)
+  if (late) return late
   if (copies.some((c) => c?.state === 'pending' || c?.pending))
     return 'Backup pending'
   if (copies.some((c) => c?.state === 'local')) return 'Local copy only'
@@ -111,13 +133,47 @@ export function MachineHealthDetails({
               )}
               <dt>Off-site backup</dt>
               <dd>{offSite(p.backup)}</dd>
+              {p.backup?.oldestPendingAt && (
+                <>
+                  <dt>Waiting since</dt>
+                  <dd>
+                    {date(p.backup.oldestPendingAt)}
+                    {p.backup.targetMinutes
+                      ? ` · ${p.backup.targetMinutes} min target`
+                      : ''}
+                  </dd>
+                </>
+              )}
+              {p.backup?.checkedAt && (
+                <>
+                  <dt>Last check</dt>
+                  <dd>
+                    {date(p.backup.checkedAt)}
+                    {p.backup.intervalMinutes
+                      ? ` · Every ${p.backup.intervalMinutes} min`
+                      : ''}
+                  </dd>
+                </>
+              )}
+              {!offline && delayed(p) && (
+                <>
+                  <dt>Attention</dt>
+                  <dd>{delayed(p)}</dd>
+                </>
+              )}
               <dt>Local export</dt>
               <dd>
                 {p.backup?.capturedAt
                   ? date(p.backup.capturedAt)
                   : 'Unconfirmed'}
               </dd>
-              <dt>Restore test</dt>
+              <dt>
+                {p.backup?.verifiedTarget === 'local'
+                  ? 'Local restore test'
+                  : p.backup?.verifiedTarget === 'replica'
+                    ? 'Replica restore test'
+                    : 'Restore test'}
+              </dt>
               <dd>
                 {p.backup?.verifiedAt
                   ? date(p.backup.verifiedAt)

@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
@@ -63,8 +63,14 @@ function fixture() {
   const receive = () => make('hub')
   const policy = join(root, '.config/aico/project-protection/app.json')
   const status = join(root, 'guest/project-protection/app/status.json')
-  const configure = (to = recipient.id) =>
-    write(policy, { reportTo: { repoId: cfg.repoId, recipient: to } })
+  const configure = (to = recipient.id, override: Record<string, unknown> = {}) =>
+    write(policy, {
+      schema: 1,
+      project: 'app',
+      device: 'guest',
+      reportTo: { repoId: cfg.repoId, recipient: to },
+      ...override,
+    })
   const send = () => sender.outgoing(cfg, recipient, () => guest.privateKey)
   return {
     cfg,
@@ -74,6 +80,7 @@ function fixture() {
     send,
     receive,
     status,
+    policy,
     advance: (by: number) => {
       clock += by
     },
@@ -85,7 +92,14 @@ it('sends only to an enrolled recipient and persists a bounded signed receipt, n
   expect(f.send()).toBeUndefined()
   f.configure('b'.repeat(64))
   expect(f.send()).toBeUndefined()
+  for (const override of [{ schema: 2 }, { project: 'other' }, { device: 'another' }]) {
+    f.configure(undefined, override)
+    expect(f.send()).toBeUndefined()
+  }
   f.configure()
+  chmodSync(f.policy, 0o644)
+  expect(f.send()).toBeUndefined()
+  chmodSync(f.policy, 0o600)
   const canon = join(f.root, '.local/share/aico/collab-toolkit/current/agent-skills/skills/example')
   write(join(canon, 'SKILL.md'), 'private text')
   const dir = join(f.root, '.codex/skills')
@@ -153,8 +167,38 @@ it('rejects stale, forged, replayed and unrelated reports and cannot infer recov
   expect(read(second)?.projects[0].backup?.state).toBe('local')
   f.advance(1)
   const last = f.send()!
-  expect(read(last)).toEqual(last.report)
-  expect(read(second)).toEqual(last.report)
+  expect(read(last)).toEqual(second.report)
+  // Even within a minute any change must persist, including a backup failure.
+  write(f.status, {
+    schema: 1,
+    project: 'app',
+    state: 'failed',
+    pending: 1,
+    capturedAt: 2,
+    uploadedAt: null,
+    checkedAt: 3,
+    intervalMinutes: 5,
+    targetMinutes: 15,
+    oldestPendingAt: 1,
+    verifiedAt: 1,
+    verifiedTarget: 'local',
+    verifiedId: 'private id',
+  })
+  f.advance(1)
+  const failed = f.send()!
+  expect(read(failed)?.projects[0].backup).toEqual({
+    state: 'failed',
+    pending: 1,
+    capturedAt: 2,
+    uploadedAt: null,
+    checkedAt: 3,
+    intervalMinutes: 5,
+    targetMinutes: 15,
+    oldestPendingAt: 1,
+    verifiedAt: 1,
+    verifiedTarget: 'local',
+  })
+  expect(read(second)).toEqual(failed.report)
   write(f.status, {
     schema: 1,
     project: 'other',

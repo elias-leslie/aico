@@ -10,6 +10,7 @@ import {
   mkdirSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   statSync,
 } from 'node:fs'
 import { release } from 'node:os'
@@ -41,7 +42,8 @@ const optionalTime = (v: unknown) => v === null || time(v)
 
 function json(path: string) {
   try {
-    if ((lstatSync(path, { throwIfNoEntry: false })?.size ?? Infinity) > MAX_BYTES) return
+    const info = lstatSync(path, { throwIfNoEntry: false })
+    if (!info || info.mode & 0o077 || info.size > MAX_BYTES || realpathSync(path) !== path) return
     const value = configContents(path)
     if (value) return JSON.parse(value)
   } catch {
@@ -61,7 +63,21 @@ function copy(value: ProjectCopy | null, observed: number): ProjectCopy | null {
   )
     return null
   const { state, capturedAt, uploadedAt, verifiedAt, pending } = value
-  return { state, capturedAt, uploadedAt, verifiedAt, pending }
+  const { verifiedTarget, checkedAt, intervalMinutes, targetMinutes, oldestPendingAt } = value
+  return {
+    state,
+    capturedAt,
+    uploadedAt,
+    verifiedAt,
+    pending,
+    ...(verifiedAt && (verifiedTarget === 'local' || verifiedTarget === 'replica')
+      ? { verifiedTarget }
+      : {}),
+    ...(time(checkedAt) && checkedAt <= observed ? { checkedAt } : {}),
+    ...(count(intervalMinutes) && intervalMinutes ? { intervalMinutes } : {}),
+    ...(count(targetMinutes) && targetMinutes ? { targetMinutes } : {}),
+    ...(pending && time(oldestPendingAt) && oldestPendingAt <= observed ? { oldestPendingAt } : {}),
+  }
 }
 
 function platform(): Report['platform'] {
@@ -234,8 +250,15 @@ export class MachineReports {
     const { home, hostName, now } = this.options
     const sender = cfg.devices.get(hostName)
     if (!validId.test(cfg.id) || !active(sender, now()) || !active(recipient, now())) return
-    const allowed = json(join(home, '.config/aico/project-protection', cfg.id + '.json'))?.reportTo
-    if (allowed?.repoId !== cfg.repoId || allowed.recipient !== recipient.id) return
+    const profile = json(join(home, '.config/aico/project-protection', cfg.id + '.json'))
+    if (
+      profile?.schema !== 1 ||
+      profile.project !== cfg.id ||
+      profile.device !== hostName ||
+      profile.reportTo?.repoId !== cfg.repoId ||
+      profile.reportTo.recipient !== recipient.id
+    )
+      return
     try {
       const report = this.local([{ id: cfg.id, config: cfg }])
       const signature = sign(
@@ -270,6 +293,21 @@ export class MachineReports {
       next.report.observedAt <= (prior?.report.observedAt ?? 0)
     )
       return prior?.report
+    // Presence may refresh every few seconds. A receipt shows minute
+    // precision. Persist any changed fact immediately, but avoid repeated
+    // durable writes just to move its timestamp within that same minute.
+    if (
+      prior &&
+      Math.floor(prior.report.observedAt / 60_000) === Math.floor(next.report.observedAt / 60_000)
+    ) {
+      const { observedAt } = prior.report
+      const comparable = {
+        ...next.report,
+        observedAt,
+        projects: [{ ...next.report.projects[0], observedAt }],
+      }
+      if (JSON.stringify(comparable) === JSON.stringify(prior.report)) return prior.report
+    }
     mkdirSync(dir, { mode: 0o700, recursive: true })
     writeFileDurable(path, JSON.stringify(next), { mode: 0o600 })
     return next.report

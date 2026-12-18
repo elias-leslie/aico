@@ -72,3 +72,45 @@ it('keeps project sync, staging, independent recovery, and tool discovery separa
   rerender(<MachineHealthDetails name="guest" />)
   expect(screen.getByText('No backup or sync report yet')).toBeVisible()
 })
+
+it('shows the last checked schedule and oldest queued change without warning on sleeping machines', () => {
+  const backup = {
+    state: 'protected' as const,
+    capturedAt: 1,
+    uploadedAt: 1,
+    pending: 0,
+    verifiedAt: 1,
+    verifiedTarget: 'replica' as const,
+    intervalMinutes: 5,
+    targetMinutes: 15,
+    checkedAt: health.observedAt - 16 * 60_000,
+  }
+  const delayed = { ...health, projects: [{ ...health.projects[0], backup }] }
+  const { rerender } = render(
+    <MachineHealthDetails name="guest" health={delayed} />,
+  )
+  expect(screen.getByLabelText('Check backup schedule for guest')).toBeVisible()
+  const pending = {
+    ...health,
+    projects: [
+      {
+        ...health.projects[0],
+        backup: {
+          ...backup,
+          state: 'pending' as const,
+          pending: 2,
+          oldestPendingAt: backup.checkedAt,
+        },
+      },
+    ],
+  }
+  rerender(<MachineHealthDetails name="guest" health={pending} />)
+  fireEvent.click(screen.getByLabelText('Backup past target for guest'))
+  expect(screen.getByText(/15 min target/)).toBeVisible()
+  expect(screen.getByText(/Every 5 min/)).toBeVisible()
+  expect(screen.getByText('Replica restore test')).toBeVisible()
+  rerender(<MachineHealthDetails name="guest" health={pending} offline />)
+  expect(screen.getByText('Last backup and sync report')).toBeVisible()
+  expect(screen.queryByText('Backup past target')).toBeNull()
+  expect(screen.queryByText('Check backup schedule')).toBeNull()
+})
