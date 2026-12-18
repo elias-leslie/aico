@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -27,6 +27,7 @@ function fixture() {
     repository: 'rclone:mock:folder',
     rcloneConfig: join(root, 'fixture'),
   }
+  writeFileSync(cfg.drive.rcloneConfig, 'fixture-only', { mode: 0o600 })
   const file = join(root, 'config.json')
   writeFileSync(file, JSON.stringify(cfg))
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -93,11 +94,106 @@ it('uses overlapping UTC buckets and protects distinct hosts and paths independe
 it('uses packed bytes for growth only and reports a shortfall without promising reclaimed space', async () => {
   const { rt, run } = fixture()
   run.mockResolvedValueOnce(ok({ total: 5000, free: 1500 }))
-  const view = await retentionPreview(rt, 'drive', 'workspaces', [point(1), point(2), point(168)])
+  const view = await retentionPreview(
+    rt,
+    'drive',
+    'workspaces',
+    Array.from({ length: 8 }, (_, n) => point(n * 24)),
+  )
   expect(view.capacity).toEqual({ totalBytes: 5000, freeBytes: 1500 })
-  expect(view.growth).toMatchObject({ samples: 2, packedBytes: 700, projectedAddedBytes: 3000 })
+  expect(view.growth).toMatchObject({
+    samples: 7,
+    packedBytes: 2450,
+    projectionDays: 365,
+    projectedAddedBytes: 127750,
+  })
   expect(view.reclaimableBytes).toBeNull()
   expect(view.warnings.join(' ')).toMatch(/exceeds current free space/)
+})
+
+it('uses one read-only inventory for the whole local Drive repository and discards token refreshes', async () => {
+  const { rt, cli, log, run } = fixture()
+  const original = rt.cfg.drive!.rcloneConfig
+  const inventory = Array.from({ length: 8 }, (_, n) => point(n * 24))
+  inventory.push(point(1, 'b', ['/sensitive-directory']))
+  vi.useFakeTimers({ toFake: ['Date'], now })
+  let temporary = ''
+  run.mockImplementation(async (args, options) => {
+    const copy = options?.env?.RCLONE_CONFIG
+    if (!copy || copy === original) throw new Error('Expected an isolated config')
+    if (args[0] === 'restic') {
+      temporary = copy
+      expect(statSync(copy).mode & 0o777).toBe(0o600)
+      expect(readFileSync(copy, 'utf8')).toBe('fixture-only')
+      writeFileSync(copy, 'fixture-refresh')
+      return ok(inventory)
+    }
+    expect(copy).toBe(temporary)
+    expect(readFileSync(copy, 'utf8')).toBe('fixture-refresh')
+    return ok({ total: 500000, free: 300000 })
+  })
+  try {
+    expect(await cli(['--all', '--target', 'drive', '--json'])).toBe(0)
+  } finally {
+    vi.useRealTimers()
+  }
+  expect(run).toHaveBeenCalledTimes(2)
+  expect(run.mock.calls[0][0].slice(-3)).toEqual(['--no-lock', '--no-cache', 'snapshots'])
+  expect(run.mock.calls[1][0]).toEqual(['rclone', 'about', 'mock:', '--json'])
+  expect(existsSync(temporary)).toBe(false)
+  expect(readFileSync(original, 'utf8')).toBe('fixture-only')
+  const text = log.mock.calls[0][0]
+  expect(text).not.toMatch(/fixture|sensitive-directory/)
+  expect(JSON.parse(text)).toMatchObject({
+    scope: 'repository',
+    source: null,
+    repositoryOwner: rt.cfg.workstation,
+    dryRun: true,
+    count: 9,
+    kept: 9,
+    outsidePolicy: 0,
+    points: [],
+    growth: { samples: 8, packedBytes: 2800, projectionDays: 365, projectedAddedBytes: 146000 },
+    capacity: { totalBytes: 500000, freeBytes: 300000 },
+  })
+})
+
+it('rejects an incomplete preview or a different target, hides raw output and cleans up on failure', async () => {
+  const { cli, run, log } = fixture()
+  await expect(cli(['--all', '--target', 'append'])).rejects.toThrow(/--target drive/)
+  await expect(cli(['workspaces', '--all'])).rejects.toThrow(/cannot change/)
+  expect(run).not.toHaveBeenCalled()
+  run.mockResolvedValueOnce({ code: 0, out: 'partial fixture data', err: 'fixture error' })
+  await expect(cli(['--all', '--target', 'drive'])).rejects.toThrow(
+    /^The repository returned an incomplete snapshot list\.$/,
+  )
+  const copy = run.mock.calls[0][1]?.env?.RCLONE_CONFIG
+  expect(copy).toBeTruthy()
+  expect(existsSync(copy!)).toBe(false)
+  run.mockResolvedValueOnce(ok([null, point(1)]))
+  await expect(cli(['--all'])).rejects.toThrow(/incomplete snapshot list/)
+  expect(log).not.toHaveBeenCalled()
+})
+
+it('requires real measurements across the entire sample and accounts for leap years and weekly tiers', async () => {
+  const { rt, run } = fixture()
+  run.mockResolvedValue(ok({ free: 1500 }))
+  const sparse = await retentionPreview(rt, 'drive', '--all', [point(1), point(2), point(168)])
+  expect(sparse.growth.projectedAddedBytes).toBeNull()
+  const leap = await retentionPreview(
+    { ...rt, now: () => new Date('2027-12-17T20:00:00Z') },
+    'drive',
+    '--all',
+    [],
+  )
+  expect(leap.growth.projectionDays).toBe(366)
+  const append = await retentionPreview(
+    rt,
+    'append',
+    'workspace',
+    Array.from({ length: 8 }, (_, n) => point(n * 24)),
+  )
+  expect(append.growth).toMatchObject({ projectionDays: 84, projectedAddedBytes: 29400 })
 })
 
 it('uses the existing source tag and a read-only catalogue without taking or clearing locks', async () => {

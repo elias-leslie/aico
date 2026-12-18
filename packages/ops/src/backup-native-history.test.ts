@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -53,7 +62,7 @@ function fixture() {
     }
     writeFileSync(join(receipt, 'capture.json'), JSON.stringify(data))
     volumes.push(`ID ${n} gen 123 top level 5 received_uuid ${uuid} path native/${id}`)
-    return { id, time, target }
+    return { id, time, target, receipt: join(receipt, 'capture.json') }
   }
   // Exercise real local file tools on fixtures only. No sudo, device, real state or ownership changes.
   const execute = runtime.execute
@@ -128,6 +137,17 @@ it('restores a complete native volume root with a byte comparison', async () => 
   expect(run.mock.calls.some(([args]) => args.includes('diff'))).toBe(true)
 })
 
+it('keeps scratch private when copying a world-readable volume root', async () => {
+  const { rt, capture } = fixture()
+  const root = capture(1, '/')
+  chmodSync(root.target, 0o755)
+  writeFileSync(join(root.target, 'proof.txt'), 'saved data')
+  const to = join(rt.cfg.restoreRoot, 'volume')
+  await restoreFiles(rt, 'native', 'root-volume', root.id, '/', to)
+  expect(statSync(to).mode & 0o777).toBe(0o700)
+  expect(readFileSync(join(to, 'proof.txt'), 'utf8')).toBe('saved data')
+})
+
 it('requires a completed receipt on the right drive matching a live received UUID', async () => {
   const { rt, volumes, capture, disk } = fixture()
   const good = capture(1)
@@ -143,6 +163,45 @@ it('requires a completed receipt on the right drive matching a live received UUI
   ])
   disk.uuid = 'unrelated'
   await expect(snapshotsFor(rt, 'native', 'srv-workspaces')).rejects.toThrow(/T7/)
+})
+
+it('skips null and truncated receipts without hiding valid older or newer copies', async () => {
+  const { rt, capture, run } = fixture()
+  const first = capture(1)
+  writeFileSync(capture(2).receipt, '{"adapter":')
+  writeFileSync(capture(3).receipt, 'null')
+  capture(4, undefined, { points: null })
+  capture(5, undefined, { points: [null, 'broken'] })
+  capture(6, undefined, { points: {} })
+  const last = capture(7)
+  const original = run.getMockImplementation()!
+  run.mockImplementation(async (args) => {
+    const result = await original(args)
+    return args[2] === 'find' ? { ...result, out: 'null\n{"truncated"\n' + result.out } : result
+  })
+  const copies = await snapshotsFor(rt, 'native', 'srv-workspaces')
+  expect(copies.map((p) => p.id)).toEqual([last.id, first.id])
+})
+
+it.each(['cp', 'diff'])('returns partial scratch tree ownership after %s fails', async (failed) => {
+  const { rt, capture, run } = fixture()
+  const p = capture(1, '/home')
+  const to = join(rt.cfg.restoreRoot, 'partial')
+  const original = run.getMockImplementation()!
+  run.mockImplementation(async (args) => {
+    const result = await original(args)
+    return args[2] === failed ? { code: 1, out: '', err: 'incomplete' } : result
+  })
+  await expect(restoreFiles(rt, 'native', 'home', p.id, '/home', to)).rejects.toThrow(/incomplete/)
+  expect(run.mock.calls.at(-1)?.[0]).toEqual([
+    'sudo',
+    '-n',
+    'chown',
+    '-R',
+    '--no-dereference',
+    `${process.getuid?.()}:${process.getgid?.()}`,
+    to,
+  ])
 })
 
 it('rejects another source, traversal, symlinks into a sibling project and a dangling destination', async () => {

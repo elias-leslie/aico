@@ -1,5 +1,13 @@
 // Aico owns the schedule, run receipts, coverage and scratch-only restore boundary.
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { countBackups } from '@aico/shared/backup-count'
 import { backupTargetName } from '@aico/shared/backup-targets'
@@ -37,7 +45,7 @@ import {
   runPeriodMinutes,
 } from './backup-plan'
 import { retainDrive, scratchSnapshots, snapshotSweep, verifyDrive } from './backup-retention'
-import { retentionLines, retentionPreview } from './backup-retention-preview'
+import { type PreviewAuth, retentionLines, retentionPreview } from './backup-retention-preview'
 import {
   checked,
   type Execute,
@@ -88,28 +96,44 @@ export async function snapshotsFor(
   rt: Runtime,
   target: BackupTarget,
   source: string,
-  preview = false,
+  preview?: PreviewAuth,
 ): Promise<Snapshot[]> {
   if (target === 'native') return (await nativeCopies(rt, source)).map((copy) => copy.snapshot)
   const registered = migrated.sources.find((s) => s.id === source)
   const owner = registered ? coverage(registered, target, rt.cfg) : null
-  const args = ['snapshots', '--tag', `source:${owner ?? source}`]
+  const args =
+    preview && target === 'drive' && source === '--all'
+      ? ['snapshots']
+      : ['snapshots', '--tag', `source:${owner ?? source}`]
   let listing: unknown
   if (preview) {
     // The normal reader can unlock stale writers. A preview must never do that.
     const { argv, env } = resticArgs(rt.cfg, target, ['--no-lock', '--no-cache', ...args])
+    if (target === 'drive' && env.RCLONE_CONFIG) {
+      if (!preview.rcloneConfig) throw new Error('Missing private Drive preview configuration.')
+      env.RCLONE_CONFIG = preview.rcloneConfig
+    }
     const result = await rt.run(argv, { env })
     if (result.code) throw new Error(`Could not read ${target} backups (exit ${result.code}).`)
-    listing = JSON.parse(result.out)
+    try {
+      listing = JSON.parse(result.out)
+    } catch {
+      throw new Error('The repository returned an incomplete snapshot list.')
+    }
   } else listing = await resticJson(rt, target, args)
   if (!Array.isArray(listing)) throw new Error('The repository returned an invalid snapshot list.')
-  return (listing as Snapshot[])
-    .filter(
-      (s) =>
-        /^[a-f0-9]{64}$/.test(s.id) &&
-        Number.isFinite(Date.parse(s.time)) &&
-        Array.isArray(s.paths),
-    )
+  const valid = (listing as Snapshot[]).filter(
+    (s) =>
+      typeof s?.id === 'string' &&
+      /^[a-f0-9]{64}$/.test(s.id) &&
+      typeof s.time === 'string' &&
+      Number.isFinite(Date.parse(s.time)) &&
+      Array.isArray(s.paths) &&
+      s.paths.every((path) => typeof path === 'string'),
+  )
+  if (preview && valid.length !== listing.length)
+    throw new Error('The repository returned an incomplete snapshot list.')
+  return valid
     .map((s) =>
       !preview && registered?.path.startsWith('/') ? { ...s, paths: [registered.path] } : s,
     )
@@ -175,30 +199,36 @@ export async function restoreFiles(
     const dest = join(to, path)
     mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
     mkdirSync(to, { mode: 0o700 })
-    await checked(rt.run, ['sudo', '-n', 'mkdir', '-p', dirname(dest)])
-    await checked(rt.run, ['sudo', '-n', 'cp', '-aT', '--reflink=auto', '--', from, dest])
-    // Live tmux control sockets in Tether's state copy as sockets, but `diff` reports any two sockets as different.
-    await checked(rt.run, [
-      'sudo',
-      '-n',
-      'diff',
-      '-r',
-      '--no-dereference',
-      '-x',
-      '*.sock',
-      '--',
-      from,
-      dest,
-    ])
-    await checked(rt.run, [
-      'sudo',
-      '-n',
-      'chown',
-      '-R',
-      '--no-dereference',
-      `${process.getuid?.()}:${process.getgid?.()}`,
-      to,
-    ])
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 })
+    try {
+      await checked(rt.run, ['sudo', '-n', 'cp', '-aT', '--reflink=auto', '--', from, dest])
+      // Live tmux control sockets in Tether's state copy as sockets, but `diff` reports any two sockets as different.
+      await checked(rt.run, [
+        'sudo',
+        '-n',
+        'diff',
+        '-r',
+        '--no-dereference',
+        '-x',
+        '*.sock',
+        '--',
+        from,
+        dest,
+      ])
+    } finally {
+      // A full disk or failed verification can still leave a partial tree.
+      await checked(rt.run, [
+        'sudo',
+        '-n',
+        'chown',
+        '-R',
+        '--no-dereference',
+        `${process.getuid?.()}:${process.getgid?.()}`,
+        to,
+      ])
+      // Restoring / itself can replace the scratch folder's private mode.
+      chmodSync(to, 0o700)
+    }
     return { destination: to }
   }
   const result = await restic(rt, selected.target, [
@@ -405,6 +435,7 @@ const USAGE = `Usage:
   aico backups run native|drive|append|snapshots|guard|verify
   aico backups run snapshots --pressure [--scratch-only]  disk pressure: scratch's snapshots go, then only the newest work points stay
   aico backups retention SOURCE [--target native|drive|append] [--json]  preview retention and free space only (default Drive)
+  aico backups retention --all --target drive [--json]  preview this machine's whole Drive repository
   aico backups snapshots SOURCE [--target native|drive|append] [--all] [--json]  newest copies to restore
   aico backups browse SOURCE SNAPSHOT PATH [--target native|drive|append]
   aico backups restore SOURCE SNAPSHOT PATH --to /srv/scratch/NEW_FOLDER [--target native|drive|append]
@@ -442,7 +473,10 @@ function check(verb: string, args: string[]): void {
   if (target >= 0 && !['native', 'drive', 'append'].includes(args[target + 1] ?? ''))
     throw new Refusal(`${verb}: --target is native, drive or append`, 2)
   if (verb === 'retention') {
-    if (!first || !/^[a-zA-Z0-9_.-]+$/.test(first) || first.startsWith('-'))
+    if (first === '--all') {
+      if (target >= 0 && args[target + 1] !== 'drive')
+        need('--target drive for a repository preview')
+    } else if (!first || !/^[a-zA-Z0-9_.-]+$/.test(first) || first.startsWith('-'))
       need('a SOURCE (aico backups list names them)')
     const options = args.slice(1).filter((flag) => flag !== '--json')
     if (options.length && (options.length !== 2 || options[0] !== '--target'))
@@ -722,11 +756,8 @@ async function sourceCommand(rt: Runtime, verb: string, args: string[]): Promise
   const [source, snapshot, path] = args
   if (!source) throw new Error(USAGE)
   if (verb === 'retention') {
-    const report = await retentionPreview(
-      rt,
-      target,
-      source,
-      await snapshotsFor(rt, target, source, true),
+    const report = await retentionPreview(rt, target, source, (auth) =>
+      snapshotsFor(rt, target, source, auth),
     )
     console.log(args.includes('--json') ? JSON.stringify(report) : retentionLines(report))
     return 0

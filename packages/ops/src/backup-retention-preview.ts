@@ -1,9 +1,11 @@
 // Inventory only. No deletion plan or list of IDs to pass to a repository writer.
-import { statfsSync } from 'node:fs'
+import { mkdtempSync, rmSync, statfsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { backupTargetName } from '@aico/shared/backup-targets'
 import policy from '../data/project-protection.json' with { type: 'json' }
 import { type BackupTarget, driveSpec, homePath } from './backup-plan'
-import type { Runtime } from './backup-runtime'
+import { copyRootAuth, type Runtime } from './backup-runtime'
 
 interface Point {
   id: string
@@ -53,7 +55,11 @@ export function previewPoints(points: Point[], target: BackupTarget, now: number
     })
 }
 
-async function capacity(rt: Runtime, target: BackupTarget) {
+export interface PreviewAuth {
+  rcloneConfig?: string
+}
+
+async function capacity(rt: Runtime, target: BackupTarget, { rcloneConfig }: PreviewAuth) {
   try {
     if (target === 'native') {
       // The caller just verified the mounted identity against the capture catalogue.
@@ -61,14 +67,14 @@ async function capacity(rt: Runtime, target: BackupTarget) {
       return { freeBytes: volume.bavail * volume.bsize, totalBytes: volume.blocks * volume.bsize }
     }
     if (target === 'drive') {
-      const { repository, rcloneConfig } = driveSpec(rt.cfg)
+      const { repository } = driveSpec(rt.cfg)
       const remote = repository.match(/^rclone:([a-zA-Z0-9_][a-zA-Z0-9_.-]*:)/)?.[1]
       if (!remote || !rcloneConfig) return null
       const about = await rt.run(['rclone', 'about', remote, '--json'], {
         env: {
           PATH: process.env.PATH,
           HOME: process.env.HOME,
-          RCLONE_CONFIG: homePath(rcloneConfig),
+          RCLONE_CONFIG: rcloneConfig,
         },
       })
       if (about.code !== 0) return null
@@ -89,14 +95,66 @@ export async function retentionPreview(
   rt: Runtime,
   target: BackupTarget,
   source: string,
-  points: Point[],
+  read: Point[] | ((auth: PreviewAuth) => Promise<Point[]>),
 ) {
+  // Both restic's rclone subprocess and the quota lookup can refresh OAuth.
+  // Share one private copy for this invocation and discard any refreshed tokens.
+  const drive = target === 'drive' ? driveSpec(rt.cfg) : null
+  const auth: PreviewAuth = {}
+  let dir: string | undefined
+  try {
+    if (drive?.repository.startsWith('rclone:')) {
+      if (!drive.rcloneConfig) throw new Error('Drive preview needs a configured rclone file.')
+      dir = mkdtempSync(join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'aico-retention-'))
+      auth.rcloneConfig = join(dir, 'rclone.conf')
+      try {
+        copyRootAuth(homePath(drive.rcloneConfig), auth.rcloneConfig)
+      } catch {
+        throw new Error('Could not prepare the private Drive preview configuration.')
+      }
+    }
+    const points = typeof read === 'function' ? await read(auth) : read
+    const space = points.length ? await capacity(rt, target, auth) : null
+    return summarize(rt, target, source, points, space)
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function horizon(target: BackupTarget, now: Date) {
+  const tiers = policy.retention[target]
+  const months = 'monthly' in tiers ? tiers.monthly : 0
+  const end = new Date(now)
+  end.setUTCMonth(now.getUTCMonth() + months + 1, 0)
+  end.setUTCDate(Math.min(now.getUTCDate(), end.getUTCDate()))
+  return Math.max(
+    'recentHours' in tiers ? Math.ceil(tiers.recentHours / 24) : 0,
+    'hourlyDays' in tiers ? tiers.hourlyDays : 0,
+    tiers.daily,
+    'weekly' in tiers ? tiers.weekly * 7 : 0,
+    (end.getTime() - now.getTime()) / day,
+  )
+}
+
+function summarize(
+  rt: Runtime,
+  target: BackupTarget,
+  source: string,
+  points: Point[],
+  space: Awaited<ReturnType<typeof capacity>>,
+) {
+  const aggregate = source === '--all'
+  const repositoryOwner =
+    target === 'drive'
+      ? (Object.entries(rt.cfg.driveClients).find(
+          ([, client]) => client.repository === driveSpec(rt.cfg).repository,
+        )?.[0] ?? rt.cfg.workstation)
+      : undefined
   const now = rt.now()
   const rows = previewPoints(points, target, now.getTime())
   const kept = rows.filter((r) => r.keepFor.length > 0).length
-  const space = points.length ? await capacity(rt, target) : null
   const warnings: string[] = []
-  if (!points.length) warnings.push('No verified snapshots found for this source.')
+  if (!points.length) warnings.push('No verified snapshots found.')
   if (!space) warnings.push('Storage capacity was not checked. Available space is unknown.')
   // Independent of total_bytes_processed, which counts shared data over and over.
   const recent = points.filter(
@@ -106,27 +164,32 @@ export async function retentionPreview(
   )
   let packedBytes = 0
   let samples = 0
+  const days = new Set<number>()
   for (const point of recent) {
     const added = point.summary?.data_added_packed
     if (added !== undefined && Number.isSafeInteger(added) && added >= 0) {
       packedBytes += added
       samples++
+      days.add(Math.floor((now.getTime() - Date.parse(point.time)) / day))
     }
   }
   const fullWindow = points.some(
     (p) => Date.parse(p.time) <= now.getTime() - policy.sampleDays * day,
   )
-  if (!fullWindow || !samples || samples !== recent.length)
-    warnings.push('Incomplete storage growth history. No projection is available.')
+  const projectionDays = horizon(target, now)
   const projected =
-    fullWindow && samples && samples === recent.length
-      ? Math.ceil((packedBytes * policy.retention[target].daily) / policy.sampleDays)
+    fullWindow && days.size === policy.sampleDays && samples === recent.length
+      ? Math.ceil((packedBytes * projectionDays) / policy.sampleDays)
       : null
+  if (projected === null)
+    warnings.push('Incomplete storage growth history. No projection is available.')
   if (projected !== null && space && projected > space.freeBytes)
     warnings.push('Projected new data exceeds current free space.')
   return {
     dryRun: true,
-    source,
+    scope: aggregate ? 'repository' : 'source',
+    repositoryOwner,
+    source: aggregate ? null : source,
     target,
     at: now.toISOString(),
     policy: policy.retention[target],
@@ -139,14 +202,17 @@ export async function retentionPreview(
       sampleDays: policy.sampleDays,
       samples,
       packedBytes: samples ? packedBytes : null,
-      projectionDays: policy.retention[target].daily,
+      projectionDays,
       projectedAddedBytes: projected,
     },
     reclaimableBytes: null,
     notice:
-      'No changes. Shared storage means actual space savings are unknown. Growth estimates cover this source’s retained copies only.',
+      'No changes. Shared storage means actual space savings are unknown. ' +
+      (aggregate
+        ? 'Growth covers only this Drive repository. Other repositories can share the quota.'
+        : 'Growth estimates cover this source’s retained copies only.'),
     warnings,
-    points: rows,
+    points: aggregate ? [] : rows,
   }
 }
 
@@ -155,7 +221,7 @@ export function retentionLines(report: Awaited<ReturnType<typeof retentionPrevie
   const gib = (bytes: number) =>
     (bytes / 2 ** 30).toLocaleString(undefined, { maximumFractionDigits: 3 }) + ' GiB'
   const lines = [
-    `${source} on ${backupTargetName(target)} · preview only · ${count} snapshots · ${kept} kept · ${outsidePolicy} outside policy`,
+    `${source ?? `All sources for ${report.repositoryOwner}`} on ${backupTargetName(target)} · preview only · ${count} snapshots · ${kept} kept · ${outsidePolicy} outside policy`,
     report.notice,
   ]
   if (capacity) lines.push(`${gib(capacity.freeBytes)} free on the destination.`)
