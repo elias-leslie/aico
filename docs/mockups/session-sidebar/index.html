@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Session sidebar options · Aico</title>
+<link rel="stylesheet" href="/ui-kit/tokens.css">
+<link rel="stylesheet" href="/ui-kit/fonts.css">
+<style>
+:root{color-scheme:dark;--base:#101216;--side:#1c1f24;--fg:#e7e2d6;--muted:#adb0b7;--dim:#a2a6ad;--accent:#efb459;--edge:#34373e;--display:Fraunces,Georgia,serif;--ui:Pretendard,system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--fg);font:14px/1.4 var(--ui)}
+button,input,select{color:inherit;background:none;border:0;font:inherit}
+button{cursor:pointer;padding:0}
+button:hover{color:#fff}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input:focus{outline:none}
+svg{width:1.18em;height:1.18em;flex:none;vertical-align:middle}
+h1,h2,p{margin:0}
+main{width:min(100% - 52px,1120px);margin:0 auto;padding:30px 0 27px}
+header,.tools,.access,.head,.group,.meta,.group-name,.legend,.rail,.row-title,.caption,.actions,.toggles,.status,.end,.guide,.subline,.selector,.search,.mark,.tabs{display:flex;align-items:center}
+header{justify-content:space-between;gap:14px;flex-wrap:wrap}
+.caption{gap:11px}
+h1{font:490 29px/1.2 var(--display);letter-spacing:-.65px}
+header .mark{color:var(--accent);font-size:22px}
+.legend{gap:17px;color:#c5c7ca;font-size:13px}
+.access{gap:6px;white-space:nowrap}
+.type{color:#9acaaa}
+.join{color:#f0bb68}
+.watch{color:#b8c2d4}
+.tools{justify-content:space-between;gap:14px;margin:13px 0 23px;border-bottom:1px solid #2b2e33;padding:0 0 19px;color:var(--muted)}
+.toggles{gap:9px;flex-shrink:0;cursor:pointer;font-size:13px}
+.toggles input{position:relative;margin:0;appearance:none;border-radius:20px;width:30px;height:18px;background:#454951;cursor:pointer}
+.toggles input:after{position:absolute;display:block;top:3px;left:3px;content:'';width:12px;height:12px;border-radius:50%;background:#e3dfd6}
+.toggles input:checked{background:var(--accent)}
+.toggles input:checked:after{left:15px;background:#17191d}
+.toggles input:focus-visible{outline:2px solid var(--accent)}
+.board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+article{min-width:0;container-type:inline-size}
+.head{gap:10px;min-height:27px}
+.letter{display:grid;place-items:center;background:#25282e;border-radius:6px;color:#c7c9cc;font-weight:600;width:24px;height:24px}
+.a .letter{color:var(--accent);background:#392e1e}
+h2{font:510 20px/1.2 var(--display);letter-spacing:-.35px}
+.rec{margin-left:auto;color:var(--accent);font-size:12px;font-weight:600}
+.explain{font-size:13px;color:var(--muted);margin:8px 0 16px}
+.panel{background:var(--side);border:1px solid #353940;border-radius:13px;overflow:hidden;display:flex;flex-direction:column;min-height:640px}
+.a .panel{border-color:#79613c}
+.rail{gap:20px;min-height:49px;padding:0 14px;color:#d5d3cd;border-bottom:1px solid #303339}
+.rail span,.actions{display:inline-flex;align-items:center;gap:6px;font-size:13.5px}
+.rail span:first-child{margin-right:auto}
+.rail span:last-child{color:var(--muted)}
+.rail span:first-child svg{font-size:17px}
+.selector{gap:8px;margin:13px 12px 10px}
+.plus,.search{border-radius:7px;height:36px;background:#0e1014}
+.plus{width:36px;display:grid;place-items:center;color:var(--accent);border:1px solid #41392c}
+.search{flex:1;padding:0 10px;gap:7px;color:#aeb2b8;min-width:0}
+.search:focus-within{box-shadow:0 0 0 1px var(--accent)}
+.search input{min-width:0;width:100%;color:var(--fg);height:100%;padding:0;font-size:13.5px}
+.search input::placeholder{color:var(--dim)}
+kbd{white-space:nowrap;color:var(--muted);font:11px var(--ui);border-radius:4px;background:#202328;padding:1px 5px}
+.needs{display:flex;align-items:center;gap:7px;padding:5px 14px 13px;color:#d6d4cd;font-weight:600;font-size:13.5px}
+.count{color:#f7c477;font-size:12px;line-height:18px;padding:0 6px;background:#413323;border-radius:6px}
+.section{border-top:1px solid #303339;padding:13px 14px 3px;display:flex;align-items:center;justify-content:space-between}
+.section>span:first-child{color:var(--muted);font:600 11px var(--ui);letter-spacing:1.4px;text-transform:uppercase}
+.actions{font-size:12.5px;color:var(--muted)}
+.groups{padding:0 8px 8px;flex:1}
+.group{gap:7px;text-align:left;min-height:37px;width:100%;padding:2px 5px;color:var(--fg);font-weight:600}
+.group>svg,.needs svg,.end svg{font-size:12px;color:var(--muted)}
+.group-name{gap:8px}
+.group small{font-size:12px;color:var(--dim);font-weight:400}
+.group[aria-expanded=false] svg{transform:rotate(-90deg)}
+.group:hover{color:var(--accent)}
+.block+.block{margin-top:6px}
+.row{position:relative;border-radius:7px;display:flex;align-items:center;min-width:0}
+.row:hover,.row:focus-within{background:#272b31}
+.row.selected{background:#343437}
+.row.selected:before{content:'';background:var(--accent);position:absolute;top:9px;bottom:9px;width:2.5px;border-radius:2px;left:0}
+.row.waiting{background:#302b25}
+.row.waiting:not(.selected){background:#272522}
+.session{display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;text-align:left;padding:8px 5px 8px 11px;border-radius:7px}
+.agent{font-size:14px;display:flex;margin-top:1.7px;color:#a897ff}
+.agent.claude{color:#e28d6a}
+.content{flex:1;min-width:0}
+.row-title{gap:6px;line-height:20px}
+.name{font:460 14.5px/20px var(--display);letter-spacing:-.18px;text-overflow:ellipsis;white-space:nowrap;overflow:hidden;display:block;min-width:0}
+.selected .name{color:#fffaf0}
+.meta{gap:8px;font-size:12px;line-height:18px;color:var(--muted);margin-top:2px;white-space:nowrap}
+.status{gap:6px}
+.working .status,.waiting .status,.group.working .group-name,.group.waiting .group-name{color:#f1bb66}
+.waiting .status{font-weight:600}
+.ind{display:inline-block;flex:0 0 auto;width:6px;height:6px;border-radius:50%;background:var(--muted)}
+.waiting .ind{transform:rotate(45deg);border-radius:1px;background:#ffbc54}
+.working .ind{background:var(--accent)}
+.idle .ind{height:7px;width:7px;background:none;border:1px solid #9ca1aa}
+.finished .ind{border-radius:0;background:none;width:8px;height:5px;border:solid #85c997;border-width:0 0 1.5px 1.5px;transform:rotate(-45deg) translateY(-1px)}
+.finished .status{color:#9acaaa}
+.age{color:var(--muted);font-size:11.5px;font-variant-numeric:tabular-nums;margin-left:auto;flex:none}
+.role{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;border-left:1px solid #505156;padding-left:8px;line-height:12px}
+.more{display:grid;place-items:center;position:relative;align-self:stretch;width:35px;flex:none;min-height:36px;border-radius:6px}
+.more .dots{display:none}
+.more:hover,.more:focus-visible{background:#ffffff0c}
+.more:hover .dots,.more:focus-visible .dots{display:block;color:var(--fg)}
+.more:hover .access,.more:focus-visible .access{display:none}
+.end{gap:7px;padding:13px 15px;border-top:1px solid #34373e;color:var(--muted);font-size:13px}
+.b .session{align-items:center;gap:8px;padding:8px 4px 8px 10px;min-height:41px}
+.b .row .agent{margin:0;font-size:13px}
+.b .name{font-family:var(--ui);font-size:14px;font-weight:400;letter-spacing:0}
+.b .selected .name{font-weight:600}
+.b .meta{margin-top:4px}
+.b .selected .session{align-items:flex-start;padding-top:10px;padding-bottom:11px}
+.b .selected .agent{margin-top:2px}
+.b .selected .session>.ind{margin-top:7px}
+.b .subline{margin-top:4px;font-size:12px;color:var(--muted);gap:6px}
+.b .block+.block,.c .block+.block{margin-top:6px;padding-top:6px;border-top:1px solid #303339}
+.b .panel,.c .panel{min-height:0}
+.b .waiting .name{color:#ffd698}
+.c .session{padding:6px 6px 6px 10px}
+.c .group{min-height:33px;font-size:13.5px}
+.c .meta{gap:7px}
+.c .access{font-size:12px;gap:5px;margin-left:auto}
+.c .age{margin-left:0}
+.c .more{width:27px;font-size:12px;color:#a6a8ad}
+.c .more .dots{display:block}
+.c .role{padding-left:7px}
+.c .group-name{gap:8px}
+.c .end{margin-top:3px}
+.empty{color:var(--muted);text-align:center;padding:28px 5px}
+.guide{color:var(--muted);font-size:12.5px;gap:7px;margin:14px 2px 0;align-items:flex-start}
+.guide svg{margin-top:2px}
+.tabs{display:none}
+dialog{width:min(355px,90vw);border:1px solid #51442f;border-radius:13px;padding:20px;color:var(--fg);background:#201f1e;box-shadow:0 20px 50px #0007}
+dialog::backdrop{background:#05070bad}
+dialog .head{justify-content:space-between;margin-bottom:12px}
+dialog h2{font-size:19px}
+dialog .close{height:30px;width:30px;flex:none}
+dialog p{color:#d0d0cc;font-size:14px;margin-top:12px}
+dl{display:grid;grid-template-columns:1fr auto;gap:10px;margin:0;border-block:1px solid #ffffff17;padding:14px 0}
+dt{color:var(--muted)}
+dd{margin:0;text-align:right}
+@media(max-width:1100px){
+ main{width:min(570px,100% - 32px);padding-top:20px}
+ .tabs{display:flex;padding:3px;gap:3px;border-radius:9px;background:#22252a;margin-bottom:14px}
+ .tabs button{flex:1;min-height:36px;padding:6px 4px;font-weight:600;border-radius:6px;font-size:13px;color:var(--muted)}
+ .tabs button[aria-pressed=true]{background:#403627;color:#fac275}
+ .board{display:block;max-width:380px;margin:0 auto}
+ article:not(.visible){display:none}
+ .tools{align-items:flex-start;flex-wrap:wrap;margin:10px 0 17px;padding-bottom:14px}
+ .explain{margin-bottom:11px}
+ h1{font-size:25px}
+ .legend{gap:14px}
+ .panel{min-height:0}
+}
+@container(max-width:325px){
+ .session{gap:6px;padding-left:7px}
+ .role{font-size:11px;padding-left:5px}
+ .meta{gap:5px}
+ .rail{gap:12px}
+ kbd{display:none}
+ .name{font-size:14px}
+ .c .more{width:24px}
+ .rec{font-size:11px}
+}
+@media(pointer:coarse){
+ .more,.c .more{min-width:36px}
+ .b .session,.group{min-height:44px}
+}
+</style>
+</head>
+<body>
+<!-- Aico AgentIcon marks and Lucide icons (ISC) -->
+<svg aria-hidden="true" style="position:absolute;width:0;height:0"><symbol id="i-Codex" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"/></symbol>
+<symbol id="i-Claude" viewBox="0 0 24 24"><path fill="currentColor" fill-rule="evenodd" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></g></symbol>
+<symbol id="i-user-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" x2="19" y1="8" y2="14"/><line x1="22" x2="16" y1="11" y2="11"/></g></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></g></symbol>
+<symbol id="i-monitor" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></g></symbol>
+<symbol id="i-panel-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></g></symbol>
+<symbol id="i-message-circle" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719"/></g></symbol>
+<symbol id="i-clock-3" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6h4"/></g></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></g></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></g></symbol>
+<symbol id="i-chevron-down" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g></symbol>
+<symbol id="i-chevron-right" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g></symbol>
+<symbol id="i-arrow-up-right" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></g></symbol>
+<symbol id="i-ellipsis" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></g></symbol>
+<symbol id="i-x" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g></symbol>
+</svg>
+<main>
+<header>
+  <div class="caption"><span class="mark" data-icon="panel-left"></span><h1>Session sidebar</h1></div>
+  <div class="legend" id="legend"></div>
+</header>
+<div class="tools">
+  <p>Choose a session to compare layouts. Open its access icon or menu for details.</p>
+  <label class="toggles"><input id="mixed" type="checkbox">Show a read-only example</label>
+</div>
+<nav class="tabs" aria-label="Preview a layout"></nav>
+<div class="board"></div>
+</main>
+<dialog aria-labelledby="detail-title"><div class="head"><h2 id="detail-title"></h2><button class="close" aria-label="Close details" autofocus></button></div><dl></dl><p></p></dialog>
+<script>
+
+const layouts = [
+ ['a','Two lines','Project order, with status and role below each title.','Keep the project list stable while work changes.'],
+ ['b','Compact','One line per session. The selected row expands.','Fit more sessions by showing fewer details at once.'],
+ ['c','By activity','Waiting sessions first, with access in words.','Sessions move between groups as their status changes.'],
+]
+const data = [
+ ['Nate sync & remote approvals','Aico','Codex','Working','Coordinator','now','type','davion-sidarli'],
+ ['Review project roadmap UI','Aico','Codex','Idle','Coordinator','now','type','davion-sidarli'],
+ ['Research US church data sources','SeeYouSunday','Codex','Working','Coordinator','now','type','davion-sidarli'],
+ ['Backblaze sign-in and backups','SeeYouSunday','Codex','Idle','','now','type','davion-sidarli'],
+ ['Review Thread 902 handoff','SeeYouSunday','Codex','Waiting for you','','9m','type','davion-sidarli'],
+ ['Thread 902 Largo Florida study','SeeYouSunday','Claude','Finished','','10m','join','collab-kasadis-gem']
+]
+const permission = {
+ type:['keyboard','Can type','You can type in this session.'],
+ join:['user-plus','Can join','Choose Join in the session to start typing.'],
+ watch:['eye','Read only','You can watch this session. The owner controls who can type.']
+}
+const one=s=>document.querySelector(s)
+const icon=name=>'<svg aria-hidden="true"><use href="#i-'+name+'"/></svg>'
+const kind=s=>s.split(' ')[0].toLowerCase()
+const access=(p,full=true)=>'<span class="access" title="'+permission[p][2]+'"><span class="'+p+'">'+icon(permission[p][0])+'</span>'+(full?permission[p][1]:'')+'</span>'
+const cls=['a','b','c']
+let selected=4, tab=0, query=''
+const closed=new Set()
+const mixed=one('#mixed')
+const rights=i=>mixed.checked && i===3?'watch':data[i][6]
+const dialog=one('dialog')
+function details(i){
+ const [name,project,tool,status,role,time,,host]=data[i],p=rights(i)
+ one('#detail-title').textContent=name
+ one('dl').innerHTML=[['Project',project],['Agent',tool==='Claude'?'Claude Code':tool],['Role',role||'Agent'],['Machine',host],['Status',status],['Access',access(p)]].map(([a,b])=>'<dt>'+a+'</dt><dd>'+b+'</dd>').join('')
+ one('dialog p').textContent=permission[p][2]
+ dialog.showModal()
+}
+function session(layout,i){
+ const [name,project,tool,status,role,age]=data[i], p=rights(i)
+ const active=selected===i
+ const dot='<i class="ind" aria-hidden="true"></i>'
+ const when='<span class="age">'+age+'</span>'
+ const state='<span class="status">'+(layout==='a'?dot:'')+status+'</span>'
+ const detail=role?'<span class="role">'+role+'</span>':''
+ const agent='<span class="agent '+tool.toLowerCase()+'" title="'+tool+'">'+icon(tool)+'</span>'
+ let meta=state+detail+when
+ if(layout==='c')meta=project+'<span class="role">'+age+'</span>'+access(p)
+ const extra=layout==='b'&&active?'<span class="subline">'+icon('monitor')+data[i][7]+'</span>':''
+ return '<div class="row '+kind(status)+(active?' selected':'')+'"><button class="session" data-row="'+i+'" aria-pressed="'+active+'" aria-label="'+[name,status,tool,role,permission[p][1],age].filter(Boolean).join(', ')+'" title="'+name+' · '+tool+' · '+status+'">' +
+ (layout==='b'?dot:'')+agent+'<span class="content"><span class="row-title"><span class="name">'+name+'</span></span>'+
+ (layout!=='b'||active?'<span class="meta">'+meta+'</span>':'')+extra+'</span></button>'+
+ '<button class="more" data-detail="'+i+'" title="'+permission[p][1]+' · Session details" aria-label="'+name+' · '+permission[p][1]+' · Details">'+(layout==='c'?'':access(p,false))+'<span class="dots">'+icon('ellipsis')+'</span></button></div>'
+}
+function renderGroups(){
+ for (const layout of cls){
+ const groups=layout==='c'?['Waiting for you','Working','Idle','Finished']:['Aico','SeeYouSunday']
+ const groupKey=layout==='c'?3:1
+ one('.'+layout+' .groups').innerHTML=groups.map((label,g)=>{
+  const rows=data.map((_,i)=>i).filter(i=>data[i][groupKey]===label && (data[i].join(' ')+' '+permission[rights(i)][1]).toLowerCase().includes(query))
+  if(!rows.length)return ''
+  const id=layout+g, open=!closed.has(id)
+  return '<div class="block"><button data-group="'+id+'" class="group '+kind(label)+'" aria-expanded="'+open+'">'+icon('chevron-down')+'<span class="group-name">'+(layout==='c'?'<i class="ind"></i>':'')+label+'</span><small>'+rows.length+'</small></button>'+
+  (open?rows.map(i=>session(layout,i)).join(''):'')+'</div>'
+ }).join('')||'<div class="empty">No matching sessions</div>'
+ }
+}
+function showTab(i){
+ tab=i
+ document.querySelectorAll('article').forEach((el,j)=>el.classList.toggle('visible',i===j))
+ document.querySelectorAll('[data-tab]').forEach((el,j)=>el.setAttribute('aria-pressed',i===j))
+}
+one('.mark').innerHTML=icon('panel-left')
+one('.legend').innerHTML=Object.keys(permission).map(p=>access(p)).join('')
+one('.tabs').innerHTML=layouts.map(([key,label],i)=>'<button data-tab="'+i+'">'+key.toUpperCase()+' · '+label+'</button>').join('')
+one('.board').innerHTML=layouts.map(([key,label,explain,tip],i)=>`
+ <article class="${key}" aria-label="${label}">
+ <div class="head"><span class="letter">${key.toUpperCase()}</span><h2>${label}</h2>${!i?'<span class="rec">Recommended</span>':''}</div>
+ <p class="explain">${explain}</p>
+ <div class="panel">
+ <div class="rail"><span>${icon('panel-left')}</span><span>${icon('message-circle')} Team</span><span>${icon('clock-3')} Log time</span></div>
+ <div class="selector"><span class="plus">${icon('plus')}</span><label class="search">${icon('search')}<input type="search" placeholder="Search sessions" aria-label="Search all previews"><kbd>Alt K</kbd></label></div>
+ <div class="needs">${icon('chevron-right')}Needs you <span class="count">2</span></div>
+ <div class="section"><span>${key==='c'?'Activity':'Projects'}</span><span class="actions">${icon('monitor')} My machines</span></div>
+ <div class="groups"></div>
+ <div class="end">${icon('chevron-right')}21 quiet projects</div>
+ </div>
+ <p class="guide">${icon('arrow-up-right')}${tip}</p>
+ </article>`).join('')
+one('.close').innerHTML=icon('x')
+one('.close').onclick=()=>dialog.close()
+dialog.onclick=e=>{if(e.target===dialog && (e.clientX<dialog.getBoundingClientRect().left || e.clientX>dialog.getBoundingClientRect().right || e.clientY<dialog.getBoundingClientRect().top || e.clientY>dialog.getBoundingClientRect().bottom))dialog.close()}
+mixed.onchange=renderGroups
+document.addEventListener('click',e=>{
+ const button=e.target.closest('button')
+ if(!button)return
+ const {row,group,detail,tab:t}=button.dataset
+ if(t!==undefined)return showTab(+t)
+ if(detail!==undefined)return details(+detail)
+ if(row===undefined&&group===undefined)return
+ const layout=button.closest('article').classList[0]
+ if(row!==undefined)selected=+row
+ if(group!==undefined){if(closed.has(group))closed.delete(group);else closed.add(group)}
+ renderGroups()
+ const next=one('.'+layout+' '+(row!==undefined?'[data-row="'+row+'"]':'[data-group="'+group+'"]'))
+ if(next)next.focus({preventScroll:true})
+})
+document.querySelectorAll('.search input').forEach(el=>el.oninput=()=>{
+ closed.clear()
+ query=el.value.trim().toLowerCase()
+ document.querySelectorAll('.search input').forEach(other=>{if(other!==el)other.value=el.value})
+ renderGroups()
+})
+document.addEventListener('keydown',e=>{
+ if(e.altKey&&e.key.toLowerCase()==='k'&&!dialog.open){
+  e.preventDefault()
+  one('.visible input').focus()
+ }
+})
+renderGroups()
+showTab(0)
+</script>
+</body>
+</html>
