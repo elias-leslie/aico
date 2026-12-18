@@ -123,12 +123,51 @@ class ProtectionTests(unittest.TestCase):
 
     def test_schedule_registers_only_the_enrolled_device(self):
         with patch('subprocess.run') as cmd:
-            cmd.return_value = subprocess.CompletedProcess([], 0)
-            p.schedule('example')
+            cmd.return_value = subprocess.CompletedProcess([], 0, b'[]')
+            kind = p.schedule('example')['routine']
             args = cmd.call_args.args[0]
             self.assertEqual(args[args.index('--hosts') + 1], 'this')
             self.assertEqual(args[args.index('--every') + 1], str(p.POLICY['everyMinutes']))
             self.assertEqual(args[args.index('--command') + 1:], ['st','-P','example','protection','run'])
+            for paused in (True, False):
+                cmd.reset_mock()
+                old = {'kind':kind, 'command':args[args.index('--command') + 1:], 'source':'registered',
+                       'scope':'user', 'project':'example','hosts':['guest'], 'home':'guest',
+                       'every_min':p.POLICY['everyMinutes'], 'paused':paused}
+                cmd.return_value = subprocess.CompletedProcess([], 0, json.dumps([old]).encode())
+                self.assertEqual(p.schedule('example')['scheduled'], not paused)
+                cmd.assert_called_once()
+
+    def test_uncached_remote_receipt_required_for_every_changed_copy(self):
+        self.base.mkdir(mode=0o700, parents=True)
+        record = p.read_status(self.base, 'example')
+        self.cfg['replica'] = {'repository':'rclone:dedicated:r/example/guest'}
+        target = p.Store(self.cfg, self.base, True)
+        point = {'id':'b'*64}
+        record.update(localId='b'*64, capturedAt=100, oldestPendingAt=100, uploadedAt=90, replicaAt=80,
+                      state='pending', pending=1, snapshot='good', verifiedId='a'*64, verifiedAt=p.now())
+        with patch.object(p, 'capture_changes'), patch.object(p, 'deliver', return_value=(target,point)), \
+                patch.object(p, 'verify_copy', return_value={'sha256':'wrong'}) as check:
+            with self.assertRaises(p.Problem):
+                p.run(self.cfg, self.base, record)
+            self.assertEqual((record['pending'],record['uploadedAt'],record['replicaAt']), (1,90,80))
+            check.return_value = {'sha256':'good'}
+            p.run(self.cfg, self.base, record)
+            self.assertEqual(record['state'], 'protected')
+            self.assertEqual((record['pending'],record['replicaAt']), (0,100))
+            self.assertGreater(record['uploadedAt'], record['capturedAt'])
+            check_time = record['checkedAt']
+        with patch.object(target, 'points', return_value=[]), self.assertRaises(p.Problem):
+            p.verify_enrolled(target, self.base, 'example', 'latest')
+        failed = p.read_status(self.base, 'example')
+        self.assertEqual(failed['state'], 'failed')
+        self.assertEqual(failed['checkedAt'], check_time)
+
+    def test_summary_can_precede_final_progress(self):
+        store = p.Store(self.cfg, self.base)
+        result = json.dumps({'message_type':'summary','snapshot_id':'a'*64}).encode()
+        with patch.object(store, 'command', return_value=result + b'\n{"message_type":"status"}\n'):
+            self.assertEqual(store.save(self.root / 'README.md'), 'a'*64)
 
     def test_retention_preserves_input_and_never_expires_a_store(self):
         points = [{'at':p.now()-i*86_400_000} for i in range(70)]

@@ -79,7 +79,7 @@ def drill(root):
         (data / "revision").write_bytes(marker + b"2")
         db.execute("UPDATE pilot SET id = 2")
         db.commit()
-        cli("run", fail=True)
+        check(cli("run")["state"] == "pending", "Transient outage was reported as success or permanent failure.")
         pending = cli("status")
         check(pending["pending"] == 1 and pending["localId"] != first["localId"], "Lost local change.")
         check(pending["state"] != "protected" and pending["uploadedAt"] is None
@@ -104,6 +104,8 @@ def drill(root):
     original.rename(root / "unreachable")
     env["HOME"] = str(rescue)
     check(not project.exists() and not owner_key.exists(), "Office data still present.")
+    # No references to the lost machine's home, source tree or credentials.
+    policy.write_text(json.dumps({k: config[k] for k in ("schema", "project", "device", "replica")}))
     options = ("--target", "replica", "--file", policy)
     preview = cli("retention", *options)
     check(preview["preview"] and len(preview["points"]) == 2, "Retention preview was incomplete.")

@@ -100,18 +100,20 @@ def retention(points, policy):
         yield {**point, 'keepFor': reasons}
 
 
-def check_profile(cfg, project):
+def check_profile(cfg, project, recovery=False):
     require(isinstance(cfg, dict) and cfg.get('schema') == 1 and cfg.get('project') == project and
             NAME.fullmatch(project) and NAME.fullmatch(cfg['device']), 'Check project and device identity.')
     require(set(cfg) <= {'schema', 'project', 'device', 'root', 'include', 'required', 'passwordFile',
                          'replica', 'reportTo', 'retention'}, 'Unknown protection option.')
     require(cfg.get('retention', 'project') in ('project', 'personal'), 'Select project or personal retention.')
-    require(all(isinstance(cfg[k], list) and cfg[k] and all(isinstance(s, str) and s for s in cfg[k])
-                for k in ('include', 'required')), 'Select project paths and required inputs.')
-    root = plain(cfg['root'])
-    require(root != Path.home() and not Path.home().is_relative_to(root)
-            and not data_dir().resolve().is_relative_to(root), 'Choose a dedicated project folder.')
-    require(not plain(cfg['passwordFile']).is_relative_to(root), 'Store recovery keys outside the project.')
+    root = None
+    if not recovery:
+        require(all(isinstance(cfg[k], list) and cfg[k] and all(isinstance(s, str) and s for s in cfg[k])
+                    for k in ('include', 'required')), 'Select project paths and required inputs.')
+        root = plain(cfg['root'])
+        require(root != Path.home() and not Path.home().is_relative_to(root)
+                and not data_dir().resolve().is_relative_to(root), 'Choose a dedicated project folder.')
+        require(not plain(cfg['passwordFile']).is_relative_to(root), 'Store recovery keys outside the project.')
     report = cfg.get('reportTo')
     if report is not None:
         require(isinstance(report, dict) and set(report) == {'repoId', 'recipient'} and
@@ -120,11 +122,14 @@ def check_profile(cfg, project):
     replica = cfg.get('replica')
     if replica is None:
         return
-    require(isinstance(replica, dict) and set(replica) <= {'repository','passwordFile','rcloneConfig','authFile'},
+    require(isinstance(replica, dict) and set(replica) <= {
+            'repository','passwordFile','rcloneConfig','authFile','caFile','offsite'},
             'Check the secondary recovery destination.')
-    for field in ('passwordFile', 'rcloneConfig', 'authFile'):
+    require(type(replica.get('offsite', False)) is bool, 'Check the replica location.')
+    for field in ('passwordFile', 'rcloneConfig', 'authFile', 'caFile'):
         if field in replica:
-            require(not plain(replica[field]).is_relative_to(root), 'Store recovery keys outside the project.')
+            path = plain(replica[field])
+            require(root is None or not path.is_relative_to(root), 'Store recovery keys outside the project.')
     remote = replica['repository']
     suffix = '/' + project + '/' + cfg['device']
     if remote.startswith('rclone:'):
@@ -138,9 +143,10 @@ def check_profile(cfg, project):
                 'Use an authenticated HTTPS project repository.')
     else:
         target = plain(remote)
-        require(not target.is_relative_to(root) and not target.is_relative_to(data_dir().resolve()),
+        require((root is None or not target.is_relative_to(root)) and not target.is_relative_to(data_dir().resolve())
+                and not replica.get('offsite'),
                 'Use a separate repository outside the source and Aico state.')
-    require(replica['passwordFile'] != cfg['passwordFile'], 'Use a different recovery key for the replica.')
+    require(recovery or replica['passwordFile'] != cfg['passwordFile'], 'Use a different recovery key for the replica.')
 
 
 class Store:
@@ -157,20 +163,29 @@ class Store:
             self.location = self.spec['repository']
             self.remote = self.location.startswith(('rclone:', 'rest:'))
         self.tag = 'project-' + cfg['project']
+        self.offsite = self.remote and self.spec.get('offsite', self.location.startswith('rclone:'))
 
     def command(self, *args, source=None, output=None):
         # No ambient RESTIC_* overrides. Never log paths, child output or credentials.
         env = {k: os.environ[k] for k in ('PATH', 'HOME', 'LANG', 'XDG_CACHE_HOME') if k in os.environ}
         env['RESTIC_PASSWORD_FILE'] = str(private_file(self.spec['passwordFile']))
-        if self.location.startswith('rclone:'):
-            config = private_file(self.spec['rcloneConfig'])
+        backend = self.spec
+        if args[0] == 'init' and 'replica' in self.cfg:
+            backend = self.cfg['replica']
+            env['RESTIC_FROM_PASSWORD_FILE'] = str(private_file(backend['passwordFile']))
+            args = (*args, '--from-repo', backend['repository'], '--copy-chunker-params')
+        location = backend.get('repository', '')
+        if location.startswith('rclone:'):
+            config = private_file(backend['rcloneConfig'])
             parser = configparser.RawConfigParser()
             parser.read(config)
-            require(parser.get(self.location.split(':')[1], 'type') == 'drive',
+            require(parser.get(location.split(':')[1], 'type') == 'drive',
                     'Use the configured Google Drive backend.')
             env['RCLONE_CONFIG'] = str(config)
-        if self.location.startswith('rest:'):
-            account = json.loads(private_file(self.spec['authFile']).read_bytes())
+        if location.startswith('rest:'):
+            account = json.loads(private_file(backend['authFile']).read_bytes())
+            if 'caFile' in backend:
+                env['RESTIC_CACERT'] = str(private_file(backend['caFile']))
             env['RESTIC_REST_USERNAME'] = account['username']
             env['RESTIC_REST_PASSWORD'] = account['password']
         if args[0] == 'copy':
@@ -199,7 +214,9 @@ class Store:
         with path.open('rb') as stream:
             output = self.command('backup', '--json', '--host', self.cfg['device'], '--tag', self.tag,
                                   '--stdin', '--stdin-filename', ARCHIVE, source=stream)
-        identifier = json.loads(output.splitlines()[-1])['snapshot_id']
+        summaries = [row for row in map(json.loads, output.splitlines()) if row.get('message_type') == 'summary']
+        require(len(summaries) == 1, 'Missing backup summary.')
+        identifier = summaries[0]['snapshot_id']
         require(HASH.fullmatch(identifier), 'Missing backup receipt.')
         return identifier
 
@@ -290,17 +307,16 @@ def deliver(cfg, base, record, store):
     # Never republish that history. Send only the current point and queued changes.
     start = record.get('oldestPendingAt') or newest['at']
     queue = [p for p in local if p['at'] >= start or p['id'] == newest['id']]
-    missing, confirmed = delivered(queue, copies)
+    missing, _ = delivered(queue, copies)
     if missing:
         record.update(state='pending', pending=len(missing),
                       oldestPendingAt=min(start, missing[0]['at']))
         save_status(base, record)
         replica.transfer(missing)
         copies = replica.points()
-        missing, confirmed = delivered(queue, copies)
+        missing, _ = delivered(queue, copies)
         require(not missing, 'Copy unconfirmed. The local queue will retry.')
     selected = next(p for p in copies if p['original'] == newest['id'] and p['tree'] == newest['tree'])
-    record.update(replicaAt=confirmed, uploadedAt=confirmed if replica.remote else None)
     return replica, selected
 
 
@@ -333,12 +349,26 @@ def run(cfg, base, record):
             failure = error
         check_due = (record.get('verificationFailedAt') or
                      now() - (record.get('verifiedAt') or 0) >= POLICY['sampleDays'] * 86_400_000)
-        if record['state'] in ('protected', 'local') and not check_due and not record['pending']:
+        if record['state'] in ('protected', 'replicated', 'local') and not check_due and not record['pending']:
             return record
-        target, selected = deliver(cfg, base, record, store)
-        record.update(state='protected' if target.remote else 'local', pending=0, oldestPendingAt=None)
-        if check_due:
+        try:
+            target, selected = deliver(cfg, base, record, store)
+        except Problem:
+            if not (failure or record.get('verificationFailedAt')) and record['pending'] and 'replica' in cfg:
+                record['state'] = 'pending'
+                if now() - record['oldestPendingAt'] < POLICY['targetMinutes'] * 60_000:
+                    return record
+            raise
+        # Never count snapshot metadata alone as proof that a remote copy works.
+        changed = record.get('verifiedId') != selected['id']
+        if check_due or (target.replica and changed):
             check_latest(target, selected, base, record)
+        if target.replica:
+            record['replicaAt'] = record['capturedAt']
+            if target.offsite and (changed or not record.get('uploadedAt')):
+                record['uploadedAt'] = now()
+        state = 'protected' if target.offsite else 'replicated' if target.remote else 'local'
+        record.update(state=state, pending=0, oldestPendingAt=None)
         if failure is not None:
             raise failure
         return record
@@ -357,14 +387,15 @@ def paths(project):
 
 def plan(cfg):
     root = Path(cfg['root'])
-    require(archive.fingerprint(root, cfg['include'], cfg['required']), 'Check the project selection.')
+    selection = archive.summary(root, cfg['include'], cfg['required'])
     replica = cfg.get('replica')
     target = None
     if replica:
         address = replica['repository']
         target = 'drive' if address.startswith('rclone:') else 'https' if address.startswith('rest:') else 'disk'
     return {'project': cfg['project'], 'device': cfg['device'], 'include': cfg['include'], 'required': cfg['required'],
-                'replica': target, 'reportsEnabled': 'reportTo' in cfg, 'resticAvailable': bool(shutil.which('restic')),
+                'selection': selection, 'replica': target, 'reportsEnabled': 'reportTo' in cfg,
+                'resticAvailable': bool(shutil.which('restic')),
                 'intervalMinutes': POLICY['everyMinutes'], 'targetMinutes': POLICY['targetMinutes'],
                 'retentionPreview': POLICY['retention'][cfg.get('retention', 'project')]}
 
@@ -394,12 +425,45 @@ def enroll(cfg, profile, base):
 
 def schedule(project):
     kind = 'protect-' + hashlib.sha256(project.encode()).hexdigest()[:16]
+    command = ['st', '-P', project, 'protection', 'run']
+    listing = subprocess.run(['st', 'routines', 'list', kind, '--json'], stdin=subprocess.DEVNULL,
+                             capture_output=True, check=False)
+    require(listing.returncode == 0, 'Cannot check existing routines.')
+    existing = [r for r in json.loads(listing.stdout) if r['kind'] == kind]
+    if existing:
+        row = existing[0]
+        require(len(existing) == 1 and row['source'] == 'registered' and row['project'] == project
+                and row['command'] == command and row['every_min'] == POLICY['everyMinutes']
+                and row['scope'] == 'user' and row['hosts'] == [row['home']],
+                'An existing routine differs. Check st routines list.')
+        return {'scheduled': not row['paused'], 'routine': kind, 'paused': row['paused']}
     result = subprocess.run(['st', 'routines', 'add', '--project', project, '--kind', kind,
                              '--what', 'Protect changes to ' + project, '--hosts', 'this',
-                             '--every', str(POLICY['everyMinutes']), '--command', 'st', '-P', project,
-                             'protection', 'run'], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+                             '--every', str(POLICY['everyMinutes']), '--command', *command],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=False)
     require(result.returncode == 0, 'Unable to register the local routine. Check st routines list.')
     return {'scheduled': True, 'routine': kind}
+
+
+def verify_enrolled(store, base, project, identifier):
+    with locked(base):
+        record = read_status(base, project)
+        watching = store.replica or 'replica' not in store.cfg
+        try:
+            point = choose(store.points(), identifier)
+            if not watching or point['original'] != record.get('localId'):
+                require(not (watching and identifier == 'latest' and record.get('localId') and not record['pending']),
+                        'The expected latest generation is missing.')
+                return verify_copy(store, point, base)
+            return check_latest(store, point, base, record)
+        except Exception:
+            if watching and identifier == 'latest' and record.get('localId'):
+                record.update(state='failed', verificationFailedAt=now())
+            raise
+        finally:
+            # Manual checks never refresh the scheduled capture heartbeat.
+            if watching and record.get('localId'):
+                write(base / 'status.json', record)
 
 
 def execute(args):
@@ -409,7 +473,8 @@ def execute(args):
         record = read_status(base, project)
         return dict(record, enrolled=profile.is_file(), targetMinutes=POLICY['targetMinutes'])
     cfg = json.loads(private_file(args.file or profile).read_bytes())
-    check_profile(cfg, project)
+    recovery = bool(args.file and args.verb in ('list', 'retention', 'verify', 'restore') and args.target == 'replica')
+    check_profile(cfg, project, recovery=recovery)
     if args.verb == 'plan':
         return plan(cfg)
     if args.verb == 'schedule':
@@ -417,6 +482,8 @@ def execute(args):
     if args.verb in ('list', 'retention', 'restore', 'verify'):
         require(args.target == 'local' or 'replica' in cfg, 'No replica configured for this project.')
         store = Store(cfg, base, args.target == 'replica')
+        if args.verb == 'verify' and not args.file:
+            return verify_enrolled(store, base, project, args.snapshot)
         points = store.points()
         if args.verb == 'list':
             return points
@@ -425,20 +492,12 @@ def execute(args):
         point = choose(points, args.snapshot)
         if args.verb == 'restore':
             dest = plain(args.to)
-            require(not dest.is_relative_to(Path(cfg['root'])) and not dest.is_relative_to(base),
+            require((recovery or not dest.is_relative_to(Path(cfg['root']))) and not dest.is_relative_to(base)
+                    and not dest.is_relative_to(store.local)
+                    and (store.remote or not dest.is_relative_to(Path(store.location))),
                     'Restore outside the source and the protection folder.')
             return verify_copy(store, point, dest.parent, dest)
-        if args.file:
-            return verify_copy(store, point, None)
-        with locked(base):
-            record = read_status(base, project)
-            if point['original'] != record.get('localId') or (args.target == 'local' and 'replica' in cfg):
-                return verify_copy(store, point, base)
-            try:
-                return check_latest(store, point, base, record)
-            finally:
-                # Manual checks never refresh the scheduled capture heartbeat.
-                write(base / 'status.json', record)
+        return verify_copy(store, point, None)
     with locked(base):
         if args.verb == 'enroll':
             result = enroll(cfg, profile, base)
