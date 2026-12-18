@@ -1,0 +1,49 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+import project_primers as p
+
+
+class Catalog(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.library = Path(temp.name).resolve()
+        self.local = self.library / "local"
+        (self.library / ".git").mkdir()
+        self.rows = [{"id": name, "root_path":str(self.library)} for name in ("app", "old")]
+        p.update(self.library / "guides.json", b'{"app":{"purpose":"Sample"}}')
+
+    def test_refresh_flags_changed_evidence_without_copying_private_project_text(self):
+        with patch("subprocess.run") as run:
+            run.return_value = CompletedProcess([], 0, b"100644 blob a\tREADME.md\x00")
+            result = p.catalogue(self.rows, {"app"}, self.library, self.local)
+            self.assertEqual(result, {"active":1,"archived":1,"changed":2,"review":[]})
+            self.assertIn("Retired", (self.local/"old.md").read_text())
+            self.assertEqual(p.catalogue(self.rows, {"app"}, self.library, self.local)["changed"], 0)
+            self.assertEqual(run.call_count, 2)
+            run.return_value = CompletedProcess([], 0, b"100644 blob b\tREADME.md\x00")
+            self.assertEqual(p.catalogue(self.rows, {"app"}, self.library, self.local)["review"], ["app"])
+            self.assertIn("Setup files changed", (self.local/"app.md").read_text())
+            self.assertEqual(p.read(self.library/"guides"/"app.md"), p.read(self.local/"app.md"))
+            self.assertNotIn("blob", (self.local/"app.md").read_text())
+            self.assertTrue(json.loads(p.read(self.library/"inventory.json"))["app"]["active"])
+
+    def test_new_registration_does_not_replace_a_local_guide_or_follow_links(self):
+        rows = [{"id":"new", "root_path":None}]
+        self.assertEqual(p.catalogue(rows, {"new"}, self.library, self.local)["review"], ["new"])
+        local = self.local / "new.md"
+        local.write_text("Manual edits")
+        with self.assertRaises(ValueError):
+            p.catalogue(rows, {"new"}, self.library, self.local)
+        self.assertEqual(local.read_text(), "Manual edits")
+        local.unlink()
+        local.symlink_to(self.library / "guides.json")
+        with self.assertRaises(ValueError):
+            p.catalogue(rows, {"new"}, self.library, self.local)
+        with self.assertRaises(ValueError):
+            p.catalogue([{"id":"../escape"}], {"../escape"}, self.library, self.local)
