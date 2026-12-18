@@ -162,17 +162,36 @@ describe('ProjectsSection', () => {
     const { rerender } = render(<Sidebar generation="old" />)
     const row = (name: string) =>
       within(screen.getByRole('button', { name: new RegExp('^' + name) }))
-    expect(row('Preview').getByRole('img', { name: 'Can type' })).toBeVisible()
-    expect(
-      row('Research').getByRole('img', { name: 'Read only' }),
-    ).toBeVisible()
-    expect(row('Remote').getByRole('img', { name: 'Offline' })).toBeVisible()
-    fireEvent.click(row('Shell').getByRole('img', { name: 'Can join' }))
+    expect(row('Preview').getByText('Can type')).toBeVisible()
+    expect(row('Research').getByText('Read only')).toBeVisible()
+    expect(row('Remote').getByText('Offline')).toBeVisible()
+    fireEvent.click(row('Shell').getByText('Can join'))
     expect(onSelect).toHaveBeenCalledWith(slots[2])
     rerender(<Sidebar generation="new" />)
-    expect(row('Shell').getByRole('img', { name: 'Can type' })).toBeVisible()
+    expect(row('Shell').getByText('Can type')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /^Shell.*Can type/ }),
+    ).toBeVisible()
     rerender(<Sidebar />)
-    expect(row('Shell').getByRole('img', { name: 'Can join' })).toBeVisible()
+    expect(row('Shell').getByText('Can join')).toBeVisible()
+  })
+
+  it('keeps a stale connected view from claiming input while its host is offline', () => {
+    const slots = [
+      slot('away', 'Remote', 'aico', {
+        hostState: 'offline',
+        inputAccess: 'type',
+      }),
+    ]
+    function Sidebar({ input }: { input: 'type' | 'unavailable' }) {
+      useReportSessionInput('away', undefined, input)
+      return <ProjectsSection slots={slots} onSelect={vi.fn()} />
+    }
+    const { rerender } = render(<Sidebar input="type" />)
+    expect(screen.getByText('Offline')).toBeVisible()
+    expect(screen.queryByText('Can type')).toBeNull()
+    rerender(<Sidebar input="unavailable" />)
+    expect(screen.getByText('Unavailable')).toBeVisible()
   })
 
   function projectMenu(pointer: 'fine' | 'coarse' | 'none') {

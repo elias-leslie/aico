@@ -154,6 +154,9 @@ describe('Rail', () => {
     expect(screen.getByRole('button', { name: /^Needs you/ })).toBeVisible()
     expect(screen.queryByTestId('rail-system')).toBeNull()
     expect(screen.queryByTestId('rail-usage')).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Aico updates for my machines' }),
+    ).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
 
     expect(screen.getByTestId('rail-search')).toBeVisible()

@@ -147,6 +147,8 @@ export function SidebarFooter({
 
   if (auth.isCollaborator) {
     const collabTitle = `${auth.name ?? auth.email ?? 'Collaborator'} · Collaborator`
+    const canUpdate =
+      auth.permissions?.linkPeerHub && auth.permissions.interactiveTerminals
     return (
       <nav
         aria-label="Workspace footer"
@@ -192,18 +194,20 @@ export function SidebarFooter({
             <span className="status-chip off">Collaborator</span>
           </div>
         )}
-        <button
-          type="button"
-          aria-label="Aico updates for my machines"
-          title="Aico updates for my machines"
-          className={styles.iconBtn}
-          aria-haspopup="dialog"
-          aria-expanded={guestUpdates}
-          onClick={() => setGuestUpdates(true)}
-        >
-          <ArrowUp size={17} aria-hidden="true" />
-        </button>
-        {guestUpdates && (
+        {canUpdate && (
+          <button
+            type="button"
+            aria-label="Aico updates for my machines"
+            title="Aico updates for my machines"
+            className={styles.iconBtn}
+            aria-haspopup="dialog"
+            aria-expanded={guestUpdates}
+            onClick={() => setGuestUpdates(true)}
+          >
+            <ArrowUp size={17} aria-hidden="true" />
+          </button>
+        )}
+        {canUpdate && guestUpdates && (
           <Suspense fallback={null}>
             <LazyGuestUpdates key={auth.email} onOpenChange={setGuestUpdates} />
           </Suspense>

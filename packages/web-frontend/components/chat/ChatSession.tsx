@@ -111,9 +111,11 @@ function ChatSessionBody({
   useReportSessionInput(
     id,
     generation,
-    revoked || chat?.state === 'ended' || opened.isError
+    revoked ||
+      chat?.state === 'ended' ||
+      (opened.error instanceof ApiError && opened.error.status === 404)
       ? 'unavailable'
-      : disconnected
+      : disconnected || opened.isError
         ? 'offline'
         : !chat
           ? 'checking'

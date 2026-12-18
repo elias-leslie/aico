@@ -146,6 +146,24 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it.each([
+    [403, 'unavailable'],
+    [404, 'unavailable'],
+    [502, 'offline'],
+    [503, 'offline'],
+  ] as const)('reports chat open error %i as %s', async (status, expected) => {
+    const chat = view()
+    const { client, fetcher } = show(chat)
+    const badge = renderHook(() => useShownSessionInput(chat.id)).result
+    fetcher.mockResolvedValueOnce(
+      Response.json({ error: 'failed' }, { status }),
+    )
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['aico-chat', chat.id] })
+    })
+    await waitFor(() => expect(badge.current).toBe(expected))
+  })
+
   it('shows Allow Join and copies the public URL from a local owner chat', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })

@@ -124,8 +124,6 @@ function InputBadge({ input }: { input: SessionInput }) {
   const { icon: Icon, label, tip } = INPUT[input]
   return (
     <span
-      role="img"
-      aria-label={label}
       title={tip}
       className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
       style={{
@@ -199,7 +197,10 @@ export function SessionRow({
   const offline =
     reach.down || (slot.hostState && slot.hostState !== 'connected')
   const input =
-    sessionId && (shownInput ?? (offline ? 'offline' : slot.inputAccess))
+    sessionId &&
+    (offline && shownInput !== 'unavailable'
+      ? 'offline'
+      : (shownInput ?? slot.inputAccess))
   const pinKey = pinKeyOf(row.item)
   const isPinned =
     pinnedStore.isPinned(pinKey) || pinnedStore.isPinned(entry.id)

@@ -609,6 +609,9 @@ describe('Aico chat routes', () => {
     await call('DELETE', `/api/sessions/${id}`)
     expect((await call('GET', '/api/sessions')).body.items.find((s) => s.id === id)).toBeUndefined()
     expect(chats.list().find((chat) => chat.id === id)?.state).toBe('ended')
+    const archived = await call('GET', `/api/sessions/${id}`)
+    expect(archived.body).toMatchObject({ is_alive: false })
+    expect(archived.body).not.toHaveProperty('input_access')
     const ended = (await call('GET', `/api/chat/${id}`)).body
     expect(ended.state).toBe('ended')
     expect(ended.startedBy).toBe('owner')

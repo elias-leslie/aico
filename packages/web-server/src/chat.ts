@@ -51,7 +51,7 @@ export function chatSession(
   return {
     id: chat.id,
     generation: chatGeneration(chat),
-    input_access: shared ? 'join' : 'type',
+    ...(ended ? {} : { input_access: shared ? 'join' : 'type' }),
     ...(shared && { temporary_join: true }),
     seen_at: seenAt,
 
