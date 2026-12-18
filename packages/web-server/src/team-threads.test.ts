@@ -182,3 +182,84 @@ it.each([{ agent: 'Codex' }, { agentRequest: true }])(
     expect(() => write('edit', { text: 'New instructions' })).toThrow()
   },
 )
+
+it('replays the same signed history and settlement with and without a local agent request receipt', () => {
+  const source = { agentRequest: false }
+  const { ctx, read, write, records } = setup(source)
+  ctx.team.me = 'nate'
+  const instruction = read().root
+  write('edit', { text: 'First clarification' })
+  write('edit', { title: 'Review', text: 'Second clarification' })
+  const revised = read()
+  // Another hub has the local dispatch receipt. Its local edit controls stay
+  // locked, but the signed discussion and subsequent decisions must converge.
+  source.agentRequest = true
+  records.reverse()
+  expect(read().canEdit).toBeFalsy()
+  expect(() => write('edit', { text: 'Replacement instruction' })).toThrow(/author/)
+  expect(read().root).toEqual(instruction)
+  expect(read().version).toBe(revised.version)
+  expect(read().revisions).toEqual(revised.revisions)
+  source.agentRequest = false
+  write('settle', { outcome: 'noted' })
+  const settled = read()
+  expect(settled.settled?.outcome).toBe('noted')
+  source.agentRequest = true
+  expect(read()).toEqual(settled)
+})
+
+it('keeps a concurrent edit and decision conflict identical on the dispatching hub', () => {
+  const source = { agentRequest: false }
+  const { ctx, read, write, writer } = setup(source)
+  ctx.team.me = 'nate'
+  const base = read().version
+  write('edit', { text: 'Check times' })
+  writer.save(
+    randomUUID(),
+    JSON.stringify({
+      action: 'settle',
+      threadId: root.id,
+      seq: 2,
+      base,
+      intent: base,
+      outcome: 'noted',
+    }),
+  )
+  const shared = read()
+  expect(shared.conflict?.outcome).toBe('noted')
+  source.agentRequest = true
+  expect(read().conflict).toEqual(shared.conflict)
+  expect(read().version).toBe(shared.version)
+  expect(read().root.text).toBe(root.text)
+})
+
+it('keeps a signed agent request locked without a local dispatch receipt', () => {
+  const { ctx, read, write, writer } = setup()
+  ctx.team.me = 'nate'
+  writer.save(
+    randomUUID(),
+    JSON.stringify({
+      action: 'ask-agent',
+      threadId: root.id,
+      post: root.id,
+      seq: 2,
+      base: read().version,
+      intent: read().version,
+    }),
+  )
+  const request = read()
+  expect(request.canEdit).toBeFalsy()
+  expect(() => write('edit', { text: 'Replacement' })).toThrow(/author/)
+  writer.save(
+    randomUUID(),
+    JSON.stringify({
+      action: 'edit',
+      threadId: root.id,
+      text: 'Replacement',
+      seq: 3,
+      base: request.version,
+      intent: request.version,
+    }),
+  )
+  expect(read()).toEqual(request)
+})

@@ -311,7 +311,6 @@ export function threadState(ctx: Context) {
     : undefined
   const rows = mine ? all.filter((e) => e.threadId && mine.has(e.threadId)) : all
   const byId = new Map<string, TeamThread>()
-  const locked = new Set<string>()
   const linked = new Map<string, ThreadPlan>()
   const requests = new Map<string, Map<string, Entry>>()
   const messages = new Map<string, Message>()
@@ -335,23 +334,23 @@ export function threadState(ctx: Context) {
   // An attributed result may arrive after a human decision or at the
   // same sequence on another hub. It cannot change decision state.
   const result = (e: Entry) => e.action === 'reply' && e.post && read(e.post)?.agent
+  // Only signed events can affect replay, including concurrent decisions.
+  // A plain chat dispatch also has a local receipt, but other hubs don't.
+  const addressed = new Set<string>()
+  for (const e of all) if (e.action === 'ask-agent' && e.post) addressed.add(e.post)
+  const editableBy = (id: string, author: string) => {
+    const original = read(id)
+    return original?.author === author && !original.agent && !addressed.has(id)
+  }
   const competing = new Set<string>()
   const seen = new Set<string>()
   for (const e of rows) {
-    if (e.action === 'ask-agent' && e.post) locked.add(e.post)
     if (result(e)) continue
-    if (e.action === 'edit') {
-      const original = e.threadId && read(e.threadId)
-      if (
-        !original ||
-        original.author !== e.author ||
-        original.agent ||
-        original.agentRequest ||
-        !e.base ||
-        !e.text
-      )
-        continue
-    }
+    if (
+      e.action === 'edit' &&
+      (!e.threadId || !e.base || !e.text || !editableBy(e.threadId, e.author))
+    )
+      continue
     const key = e.threadId + ':' + e.seq
     if (seen.has(key)) competing.add(key)
     seen.add(key)
@@ -372,7 +371,6 @@ export function threadState(ctx: Context) {
       if (e.action !== 'start' && e.action !== 'ask-agent') continue
       const root = read(e.threadId)
       if (!root) continue
-      if (root.agentRequest) locked.add(root.id)
       const references: ThreadReference[] = []
       t = {
         id: e.threadId,
@@ -390,15 +388,7 @@ export function threadState(ctx: Context) {
     if (e.action === 'edit') {
       // An independently signed edit can arrive from another hub. Derive the
       // author from the immutable opening post, never the person who linked it.
-      if (
-        t.settled ||
-        e.author !== t.root.author ||
-        t.root.agent ||
-        locked.has(t.id) ||
-        !e.base ||
-        !e.text
-      )
-        continue
+      if (t.settled || !e.base || !e.text || !editableBy(t.id, e.author)) continue
       t.revisions ??= []
       t.revisions.push({
         id: e.version,
@@ -459,14 +449,10 @@ export function threadState(ctx: Context) {
     t.updatedAt = Math.max(t.updatedAt, e.at)
     t.requested = [...waiting.keys()]
   }
+  // Local dispatch receipts block new writes here. Thread revisions never
+  // replace the signed chat message that was actually sent to an agent.
   for (const t of byId.values()) {
-    if (
-      team.canSend &&
-      !t.settled &&
-      !t.root.agent &&
-      t.root.author === team.me &&
-      !locked.has(t.id)
-    )
+    if (team.canSend && !t.settled && editableBy(t.id, team.me) && !read(t.id)?.agentRequest)
       t.canEdit = true
   }
   for (const item of plans) {
