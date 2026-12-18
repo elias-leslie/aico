@@ -37,6 +37,7 @@ import {
   runPeriodMinutes,
 } from './backup-plan'
 import { retainDrive, scratchSnapshots, snapshotSweep, verifyDrive } from './backup-retention'
+import { retentionLines, retentionPreview } from './backup-retention-preview'
 import {
   checked,
   type Execute,
@@ -44,6 +45,7 @@ import {
   type Runtime,
   readState,
   restic,
+  resticArgs,
   resticJson,
   saveRun,
   saveState,
@@ -86,11 +88,20 @@ export async function snapshotsFor(
   rt: Runtime,
   target: BackupTarget,
   source: string,
+  preview = false,
 ): Promise<Snapshot[]> {
   if (target === 'native') return (await nativeCopies(rt, source)).map((copy) => copy.snapshot)
   const registered = migrated.sources.find((s) => s.id === source)
   const owner = registered ? coverage(registered, target, rt.cfg) : null
-  const listing = await resticJson(rt, target, ['snapshots', '--tag', `source:${owner ?? source}`])
+  const args = ['snapshots', '--tag', `source:${owner ?? source}`]
+  let listing: unknown
+  if (preview) {
+    // The normal reader can unlock stale writers. A preview must never do that.
+    const { argv, env } = resticArgs(rt.cfg, target, ['--no-lock', '--no-cache', ...args])
+    const result = await rt.run(argv, { env })
+    if (result.code) throw new Error(`Could not read ${target} backups (exit ${result.code}).`)
+    listing = JSON.parse(result.out)
+  } else listing = await resticJson(rt, target, args)
   if (!Array.isArray(listing)) throw new Error('The repository returned an invalid snapshot list.')
   return (listing as Snapshot[])
     .filter(
@@ -99,7 +110,9 @@ export async function snapshotsFor(
         Number.isFinite(Date.parse(s.time)) &&
         Array.isArray(s.paths),
     )
-    .map((s) => (registered?.path.startsWith('/') ? { ...s, paths: [registered.path] } : s))
+    .map((s) =>
+      !preview && registered?.path.startsWith('/') ? { ...s, paths: [registered.path] } : s,
+    )
     .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
 }
 export function scratchDestination(root: string, target: string): string {
@@ -391,6 +404,7 @@ const USAGE = `Usage:
   aico backups cloudflare verify-rollback [--snapshot PATH] [--json]
   aico backups run native|drive|append|snapshots|guard|verify
   aico backups run snapshots --pressure [--scratch-only]  disk pressure: scratch's snapshots go, then only the newest work points stay
+  aico backups retention SOURCE [--target native|drive|append] [--json]  preview retention and free space only (default Drive)
   aico backups snapshots SOURCE [--target native|drive|append] [--all] [--json]  newest copies to restore
   aico backups browse SOURCE SNAPSHOT PATH [--target native|drive|append]
   aico backups restore SOURCE SNAPSHOT PATH --to /srv/scratch/NEW_FOLDER [--target native|drive|append]
@@ -406,6 +420,7 @@ const VERBS = [
   'drill',
   'cloudflare',
   'run',
+  'retention',
   'snapshots',
   'browse',
   'restore',
@@ -426,6 +441,13 @@ function check(verb: string, args: string[]): void {
   const target = args.indexOf('--target')
   if (target >= 0 && !['native', 'drive', 'append'].includes(args[target + 1] ?? ''))
     throw new Refusal(`${verb}: --target is native, drive or append`, 2)
+  if (verb === 'retention') {
+    if (!first || !/^[a-zA-Z0-9_.-]+$/.test(first) || first.startsWith('-'))
+      need('a SOURCE (aico backups list names them)')
+    const options = args.slice(1).filter((flag) => flag !== '--json')
+    if (options.length && (options.length !== 2 || options[0] !== '--target'))
+      need('only a source, optional --target and --json. This preview cannot change any data.')
+  }
   if (verb === 'request' && !['native', 'drive', 'append'].includes(first ?? ''))
     need('native, drive or append')
   else if (
@@ -699,6 +721,16 @@ async function sourceCommand(rt: Runtime, verb: string, args: string[]): Promise
     throw new Error('Choose T7, Drive or CT 160 for this restore.')
   const [source, snapshot, path] = args
   if (!source) throw new Error(USAGE)
+  if (verb === 'retention') {
+    const report = await retentionPreview(
+      rt,
+      target,
+      source,
+      await snapshotsFor(rt, target, source, true),
+    )
+    console.log(args.includes('--json') ? JSON.stringify(report) : retentionLines(report))
+    return 0
+  }
   if (verb === 'snapshots') {
     const found = await snapshotsFor(rt, target, source)
     console.log(
