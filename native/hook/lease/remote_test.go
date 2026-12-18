@@ -39,6 +39,13 @@ func TestRouteOrdinaryAndRootPeerSession(t *testing.T) {
 	if err = h.Relay(row, "send"); err == nil || !strings.Contains(err.Error(), "support session mail") {
 		t.Fatalf("older peer: %v", err)
 	}
+	fake.Relay = func(map[string]any) (int, any) { return 403, nil }
+	if err = h.Relay(row, "send"); err == nil ||
+		!strings.Contains(err.Error(), "st sessions coordinate list") ||
+		!strings.Contains(err.Error(), "st sessions coordinate request afe00000") ||
+		strings.Contains(err.Error(), "Retry") || strings.Contains(err.Error(), o.Text) {
+		t.Fatalf("denied route needs an approval path, not a blind retry: %v", err)
+	}
 	second, err := h.Route(SendOpts{To: "afe00000@peer", Text: o.Text, SourceKey: o.SourceKey})
 	if err != nil {
 		t.Fatal(err)

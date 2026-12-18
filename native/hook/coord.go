@@ -412,7 +412,11 @@ func requestTarget(h *lease.Hook, id string) string {
 
 func send(h *lease.Hook, pos []string, flags map[string]string) int {
 	if len(pos) == 1 && (pos[0] == "--help" || pos[0] == "-h") {
-		fmt.Println("Usage: sessions send TO TEXT [--fyi] [--source-key K]\nTO: a request id (st aico roots), a window id, window@machine, or a local session or agent id (cc:222222)\nFor remote files, upload to the recipient session first and send its returned path.")
+		fmt.Println(`Usage: sessions send TO TEXT [--fyi] [--source-key K]
+TO: a request id (st aico roots), a window id, window@machine, or a local session or agent id (cc:222222)
+For a managed guest use st sessions coordinate --help for an owner-approved link.
+For a shared project file use st -P PROJECT team reference get REF_ID --output NEW_FILE.
+For a direct upload send the path returned by the recipient session.`)
 		return 0
 	}
 	if len(pos) != 2 {

@@ -103,7 +103,16 @@
     "cmd": "st sessions send TARGET 'question' [--fyi] [--source-key K] | st sessions confirm ID [--withdraw] | st sessions ack ID yes|no 'why'|eta:MIN",
     "when": "ask another agent a question (<=500 chars; a brief file only for long material): it acks, you confirm; --fyi for a status note nobody needs to answer",
     "precautions": [
-      "Use a window ID, window@machine, request ID or local agent. For a remote file, upload it to that session first and send its returned path. Retry with the same source key."
+      "Use a window ID, window@machine, request ID or local agent. Retry an unconfirmed delivery with the same source key. For managed guests use st sessions coordinate. Share project files through Team references or send the path returned by a direct upload to the recipient session."
+    ]
+  },
+  {
+    "surface": "st.sessions.coordinate",
+    "tier": "reference",
+    "cmd": "st sessions coordinate list | request SESSION | read LINK | send LINK < note.txt | stop LINK",
+    "when": "exchange project notes with a live agent on a managed guest. The owner's coordinator requests a link on the hub. Both participants can list and stop approved links.",
+    "precautions": [
+      "The link ends when a run ends or the hub restarts. A note grants no permissions. Keep personal data and credentials out."
     ]
   },
   {

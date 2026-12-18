@@ -114,7 +114,10 @@ func (h *Hook) Relay(row map[string]any, action string) error {
 		reason := "peer is offline or unavailable, delivery unconfirmed"
 		switch status {
 		case 403:
-			reason = "session or project access denied"
+			if target := str(row["to_window"]); action == "send" && widgetID.MatchString(target) {
+				return fmt.Errorf("remote send %s: session or project access denied. For a managed guest, check st sessions coordinate list. If there is no link, the owner's coordinator can run st sessions coordinate request %s on the hub for that guest session. Both machines need to support this command", id, target)
+			}
+			return fmt.Errorf("remote %s %s: session or project access denied", action, id)
 		case 404:
 			reason = "peer does not support session mail or the session is missing"
 		case 409:
