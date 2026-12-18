@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { privateFile, secretsDir, writePrivate } from '@aico/fleet/secrets'
-import { objectBody, RAW, type Router, requiredString } from './http'
+import { objectBody, RAW, type RequestContext, type Router, requiredString } from './http'
 import { HttpError } from './tether'
 
 const sendScope = 'https://www.googleapis.com/auth/gmail.send'
@@ -139,25 +140,78 @@ async function exchange(client: Client, params: Record<string, string>) {
 
 export function registerMail(router: Router, host: string | null, env = process.env): Mail {
   const path = join(secretsDir(env), 'aico-mail.json')
-  function saved(): Connection | null {
+  function readGrant<T>(file: string): T | null {
     try {
-      return JSON.parse(privateFile(path).toString())
+      return JSON.parse(privateFile(file).toString())
     } catch {
       return null
     }
   }
+  const saved = () => readGrant<Connection>(path)
+  // Share only the OAuth web client. A personal grant never inherits a sender
+  // or refresh token from the billing connection.
+  const personalPath = (email: string) =>
+    join(secretsDir(env), 'aico-mail-' + createHash('sha256').update(email).digest('hex') + '.json')
+  function personal(ctx: RequestContext) {
+    const email = ctx.user?.email?.trim().toLowerCase()
+    if (!email || ctx.user?.role !== 'collaborator')
+      throw new HttpError(403, 'Sign in as a collaborator.')
+    ctx.res.setHeader('Cache-Control', 'no-store')
+    return address(email)
+  }
+  function personalMail(email: string) {
+    const web = saved()
+    const grant = readGrant<Omit<Connection, 'client_secret'>>(personalPath(email))
+    const linked = grant?.sender === email && !!grant.refresh_token
+    const connection =
+      linked && web && grant.client_id === web.client_id
+        ? { ...grant, client_secret: web.client_secret }
+        : null
+    return { available: !!host && !!web, linked, connection }
+  }
   const redirect = host ? 'https://' + host + callback : ''
-  let pending:
-    | {
-        state: string
-        cookie: string
-        verifier: string
-        client: Client
-        expected: string
-        project: string
-        expires: number
+  const pending = new Map<
+    string,
+    {
+      cookie: string
+      verifier: string
+      client: Client
+      expected: string
+      project: string | null
+      expires: number
+      claimed: boolean
+    }
+  >()
+  function forgetPending(email: string) {
+    for (const [state, grant] of pending)
+      if (grant.expected === email || grant.expires < Date.now()) pending.delete(state)
+  }
+  const me = '/api/mail/google/me'
+  const shared = { collaborator: true }
+  router.on(
+    'GET',
+    me,
+    (ctx) => {
+      const { available, linked, connection } = personalMail(personal(ctx))
+      return {
+        available,
+        connected: !!connection,
+        ...(linked && !connection && { reconnect: true }),
       }
-    | undefined
+    },
+    shared,
+  )
+  router.on(
+    'DELETE',
+    me,
+    (ctx) => {
+      const email = personal(ctx)
+      forgetPending(email)
+      rmSync(personalPath(email), { force: true })
+      return { connected: false }
+    },
+    shared,
+  )
   router.on(
     'POST',
     '/api/mail/google/start',
@@ -166,11 +220,17 @@ export function registerMail(router: Router, host: string | null, env = process.
         throw new HttpError(422, 'Connect from the main Aico website.')
       ctx.res.setHeader('Cache-Control', 'no-store')
       const body = objectBody(await ctx.body())
-      const expected = address(requiredString(body, 'sender').toLowerCase())
+      const collaborator = ctx.user?.role === 'collaborator'
+      if (collaborator && Object.keys(body).length)
+        throw new HttpError(403, 'Only the hub owner can configure the Google web client.')
+      const expected = collaborator
+        ? personal(ctx)
+        : address(requiredString(body, 'sender').toLowerCase())
       if (!ctx.user?.email || expected !== ctx.user.email.trim().toLowerCase())
         throw new HttpError(403, 'Connect the Gmail address you use to sign in to Aico.')
-      const project = requiredString(body, 'project', { max: 200 })
+      const project = collaborator ? null : requiredString(body, 'project', { max: 200 })
       const existing = saved()
+      if (collaborator && !existing) throw new HttpError(409, 'Gmail is unavailable on this hub.')
       const web = body.web ? objectBody(body.web) : existing
       if (
         !web ||
@@ -193,15 +253,16 @@ export function registerMail(router: Router, host: string | null, env = process.
       const state = random(),
         verifier = random(),
         cookie = random()
-      pending = {
-        state,
+      forgetPending(expected)
+      pending.set(state, {
+        claimed: false,
         verifier,
         cookie,
         expected,
         project,
         client: { client_id: web.client_id, client_secret: web.client_secret },
         expires: Date.now() + 600_000,
-      }
+      })
       ctx.res.setHeader(
         'Set-Cookie',
         '__Host-aico-mail=' + cookie + '; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600',
@@ -220,13 +281,16 @@ export function registerMail(router: Router, host: string | null, env = process.
       })
       return { url: 'https://accounts.google.com/o/oauth2/v2/auth?' + params }
     },
-    { ownerOnly: true },
+    shared,
   )
   router.on(
     'GET',
     callback,
     async (ctx) => {
-      const grant = pending
+      const state = ctx.query.get('state') ?? ''
+      const grant = pending.get(state)
+      if (grant && (grant.project === null) !== (ctx.user?.role === 'collaborator'))
+        throw new HttpError(403, 'Use the account that started this connection.')
       const code = ctx.query.get('code')
       if (
         !grant ||
@@ -234,14 +298,14 @@ export function registerMail(router: Router, host: string | null, env = process.
         ctx.req.headers.host !== host ||
         ctx.user?.email?.trim().toLowerCase() !== grant.expected ||
         grant.expires < Date.now() ||
-        ctx.query.get('state') !== grant.state ||
+        grant.claimed ||
         !ctx.req.headers.cookie?.split(/;\s*/).includes('__Host-aico-mail=' + grant.cookie)
       )
         throw new HttpError(
           400,
-          'Connection cancelled or expired. Return to Billing settings to reconnect.',
+          'Connection cancelled or expired. Reopen Gmail in Aico to reconnect.',
         )
-      pending = undefined
+      grant.claimed = true
       ctx.res.setHeader(
         'Set-Cookie',
         '__Host-aico-mail=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0',
@@ -251,10 +315,13 @@ export function registerMail(router: Router, host: string | null, env = process.
       // Only a fixed outcome crosses back into the app. Never forward the code,
       // account or provider text to the browser, a referrer or the service logs.
       const finish = (status: GrantError['reason'] | 'connected' | 'cancelled'): typeof RAW => {
+        pending.delete(state)
         ctx.res.statusCode = 303
         ctx.res.setHeader(
           'Location',
-          '/projects?id=' + encodeURIComponent(grant.project) + '&tab=time#mail-' + status,
+          grant.project === null
+            ? '/#gmail-' + status
+            : '/projects?id=' + encodeURIComponent(grant.project) + '&tab=time#mail-' + status,
         )
         ctx.res.end()
         return RAW
@@ -275,13 +342,15 @@ export function registerMail(router: Router, host: string | null, env = process.
           redirect: 'error',
         })
         const info = (await identity.json()) as { email: string; email_verified: boolean }
-        if (!identity.ok || !info.email_verified || !info.email) return finish('identity')
+        if (!identity.ok || info.email_verified !== true || !info.email) return finish('identity')
         if (info.email.toLowerCase() !== grant.expected) return finish('account')
         phase = 'storage'
+        // A disconnect or newer consent can supersede an in-flight exchange.
+        if (!pending.has(state)) return finish('cancelled')
         writePrivate(
-          path,
+          grant.project === null ? personalPath(grant.expected) : path,
           JSON.stringify({
-            ...grant.client,
+            ...(grant.project === null ? { client_id: grant.client.client_id } : grant.client),
             refresh_token: token.refresh_token,
             sender: grant.expected,
           }),
@@ -291,10 +360,38 @@ export function registerMail(router: Router, host: string | null, env = process.
       }
       return finish('connected')
     },
-    { ownerOnly: true },
+    shared,
   )
-  async function send(to: string, content: Attachment | TextMessage) {
-    const connection = saved()
+  router.on(
+    'POST',
+    me + '/send',
+    async (ctx) => {
+      const email = personal(ctx)
+      const body = objectBody(await ctx.body())
+      if (body.sender !== email) throw new HttpError(403, 'Send from your own Gmail address.')
+      const to = recipients(requiredString(body, 'to'))
+      const subject = requiredString(body, 'subject').trim()
+      const message = requiredString(body, 'message').trim()
+      if (!to || !subject || !message)
+        throw new HttpError(422, 'Enter a recipient, subject and message.')
+      const { connection } = personalMail(email)
+      if (!connection) throw new HttpError(409, 'Connect your Gmail account before sending.')
+      try {
+        await deliver(connection, to, { subject, message })
+      } catch (error) {
+        if (error instanceof HttpError) throw error
+        if (error instanceof GrantError) throw new HttpError(409, 'Reconnect Gmail before sending.')
+        throw new HttpError(502, 'Delivery unconfirmed. Check Sent in Gmail before trying again.')
+      }
+      return { sent: true }
+    },
+    shared,
+  )
+  async function deliver(
+    connection: Connection | null,
+    to: string,
+    content: Attachment | TextMessage,
+  ) {
     if (!connection) throw new HttpError(409, 'Connect your Gmail account in Settings.')
     const { access_token } = await exchange(connection, {
       refresh_token: connection.refresh_token,
@@ -308,5 +405,6 @@ export function registerMail(router: Router, host: string | null, env = process.
     })
     if (!sent.ok) throw new HttpError(502, 'Gmail did not accept the email. Check the connection.')
   }
+  const send = (to: string, content: Attachment | TextMessage) => deliver(saved(), to, content)
   return { sender: () => saved()?.sender ?? null, send, sendText: send }
 }

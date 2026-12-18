@@ -336,6 +336,10 @@ describe('Panel', () => {
 
     const foot = screen.getByTestId('sidebar-footer')
     const changes = within(foot).getByRole('link', { name: 'Changes' })
+    expect(within(foot).getByRole('link', { name: 'Gmail' })).toHaveAttribute(
+      'href',
+      '#gmail',
+    )
     expect(within(foot).queryByRole('link', { name: 'History' })).toBeNull()
     expect(changes).toBeVisible()
     expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(

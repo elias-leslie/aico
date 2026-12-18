@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
@@ -160,6 +161,78 @@ describe('AppFrame', () => {
     expect(screen.getByText('The page')).toBeInTheDocument()
     expect(screen.queryByTestId('app-frame')).toBeNull()
     expect(screen.queryByTestId('terminal-tabs')).toBeNull()
+  })
+
+  it('opens optional Gmail on demand and returns from consent even with the phone sidebar closed', async () => {
+    nav.pathname = '/'
+    nav.params = new URLSearchParams()
+    media.docked = false
+    const email = 'teammate@example.com'
+    let connected = false
+    const api = vi.fn(async (input: string, options?: RequestInit) => {
+      if (input === '/api/auth/session')
+        return Response.json({ role: 'collaborator', email })
+      if (input === '/api/mail/google/me') {
+        if (options?.method === 'DELETE') connected = false
+        return Response.json({ connected, available: true })
+      }
+      if (input === '/api/mail/google/me/send')
+        return Response.json({ sent: true })
+      return new Response('{}', { status: 404 })
+    })
+    vi.stubGlobal('fetch', api)
+    const mount = () =>
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <AppFrame>
+            <p>The page</p>
+          </AppFrame>
+        </QueryClientProvider>,
+      )
+    const frame = mount()
+    await screen.findByTestId('terminal-tabs')
+    expect(api.mock.calls.some(([url]) => url.includes('/mail/'))).toBe(false)
+    window.location.hash = '#gmail'
+    expect(
+      await screen.findByRole('button', { name: 'Connect Gmail' }),
+    ).toBeEnabled()
+    expect(screen.queryByText('New email')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(window.location.hash).toBe('')
+    frame.unmount()
+    window.history.replaceState(null, '', '/#gmail-cancelled')
+    const cancelled = mount()
+    expect(await screen.findByRole('alert')).toHaveTextContent('cancelled')
+    cancelled.unmount()
+    connected = true
+    window.history.replaceState(null, '', '/#gmail-connected')
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: 'New email' }))
+    expect(screen.getByText(email)).toBeVisible()
+    const message = {
+      to: 'team@example.com',
+      subject: 'Review',
+      message: 'Please review.',
+    }
+    for (const [key, value] of Object.entries(message)) {
+      fireEvent.change(
+        screen.getByLabelText(new RegExp('^' + key + '$', 'i')),
+        { target: { value } },
+      )
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Send email' }))
+    expect(await screen.findByText('Email sent.')).toBeVisible()
+    const sent = api.mock.calls.filter(([path]) => path.endsWith('/send'))
+    expect(sent).toHaveLength(1)
+    expect(JSON.parse(String(sent[0]?.[1]?.body))).toEqual({
+      ...message,
+      sender: email,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }))
+    expect(
+      await screen.findByRole('button', { name: 'Connect Gmail' }),
+    ).toBeVisible()
+    expect(screen.queryByText('New email')).toBeNull()
   })
 
   it('hides the Settings dialog when /api/auth/session returns role collaborator', async () => {

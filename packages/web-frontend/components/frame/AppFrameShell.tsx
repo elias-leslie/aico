@@ -1,7 +1,7 @@
 'use client'
 
 import { usePathname, useSearchParams } from 'next/navigation'
-import { lazy, type ReactNode, Suspense } from 'react'
+import { lazy, type ReactNode, Suspense, useEffect, useState } from 'react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { TerminalSkeleton } from '../TerminalSkeleton'
 import { TerminalTabs } from '../TerminalTabs'
@@ -15,6 +15,42 @@ const SettingsDialog = lazy(() =>
     default: mod.SettingsDialog,
   })),
 )
+const PersonalGmail = lazy(() => import('./PersonalGmail'))
+
+// Google returns here even on phones where the sidebar starts closed.
+function GmailDialog({
+  email,
+  publicHost,
+}: {
+  email: string
+  publicHost?: string
+}) {
+  const [hash, setHash] = useState(() => window.location.hash)
+  useEffect(() => {
+    const changed = () => setHash(window.location.hash)
+    window.addEventListener('hashchange', changed)
+    return () => window.removeEventListener('hashchange', changed)
+  }, [])
+  if (hash !== '#gmail' && !hash.startsWith('#gmail-')) return null
+  return (
+    <Suspense fallback={null}>
+      <PersonalGmail
+        key={email}
+        email={email}
+        publicHost={publicHost}
+        outcome={hash.slice('#gmail-'.length)}
+        onClose={() => {
+          window.history.replaceState(
+            window.history.state,
+            '',
+            window.location.pathname + window.location.search,
+          )
+          setHash('')
+        }}
+      />
+    </Suspense>
+  )
+}
 
 /** The first non-empty value of a query parameter (`?project=&project=x` is x). */
 function firstParam(params: URLSearchParams, name: string): string | undefined {
@@ -45,7 +81,7 @@ export function AppFrameShell({
   pathname: string
   children: ReactNode
 }) {
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, email, publicHost } = useAuthSession()
   const settings = settingsPlaceAt(pathname)
   return (
     <FrameProvider page={children}>
@@ -59,6 +95,9 @@ export function AppFrameShell({
           </Suspense>
         </div>
       </div>
+      {isCollaborator && email && (
+        <GmailDialog email={email} publicHost={publicHost} />
+      )}
       {/* Settings opens over the session, which stays mounted underneath. */}
       {!isCollaborator && settings && (
         <Suspense fallback={null}>

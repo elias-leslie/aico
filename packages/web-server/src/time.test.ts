@@ -4850,6 +4850,103 @@ describe('Owner monthly billing', () => {
   })
 })
 
+it('keeps personal Gmail optional and isolates consent, sending and disconnect from billing and other people', async () => {
+  const router = new Router()
+  const headers = { host: 'site.example.com' }
+  const mail = registerMail(router, headers.host, { AICO_DATA_DIR: makeTempDir('personal-mail-') })
+  const start = '/api/mail/google/start'
+  const me = '/api/mail/google/me'
+  const callback = '/api/mail/google/callback'
+  const other = { ...NATE, email: 'other@example.com' }
+  const google = vi.fn()
+  const scope = 'https://www.googleapis.com/auth/gmail.send'
+  const client = {
+    client_id: 'test.apps.googleusercontent.com',
+    client_secret: 'client-fixture',
+    redirect_uris: ['https://' + headers.host + callback],
+  }
+  async function begin(user: RequestUser) {
+    const responseHeaders: Record<string, string> = {}
+    const body = user === OWNER ? { web: client, sender: user.email, project: 'orchard' } : {}
+    const result = await invoke(router, 'POST', start, { user, body, headers, responseHeaders })
+    const params = new URL(String(result.body.url)).searchParams
+    expect(params.get('login_hint')).toBe(user.email)
+    expect(params.get('scope')).toBe('openid email ' + scope)
+    expect(params.get('client_id')).toBe(client.client_id)
+    expect(params.has('client_secret')).toBe(false)
+    const cookie = responseHeaders['set-cookie'].split(';')[0]
+    const url = callback + '?code=test&state=' + params.get('state')
+    return async (caller = user) => {
+      const { status } = await invoke(router, 'GET', url, {
+        user: caller,
+        headers: { ...headers, cookie },
+        responseHeaders,
+      })
+      return status === 303 ? responseHeaders.location : status
+    }
+  }
+  const authorize = (user: RequestUser) =>
+    google
+      .mockResolvedValueOnce(
+        Response.json({ access_token: 'fixture', refresh_token: user.name, scope }),
+      )
+      .mockResolvedValueOnce(Response.json({ email_verified: true, email: user.email }))
+  const status = async (user = NATE) => (await invoke(router, 'GET', me, { user })).body
+  const send = (user = NATE, sender = user.email) =>
+    invoke(router, 'POST', me + '/send', {
+      user,
+      body: { sender, to: 'recipient@example.com', subject: 'Hello', message: 'Hello there' },
+    })
+  vi.stubGlobal('fetch', google)
+  try {
+    expect(await status()).toEqual({ available: false, connected: false })
+    expect((await invoke(router, 'POST', start, { headers, user: NATE })).status).toBe(409)
+    authorize(OWNER)
+    await (await begin(OWNER))()
+    expect(await status()).toEqual({ available: true, connected: false })
+    expect((await send()).status).toBe(409)
+    expect(
+      (await invoke(router, 'POST', start, { headers, user: NATE, body: { web: client } })).status,
+    ).toBe(403)
+    const wrong = await begin(NATE)
+    authorize(OWNER)
+    expect(await wrong()).toBe('/#gmail-account')
+    expect((await send()).status).toBe(409)
+    const nate = await begin(NATE)
+    const owner = await begin(OWNER)
+    expect(await nate(other)).toBe(400)
+    expect(await nate(OWNER)).toBe(403)
+    authorize(NATE)
+    expect(await nate()).toBe('/#gmail-connected')
+    expect(await nate()).toBe(400)
+    authorize(OWNER)
+    expect(await owner()).toContain('#mail-connected')
+    expect(await status()).toEqual({ available: true, connected: true })
+    expect(await status(other)).toEqual({ available: true, connected: false })
+    expect((await send(other)).status).toBe(409)
+    expect((await send(NATE, OWNER.email)).status).toBe(403)
+    google
+      .mockResolvedValueOnce(Response.json({ access_token: 'personal', scope }))
+      .mockResolvedValueOnce(Response.json({}))
+    expect((await send()).status).toBe(200)
+    expect(google.mock.calls.at(-2)?.[1].body.get('refresh_token')).toBe(NATE.name)
+    const raw = JSON.parse(google.mock.calls.at(-1)?.[1].body).raw
+    expect(Buffer.from(raw, 'base64url').toString()).toContain(
+      'From: ' + NATE.email + '\r\nTo: recipient@example.com',
+    )
+    const pending = await begin(NATE)
+    expect((await invoke(router, 'DELETE', me, { user: other })).status).toBe(200)
+    expect((await status()).connected).toBe(true)
+    expect((await invoke(router, 'DELETE', me, { user: NATE })).status).toBe(200)
+    expect(await pending()).toBe(400)
+    expect((await send()).status).toBe(409)
+    expect(mail.sender()).toBe(OWNER.email)
+    expect(google).toHaveBeenCalledTimes(10)
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it('binds Gmail consent to one owner, host and browser, checks Google identity and refuses replay', async () => {
   const router = new Router()
   const mail = registerMail(router, 'site.example.com', { AICO_DATA_DIR: makeTempDir('mail-') })

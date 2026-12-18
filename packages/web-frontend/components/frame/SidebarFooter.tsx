@@ -6,6 +6,7 @@ import {
   Gauge,
   GitCompare,
   History,
+  Mail,
   Settings,
   UserRound,
 } from 'lucide-react'
@@ -121,7 +122,7 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
 /**
  * Unified sidebar footer toolbar:
  * - Owner: [System•] [Changes] [History] [Usage] [Settings] + reserved right-aligned slot for P4a's [↑].
- * - Collaborator: [Changes] + identity and updates for their own machines.
+ * - Collaborator: [Changes] + personal Gmail, identity and updates for their own machines.
  */
 export function SidebarFooter({
   rail = false,
@@ -171,6 +172,17 @@ export function SidebarFooter({
               aria-hidden="true"
             />
           </Link>
+        )}
+        {auth.email && (
+          <a
+            href="#gmail"
+            className={styles.iconBtn}
+            aria-label="Gmail"
+            title="Gmail"
+            aria-haspopup="dialog"
+          >
+            <Mail size={18} strokeWidth={1.7} aria-hidden="true" />
+          </a>
         )}
         {rail ? (
           <span
