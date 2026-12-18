@@ -46,3 +46,56 @@ Host attribution identifies an Aico agent from process ancestry. The kernel peer
 - **Personal adoption.** Inventory delegated callers and raw operations. Establish a separate read-only connection and compare guard snapshots, including DNSSEC, Access, tunnel configurations and rollback verification. Migrate each required change to a reviewed operation. Only after owner consent and parity, retire the old write grant and its raw paths.
 - **Access.** Resolve onboarding and read failures first. Start with a single application policy attachment. Show the effective audience and policy order, check for lockout and bypass, and bind the before state and reverse operation. Preserve unrelated policy fields.
 - **Workers.** Start with an existing route pointing to an existing Worker. Show the zone, pattern, old and new Worker and traffic impact. Recheck both targets, verify the result and support a separately reviewed reversal. Keep deployment, source, secrets, logs and R2 object access separate.
+
+## Local project backup readers
+
+The SeeYouSunday backup runs on the owner hub. Its two readers are off until the
+owner enables them. From a local owner terminal outside an agent session, run
+the applicable commands after installing the Aico release.
+
+```sh
+st logins project-read cloudflare-mcp-oauth-seeyousunday --project seeyousunday
+st logins project-read cloudflare-d1-read-seeyousunday --project seeyousunday --account ACCOUNT_ID --database UUID
+```
+
+The first command binds the existing project OAuth login to the
+`seeyousunday-sites` job. It needs no new OAuth consent. The job keeps using
+`st -P seeyousunday cloudflare api GET PATH --profile seeyousunday`. The same
+account and zone checks, list projections, refresh lock and read scopes apply.
+Aico rechecks the local grant before saving a refresh.
+
+The second command creates a local login at a hidden prompt. Use a dedicated
+[account-owned Cloudflare token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/)
+with only [D1 Read](https://developers.cloudflare.com/api/d1/methods/query/) on
+the intended account. Verify the permission summary at issuance. A successful
+query cannot prove the token lacks other permissions. Keep issuance private.
+Never send the token through an agent, clipboard service, transcript, browser
+receipt, command argument or shell history. Aico binds the account and database
+when it saves the token. It has no ordinary agent grants and stays on this hub.
+
+The `seeyousunday-d1` job and verified local owner agent sessions in that project
+can invoke the database reader. Pass a single plain SELECT on stdin, including
+ordered subqueries or UNION ALL as needed. Do not include comments, bound
+parameters or multiple statements. Capture stdout privately in the backup
+process. A Python caller can use the following pattern.
+
+```python
+result = subprocess.run(
+    ["st", "-P", "seeyousunday", "cloudflare", "d1-read",
+     "--profile", "seeyousunday", "--database", database_id],
+    input=sql.encode(), capture_output=True, check=True,
+)
+rows = json.loads(result.stdout)["results"]
+```
+
+Only the results array is returned in the JSON object. JSON stored in a column
+remains a string. Check counts and expected tables in the project backup before
+replacing a good snapshot. On a refusal or incomplete response, the command
+returns nonzero. Keep rows, SQL and raw responses out of job logs and notices.
+
+Scheduled reads require the configured project, job kind and matching running
+Aico systemd job unit. The local binding does not change normal Logins access,
+other projects, generic API methods, collaborating machines or peer snapshots.
+To stop either reader run `st logins project-read NAME --project seeyousunday --off`.
+To re-enable an existing binding omit `--off` and the account and database flags.
+Disabling the local binding leaves the provider credentials intact.

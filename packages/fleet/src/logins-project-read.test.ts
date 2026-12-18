@@ -1,0 +1,219 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { type LoginCaller, LoginStore, loginMachine } from './logins'
+import { type LoginsIo, runLogins } from './logins-cli'
+
+const project = 'seeyousunday'
+const database = '11111111-2222-3333-4444-555555555555'
+const account = 'a'.repeat(32)
+const name = 'cloudflare-d1-read-seeyousunday'
+const oauth = 'cloudflare-mcp-oauth-seeyousunday'
+const job = 'seeyousunday-d1'
+const owner = { machine: loginMachine(), role: 'owner', owner: true }
+const caller: LoginCaller = { machine: loginMachine(), role: 'agent', project }
+const enable = ['project-read', name, '--project', project]
+const create = [...enable, '--account', account, '--database', database]
+const bindOAuth = ['project-read', oauth, '--project', project]
+const query = ['cloudflare-read', 'd1-read', '--profile', project, '--database', database]
+const sql =
+  "SELECT name FROM sqlite_schema WHERE name = 'a;it''s--text' UNION ALL SELECT json_object('a', t.a) FROM (SELECT a FROM t ORDER BY a) t;"
+const synthetic = 'synthetic-read-token'
+const success = {
+  success: true,
+  result: [
+    {
+      success: true,
+      results: [{ row: '{"ok":true}', count: 1 }],
+      meta: { rows_written: 0, changed_db: false },
+    },
+  ],
+}
+const request = vi.fn()
+let home: string, env: NodeJS.ProcessEnv, store: LoginStore
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'project-read-'))
+  env = { HOME: home, AICO_JOB_KIND: job }
+  store = new LoginStore(env)
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('CLOUDFLARE_MCP_URL', undefined)
+  vi.stubGlobal('fetch', request)
+  request.mockReset().mockImplementation(async () => Response.json(success))
+})
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+  rmSync(home, { recursive: true, force: true })
+})
+async function run(args: string[], overrides: Partial<LoginsIo> = {}) {
+  let out = '',
+    err = ''
+  const execute = vi.fn()
+  const code = await runLogins(args, env, {
+    caller,
+    input: async () => sql,
+    out: (s) => {
+      out += s
+    },
+    err: (s) => {
+      err += s
+    },
+    readerPipe: () => true,
+    outputSafe: () => false,
+    execute,
+    jobUnit: () => `aico-job-${env.AICO_JOB_KIND}.service`,
+    ...overrides,
+  })
+  expect(execute).not.toHaveBeenCalled()
+  expect(out + err).not.toContain(synthetic)
+  return { code, out, err }
+}
+async function provision() {
+  expect(await run(create, { caller: owner, input: async () => synthetic })).toMatchObject({
+    code: 0,
+  })
+}
+it('requires explicit owner setup, prompts only for a valid binding, never overwrites or repurposes a login', async () => {
+  const input = vi.fn(async () => synthetic)
+  for (const args of [
+    [...create, '--off'],
+    [...create, '--database', database],
+    [...create.slice(0, -1), 'bad'],
+    [...create.slice(0, 1), 'cloudflare-mcp-oauth', ...create.slice(2)],
+    [...enable.slice(0, 3), 'other'],
+  ])
+    expect((await run(args, { caller: owner, input })).code).toBe(1)
+  expect((await run(create, { input })).code).toBe(1)
+  expect(input).not.toHaveBeenCalled()
+  expect((await run(query)).code).toBe(1)
+  await provision()
+  expect((await run(create, { caller: owner, input })).code).toBe(1)
+  expect(readFileSync(store.path, 'utf8')).not.toContain(synthetic)
+  expect(store.show(name, owner)).toMatchObject({ localOnly: true, roles: [], projects: [project] })
+  expect(store.snapshot('mirror', true).entries).toEqual([])
+  expect(() => store.value(name, caller)).toThrow()
+  expect(request).not.toHaveBeenCalled()
+})
+it('returns only complete D1 rows on a matching scheduled read and revokes the reader independently', async () => {
+  await provision()
+  const result = await run(query)
+  expect(result).toMatchObject({ code: 0, err: '' })
+  expect(JSON.parse(result.out)).toEqual({ results: success.result[0]?.results })
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    `https://api.cloudflare.com/client/v4/accounts/${account}/d1/database/${database}/query`,
+    expect.objectContaining({
+      method: 'POST',
+      redirect: 'error',
+      body: JSON.stringify({ sql: sql.slice(0, -1) }),
+    }),
+  )
+  expect(request.mock.calls[0]?.[1].headers.authorization === `Bearer ${synthetic}`).toBe(true)
+  expect((await run([...enable, '--off'], { caller: owner })).code).toBe(0)
+  expect((await run(query)).code).toBe(1)
+  expect(request).toHaveBeenCalledTimes(1)
+  expect((await run(enable, { caller: owner })).code).toBe(0)
+  expect((await run(query)).code).toBe(0)
+  expect(JSON.stringify(store.audit(owner))).not.toContain(sql)
+})
+it('requires an actual matching scheduled unit or a verified local owner session in that project', async () => {
+  await provision()
+  const session = { ...caller, session: 'session' }
+  for (const overrides of [
+    { caller: { ...caller, project: 'other' } },
+    { caller: { ...caller, machine: 'remote' } },
+    { caller: { ...caller, collaborator: true } },
+    { caller: { ...caller, role: 'hunting' } },
+    { jobUnit: () => 'aico-job-another.service' },
+    { readerPipe: () => false, outputSafe: () => true },
+    { caller: session, localSession: () => true, sessionProject: () => 'other' },
+    { caller: session, localSession: () => false, sessionProject: () => project },
+  ])
+    expect((await run(query, overrides)).code).toBe(1)
+  env.AICO_JOB_KIND = 'seeyousunday-sites'
+  expect((await run(query)).code).toBe(1)
+  delete env.AICO_JOB_KIND
+  expect((await run(query)).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+  expect(
+    (await run(query, { caller: session, localSession: () => true, sessionProject: () => project }))
+      .code,
+  ).toBe(0)
+})
+it('denies wrong targets, write attempts, multiple statements, comments and command injection before transport', async () => {
+  await provision()
+  for (const bad of [
+    '',
+    'UPDATE t SET a=1',
+    'SELECT 1; DROP TABLE t',
+    'SELECT 1; SELECT 2;',
+    'SELECT 1--x',
+    'SELECT 1/*x*/',
+    'SELECT load_extension(1)',
+    'SELECT "writefile"(1)',
+    "SELECT 'x",
+    'SELECT 1\0; DELETE FROM t',
+    'SELECT 1; /* a */',
+  ])
+    expect((await run(query, { input: async () => bad })).code).toBe(1)
+  for (const args of [
+    [...query, '--json', '{}'],
+    [...query, '--account', account],
+    [...query, '--raw'],
+    [...query, '--', 'other'],
+    [...query.slice(0, -1), database.replace('1', 'd')],
+    ['cloudflare-read', 'call', 'execute'],
+    ['cloudflare-read', 'login', '--profile', project],
+  ])
+    expect((await run(args)).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+})
+it('fails closed without printing a partial result, provider text, SQL or credentials', async () => {
+  await provision()
+  const row = success.result[0]
+  for (const response of [
+    { success: false, errors: [{ message: synthetic }] },
+    { ...success, result: [row, row] },
+    { ...success, result: [{ ...row, success: false }] },
+    { ...success, result: [{ ...row, meta: { rows_written: 1, changed_db: true } }] },
+    { ...success, result: [{ ...row, results: [{ row: synthetic }] }] },
+    { ...success, result: [{ ...row, results: [null] }] },
+  ]) {
+    request.mockResolvedValueOnce(Response.json(response))
+    expect(await run(query)).toMatchObject({ code: 1, out: '' })
+  }
+  request.mockRejectedValueOnce(new Error(synthetic + sql))
+  expect(await run(query)).toMatchObject({ code: 1, out: '' })
+})
+it('scopes the existing login to a sites GET adapter only, preserving ordinary grants and rotation', async () => {
+  const saved = {
+    profile: project,
+    account_id: account,
+    scope: 'account:read',
+    access_token: synthetic,
+    expires_at: Date.now() + 600000,
+  }
+  store.set(oauth, JSON.stringify(saved), { kind: 'tool login' }, owner)
+  const args = ['cloudflare-read', 'api', 'GET', `/accounts/${account}`, '--profile', project]
+  env.AICO_JOB_KIND = 'seeyousunday-sites'
+  expect((await run(args)).code).toBe(1)
+  expect((await run(bindOAuth, { caller: owner })).code).toBe(0)
+  expect(() => store.value(oauth, caller)).toThrow()
+  expect((await run(args.map((a) => (a === 'GET' ? 'POST' : a)))).code).toBe(1)
+  expect((await run(args.map((a) => (a.includes(account) ? `${a}/d1/database` : a)))).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+  request.mockImplementation(async (_url, { body }) => {
+    const { id } = JSON.parse(body)
+    return Response.json({ id, result: { content: [{ text: '{"success":true,"result":[]}' }] } })
+  })
+  expect((await run(args)).code).toBe(0)
+  const reader = { name: oauth, project, job: 'seeyousunday-sites', d1: false }
+  store.refreshProjectOAuth(reader, caller, JSON.stringify({ ...saved, access_token: 'rotated' }))
+  expect(JSON.parse(store.value(oauth, owner).toString()).access_token === 'rotated').toBe(true)
+  expect(() => store.value(oauth, caller)).toThrow()
+  expect(JSON.stringify(store.snapshot('mirror', true))).not.toContain('projectReads')
+  store.grant(oauth, 'role', 'agent', false, owner)
+  expect((await run(args)).code).toBe(1)
+  expect((await run([...bindOAuth, '--off'], { caller: owner })).code).toBe(0)
+  expect(() => store.refreshProjectOAuth(reader, caller, 'invalid')).toThrow()
+})

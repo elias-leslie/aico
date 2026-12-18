@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
 import profiles from './profiles.json' with { type: 'json' }
+import { databaseId, queryD1 } from './d1-read.mjs'
 
 const accountId = (value) => typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value)
 const loginHint = (profile) => `st cloudflare login${profile.name ? ` --profile ${profile.name} --account ID` : ''}`
@@ -76,7 +77,7 @@ function parseArgs(argv) {
         if (inline !== undefined) throw new Error('This Cloudflare flag does not accept a value.')
         out.flags[k] = true
       } else {
-        if (!['profile', 'account', 'zone', 'scopes', 'type', 'name', 'json', 'from', 'to'].includes(k))
+        if (!['profile', 'account', 'database', 'zone', 'scopes', 'type', 'name', 'json', 'from', 'to'].includes(k))
           throw new Error('Unknown Cloudflare option. Use st cloudflare --help.')
         const value = inline ?? argv[++i]
         if (!value?.trim() || value.startsWith('--')) throw new Error(`Missing value for --${k}.`)
@@ -122,6 +123,34 @@ function injected(profile, argv) {
     child.on('error', reject)
     child.on('close', (code) => resolve(code ?? 1))
   })
+}
+
+// The scheduled adapter loads its own grant on the hub. No secret is passed to
+// this launcher or to a caller-supplied command, including through logins run.
+function projectReader(profile, argv) {
+  const project = readJson(process.env.ST_EXTENSION_CONTEXT || '{}')?.project_id
+  if (!profile.name || project !== profile.name)
+    throw new Error('Select the matching project with st -P PROJECT and --profile PROJECT.')
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.env.AICO_BIN || 'aico', [
+      '-P', project, 'logins', 'cloudflare-read', ...argv,
+    ], { stdio: 'inherit' })
+    child.on('error', () => reject(new Error('Could not start the Aico project reader.')))
+    child.on('close', (code) => resolve(code ?? 1))
+  })
+}
+
+export function projectLogin(project, name) {
+  const profile = profiles.named.find((p) => p.name === project)
+  if (profile && name && name === profile.d1Login && profile.d1Job)
+    return { name, project, job: profile.d1Job, d1: true }
+  if (profile && name && name === profile.login && profile.metadataJob)
+    return { name, project, job: profile.metadataJob, d1: false }
+  throw new Error('No matching project reader.')
+}
+
+export function d1Binding(account, database) {
+  return accountId(account) && databaseId(database)
 }
 
 function readJson(raw) {
@@ -344,7 +373,8 @@ async function accessToken(state) {
   if (state.profile.name) await verifyAccount(state.profile, refreshed)
   state.grant = refreshed
   state.forceRefresh = false
-  await saveGrant(state.profile, state.grant, true).catch(() => {
+  if (state.refresh) await state.refresh(JSON.stringify(state.grant))
+  else await saveGrant(state.profile, state.grant, true).catch(() => {
     process.stderr.write('Warning: could not save the refreshed grant.\n')
   })
   return state.grant.access_token
@@ -382,8 +412,8 @@ async function rpc(state, method, params, id) {
   throw new Error(`Cloudflare refused the grant. Run: ${loginHint(state.profile)}`)
 }
 
-async function connect(profile, grant, verifying = false) {
-  const state = { profile, grant, verifying }
+async function connect(profile, grant, verifying = false, refresh) {
+  const state = { profile, grant, verifying, refresh }
   await rpc(state, 'initialize', {
     protocolVersion: '2025-06-18',
     capabilities: {},
@@ -575,6 +605,7 @@ const HELP = `Usage: st cloudflare <command> [--profile ${profiles.named.map((p)
   access-policies [--account ID]         list reusable Access policies (read-only)
   zones                                  list zones
   workers | worker-scripts | r2-buckets  project metadata page (requires --profile)
+  d1-read --profile NAME --database UUID one SELECT from stdin, private JSON results on stdout
   worker-routes --zone DOMAIN            project routes (requires --profile)
   dns [--zone summitflow.dev] [--type A] [--name host]   list DNS records (read-only)
   dns-change --profile NAME --account ID --zone DOMAIN --name FQDN --from OLD --to NEW
@@ -587,11 +618,43 @@ For a named profile use login --profile NAME --account ID and select only that a
 Use the same --profile with every command. DNS requires --zone DOMAIN.
 This profile allows metadata, DNS, Access and tunnel reads. Use api GET instead of raw execute.`
 
-export async function main(argv, launch = false, readInput = () => readFileSync(0, 'utf8')) {
+export async function main(argv, launch = false, readInput = () => readFileSync(0, 'utf8'), reader) {
   const { _: [cmd, ...rest], flags, profile } = parseArgs(argv)
   if (!cmd || cmd === 'help' || flags.help) return process.stdout.write(`${HELP}\n`)
   if (profile.name && mcpUrl() !== DEFAULT_MCP_URL)
     throw new Error('The named profile requires the official Cloudflare MCP server.')
+  if (flags.database && cmd !== 'd1-read') throw new Error('Use --database only with d1-read.')
+  if (cmd === 'd1-read') {
+    if (!profile.name || !profile.d1Login || rest.length || !databaseId(flags.database) ||
+        Object.keys(flags).some((k) => !['profile', 'database'].includes(k)))
+      throw new Error('Use d1-read --profile NAME --database UUID with one SELECT on stdin.')
+    if (launch) return projectReader(profile, argv)
+    if (!reader) throw new Error('Use the Aico project reader.')
+    const login = projectLogin(profile.name, profile.d1Login)
+    const grant = readJson(reader.load(login))
+    if (grant?.profile !== profile.name) throw new Error('Wrong D1 profile.')
+    const result = await queryD1(profiles.d1Api, grant, flags.database, await readInput())
+    return reader.output(result + '\n')
+  }
+  const job = process.env.AICO_JOB_KIND
+  if (reader || (launch && job && profiles.named.some((p) => p.metadataJob === job || p.d1Job === job))) {
+    if (!profile.name || cmd !== 'api' || rest.length !== 2 || rest[0] !== 'GET' ||
+        Object.keys(flags).some((k) => !['profile', 'raw'].includes(k)))
+      throw new Error('Scheduled Cloudflare metadata requires a named profile and api GET.')
+    if (launch) return projectReader(profile, argv)
+    const login = projectLogin(profile.name, profile.login)
+    return locked(profile, async () => {
+      const grant = readJson(reader.load(login))
+      checkProfile(profile, grant, flags)
+      const path = scopedPath(grant.account_id, { path: rest[1] })
+      const state = await connect(profile, grant, false, (value) => reader.refresh(login, value))
+      await verifyZone(state, flags, path)
+      const output = await api(state, flags, { path })
+      if ([grant, state.grant].some((g) => [g.access_token, g.refresh_token].some((s) => s && output.includes(s))))
+        throw new Error('Unsafe metadata response.')
+      return reader.output(output + '\n')
+    })
+  }
   if (cmd === 'dns-change') return changeDns(profile, flags, rest)
   if (flags.from || flags.to) throw new Error('Use --from and --to only with dns-change.')
   if (cmd === 'login') return login(profile, flags)

@@ -1,5 +1,6 @@
 {
   "providerErrorCodes": [1000, 1001, 6003, 7000, 7003, 81044, 9109, 10000, 10001],
+  "d1Api": "https://api.cloudflare.com/client/v4",
   "grantSocket": "/run/host-steward/grants.sock",
   "personal": {
     "login": "cloudflare-mcp-oauth",
@@ -10,6 +11,9 @@
     {
       "name": "seeyousunday",
       "label": "SeeYouSunday",
+      "metadataJob": "seeyousunday-sites",
+      "d1Job": "seeyousunday-d1",
+      "d1Login": "cloudflare-d1-read-seeyousunday",
       "login": "cloudflare-mcp-oauth-seeyousunday",
       "file": "st-cloudflare-login-seeyousunday.json",
       "scopes": "offline_access user:read account:read zone.read dns.read access-app.read access-policy.read access-group.read argotunnel.read workers-scripts.metadata_read workers-routes.read workers-r2.metadata_read"

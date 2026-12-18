@@ -162,6 +162,95 @@ esac
     expect(readFileSync(calls, 'utf8').trim().split('\n')).toEqual([personal, named, named])
   })
 
+  it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
+    const db = '11111111-2222-3333-4444-555555555555'
+    const reader = 'cloudflare-d1-read-seeyousunday'
+    expect(cf.projectLogin('seeyousunday', reader)).toMatchObject({
+      d1: true,
+      job: 'seeyousunday-d1',
+    })
+    expect(() => cf.projectLogin('other', reader)).toThrow()
+    expect(() => cf.projectLogin('seeyousunday', personal)).toThrow()
+    expect(cf.d1Binding(account, db)).toBe(true)
+    expect(cf.d1Binding(account, db + '/query')).toBe(false)
+    expect(cf.d1Binding('invalid', db)).toBe(false)
+  })
+
+  it('sends SQL only over stdin to the fixed reader and returns large results intact', () => {
+    const database = '11111111-2222-3333-4444-555555555555'
+    const sql = "SELECT 'private fixture'"
+    writeFileSync(
+      aico,
+      `#!/usr/bin/env bash
+set -eu
+test "$1 $2 $3 $4 $5" = "-P seeyousunday logins cloudflare-read d1-read"
+test "$#" = 9
+test -z "\${CLOUDFLARE_MCP_OAUTH:-}"
+exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdout.write(JSON.stringify({results:[{s,pad:'x'.repeat(400000)}]}))"
+`,
+    )
+    const run = (project: string, ...args: string[]) =>
+      spawnSync(launch, args, {
+        env: {
+          HOME: dir,
+          PATH: '/usr/bin:/bin',
+          AICO_NODE: process.execPath,
+          AICO_BIN: aico,
+          ST_EXTENSION_CONTEXT: JSON.stringify({ project_id: project }),
+          CLOUDFLARE_MCP_OAUTH: 'unrelated',
+        },
+        input: sql,
+        encoding: 'utf8',
+      })
+    const args = ['d1-read', ...profile, '--database', database]
+    const result = run('seeyousunday', ...args)
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(JSON.parse(result.stdout).results[0]).toEqual({ s: sql, pad: 'x'.repeat(400000) })
+    for (const rejected of [
+      run('other', ...args),
+      run('seeyousunday', ...args, sql),
+      run('seeyousunday', 'd1-read', '--database', database),
+    ]) {
+      expect(rejected.status).not.toBe(0)
+      expect(rejected.stdout).toBe('')
+      expect(rejected.stderr).not.toContain(sql)
+    }
+  })
+
+  it('uses the scheduled reader for a scoped GET and saves OAuth refresh only through its adapter', async () => {
+    const load = vi.fn(() => JSON.stringify(saved))
+    const output = vi.fn()
+    const refresh = vi.fn()
+    page = { success: true, result: [] }
+    await cf.main(['api', 'GET', `/accounts/${account}`, ...profile], false, undefined, {
+      load,
+      output,
+      refresh,
+    })
+    expect(load).toHaveBeenCalledWith({
+      name: named,
+      project: 'seeyousunday',
+      job: 'seeyousunday-sites',
+      d1: false,
+    })
+    expect(refresh).toHaveBeenCalledOnce()
+    expect(JSON.parse(output.mock.calls[0]?.[0])).toEqual(page)
+    expect(existsSync(calls)).toBe(false)
+    const path = `/accounts/${account}/d1/database`
+    for (const args of [
+      ['api', 'POST', path],
+      ['api', 'GET', path],
+      ['call', 'execute'],
+      ['dns-change'],
+      ['login'],
+    ])
+      await expect(
+        cf.main([...args, ...profile], false, undefined, { load, output, refresh }),
+      ).rejects.toThrow()
+    expect(output).toHaveBeenCalledOnce()
+  })
+
   it('rejects missing, mismatched or overbroad settings before making any request', async () => {
     await expect(cf.main([...profile, 'login'])).rejects.toThrow(/account/)
     await expect(

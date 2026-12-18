@@ -329,7 +329,13 @@
         "enabled": true,
         "effects": ["network", "read-remote", "write-remote", "credentials", "process"]
       },
-      "environment": ["AICO_NODE", "AICO_BIN", "CLOUDFLARE_MCP_URL", "XDG_RUNTIME_DIR"]
+      "environment": [
+        "AICO_NODE",
+        "AICO_BIN",
+        "AICO_JOB_KIND",
+        "CLOUDFLARE_MCP_URL",
+        "XDG_RUNTIME_DIR"
+      ]
     }
   ]
 }

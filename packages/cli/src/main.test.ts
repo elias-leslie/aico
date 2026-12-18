@@ -52,6 +52,39 @@ function harness(env: NodeJS.ProcessEnv = {}, cwd: string = temp()) {
   }
 }
 describe('CLI cutover', () => {
+  it('routes project reads with the selected project and job kind but no ambient credentials', async () => {
+    const dir = temp()
+    const file = join(dir, 'tasks.db')
+    const db = openTasksDb(file)
+    const { Registry } = await import('@aico/tasks')
+    new Registry(db).register({ id: 'aico', root })
+    db.close()
+    const h = harness({
+      HOME: dir,
+      AICO_TASKS_DB: file,
+      AICO_JOB_KIND: 'seeyousunday-d1',
+      CLOUDFLARE_MCP_OAUTH: 'unrelated',
+      CLOUDFLARE_API_TOKEN: 'unrelated',
+    })
+    const args = [
+      'd1-read',
+      '--profile',
+      'seeyousunday',
+      '--database',
+      '11111111-2222-3333-4444-555555555555',
+    ]
+    expect(await h.go(['-P', 'seeyousunday', 'cloudflare', ...args])).toBe(0)
+    const call = h.calls[0]
+    expect(call?.argv).toEqual([join(root, 'native/cloudflare/st-cloudflare'), ...args])
+    expect(call?.env.AICO_JOB_KIND).toBe('seeyousunday-d1')
+    expect(JSON.parse(call?.env.ST_EXTENSION_CONTEXT || '{}').project_id).toBe('seeyousunday')
+    expect(call?.env.CLOUDFLARE_MCP_OAUTH).toBeUndefined()
+    expect(call?.env.CLOUDFLARE_API_TOKEN).toBeUndefined()
+    expect(await h.go(['cloudflare', 'd1-read', '--help'])).toBe(0)
+    expect(h.output.join()).toContain('one plain SELECT')
+    expect(h.calls).toHaveLength(1)
+  })
+
   it('keeps service deploy separate from delivery and records, and runs collab-release locally', async () => {
     const env = { HOME: temp() }
     const h = harness(env)

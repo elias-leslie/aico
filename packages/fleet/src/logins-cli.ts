@@ -15,6 +15,7 @@ import {
   loginName,
   loginPage,
   loginPolicy,
+  type ProjectReader,
 } from './logins'
 import { LoginClient, loginPeers } from './logins-client'
 import { readUsersConfigSummary, type UsersConfigEntry } from './logins-scope'
@@ -66,6 +67,10 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   rotate NAME                         replace through hidden input or stdin (not a key or tool login)
   get NAME                            only to an owner-only file; never a session log
   run --with NAME[=ENV] ... -- CMD      inject into one command's environment
+  project-read NAME --project PROJECT [--off]
+                                      owner on this hub only. Enable or stop the configured Cloudflare reader.
+                                      For a new D1 reader add --account ID --database UUID and enter the
+                                      dedicated D1 Read token at the hidden prompt. No token for metadata.
   grant|revoke NAME --machine NAME | --role ROLE     logged on the login
   assign SESSION --target TARGET ...  coordinator or hunter coordinator: replaces a session's test
                                       logins; logged; no owner step
@@ -304,6 +309,8 @@ export interface LoginsIo {
   caller: LoginCaller
   input(): Promise<string>
   outputSafe(): boolean
+  readerPipe?(): boolean
+  jobUnit?(): string
   execute(command: string[], env: NodeJS.ProcessEnv, bundle?: string): Promise<number>
   /** Checks a login page for a password field (login-probe.ts). */
   probe(url: string): Promise<{ warning: string }>
@@ -460,6 +467,11 @@ function defaultIo(env: NodeJS.ProcessEnv): LoginsIo {
       const stat = fstatSync(1)
       return stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077)
     },
+    readerPipe: () => {
+      const stat = fstatSync(1)
+      return stat.isFIFO() || (stat.isSocket() && env.JOURNAL_STREAM !== `${stat.dev}:${stat.ino}`)
+    },
+    jobUnit: () => readFileSync('/proc/self/cgroup', 'utf8').trim().split('/').at(-1) ?? '',
     execute: (command, childEnv, bundle) =>
       new Promise((resolve) => {
         const child = spawn(command[0], command.slice(1), {
@@ -689,6 +701,108 @@ async function runWithLogin({ rest, env, io, store }: LoginRun): Promise<number>
   )
 }
 
+// Resolve the trusted reader next to the running release, never via cwd, PATH or a caller option.
+const cloudflareAdapter = () =>
+  import(new URL('../../../native/cloudflare/cloudflare.mjs', import.meta.url).href)
+
+function requireReaderHub({ env, io }: LoginRun) {
+  const authority = loginPeers(env)
+  if (!authority.full || authority.hosted || io.caller.collaborator)
+    throw new LoginError('Use the project reader on its owner hub')
+}
+
+async function configureReader(run: LoginRun): Promise<number> {
+  requireReaderHub(run)
+  const { rest, io, store, output } = run
+  if (!io.caller.owner || io.caller.session)
+    throw new LoginError('Only the owner can enable project reads')
+  const [name, ...options] = rest
+  const off = options.at(-1) === '--off'
+  const f = flags(off ? options.slice(0, -1) : options, ['--project', '--account', '--database'])
+  const project = one(f, '--project')
+  const account = one(f, '--account')
+  const database = one(f, '--database')
+  const adapter = await cloudflareAdapter()
+  let reader: ProjectReader
+  try {
+    reader = adapter.projectLogin(project, name)
+  } catch {
+    throw new LoginError('Use a configured project reader name and its matching --project')
+  }
+  if (account !== undefined || database !== undefined) {
+    if (off || !reader.d1 || !adapter.d1Binding(account, database))
+      throw new LoginError('A new D1 reader needs --account ID and --database UUID')
+    const token = await io.input()
+    if (!token || /\s/.test(token)) throw new LoginError('Enter only the D1 Read token')
+    const value = Buffer.from(
+      JSON.stringify({
+        profile: project,
+        account_id: account,
+        database_id: database,
+        api_token: token,
+      }),
+    )
+    try {
+      store.local.deposit(reader.name, value, 'API key', io.caller, '', reader)
+    } finally {
+      value.fill(0)
+    }
+  } else store.local.projectRead(reader, io.caller, !off)
+  output({ name, project, job: reader.job, enabled: !off })
+  return 0
+}
+
+async function runCloudflareReader(run: LoginRun): Promise<number> {
+  requireReaderHub(run)
+  const { rest, io, store, env } = run
+  const caller = io.caller
+  // A job's stdout can be its own private log. Only hand rows to a capturing process.
+  if (!io.readerPipe?.()) throw new LoginError('Capture the project read in a private pipe')
+  const adapter = await cloudflareAdapter()
+  const load = (reader: ProjectReader) => {
+    const session = caller.session
+    if (
+      !caller.project ||
+      caller.project !== reader.project ||
+      caller.owner ||
+      loginPolicy.restrictedRoles.includes(caller.role)
+    )
+      throw new LoginError('Wrong reader context')
+    if (session) {
+      if (
+        !reader.d1 ||
+        !io.localSession?.(session, env) ||
+        io.sessionProject?.(session, env) !== reader.project
+      )
+        throw new LoginError('Use a local owner session for the selected project')
+    } else if (
+      env.AICO_JOB_KIND !== reader.job ||
+      io.jobUnit?.() !== `aico-job-${reader.job}.service`
+    )
+      throw new LoginError('Use the configured Aico project backup job')
+    const value = store.local.projectValue(reader, caller)
+    try {
+      return value.toString()
+    } finally {
+      value.fill(0)
+    }
+  }
+  try {
+    await adapter.main(rest, false, io.input, {
+      load,
+      output: io.out,
+      refresh: (reader: ProjectReader, value: string) =>
+        store.local.refreshProjectOAuth(reader, caller, value),
+    })
+  } catch (error) {
+    if (error instanceof LoginError) throw error
+    throw new LoginError(
+      'Cloudflare project read failed. Check the query, binding and read permissions.',
+    )
+  }
+  return 0
+}
+
 async function grantLogin({ command, rest, io, store, output }: LoginRun): Promise<number> {
   const [name, ...options] = rest,
     f = flags(options, ['--machine', '--role'])
@@ -885,6 +999,8 @@ const COMMANDS = new Map<string, (run: LoginRun) => Promise<number>>([
   ['rotate', saveLogin],
   ['get', getLogin],
   ['run', runWithLogin],
+  ['project-read', configureReader],
+  ['cloudflare-read', runCloudflareReader],
   ['grant', grantLogin],
   ['revoke', grantLogin],
   ['assignments', listAssignments],

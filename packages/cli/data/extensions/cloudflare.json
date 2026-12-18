@@ -2,12 +2,12 @@
   "id": "aico.cloudflare",
   "owner": "aico",
   "namespace": "cloudflare",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "st_contract_versions": [1],
-  "summary": "Cloudflare metadata, DNS, tunnels and Access through the official MCP server. Request one reviewed project CNAME change through Aico.",
+  "summary": "Cloudflare D1 backup reads plus metadata, DNS, tunnels and Access through the official MCP server. Request one reviewed project CNAME change through Aico.",
   "effects": ["network", "read-remote", "write-remote", "credentials", "process"],
   "help": {
-    "": "Usage: st cloudflare <login|finish|status|tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|dns-change|api|tools|call> [--profile seeyousunday] --help\nCommands use your personal connection by default. Include --profile seeyousunday on every project command to use its own connection. Project reads use OAuth. Only dns-change can request a separately configured write. --account selects an account within the chosen connection.",
+    "": "Usage: st cloudflare <login|finish|status|tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|d1-read|dns-change|api|tools|call> [--profile seeyousunday] --help\nCommands use your personal connection by default. Include --profile seeyousunday on every project command to use its own connection. Project metadata uses OAuth. D1 uses a separate database-bound reader. Only dns-change can request a separately configured write. --account selects an account within the chosen connection.",
     "login": "Usage: st cloudflare login [--account ID] [--scopes \"A B\"]\n       st cloudflare login --profile seeyousunday --account ID\nOpen the approval URL on this computer. For SeeYouSunday, select only that account. The callback returns to 127.0.0.1 and Aico saves the connection separately.",
     "finish": "Usage: st cloudflare finish [--profile seeyousunday] -\nOnly if the browser could not reach the local callback, pass its URL on standard input. Use the same profile as login. Keep the URL out of chat and shell history.",
     "status": "Usage: st cloudflare status [--profile seeyousunday]\nShow the selected connection, account, permissions and expiry.",
@@ -21,16 +21,18 @@
     "worker-scripts": "Usage: st cloudflare worker-scripts --profile seeyousunday [--raw]\nList a page of Worker script metadata. Use api GET on the collection for pagination.",
     "worker-routes": "Usage: st cloudflare worker-routes --profile seeyousunday --zone DOMAIN [--raw]\nList a page of Worker route metadata. Use api GET on the collection for pagination.",
     "r2-buckets": "Usage: st cloudflare r2-buckets --profile seeyousunday [--raw]\nList a page of R2 bucket metadata. Use api GET on the collection for pagination.",
+    "d1-read": "Usage: st -P seeyousunday cloudflare d1-read --profile seeyousunday --database UUID\nPass one plain SELECT on stdin. Capture stdout privately as JSON with a results array. Use a dedicated D1 Read token configured by the owner with st logins project-read. No SQL arguments, personal profile, generic POST or write support.",
     "dns-change": "Usage: st cloudflare dns-change --profile seeyousunday --account ID --zone DOMAIN --name FQDN --from OLD --to NEW\nChange only the destination of one configured CNAME. Use full lowercase hostnames. Keep this command running for Aico approval. Check DNS if confirmation is lost."
   },
   "usage": [
     {
       "surface": "st.cloudflare",
-      "cmd": "st cloudflare <tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|dns-change|api|call|status>",
+      "cmd": "st cloudflare <tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|d1-read|dns-change|api|call|status>",
       "when": "inspect or change Cloudflare tunnels, Access apps/policies and DNS without the dashboard or the owner's Chrome",
       "precautions": [
         "Use --profile seeyousunday for every SeeYouSunday read. Omitting it selects personal access, even with --account.",
         "Owner consent is required for login. Keep grants and callback URLs private. Personal api/call commands can change live resources.",
+        "Use d1-read only with the approved database. Pipe SQL in and capture results privately. Keep rows out of logs, notices and chat.",
         "Use dns-change only for a configured project CNAME. Aico verifies and applies it once after owner approval. No write token reaches the agent."
       ],
       "examples": [

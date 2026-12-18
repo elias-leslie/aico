@@ -129,6 +129,12 @@ export interface LoginEdit {
   program?: string
   dropProgram?: string
 }
+export interface ProjectReader {
+  project: string
+  job: string
+  name: string
+  d1: boolean
+}
 interface Index {
   version: 1
   entries: Login[]
@@ -136,6 +142,8 @@ interface Index {
   audit: LoginAudit[]
   /** Never shared. Includes removed deposits, so no peer receives a same-name deletion. */
   localDeposits?: string[]
+  /** Hub-only consent for the fixed reader. Never part of a LoginSnapshot. */
+  projectReads?: Record<string, ProjectReader & { created: string }>
   replicaRevocations?: Record<string, LoginRevision>
   clock?: number
   tombstones?: Record<string, LoginRevision>
@@ -699,7 +707,10 @@ export class LoginStore {
     kind: 'API key' | 'password' | 'tool login',
     caller: LoginCaller,
     notes = '',
+    reader?: ProjectReader,
   ): void {
+    if (reader && (!caller.owner || !reader.d1 || reader.name !== name || kind !== 'API key'))
+      throw new LoginError('Only the owner can bind a new D1 reader')
     if (
       caller.machine !== this.node ||
       caller.collaborator ||
@@ -745,6 +756,7 @@ export class LoginStore {
           )
             throw new LoginError('This login name is already in use or was removed')
           writePrivate(stage, value)
+          const created = this.now()
           index.entries.push({
             revision: this.revision(index),
             name,
@@ -754,13 +766,26 @@ export class LoginStore {
             machines: [this.node],
             roles: [],
             localOnly: true,
-            created: this.now(),
+            created,
+            ...(reader ? { projects: [reader.project] } : {}),
             rotated: null,
             lastUsed: null,
           })
           index.localDeposits ??= []
           index.localDeposits.push(name)
           this.record(index, caller, 'deposit', name, false, 'Local, owner only')
+          if (reader) {
+            index.projectReads ??= {}
+            index.projectReads[name] = { ...reader, created }
+            this.record(
+              index,
+              caller,
+              'scope',
+              name,
+              false,
+              `Project reader ${reader.project} for ${reader.job}`,
+            )
+          }
         },
         () => true,
         () => linkSync(stage, path),
@@ -789,6 +814,7 @@ export class LoginStore {
     metadata: Partial<Login>,
     caller: LoginCaller,
     replace: boolean,
+    reader?: ProjectReader,
   ): Login {
     const old = index.entries.find((entry) => entry.name === name)
     if (!old && this.hasDeposit(name))
@@ -829,7 +855,7 @@ export class LoginStore {
       this.record(index, caller, 'allow', name, false, `session ${caller.session}`)
     }
     if (!caller.owner && old) {
-      const gaps = this.gaps(old, caller, index)
+      const gaps = this.gaps(reader ? this.readerEntry(index, reader, caller) : old, caller, index)
       if (gaps.length) throw new LoginError(unavailableText(old, caller, gaps))
       // The owner's mark opens a real account to use, never to change.
       if (restrictedCaller(caller) && old.lab?.kind === 'account')
@@ -944,6 +970,102 @@ export class LoginStore {
     if (index.tombstones) delete index.tombstones[name]
     this.record(index, caller, old ? 'rotate' : 'set', name)
     return entry
+  }
+
+  private eligibleReader(entry: Login, { name, project, d1 }: ProjectReader): boolean {
+    if (entry.lab || entry.tool || entry.verifierOnly || !entry.machines.includes(this.node))
+      return false
+    if (d1)
+      return (
+        entry.localOnly === true &&
+        entry.file === depositFile(name) &&
+        entry.kind === 'API key' &&
+        matchesProjectScope(entry, project)
+      )
+    return (
+      policy.toolGrants.includes(name) &&
+      entry.kind === 'tool login' &&
+      (!entry.projects?.length || matchesProjectScope(entry, project))
+    )
+  }
+
+  /** Opt in locally, without adding shared project, machine or role grants to an OAuth login. */
+  projectRead(reader: ProjectReader, caller: LoginCaller, enabled: boolean) {
+    this.owner(caller)
+    const { name, project, job } = reader
+    if (caller.collaborator || caller.machine !== this.node)
+      throw new LoginError('Use the owner hub')
+    this.change((index) => {
+      const entry = index.entries.find((e) => e.name === name)
+      if (!entry) throw new LoginError('Project reader login not found')
+      if (enabled) {
+        if (!this.eligibleReader(entry, reader))
+          throw new LoginError('This login is not eligible for project reads')
+        index.projectReads ??= {}
+        index.projectReads[name] = { ...reader, created: entry.created }
+      } else if (index.projectReads) delete index.projectReads[name]
+      this.record(
+        index,
+        caller,
+        'scope',
+        name,
+        false,
+        `${enabled ? 'Allow' : 'Stop'} project reader ${project} for ${job}`,
+      )
+    })
+  }
+
+  private readerEntry(index: Index, reader: ProjectReader, caller: LoginCaller): Login {
+    const { name, project, job, d1 } = reader
+    const grant = index.projectReads?.[name]
+    const entry = index.entries.find((e) => e.name === name)
+    if (
+      !entry ||
+      !grant ||
+      grant.project !== project ||
+      grant.job !== job ||
+      grant.d1 !== d1 ||
+      grant.created !== entry.created ||
+      caller.project !== project ||
+      caller.collaborator ||
+      caller.machine !== this.node ||
+      caller.owner ||
+      !this.eligibleReader(entry, reader)
+    )
+      throw new LoginError('Project reader is not enabled for this login on this hub')
+    // This projection never reaches value(), run, the catalog, or peer delivery.
+    return {
+      ...entry,
+      projects: entry.projects?.length ? entry.projects : [project],
+      // A D1 deposit has no generic roles. Its explicit reader permission applies only here.
+      roles: d1 ? [caller.role] : entry.roles,
+    }
+  }
+
+  /** Only the fixed in-process adapter consumes this. There is no RPC or raw CLI operation. */
+  projectValue(reader: ProjectReader, caller: LoginCaller): Buffer {
+    let recorded = false
+    return this.change(
+      (index) => {
+        const access = this.readerEntry(index, reader, caller)
+        if (this.gaps(access, caller, index).length)
+          throw new LoginError('Project reader access denied')
+        const value = privateFile(join(this.folder, access.file))
+        recorded = this.record(index, caller, 'tool use', access.name, true, reader.job)
+        if (recorded) {
+          const entry = index.entries.find((e) => e.name === access.name)
+          if (entry) entry.lastUsed = this.now()
+        }
+        return value
+      },
+      () => recorded,
+    )
+  }
+
+  refreshProjectOAuth(reader: ProjectReader, caller: LoginCaller, value: string) {
+    if (reader.d1 || caller.owner || !value || Buffer.byteLength(value) > policy.maxValueBytes)
+      throw new LoginError('Invalid project refresh')
+    this.change((index) => this.write(index, reader.name, value, {}, caller, true, reader))
   }
 
   /** A read rewrites the index only when it adds an activity record; it never syncs by itself. */
@@ -1276,6 +1398,7 @@ export class LoginStore {
       if (entry.tool?.authFile && existsSync(join(this.env.HOME || '', entry.tool.authFile)))
         unlinkSync(join(this.env.HOME || '', entry.tool.authFile))
       index.entries = index.entries.filter((e) => e.name !== entry.name)
+      if (index.projectReads) delete index.projectReads[entry.name]
       index.tombstones ||= {}
       index.tombstones[entry.name] = this.revision(index)
       this.record(index, caller, 'remove', entry.name)
