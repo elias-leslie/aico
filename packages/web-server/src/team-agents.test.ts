@@ -1,10 +1,10 @@
-import type { SessionDescriptor } from '@aico/tether-client'
+import { type SessionDescriptor, TetherClient } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebStore } from './db'
 import { type TeamAgentTether, teamAgents } from './team-agents'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
-function peerFixture() {
+function peerFixture(receipts?: Parameters<typeof teamAgents>[5]) {
   const store = new WebStore(':memory:')
   onTestFinished(() => store.close())
   const host = 'collab-test'
@@ -60,11 +60,18 @@ function peerFixture() {
   const work = vi.fn(() => [{ project: 'app', host, expiresAt: null }])
   const recheck = vi.fn(async () => {})
   const authorizeLaunch = vi.fn(() => recheck)
-  const agents = teamAgents(tether, store, 'workstation', () => new UserDirectory(null), {
-    work,
-    authorizeLaunch,
-  })
-  return { host, request, session, agents, actor, work, recheck, authorizeLaunch }
+  const agents = teamAgents(
+    tether,
+    store,
+    'workstation',
+    () => new UserDirectory(null),
+    {
+      work,
+      authorizeLaunch,
+    },
+    receipts,
+  )
+  return { store, host, request, session, agents, actor, work, recheck, authorizeLaunch }
 }
 
 it('launches the explicitly chosen tool on a project-scoped machine after rechecking its grant', async () => {
@@ -151,4 +158,55 @@ it('skips a missing VM default and accepts a project-relative tool whose availab
     expect.objectContaining({ host, tool: 'claude-code' }),
     expect.anything(),
   ])
+})
+
+it('keeps remote receipts off the chat path, coalesces probes and stops at final delivery', async () => {
+  let now = 1
+  let ready!: () => void
+  const changed = new Promise<void>((resolve) => {
+    ready = resolve
+  })
+  const notify = vi.fn(ready)
+  const { store, host, session, agents, actor, work } = peerFixture({
+    notify,
+    now: () => now,
+    heartbeatMs: 5,
+    pageSize: 2,
+  })
+  const team = { id: 'app', scope: 'app:123', config: {} }
+  const post = 'a'.repeat(64)
+  const delivery = 'abc012345678'
+  const target = { agent: 'Claude', agentRole: 'agent', host }
+  store.reserveTeamAgent(team.scope, post, 'request', 'room', actor.email!)
+  store.setTeamAgentSession(team.scope, post, session.id, session.generation, target)
+  store.confirmTeamAgent(team.scope, post, 'target', delivery)
+  let release!: () => void
+  const pause = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const probe = vi.spyOn(TetherClient.prototype, 'request').mockImplementation(async () => {
+    await pause
+    return {
+      status: 200,
+      body: { id: delivery, sessionId: session.id, source: 'team:' + post, state: 'delivered' },
+    }
+  })
+  onTestFinished(() => {
+    probe.mockRestore()
+  })
+  const read = async () =>
+    (await agents.receipts(team, 'room', actor, [post])).get(post)?.agentDelivery
+  expect(await Promise.all([read(), read()])).toEqual(['unknown', 'unknown'])
+  release()
+  await changed
+  expect(notify).toHaveBeenCalledWith(team.scope)
+  now += 100
+  expect(await read()).toBe('delivered')
+  expect((await agents.receipts(team, 'different', actor, [post])).size).toBe(0)
+  expect(probe).toHaveBeenCalledOnce()
+  work.mockReturnValue([])
+  expect(await read()).toBeUndefined()
+  work.mockReturnValue([{ project: 'app', host, expiresAt: null }])
+  await agents.acknowledge(team.scope, post, session.id)
+  expect(await read()).toBe('read')
 })

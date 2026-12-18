@@ -2238,6 +2238,8 @@ it('round trips a dispatched remote request and reply only through the bound gue
   const data = await beta.request(body, localOwner, 200, endpoint + '/agent-read', 'POST')
   expect(data.messages.at(-1).id).toBe(post.id)
   expect(send).toHaveBeenCalledWith(call)
+  expect(data.notice).toContain('team reply --at ' + post.id)
+  expect(data.notice).not.toMatch(/team reference get|team thread reply/)
   const reply = await beta.request(
     { ...body, text: 'Work complete.' },
     localOwner,
@@ -2248,6 +2250,59 @@ it('round trips a dispatched remote request and reply only through the bound gue
   expect(reply.at).toBe(post.id)
   peer.state = 'offline'
   await beta.request(body, localOwner, 403, endpoint + '/agent-read', 'POST')
+})
+
+it('allows a verified project shell to read shared work and threads, never to act as an agent', async () => {
+  const { alpha, other, endpoint } = await teamAgentHub()
+  other.tool = 'shell'
+  const query = '?session=' + other.id
+  await alpha.request(undefined, localOwner, 200, endpoint + '/work' + query)
+  await alpha.request(undefined, localOwner, 200, endpoint + '/threads' + query)
+  await alpha.request(
+    { session: other.id, text: 'Not an agent' },
+    localOwner,
+    403,
+    endpoint + '/agent-post',
+    'POST',
+  )
+  other.projectId = 'other'
+  await alpha.request(undefined, localOwner, 403, endpoint + '/work' + query)
+})
+
+it('checks shell membership and process proof before remote reads and rejects addressed reads by shells', async () => {
+  const send = vi.fn(async () => ({ hubSnapshot: true }))
+  const session = {
+    id: 'aaaabbbb',
+    generation: 'one',
+    projectId: 'app',
+    status: 'running',
+    available: true,
+    tool: 'shell',
+  }
+  const agentCaller = vi.fn(async () => true)
+  const alpha = await fixture().hub('alpha', {
+    guestClient: { hosted: true, send },
+    agentTether: { getSession: async () => session } as unknown as TeamAgentTether,
+    agentCaller,
+  })
+  const base = '/projects/app/team/'
+  const query = '?session=' + session.id
+  await alpha.request(undefined, localOwner, 200, base + 'work' + query)
+  await alpha.request(undefined, localOwner, 200, base + 'work/check' + query, 'POST')
+  await alpha.request(undefined, localOwner, 200, base + 'threads' + query)
+  await alpha.request(
+    { session: session.id, at: 'a'.repeat(64) },
+    localOwner,
+    403,
+    base + 'agent-read',
+    'POST',
+  )
+  agentCaller.mockResolvedValue(false)
+  await alpha.request(undefined, localOwner, 403, base + 'threads' + query)
+  agentCaller.mockResolvedValue(true)
+  session.projectId = 'other'
+  await alpha.request(undefined, localOwner, 403, base + 'work' + query)
+  expect(send).toHaveBeenCalledTimes(3)
 })
 
 it('uses the dedicated work snapshot for hosted tools, requiring proof for an agent', async () => {
