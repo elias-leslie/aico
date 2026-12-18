@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   allowTerminalKey,
+  forwardClipboardPaste,
   setupFocusAndPasteTracking,
 } from './terminal-instance-utils'
 
@@ -23,6 +24,42 @@ function dispatchPaste(
 }
 
 describe('setupFocusAndPasteTracking', () => {
+  it('offers a trusted clipboard image to the TUI exactly once, with an upload fallback', () => {
+    const image = new File(['png'], 'image.png', { type: 'image/png' })
+    const file = new File(['text'], 'note.txt', { type: 'text/plain' })
+    const upload = vi.fn()
+    const text = vi.fn()
+    const native = vi.fn().mockReturnValueOnce(true).mockReturnValue(false)
+    const paste = (files: File[], isTrusted = true, types = ['Files']) =>
+      forwardClipboardPaste(
+        {
+          isTrusted,
+          preventDefault: vi.fn(),
+          stopImmediatePropagation: vi.fn(),
+          clipboardData: { files, types },
+        } as unknown as ClipboardEvent,
+        text,
+        upload,
+        native,
+      )
+    expect(paste([image])).toBe(true)
+    expect(upload).not.toHaveBeenCalled()
+    paste([image])
+    paste([image], false)
+    paste([file])
+    paste([image, file])
+    paste([image], true, ['Files', 'text/uri-list'])
+    expect(native).toHaveBeenCalledTimes(2)
+    expect(upload.mock.calls).toEqual([
+      [image],
+      [image],
+      [file],
+      [[image, file]],
+      [image],
+    ])
+    expect(text).not.toHaveBeenCalled()
+  })
+
   it('leaves Ctrl+V, Cmd+V and paste as plain text to the browser, including after Join', () => {
     for (const options of [
       { key: 'v', ctrlKey: true },

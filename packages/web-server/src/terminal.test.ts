@@ -196,6 +196,47 @@ const until = async (check: () => boolean) => {
   expect(check()).toBe(true)
 }
 
+describe('desktop clipboard', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it.each([
+    ['codex', null, '', true],
+    ['claude-code', null, '', true],
+    ['shell', null, '', false],
+    ['codex', 'guest', '', false],
+    ['codex', null, '192.0.2.8', false],
+  ] as const)(
+    'advertises image paste for %s on %s forwarded by %s only on the same desktop',
+    async (tool, host, ip, allowed) => {
+      vi.stubEnv('DISPLAY', ':0')
+      deps.sessionOwner = () => ({ email: 'owner@example.test', name: 'Owner' })
+      const directory = new UserDirectory({
+        users: [{ email: 'owner@example.test', name: 'Owner', role: 'owner' }],
+      })
+      vi.spyOn(users, 'resolve').mockReturnValue(
+        directory.resolve({ email: null, viaCloudflare: false }),
+      )
+      const session = tether.add({ tool, host })
+      const view = open(session.id, { Origin: ORIGIN, ...(ip ? { 'X-Forwarded-For': ip } : {}) })
+      const frame = await view.next((f) => 'access_mode' in f)
+      view.ws.close()
+      expect(frame.native_image_paste === true).toBe(allowed)
+    },
+  )
+
+  it('withdraws native paste when watching even a local Codex', async () => {
+    vi.stubEnv('DISPLAY', ':0')
+    const session = tether.add({ tool: 'codex' })
+    const view = open(session.id + '?mode=watch')
+    const watch = await view.next((f) => f.access_mode === 'watch')
+    view.ws.send(ctrl({ interactive: true }))
+    const join = await view.next((f) => f.access_mode === 'interactive')
+    view.ws.close()
+    expect(watch.native_image_paste).toBeUndefined()
+    expect(join.native_image_paste).toBe(true)
+  })
+})
+
 describe('frames', () => {
   it('tells control JSON from typed input', () => {
     expect(parseClientMessage(Buffer.from('ls\r'), false)).toEqual({ kind: 'data', text: 'ls\r' })

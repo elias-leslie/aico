@@ -441,6 +441,27 @@ describe('size holder', () => {
 })
 
 describe('access mode', () => {
+  it('requires an explicit interactive image paste capability', () => {
+    const onAccessMode = vi.fn()
+    for (const [mode, enabled] of [
+      ['interactive', true],
+      ['interactive', 'true'],
+      ['watch', true],
+    ]) {
+      dispatchControlMessage(
+        JSON.stringify({
+          __ctrl: true,
+          access_mode: mode,
+          native_image_paste: enabled,
+        }),
+        { ...buildCallbacks(), onAccessMode },
+      )
+    }
+    expect(
+      onAccessMode.mock.calls.map(([frame]) => frame.nativeImagePaste),
+    ).toEqual([true, undefined, undefined])
+  })
+
   it('dispatches watch and interactive frames with optional session owner', () => {
     const onAccessMode = vi.fn()
     const callbacks = { ...buildCallbacks(), onAccessMode }

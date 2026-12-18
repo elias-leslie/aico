@@ -154,6 +154,7 @@ export interface TerminalInstanceOptions {
   onData: (data: string) => void
   onPaste: (data: string) => void
   onFilePaste?: (file: File | File[]) => void
+  onNativeImagePaste?: () => boolean
   onRendererStatus?: (status: TerminalRendererStatus) => void
   setupScrolling: (container: HTMLElement) => {
     wheelCleanup: () => void
@@ -272,14 +273,15 @@ export interface FocusPasteCleanup {
 }
 
 /**
- * Route a clipboard paste into the session: files go to the upload
- * path, text goes through `onPaste` (bracketed paste). Returns whether the
+ * Let an eligible TUI read a single clipboard image. Other files go to
+ * the session host, text goes through bracketed paste. Returns whether the
  * event was consumed; unconsumed events are left to the browser.
  */
 export function forwardClipboardPaste(
   event: ClipboardEvent,
   onPaste: (data: string) => void,
   onFilePaste?: (file: File | File[]) => void,
+  onNativeImagePaste?: () => boolean,
 ): boolean {
   const data = event.clipboardData
   if (!data) return false
@@ -298,6 +300,14 @@ export function forwardClipboardPaste(
         if (file) files.push(file)
       }
     }
+    if (
+      event.isTrusted &&
+      files.length === 1 &&
+      files[0].type.startsWith('image/') &&
+      !data.types.includes('text/uri-list') &&
+      onNativeImagePaste?.()
+    )
+      return true
     if (files.length) onFilePaste?.(files.length === 1 ? files[0] : files)
     return true
   }
@@ -315,6 +325,7 @@ export function setupFocusAndPasteTracking(
   isFocusedRef: React.MutableRefObject<boolean>,
   onPaste: (data: string) => void,
   onFilePaste?: (file: File | File[]) => void,
+  onNativeImagePaste?: () => boolean,
 ): FocusPasteCleanup {
   const handleFocus = () => {
     isFocusedRef.current = true
@@ -323,7 +334,7 @@ export function setupFocusAndPasteTracking(
     isFocusedRef.current = false
   }
   const handlePaste = (event: ClipboardEvent) => {
-    forwardClipboardPaste(event, onPaste, onFilePaste)
+    forwardClipboardPaste(event, onPaste, onFilePaste, onNativeImagePaste)
   }
 
   textarea.addEventListener('focus', handleFocus)

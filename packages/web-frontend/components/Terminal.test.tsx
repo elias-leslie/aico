@@ -565,7 +565,40 @@ describe('TerminalComponent', () => {
     expect(fakeTerminal.write).toHaveBeenCalledTimes(1)
   })
 
-  it('routes native terminal image paste to the session file handler', () => {
+  it('uses a single native image keystroke only on the advertised socket, until watch or reconnect', () => {
+    websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send: vi.fn() }
+    const renderTerminal = () => (
+      <TerminalComponent sessionId="local" sessionMode="codex" />
+    )
+    const { rerender } = render(renderTerminal())
+    const paste = () => terminalInstanceOptions?.onNativeImagePaste?.()
+    const enable = () =>
+      websocketState.options?.onAccessMode?.({
+        mode: 'interactive',
+        canJoin: true,
+        owner: null,
+        nativeImagePaste: true,
+      })
+    expect(paste()).toBe(false)
+    act(enable)
+    expect(paste()).toBe(true)
+    expect(websocketState.sendInput).toHaveBeenCalledExactlyOnceWith('\x16')
+    act(() =>
+      websocketState.options?.onAccessMode?.({
+        mode: 'watch',
+        canJoin: true,
+        owner: null,
+      }),
+    )
+    expect(paste()).toBe(false)
+    act(enable)
+    websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send: vi.fn() }
+    rerender(renderTerminal())
+    expect(paste()).toBe(false)
+    expect(websocketState.sendInput).toHaveBeenCalledOnce()
+  })
+
+  it('routes a terminal image paste without desktop access to the session file handler', () => {
     websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send: vi.fn() }
     const onFilePaste = vi.fn()
     const image = new File(['image'], 'pasted.png', { type: 'image/png' })

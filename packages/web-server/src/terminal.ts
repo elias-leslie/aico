@@ -54,8 +54,10 @@ import {
 } from '@aico/tether-client/term'
 import { WebSocket } from 'ws'
 import type { SessionOwner } from './db'
+import { hasDesktopOpener } from './desktop-file'
 import { InputLine, type TakenLine } from './input-line'
 import type { SessionControl } from './session-control'
+import { isLocalDesktopRequest } from './team-files'
 import { findSession } from './tether'
 import {
   canAccessHost,
@@ -652,6 +654,15 @@ export class TerminalHub {
     }
     const input = terminalInputAccess(user, sharedTarget, hostAllowsInteractive, temporary)
     const canInteract = input !== 'watch'
+    // Ctrl+V makes these programs read the clipboard where they run. The
+    // browser must be on that desktop as its owner, even after a reconnect.
+    const nativeImagePaste =
+      !sessionHost &&
+      !descriptor.peer &&
+      (!owner || owner.email === user.email) &&
+      (descriptor.tool === 'codex' || descriptor.tool === 'claude-code') &&
+      isLocalDesktopRequest({ req, user }) &&
+      hasDesktopOpener()
     let readOnly =
       !canInteract || requestedMode === 'watch' || (requestedMode !== 'join' && input === 'join')
     if (!validRun(sharedTarget.generation ?? '')) return
@@ -673,13 +684,14 @@ export class TerminalHub {
           __ctrl: true,
           access_mode: readOnly ? 'watch' : 'interactive',
           can_join: canInteract,
+          ...(!readOnly && nativeImagePaste ? { native_image_paste: true } : {}),
           ...(temporary ? { temporary_join: true } : {}),
           ...(owner ? { session_owner: owner } : {}),
           ...(joinRefused ? { join_refused: joinRefused } : {}),
         }),
       )
     }
-    if (user?.multiUser || readOnly || owner !== null) sendAccessMode()
+    if (user?.multiUser || readOnly || owner !== null || nativeImagePaste) sendAccessMode()
     let waitTimer: NodeJS.Timeout | undefined
     await Promise.race([
       first,

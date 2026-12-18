@@ -5,8 +5,8 @@ type XtermTerminal = InstanceType<typeof import('@xterm/xterm').Terminal>
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  createWheelAccumulator,
   getMouseWheelTickCount,
-  getWheelMouseTickCount,
 } from './terminal-scrolling-utils'
 import {
   getTouchScrollEffectiveCellHeight,
@@ -109,29 +109,61 @@ describe('initializeTouchTracking', () => {
   })
 })
 
-describe('getWheelMouseTickCount', () => {
-  it('converts a pixel wheel notch into rows of scroll', () => {
-    expect(getWheelMouseTickCount(120, 0, 20, 30)).toBe(6)
-    expect(getWheelMouseTickCount(-120, 0, 20, 30)).toBe(6)
-  })
-
-  it('falls back to a nominal row height when the pane has not been measured', () => {
-    expect(getWheelMouseTickCount(120, 0, 0, 30)).toBe(9)
-  })
-
-  it('takes line and page deltas at face value', () => {
-    expect(getWheelMouseTickCount(3, 1, 20, 30)).toBe(3)
-    expect(getWheelMouseTickCount(1, 2, 20, 8)).toBe(8)
-  })
-
-  it('always moves at least one row and never floods the session', () => {
-    expect(getWheelMouseTickCount(2, 0, 20, 30)).toBe(1)
-    expect(getWheelMouseTickCount(10_000, 0, 20, 30)).toBe(12)
-    expect(getWheelMouseTickCount(0, 0, 20, 30)).toBe(0)
+describe('createWheelAccumulator', () => {
+  it('keeps fractional pixels and drops the remainder on reversal or a change of units', () => {
+    const rows = createWheelAccumulator()
+    const wheel = (deltaY: number, deltaMode = 0, height = 20) =>
+      rows(new WheelEvent('wheel', { deltaY, deltaMode }), height, 30)
+    expect(wheel(119)).toBe(5)
+    expect(wheel(1)).toBe(1)
+    expect(wheel(19)).toBe(0)
+    expect(wheel(-20)).toBe(-1)
+    expect(wheel(-19)).toBe(-0)
+    expect(wheel(-3, 1)).toBe(-3)
+    expect(wheel(-1, 2)).toBe(-30)
+    expect(wheel(-14, 0, 0)).toBe(-1)
   })
 })
 
 describe('useTerminalScrolling', () => {
+  it.each([true, false])(
+    'tracks fractional wheel motion without typing or repainting every pixel (watching %s)',
+    (watching) => {
+      const terminal = {
+        buffer: { active: { type: 'normal', viewportY: 120, baseY: 120 } },
+        modes: { mouseTrackingMode: 'none' },
+        rows: 20,
+        scrollLines: vi.fn(),
+        refresh: vi.fn(),
+      }
+      const container = document.createElement('div')
+      const screen = document.createElement('div')
+      screen.className = 'xterm-screen'
+      Object.defineProperty(screen, 'clientHeight', { value: 400 })
+      container.appendChild(screen)
+      const send = vi.fn()
+      const { result } = renderHook(() =>
+        useTerminalScrolling({
+          wsRef: { current: { readyState: WebSocket.OPEN, send } } as never,
+          terminalRef: { current: terminal } as never,
+          isMobile: false,
+          sessionMode: 'codex',
+          isReadOnly: () => watching,
+        }),
+      )
+      const clean = result.current.setupScrolling(container)
+      const wheel = (deltaY: number, deltaMode = 0) =>
+        container.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaMode }))
+      for (let i = 0; i < 40; i++) wheel(-1)
+      expect(terminal.scrollLines.mock.calls).toEqual([[-1], [-1]])
+      wheel(3, 1)
+      wheel(-1, 2)
+      expect(terminal.scrollLines.mock.calls.slice(-2)).toEqual([[3], [-20]])
+      expect(send).not.toHaveBeenCalled()
+      clean.wheelCleanup()
+    },
+  )
+
   it('pages an existing alternate-screen Codex only after Join and stops on revoke', () => {
     const terminal = {
       buffer: { active: { type: 'alternate' } },
@@ -252,8 +284,8 @@ describe('useTerminalScrolling', () => {
     container.dispatchEvent(event)
 
     expect(event.defaultPrevented).toBe(true)
-    expect(terminal.scrollLines).toHaveBeenCalledWith(10)
-    expect(terminal.refresh).toHaveBeenCalledWith(0, 17)
+    expect(terminal.scrollLines).toHaveBeenCalledWith(5)
+    expect(terminal.refresh).not.toHaveBeenCalled()
     expect(downstreamListener).not.toHaveBeenCalled()
 
     wheelCleanup()
@@ -540,17 +572,16 @@ describe('useTerminalScrolling wheel routing', () => {
     return { terminal, send, event }
   }
 
-  it('scrolls xterm history 14 lines a notch', () => {
+  it('scrolls xterm history by the distance of the wheel movement', () => {
     const { terminal, send, event } = setup('normal', 'none', false)
-    expect(terminal.scrollLines).toHaveBeenCalledWith(-14)
+    expect(terminal.scrollLines).toHaveBeenCalledWith(-7)
     expect(send).not.toHaveBeenCalled()
     expect(event.defaultPrevented).toBe(true)
   })
 
   it('sends SGR wheel reports to a program that reads SGR', () => {
     const { terminal, send } = setup('alternate', 'any', true)
-    expect(send).toHaveBeenCalled()
-    expect(send.mock.calls[0][0].startsWith('\x1b[<64;')).toBe(true)
+    expect(send).toHaveBeenCalledExactlyOnceWith('\x1b[<64;1;1M'.repeat(7))
     expect(terminal.scrollLines).not.toHaveBeenCalled()
   })
 

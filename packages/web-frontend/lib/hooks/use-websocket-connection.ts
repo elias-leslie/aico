@@ -52,7 +52,7 @@ export interface HistoryFrame {
 }
 
 /** Server-enforced watch/interactive mode for shared sessions (`access_mode`). */
-export type AccessModeFrame = AccessModeState
+export type AccessModeFrame = AccessModeState & { nativeImagePaste?: true }
 
 export interface WebSocketConnectionCallbacks {
   onMessage?: (data: string) => void
@@ -379,6 +379,10 @@ export function dispatchControlMessage(
           : null
       callbacks.onAccessMode?.({
         mode: control.access_mode,
+        ...(control.access_mode === 'interactive' &&
+        control.native_image_paste === true
+          ? { nativeImagePaste: true as const }
+          : {}),
         canJoin: control.can_join === true,
         ...(control.temporary_join === true ? { temporaryJoin: true } : {}),
         owner,

@@ -1007,6 +1007,16 @@ select {
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* xterm 6 draws its own thumb. Keep it discoverable when there is history,
+   without a second track or an empty scrollbar on a full-screen program. */
+.xterm.has-scrollback
+  .xterm-scrollable-element
+  > .scrollbar.vertical.invisible {
+  opacity: 1;
+  pointer-events: auto;
+  z-index: 11;
+}
+
 .xterm-viewport {
   /* Keep the viewport width stable while scrolling so xterm's fitted
      character grid doesn't shift when the native scrollbar activates. */

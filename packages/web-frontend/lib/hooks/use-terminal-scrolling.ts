@@ -8,12 +8,11 @@ import {
   buildMouseClickSequence,
   buildMouseWheelSequence,
   codexPageStep,
-  computeWheelLineDelta,
-  getWheelMouseTickCount,
+  createWheelAccumulator,
+  getMouseWheelTickCount,
   isAlternateScreen,
   panViewer,
   pointToCell,
-  refreshTerminalViewport,
   setupTouchHandlers,
 } from './terminal-scrolling-utils'
 
@@ -92,17 +91,14 @@ export function useTerminalScrolling({
             }
           : undefined
       let pixels = 0
+      const historyRows = createWheelAccumulator()
+      const reportRows = createWheelAccumulator()
+      const screen = container.querySelector<HTMLElement>('.xterm-screen')
+      const rowHeight = (terminal: XtermTerminal) =>
+        (screen?.clientHeight ?? 0) / Math.max(terminal.rows, 1)
       const sendWheelReports = (terminal: XtermTerminal, e: WheelEvent) => {
-        const screen = container.querySelector<HTMLElement>('.xterm-screen')
-        const cellHeight = screen
-          ? screen.clientHeight / Math.max(terminal.rows, 1)
-          : 0
-        const ticks = getWheelMouseTickCount(
-          e.deltaY,
-          e.deltaMode,
-          cellHeight,
-          terminal.rows,
-        )
+        const lines = reportRows(e, rowHeight(terminal), terminal.rows)
+        const ticks = getMouseWheelTickCount(lines, 1)
         if (ticks === 0) return
         const { column, row } = pointToCell(
           screen,
@@ -111,9 +107,10 @@ export function useTerminalScrolling({
           e.clientY,
         )
         const direction = e.deltaY > 0 ? 'down' : 'up'
-        for (let tick = 0; tick < ticks; tick += 1) {
-          sendMouseWheel(direction, column, row)
-        }
+        // One WebSocket frame for the whole notch, including on a WAN.
+        const ws = wsRef.current
+        if (ws?.readyState === WebSocket.OPEN)
+          ws.send(buildMouseWheelSequence(direction, column, row).repeat(ticks))
       }
 
       // The wheel is routed here, ahead of xterm, whose own viewport would
@@ -123,22 +120,24 @@ export function useTerminalScrolling({
         const terminal = terminalRef.current
         if (!terminal) return
         if (e.ctrlKey || e.metaKey) return
-        if (isReadOnly?.()) {
-          pixels = 0
-          e.preventDefault()
-          e.stopImmediatePropagation()
-          if (!panViewer(container, terminal, e.deltaX, e.deltaY) && e.deltaY) {
-            terminal.scrollLines(computeWheelLineDelta(e.deltaY))
-            refreshTerminalViewport(terminal)
+        const watching = isReadOnly?.()
+        if (watching || container.dataset.viewSize) {
+          const panned = panViewer(container, terminal, e.deltaX, e.deltaY)
+          if (panned || (watching && isAlternateScreen(terminal))) {
+            pixels = 0
+            e.preventDefault()
+            e.stopImmediatePropagation()
+            return
           }
-          return
         }
         if (e.deltaY === 0) return
-        const action = controlWheelAction({
-          mouseTracking: terminal.modes.mouseTrackingMode !== 'none',
-          sgrMouse: isSgrMouse?.() ?? false,
-          alternateScreen: isAlternateScreen(terminal),
-        })
+        const action = watching
+          ? 'scroll'
+          : controlWheelAction({
+              mouseTracking: terminal.modes.mouseTrackingMode !== 'none',
+              sgrMouse: isSgrMouse?.() ?? false,
+              alternateScreen: isAlternateScreen(terminal),
+            })
         if (action !== 'consume') pixels = 0
         if (action === 'xterm-report') return
         e.preventDefault()
@@ -158,8 +157,8 @@ export function useTerminalScrolling({
             pixels = step ? pixels % step : 0
           }
         } else if (action === 'scroll') {
-          terminal.scrollLines(computeWheelLineDelta(e.deltaY))
-          refreshTerminalViewport(terminal)
+          const lines = historyRows(e, rowHeight(terminal), terminal.rows)
+          if (lines) terminal.scrollLines(lines)
         }
       }
 

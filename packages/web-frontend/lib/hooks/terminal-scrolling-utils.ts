@@ -171,44 +171,24 @@ export function getMouseWheelTickCount(
   return Math.min(ticks, MAX_MOUSE_WHEEL_TICKS_PER_EVENT)
 }
 
-/**
- * Wheel ticks a desktop wheel event is worth, honouring its delta mode.
- *
- * xterm.js refuses to translate wheel events into mouse reports unless its
- * render service has already published device cell metrics, which never
- * happens for these panes, so the web app does the translation itself and matches
- * xterm's own pixels-to-rows math.
- */
-export function getWheelMouseTickCount(
-  deltaY: number,
-  deltaMode: number,
-  cellHeight: number,
-  rows: number,
-): number {
-  if (deltaY === 0) return 0
-  const pixelStep = cellHeight > 0 ? cellHeight : DESKTOP_WHEEL_LINE_HEIGHT_PX
-  const lines =
-    deltaMode === WHEEL_DELTA_MODE_LINE
-      ? Math.abs(deltaY)
-      : deltaMode === WHEEL_DELTA_MODE_PAGE
-        ? Math.abs(deltaY) * Math.max(rows, 1)
-        : Math.abs(deltaY) / pixelStep
-  return Math.min(
-    Math.max(Math.round(lines), 1),
-    MAX_MOUSE_WHEEL_TICKS_PER_EVENT,
-  )
+/** Carry sub-row movement between events. A trackpad may deliver one pixel
+ * at a time. Rounding each one to a row makes slow scrolling the fastest. */
+export function createWheelAccumulator() {
+  let remainder = 0
+  return (event: WheelEvent, cellHeight: number, rows: number) => {
+    const { deltaY, deltaMode } = event
+    if (deltaMode || Math.sign(remainder) !== Math.sign(deltaY)) remainder = 0
+    const height = cellHeight || DESKTOP_WHEEL_LINE_HEIGHT_PX
+    if (deltaMode === WHEEL_DELTA_MODE_PAGE) return Math.trunc(deltaY * rows)
+    if (deltaMode === WHEEL_DELTA_MODE_LINE) return Math.trunc(deltaY)
+    remainder += deltaY
+    const lines = Math.trunc(remainder / height)
+    remainder -= lines * height
+    return lines
+  }
 }
 
-export function computeWheelLineDelta(deltaY: number): number {
-  return (
-    Math.max(1, Math.floor(Math.abs(deltaY) / DESKTOP_WHEEL_LINE_HEIGHT_PX)) *
-    SCROLL_SPEED_MULTIPLIER *
-    (deltaY > 0 ? 1 : -1)
-  )
-}
-
-/** A watcher sees the other device's entire grid. Pan that grid locally,
- * then scroll xterm history above its top. Never scroll the program itself. */
+/** Pan an oversized shared grid locally before scrolling its history. */
 export function panViewer(
   container: HTMLElement,
   terminal: XtermTerminal,
@@ -229,7 +209,7 @@ export function panViewer(
     container.scrollTop += deltaY
     return true
   }
-  return isAlternateScreen(terminal)
+  return false
 }
 
 // ---------------------------------------------------------------------------
@@ -300,12 +280,15 @@ export function setupTouchHandlers(
     }
 
     const readOnly = deps.isReadOnly?.()
-    if (readOnly) {
+    if (readOnly || container.dataset.viewSize) {
       e.preventDefault()
       e.stopPropagation()
       const deltaX = lastSentX - e.touches[0].clientX
       lastSentX = e.touches[0].clientX
-      if (panViewer(container, terminal, deltaX, lastSentY - currentY)) {
+      if (
+        panViewer(container, terminal, deltaX, lastSentY - currentY) ||
+        (readOnly && isAlternateScreen(terminal))
+      ) {
         tap = null
         lastSentY = currentY
         return

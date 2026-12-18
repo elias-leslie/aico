@@ -29,6 +29,7 @@ import { useTerminalWebSocket } from '../lib/hooks/use-terminal-websocket'
 import { useTerminalWriteQueue } from '../lib/hooks/use-terminal-write-queue'
 import {
   type HistoryFrame,
+  isAutomatedBrowser,
   MSG_CONTROL,
 } from '../lib/hooks/use-websocket-connection'
 import { useWorkActivity } from '../lib/hooks/use-work-activity'
@@ -202,6 +203,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // immediately, including when the holder frame follows in the same batch.
     const { multiUser } = useAuthSession()
     const readOnlyRef = useRef(multiUser)
+    const nativeImageSocket = useRef<WebSocket | null>(null)
     const inputPeriod = useRef({})
     const [readOnly, setReadOnly] = useState(multiUser)
     const inputBlocked = useCallback(
@@ -291,6 +293,10 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         },
         onAccessMode: (frame) => {
           readOnlyRef.current = frame.mode === 'watch'
+          nativeImageSocket.current =
+            frame.nativeImagePaste && !readOnlyRef.current
+              ? wsRef.current
+              : null
           if (readOnlyRef.current) inputPeriod.current = {}
           setReadOnly(readOnlyRef.current)
           onAccessModeChangeRef.current?.(frame)
@@ -430,6 +436,18 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         onData: handleTerminalData,
         onPaste: pasteInput,
         onFilePaste: pasteFile,
+        onNativeImagePaste: () => {
+          if (
+            isObserver ||
+            isAutomatedBrowser(navigator) ||
+            !nativeImageSocket.current ||
+            nativeImageSocket.current !== wsRef.current ||
+            !uploadAccess()
+          )
+            return false
+          sendUsedInput('\x16')
+          return true
+        },
         onRendererStatus: sendRendererStatus,
         setupScrolling,
       },
@@ -553,6 +571,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // A new connection hears the holder afresh.
     useEffect(() => {
       if (status === 'connected') return
+      nativeImageSocket.current = null
       inputPeriod.current = {}
       setLoadingEarlier(false)
       heardHolderRef.current = false

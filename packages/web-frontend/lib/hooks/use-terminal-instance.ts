@@ -161,6 +161,7 @@ export function useTerminalInstance(
           isFocusedRef,
           onPaste,
           onFilePaste,
+          () => optionsRef.current.onNativeImagePaste?.() ?? false,
         )
       }
 

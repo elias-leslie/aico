@@ -78,7 +78,7 @@ const MIME_TO_EXT: Readonly<Record<string, string>> = {
  * same computer (loopback or local loopback Caddy), never via Cloudflare Access
  * or another machine over the network.
  */
-export function isLocalDesktopRequest(ctx: RequestContext): boolean {
+export function isLocalDesktopRequest(ctx: Pick<RequestContext, 'req' | 'user'>): boolean {
   if (viaCloudflare(ctx.req.headers)) return false
   if (ctx.user?.role !== 'owner' || ctx.user.mode !== 'local') return false
   const peer = ctx.req.socket?.remoteAddress

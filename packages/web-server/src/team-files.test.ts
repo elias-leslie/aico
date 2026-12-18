@@ -362,11 +362,7 @@ it('refuses desktop open for collaborators, remote Cloudflare viewers, proxied p
   expect(
     isLocalDesktopRequest({
       req: { headers: {}, socket: {} } as RequestContext['req'],
-      res: {} as RequestContext['res'],
-      params: {},
-      query: new URLSearchParams(),
       user: localOwner,
-      body: async () => undefined,
     }),
   ).toBe(false)
 

@@ -65,6 +65,10 @@ export function ScrollToBottomPill({
     terminalRef,
     isReady,
     (term) => {
+      term.element?.classList.toggle(
+        'has-scrollback',
+        term.buffer.active.baseY > 0,
+      )
       const next = readViewport(term, trackerRef)
       setState((prev) =>
         prev.scrolledUp === next.scrolledUp && prev.newOutput === next.newOutput

@@ -12,6 +12,7 @@ function makeTerm() {
     return { dispose: () => set.delete(fn) }
   }
   const term = {
+    element: document.createElement('div'),
     buffer: { active: { baseY: 50, viewportY: 50 } },
     onScroll: subscribe(listeners.scroll),
     onWriteParsed: subscribe(listeners.write),
@@ -36,6 +37,15 @@ function mount(term: ReturnType<typeof makeTerm>['term']) {
 }
 
 describe('ScrollToBottomPill', () => {
+  it('keeps a real scrollbar even at the bottom and removes it on an empty or alternate buffer', () => {
+    const { term, emit } = makeTerm()
+    mount(term)
+    expect(term.element).toHaveClass('has-scrollback')
+    term.buffer.active = { baseY: 0, viewportY: 0 }
+    emit('write')
+    expect(term.element).not.toHaveClass('has-scrollback')
+  })
+
   it('is hidden at the live bottom', () => {
     const { term } = makeTerm()
     mount(term)
