@@ -625,6 +625,27 @@ describe('AicoReleasePanel', () => {
     expect(offRow).not.toHaveTextContent(/failed|late/i)
   })
 
+  it('labels a linked guest using a local folder without suggesting a newer release is known', async () => {
+    const linked = makeLinkedPeers()
+    const guest = linked.peers.find((p) => p.name === 'collab-nate-mbp')!
+    guest.localChannel = true
+    guest.drift = 'current'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        Response.json(
+          String(input) === '/api/collab/releases/peers'
+            ? linked
+            : makeGuestRelease(),
+        ),
+      ),
+    )
+    render(<AicoReleasePanel open />)
+    const row = await screen.findByTestId('linked-peer-collab-nate-mbp')
+    expect(within(row).getByText('Matches local folder')).toBeVisible()
+    expect(row).not.toHaveTextContent('Current')
+  })
+
   it('uses a signed last confirmation when the live version is absent, never the offer', async () => {
     const linked = makeLinkedPeers()
     const worker = linked.peers.find((p) => p.name === 'agent-work')!

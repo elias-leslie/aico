@@ -1,3 +1,4 @@
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import {
   mkdirSync,
   mkdtempSync,
@@ -23,6 +24,13 @@ import {
   wakeQueuedCollabInstall,
 } from './collab-release'
 
+const keys = [
+  generateKeyPairSync('ed25519')
+    .publicKey.export({ type: 'spki', format: 'der' })
+    .toString('base64'),
+]
+const directory = JSON.stringify({ directory: '/private/dir', keys })
+const sourceDigest = createHash('sha256').update(directory).digest('hex')
 const dirs: string[] = []
 afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
@@ -49,6 +57,21 @@ it('reports the local verified installation, excluding config and obsolete check
   writeFileSync(join(dir, 'active.json'), '{"current":{"id":"one"}}')
   const cached = { installed: 'one', state: 'Ready to update', available: 'two' }
   writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...cached, config: 'private' }))
+  expect(collabReleaseStatus(home)).toMatchObject({
+    state: 'Fault',
+    source: 'unknown',
+    available: null,
+  })
+  writeFileSync(join(home, '.config/aico/collab-release.json'), directory)
+  expect(collabReleaseStatus(home)).toMatchObject({
+    state: 'Fault',
+    source: 'directory',
+    available: null,
+  })
+  writeFileSync(
+    join(dir, 'status.json'),
+    JSON.stringify({ ...cached, config: 'private', sourceDigest }),
+  )
   expect(collabReleaseStatus(home)).toMatchObject({ ...cached, enabled: true, mode: 'auto' })
   expect(collabReleaseStatus(home)).not.toHaveProperty('config')
   writeFileSync(join(dir, 'active.json'), '{"current":{"id":"two"}}')
@@ -71,16 +94,55 @@ it('reports only the signed source type and requires evidence before claiming Cu
   const config = join(home, '.config/aico/collab-release.json')
   mkdirSync(dir, { recursive: true })
   mkdirSync(join(home, '.config/aico'), { recursive: true })
-  writeFileSync(config, JSON.stringify({ directory: '/private/dir' }))
+  writeFileSync(config, directory)
   writeFileSync(join(dir, 'active.json'), '{"current":{"id":"one"}}')
   writeFileSync(join(dir, 'status.json'), '{"installed":"one","state":"Current"}')
   expect(status()).toMatchObject({ state: 'Fault', source: 'directory' })
   expect(setAicoReleaseMode({ mode: 'manual' }, options)).toMatchObject({ state: 'Fault' })
-  writeFileSync(config, JSON.stringify({ repository: 'private/repo', ghConfigDir: '/private/gh' }))
-  writeFileSync(join(dir, 'status.json'), '{"installed":"one","state":"Current","available":"one"}')
+  const current = { installed: 'one', state: 'Current', available: 'one', sourceDigest }
+  writeFileSync(join(dir, 'status.json'), JSON.stringify(current))
+  expect(status()).toMatchObject({ state: 'Current', source: 'directory' })
+  expect(setAicoReleaseMode({ mode: 'manual' }, options).state).toBe('Current')
+  const peer = toPeerReleaseSnapshot(status())
+  expect(sanitizePeerReleaseSnapshot(peer)?.localChannel).toBe(true)
+  expect(peer).not.toHaveProperty('sourceDigest')
+  expect(peer).not.toHaveProperty('source')
+  writeFileSync(config, JSON.stringify({ keys, directory: '/other' }))
+  expect(status()).toMatchObject({ state: 'Fault', source: 'directory', available: null })
+  const github = JSON.stringify({ keys, repository: 'private/repo', ghConfigDir: '/private/gh' })
+  writeFileSync(config, github)
+  expect(status()).toMatchObject({ state: 'Fault', source: 'github', available: null })
+  writeFileSync(
+    join(dir, 'status.json'),
+    JSON.stringify({ ...current, sourceDigest: createHash('sha256').update(github).digest('hex') }),
+  )
   expect(status()).toMatchObject({ state: 'Current', source: 'github' })
+  expect(status()).not.toHaveProperty('sourceDigest')
   expect(JSON.stringify(status())).not.toContain('private')
   expect(toPeerReleaseSnapshot(status())).not.toHaveProperty('source')
+  for (const bad of [
+    { directory: '/folder' },
+    { keys, directory: 'relative' },
+    { keys: [...keys, ...keys], directory: '/folder' },
+    { keys: ['garbage'], directory: '/folder' },
+    { keys, repository: 'org/repo' },
+    { keys, repository: 'org/repo', ghConfigDir: 'relative' },
+    { keys, repository: 'org/repo', ghConfigDir: '/gh', extra: true },
+  ]) {
+    writeFileSync(config, JSON.stringify(bad))
+    for (const state of ['Ready to update', 'Deferred']) {
+      writeFileSync(
+        join(dir, 'status.json'),
+        JSON.stringify({ ...current, state, available: 'next', availableDigest: 'f'.repeat(64) }),
+      )
+      expect(status()).toMatchObject({
+        source: 'unknown',
+        state: 'Fault',
+        available: null,
+        availableDigest: null,
+      })
+    }
+  }
   writeFileSync(config, 'invalid')
   expect(status()).toMatchObject({ state: 'Fault', source: 'unknown' })
 })
@@ -196,7 +258,7 @@ it('dispatches detached systemd-run with exact trusted argv, never falls back on
   mkdirSync(configDir, { recursive: true })
   mkdirSync(join(home, '.local/lib/aico/collab'), { recursive: true })
   writeFileSync(updaterPath, '#!/usr/bin/env python3\n')
-  writeFileSync(join(configDir, 'collab-release.json'), '{"keys":[]}')
+  writeFileSync(join(configDir, 'collab-release.json'), directory)
   writeFileSync(
     join(stateDir, 'active.json'),
     JSON.stringify({
@@ -208,6 +270,7 @@ it('dispatches detached systemd-run with exact trusted argv, never falls back on
     join(stateDir, 'status.json'),
     JSON.stringify({
       installed: '2-bbbbbbbbbbbb',
+      sourceDigest,
       state: 'Ready to update',
       available: '3-cccccccccccc',
       availableCommit: 'c'.repeat(40),
@@ -303,10 +366,11 @@ it('dispatches the exact selected release while busy, wakes the existing service
   const id = '3-cccccccccccc'
   mkdirSync(state, { recursive: true })
   mkdirSync(config, { recursive: true })
-  writeFileSync(join(config, 'collab-release.json'), '{}')
+  writeFileSync(join(config, 'collab-release.json'), directory)
   writeFileSync(
     join(state, 'status.json'),
     JSON.stringify({
+      sourceDigest,
       state: 'Ready to update',
       available: id,
       availableDigest: digest,
@@ -535,6 +599,30 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     pinReason: null,
   })
 
+  const folder = listLinkedPeerReleases(localStatus, {
+    ...opts,
+    syncPeers: [
+      {
+        name: 'collab-nate-mbp',
+        host: 'collab-nate-mbp',
+        state: 'ok',
+        lastSyncAt: Date.now(),
+        release: {
+          mode: 'manual',
+          state: 'Current',
+          localChannel: true,
+          commit: null,
+          teamVersion: null,
+          sequence: null,
+        },
+      },
+    ],
+  })
+  expect(folder.peers.find((p) => p.name === 'collab-nate-mbp')).toMatchObject({
+    localChannel: true,
+    drift: 'current',
+    canRemoteUpdate: false,
+  })
   // 422 invalid hostname, 403 collaborator VM, 409 pinned hosted guest.
   await expect(dispatchPeerReleaseUpdate('../bad', localStatus, opts)).rejects.toMatchObject({
     status: 422,
@@ -591,14 +679,19 @@ it('reloads user systemd when setAicoReleaseMode migrates a legacy update unit t
   mkdirSync(stateDir, { recursive: true })
   mkdirSync(configDir, { recursive: true })
   mkdirSync(unitDir, { recursive: true })
-  writeFileSync(join(configDir, 'collab-release.json'), '{"keys":[]}')
+  writeFileSync(join(configDir, 'collab-release.json'), directory)
   writeFileSync(
     join(stateDir, 'active.json'),
     JSON.stringify({ current: { id: '1-aaaaaaaaaaaa', commit: 'a'.repeat(40), sequence: 1 } }),
   )
   writeFileSync(
     join(stateDir, 'status.json'),
-    JSON.stringify({ installed: '1-aaaaaaaaaaaa', state: 'Current', available: '1-aaaaaaaaaaaa' }),
+    JSON.stringify({
+      sourceDigest,
+      installed: '1-aaaaaaaaaaaa',
+      state: 'Current',
+      available: '1-aaaaaaaaaaaa',
+    }),
   )
   writeFileSync(
     unitPath,

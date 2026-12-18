@@ -303,7 +303,8 @@ def validate(config):
     require(isinstance(keys, list) and 1 <= len(keys) <= 4 and len(keys) == len(set(keys)),
             "Pin one to four distinct release signing keys.")
     for key in keys:
-        public_key(base64.b64decode(key, validate=True))
+        raw = public_key(base64.b64decode(key, validate=True))
+        require(base64.b64encode(raw).decode() == key, "Use canonical base64 signing keys.")
     if "directory" in config:
         require(set(config) == {"keys", "directory"} and Path(config["directory"]).is_absolute(),
                 "Use an absolute local channel directory.")
@@ -836,14 +837,25 @@ def enabled():
     return CONFIG.is_file() and not (STATE / "disabled").exists()
 
 
-def source_kind():
+def source_info():
     if not CONFIG.is_file():
-        return "unconfigured"
+        return "unconfigured", None
     try:
-        config = validate(read(CONFIG))
-        return "directory" if "directory" in config else "github"
+        raw = CONFIG.read_bytes()
+        config = validate(json.loads(raw))
+        return ("directory" if "directory" in config else "github"), hashlib.sha256(raw).hexdigest()
     except ERRORS:
-        return "unknown"
+        return "unknown", None
+
+
+def save_status(result, checked_source=None):
+    # Keep the channel fingerprint on disk only. Neither a path nor a hash of
+    # the machine's configuration belongs in a release report.
+    current = source_info()
+    if checked_source is not None and current != checked_source:
+        result.update(state="Fault", available=None, availableCommit=None, availableDigest=None,
+                      checkedAt=None, detail="The update source changed. Check for updates again.")
+    write(STATE / "status.json", dict(result, sourceDigest=current[1]))
 
 
 def status():
@@ -861,7 +873,9 @@ def status():
     installed, installed_commit, installed_sequence, can_rollback = installed_meta(active)
     pin = read_pin_state()
     is_enabled = enabled()
-    source = source_kind()
+    source, fingerprint = source_info()
+    if not fingerprint or result.get("sourceDigest") != fingerprint:
+        result = {}
     available = result.get("available") if isinstance(result.get("available"), str) else None
     raw_avail_commit = result.get("availableCommit")
     available_commit = (
@@ -886,6 +900,9 @@ def status():
     if pin["corrupt"]:
         state = "Fault"
         detail = "Release pin or mode state is unreadable or malformed."
+    elif is_enabled and source == "unknown":
+        state = "Fault"
+        detail = "The signed Aico update source is invalid."
     elif pin["pinned"]:
         state = "Pinned"
         if not detail or detail == "Automatic updates are off.":
@@ -900,7 +917,7 @@ def status():
         available_digest = None
         checked_at = None
     elif (not state or result.get("installed") != installed or
-          (state == "Current" and (not installed or available != installed or source == "unknown"))):
+          (state == "Current" and (not installed or available != installed))):
         state = "Fault"
         detail = "Run check to verify the latest signed release."
         available = None
@@ -960,7 +977,7 @@ def apply_mode(mode_value, reason_raw, active):
         result = dict(base, mode="pinned", state="Pinned", pinReason=reason,
                       pinnedVersion=pinned_version, detail=detail)
         if CONFIG.is_file():
-            write(STATE / "status.json", result)
+            save_status(result)
         return result
 
     require(enabled(), "No signed release channel is enabled on this host.")
@@ -1002,7 +1019,7 @@ def apply_mode(mode_value, reason_raw, active):
     result = dict(base, mode=mode_value, state=next_state, available=available,
                   availableCommit=available_commit, pinReason=None, pinnedVersion=None,
                   detail=next_detail)
-    write(STATE / "status.json", result)
+    save_status(result)
     return result
 
 
@@ -1038,13 +1055,14 @@ def execute(args):
         with (STATE / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             active = read(STATE / "active.json")
+            checked_source = None
             try:
                 if args.action == "disable":
                     if enabled():
                         systemctl("disable", "--now", *TRIGGERS)
                         atomic(STATE / "disabled", b"")
                         clear_queued_install()
-                        write(STATE / "status.json", status())
+                        save_status(status())
                     result = status()
                     return result
                 if args.action == "mode":
@@ -1074,7 +1092,7 @@ def execute(args):
                     if result["state"] == "Deferred" and result["availableDigest"]:
                         result["state"] = "Ready to update"
                         result["detail"] = "Verified a newer signed manifest."
-                    write(STATE / "status.json", result)
+                    save_status(result)
                     result = dict(result, canceled=True, detail="Scheduled install canceled.")
                     return result
                 if args.action == "install-when-idle":
@@ -1129,6 +1147,7 @@ def execute(args):
                         pending.unlink()
                         raise Fault("Recovered the previous installation after an interrupted update.")
                     pending.unlink()
+                checked_source = source_info()
                 with tempfile.TemporaryDirectory(dir=STATE) as work:
                     state, available, detail = follow(effective_action, active, Path(work), selected_digest)
             except Offline:
@@ -1146,7 +1165,7 @@ def execute(args):
             )
             result.update({"available": None, "availableCommit": None, "availableDigest": None})
             result.update(available)
-            write(STATE / "status.json", result)
+            save_status(result, checked_source)
             return result
     finally:
         if op_path is not None and op_record is not None:

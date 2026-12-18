@@ -168,11 +168,13 @@ export function AicoReleaseView({
     (release.available
       ? release.available !== release.installed
       : release.availableCommit !== release.installedCommit)
+  // A blocked rollback reports the installed version as "available" without a digest.
+  const deferredUpdate =
+    release.state === 'Deferred' &&
+    (hasNewerAvailable || !!release.availableDigest)
   const showAvailable =
     availableText !== null &&
-    (hasNewerAvailable ||
-      release.state === 'Ready to update' ||
-      release.state === 'Deferred')
+    (hasNewerAvailable || release.state === 'Ready to update' || deferredUpdate)
   const opRunning = release.activeOp?.status === 'running' || aico.reconnecting
   const controlsDisabled =
     opRunning || aico.modeBusy || aico.opBusy || Boolean(aico.loadError)
@@ -183,7 +185,7 @@ export function AicoReleaseView({
     release.enabled &&
     !release.queuedInstall &&
     (release.state === 'Ready to update' ||
-      release.state === 'Deferred' ||
+      deferredUpdate ||
       (isPinned && hasNewerAvailable))
   const updateBlockedByBusy = release.busySessions > 0
   const updateDisabled =
@@ -357,7 +359,9 @@ export function AicoReleaseView({
         >
           <RefreshCw size={14} className={styles.opIcon} aria-hidden="true" />
           <span>
-            {runningMessage(release.activeOp?.action, aico.reconnecting)}
+            {host && aico.reconnecting
+              ? 'Reconnecting to the VM… Last reported version shown.'
+              : runningMessage(release.activeOp?.action, aico.reconnecting)}
           </span>
         </div>
       )}
@@ -578,8 +582,18 @@ export function AicoReleaseView({
         </form>
       )}
 
-      {(release.enabled || showRollbackButton) && (
+      {(release.enabled || showRollbackButton || host) && (
         <div className={styles.actions}>
+          {host && (
+            <button
+              type="button"
+              className="lantern-btn small"
+              disabled={aico.opBusy}
+              onClick={() => void aico.refresh()}
+            >
+              Refresh status
+            </button>
+          )}
           {release.enabled && (
             <button
               type="button"

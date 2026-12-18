@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { contextDbPath } from '@aico/context'
@@ -102,6 +102,7 @@ export interface AicoReleaseStatus {
  * PRIVACY: NEVER includes pinReason, project lists, local paths, credentials, or private memories.
  */
 export interface PeerReleaseSnapshot {
+  localChannel?: true
   commit: string | null
   sequence: number | null
   teamVersion: number | null
@@ -119,6 +120,7 @@ export interface LinkedPeerOp {
 }
 
 export interface LinkedPeerRelease {
+  localChannel?: true
   health?: MachineHealth<PeerReleaseSnapshot>
   name: string
   hostname: string | null
@@ -341,6 +343,7 @@ export function sanitizePeerReleaseSnapshot(raw: unknown): PeerReleaseSnapshot |
     teamVersion,
     mode: rec.mode as AicoUpdateMode,
     state: rec.state as AicoReleaseState,
+    ...(rec.localChannel === true && { localChannel: true }),
     ...(available !== undefined ? { available } : {}),
   }
 }
@@ -356,6 +359,7 @@ export function toPeerReleaseSnapshot(status: AicoReleaseStatus): PeerReleaseSna
     teamVersion: status.team?.version ?? null,
     mode: status.mode,
     state: status.state,
+    ...(status.source === 'directory' && { localChannel: true }),
     ...(status.available && AVAILABLE_RE.test(status.available)
       ? { available: status.available }
       : {}),
@@ -766,12 +770,48 @@ function readPeerOp(home: string, host: string): LinkedPeerOp | null {
 
 // The updater owns the channel. Opening Settings never starts a check, reads
 // its credentials, or mistakes a stale result for an enabled subscription.
-function sourceKind(path: string): AicoReleaseStatus['source'] {
-  if (!existsSync(path)) return 'unconfigured'
-  const config = readJsonSafe<Record<string, unknown> | null>(path, null)
-  if (text(config?.directory) && !config?.repository) return 'directory'
-  if (text(config?.repository) && !config?.directory) return 'github'
-  return 'unknown'
+// Mirror scripts/collab-release.py validate() without reading any login files.
+const ed25519 = Buffer.from('302a300506032b6570032100', 'hex')
+function signingKey(key: unknown) {
+  if (typeof key !== 'string') return false
+  const raw = Buffer.from(key, 'base64')
+  return (
+    raw.length === ed25519.length + 32 &&
+    raw.subarray(0, ed25519.length).equals(ed25519) &&
+    raw.toString('base64') === key
+  )
+}
+
+function releaseSource(path: string): { kind: AicoReleaseStatus['source']; digest?: string } {
+  if (!existsSync(path)) return { kind: 'unconfigured' }
+  try {
+    const raw = readFileSync(path)
+    const config = JSON.parse(raw.toString('utf8'))
+    const { keys, directory, repository, ghConfigDir } = config
+    if (
+      !Array.isArray(keys) ||
+      !keys.length ||
+      keys.length > 4 ||
+      new Set(keys).size !== keys.length ||
+      !keys.every(signingKey)
+    )
+      return { kind: 'unknown' }
+    const count = Object.keys(config).length
+    const digest = createHash('sha256').update(raw).digest('hex')
+    if (count === 2 && typeof directory === 'string' && isAbsolute(directory))
+      return { kind: 'directory', digest }
+    if (
+      count === 3 &&
+      typeof repository === 'string' &&
+      /^[\w-]+\/[\w-][\w.-]*$/.test(repository) &&
+      typeof ghConfigDir === 'string' &&
+      isAbsolute(ghConfigDir)
+    )
+      return { kind: 'github', digest }
+  } catch {
+    // Malformed or unreadable source. Never surface configuration contents.
+  }
+  return { kind: 'unknown' }
 }
 
 export function collabReleaseStatus(
@@ -782,7 +822,8 @@ export function collabReleaseStatus(
   const configPath = join(configDirOf(home), 'collab-release.json')
   const platform = `${process.platform}-${process.arch}`
   const installKind = detectInstallKind(home, options)
-  const source = installKind === 'collab-guest' ? sourceKind(configPath) : undefined
+  const channel = installKind === 'collab-guest' ? releaseSource(configPath) : undefined
+  const source = channel?.kind
   const configExists = source ? source !== 'unconfigured' : existsSync(configPath)
   const enabled = configExists && !existsSync(join(dir, 'disabled'))
   const busySessions = Math.max(0, Math.trunc(options.busySessions ?? 0))
@@ -863,6 +904,18 @@ export function collabReleaseStatus(
     cachedRow = null
   }
 
+  if (channel && (!channel.digest || cachedRow?.sourceDigest !== channel.digest)) cachedRow = null
+  if (enabled && source === 'unknown') {
+    return {
+      ...base,
+      state: 'Fault',
+      available: null,
+      availableCommit: null,
+      availableDigest: null,
+      checkedAt: null,
+      detail: 'The signed Aico update source is invalid.',
+    }
+  }
   const cachedAvailable = text(cachedRow?.available)
   const rawAvailCommit = text(cachedRow?.availableCommit)
   const cachedAvailableCommit =
@@ -907,8 +960,7 @@ export function collabReleaseStatus(
       rowState &&
       ['Current', 'Ready to update', 'Deferred', 'Offline', 'Fault'].includes(rowState) &&
       text(cachedRow.installed) === installed &&
-      (rowState !== 'Current' ||
-        (installed && cachedAvailable === installed && source !== 'unknown')) &&
+      (rowState !== 'Current' || (installed && cachedAvailable === installed)) &&
       (rowState !== 'Ready to update' || cachedAvailable) &&
       (rowState !== 'Deferred' || cachedAvailable || installed)
     ) {
@@ -955,6 +1007,7 @@ export function setAicoReleaseMode(
   const mode: AicoUpdateMode = rawMode
   const reason = mode === 'pinned' ? validatePinReason(input.reason) : null
 
+  const { digest: sourceDigest } = releaseSource(join(configDirOf(home), 'collab-release.json'))
   const current = collabReleaseStatus(home, options)
   const dir = stateDirOf(home)
   const configExists = existsSync(join(configDirOf(home), 'collab-release.json'))
@@ -989,6 +1042,7 @@ export function setAicoReleaseMode(
         join(dir, 'status.json'),
         {
           platform: current.platform,
+          sourceDigest,
           enabled: true,
           mode: 'pinned',
           state: 'Pinned',
@@ -1074,6 +1128,7 @@ export function setAicoReleaseMode(
     join(dir, 'status.json'),
     {
       platform: current.platform,
+      sourceDigest,
       enabled: true,
       mode,
       state: nextState,
@@ -1580,7 +1635,7 @@ function resolveLinkedPeers(
       detail = release.available ? `Update ${release.available} ready.` : 'Update available.'
     } else if (release.state === 'Current') {
       drift = 'current'
-      detail = 'Up to date.'
+      detail = release.localChannel ? 'Matches the local release folder.' : 'Up to date.'
     } else {
       drift = 'unknown'
       detail = 'Release status unknown.'
@@ -1612,6 +1667,7 @@ function resolveLinkedPeers(
         hostname: tetherHost?.hostname ?? syncPeer?.host ?? null,
         kind,
         online,
+        ...(release?.localChannel && { localChannel: true }),
         hostState,
         managedByOwner,
         canRemoteUpdate,

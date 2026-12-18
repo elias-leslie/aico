@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SidebarFooter } from './SidebarFooter'
 
@@ -8,10 +8,14 @@ vi.mock('@/lib/hooks/use-auth-session', () => ({
     email: 'owner@example.test',
     status: 'ready',
     isCollaborator: true,
+    permissions: { linkPeerHub: true, interactiveTerminals: true },
   }),
 }))
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 const base = '/api/collab/my-releases'
 const digest = 'a'.repeat(64)
@@ -141,4 +145,107 @@ it('distinguishes a missing release source and never installs from an unavailabl
   expect(await screen.findByText('Source offline')).toBeVisible()
   expect(screen.getByTestId('aico-release-check')).toBeEnabled()
   expect(screen.queryByTestId('aico-release-update')).toBeNull()
+})
+
+it.each([409, 502, 503])(
+  'keeps the VM card through a restart (%i) and stops polling on completion',
+  async (code) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let reads = 0
+    const request = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (input === base) return Response.json({ hosts: ['mine'] })
+        expect(init?.method).not.toBe('POST')
+        if (++reads === 1)
+          return Response.json({
+            ...current,
+            busySessions: 0,
+            activeOp: { id: 'op', action: 'update', status: 'running' },
+          })
+        if (reads === 2)
+          return Response.json({ detail: 'Restarting' }, { status: code })
+        return Response.json({
+          ...current,
+          installed: available,
+          state: 'Current',
+          availableDigest: null,
+        })
+      },
+    )
+    vi.stubGlobal('fetch', request)
+    openUpdates()
+    expect(await screen.findByText('Aico · mine')).toBeVisible()
+    await act(async () => vi.advanceTimersByTimeAsync(5200))
+    expect(screen.getByText(/Reconnecting to the VM/)).toBeVisible()
+    expect(screen.getByTestId('aico-release-check')).toBeDisabled()
+    expect(screen.getByText('Aico · mine')).toBeVisible()
+    await act(async () => vi.advanceTimersByTimeAsync(5200))
+    expect(screen.getByText('Current')).toBeVisible()
+    await act(async () => vi.advanceTimersByTimeAsync(16000))
+    expect(reads).toBe(3)
+  },
+)
+
+it('polls a queued install, hides prior status on access loss, and never replays an action', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ hosts: ['mine'] }))
+    .mockResolvedValueOnce(
+      Response.json({ ...current, queuedInstall: { id: available, digest } }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ detail: 'Access revoked' }, { status: 403 }),
+    )
+  vi.stubGlobal('fetch', request)
+  openUpdates()
+  expect(
+    await screen.findByRole('button', { name: 'Cancel scheduled install' }),
+  ).toBeVisible()
+  await act(async () => vi.advanceTimersByTimeAsync(15500))
+  expect(screen.getByText(/Access revoked/)).toBeVisible()
+  expect(screen.queryByText('Aico · mine')).toBeNull()
+  await act(async () => vi.advanceTimersByTimeAsync(31000))
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
+it('can refresh a disabled VM without starting a release check or offering the deferred rollback as an update', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ hosts: ['mine'] }))
+    .mockResolvedValueOnce(
+      Response.json({
+        state: 'Disabled',
+        enabled: false,
+        source: 'unconfigured',
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        ...current,
+        state: 'Deferred',
+        available: current.installed,
+        availableDigest: null,
+      }),
+    )
+  vi.stubGlobal('fetch', request)
+  openUpdates()
+  fireEvent.click(await screen.findByRole('button', { name: 'Refresh status' }))
+  expect(await screen.findByText('Deferred (busy)')).toBeVisible()
+  expect(screen.queryByTestId('aico-release-update')).toBeNull()
+  expect(screen.getByTestId('aico-release-version')).not.toHaveTextContent(
+    'Available',
+  )
+  expect(request.mock.calls.every(([, init]) => !init?.method)).toBe(true)
+})
+
+it('distinguishes a standby hub from a missing link and does not reach any VM', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ hosts: [], standby: true }))
+  vi.stubGlobal('fetch', request)
+  openUpdates()
+  expect(await screen.findByText(/standby hub/)).toBeVisible()
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(screen.queryByTestId('aico-release-check')).toBeNull()
 })

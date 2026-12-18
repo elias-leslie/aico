@@ -1,6 +1,6 @@
 // st check vitest -- --config scripts/vitest.config.mjs scripts/collab-release.test.mjs
 import { execFileSync, spawnSync } from 'node:child_process'
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import {
   appendFileSync,
   existsSync,
@@ -371,7 +371,13 @@ it('signs a portable commit, switches the guest once, rolls back and disables th
     expect(service).toContain('Environment=ST_BROWSER_DISABLE_DEFAULT_VM_HOST=1')
     expect(service).toContain('Environment=ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium')
   }
-  expect(json(join(state, 'status.json'))).toEqual(result)
+  expect(result).not.toHaveProperty('sourceDigest')
+  expect(json(join(state, 'status.json'))).toEqual({
+    ...result,
+    sourceDigest: createHash('sha256')
+      .update(read(join(home, '.config/aico/collab-release.json')))
+      .digest('hex'),
+  })
   expect(json(join(current, 'packages/jobs/data/jobs.json'))).toEqual({ jobs: [] })
   expect(json(join(current, 'packages/cli/data/extensions.json')).bindings).toEqual([
     { namespace: 'browser' },
@@ -563,6 +569,39 @@ it('identifies only the source type and never promotes a failed check to Current
   expect(run('check').state).toBe('Fault')
   expect(run('mode', 'manual')).toMatchObject({ state: 'Fault', mode: 'manual' })
   expect(run('status')).toMatchObject({ state: 'Fault', available: null })
+})
+
+it('invalidates an old release on swapped channels and malformed configurations', () => {
+  const { home, keys, pack, enable, run, state } = fixture()
+  const config = join(home, '.config/aico/collab-release.json')
+  pack(1)
+  expect(enable().state).toBe('Current')
+  const previous = read(config)
+  put(config, JSON.stringify({ keys, directory: '/other' }))
+  expect(run('status')).toMatchObject({ source: 'directory', state: 'Fault', available: null })
+  put(config, JSON.stringify({ keys, repository: 'test/releases', ghConfigDir: '/other' }))
+  expect(run('status')).toMatchObject({ source: 'github', state: 'Fault', checkedAt: null })
+  put(config, previous)
+  expect(run('status').state).toBe('Current')
+  const cache = join(state, 'status.json')
+  for (const label of ['Ready to update', 'Deferred']) {
+    put(
+      cache,
+      JSON.stringify({
+        ...json(cache),
+        state: label,
+        available: 'next',
+        availableDigest: 'a'.repeat(64),
+      }),
+    )
+    put(config, JSON.stringify({ keys, repository: 'test/releases' }))
+    expect(run('status')).toMatchObject({
+      source: 'unknown',
+      state: 'Fault',
+      available: null,
+      availableDigest: null,
+    })
+  }
 })
 
 it('defaults enable to manual mode without installing, and migrates + obeys timer across all 4 modes', () => {

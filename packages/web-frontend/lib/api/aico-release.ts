@@ -84,6 +84,7 @@ export interface AicoReleaseStatus {
  * PRIVACY: NEVER includes pinReason, project lists, local paths, credentials, or private memories.
  */
 export interface PeerReleaseSnapshot {
+  localChannel?: true
   commit: string | null
   sequence: number | null
   teamVersion: number | null
@@ -93,6 +94,7 @@ export interface PeerReleaseSnapshot {
 }
 
 export interface LinkedPeerRelease {
+  localChannel?: true
   health?: MachineHealth<PeerReleaseSnapshot>
   name: string
   hostname: string | null
@@ -384,6 +386,16 @@ export interface PeerDriftBadge {
 }
 
 /** Drift chip details for a linked peer (used both in AicoReleasePanel and compact host badges). */
+function folderBadge(): PeerDriftBadge {
+  return {
+    label: 'Matches local folder',
+    compactLabel: 'Matches local folder',
+    tone: 'off',
+    title: 'Aico matches the latest release in this machine’s local folder.',
+    drift: 'current',
+  }
+}
+
 export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
   const version = peerVersionText(peer)
   const teamNote =
@@ -411,6 +423,7 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
         drift: 'checking',
       }
     case 'current':
+      if (peer.localChannel) return folderBadge()
       return {
         label: 'Current',
         compactLabel: 'Aico current',
@@ -548,6 +561,7 @@ export function compactPeerDriftChip(
       }
     }
     if (snap.state === 'Current') {
+      if (snap.localChannel) return folderBadge()
       return {
         label: 'Current',
         compactLabel: 'Aico current',

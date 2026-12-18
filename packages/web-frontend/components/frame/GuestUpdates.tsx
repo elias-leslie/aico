@@ -9,14 +9,15 @@ import {
   type AicoReleaseStatus,
   normalizeAicoReleaseStatus,
 } from '@/lib/api/aico-release'
-import { apiFetch } from '@/lib/api-fetch'
-import { ACTIVE_OP_POLL_MS } from '@/lib/hooks/use-aico-release'
+import { ApiError, apiFetch, isPermanentRefusal } from '@/lib/api-fetch'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { SheetHandle, SheetTitleBar } from '../SheetChrome'
 import { AicoReleaseView } from './AicoReleasePanel'
 import styles from './UpdateConfirmSheet.module.css'
 
 const endpoint = '/api/collab/my-releases'
+// The remote status request crosses Fleet. Queued installs can wait on a long session.
+const guestPoll = { active: 5_000, queued: 15_000 }
 
 // The bridge omits local diagnostics and private pin notes.
 function guestDetail(release: Partial<AicoReleaseStatus>): string {
@@ -45,7 +46,7 @@ export function GuestUpdates({
   const machines = useQuery({
     queryKey: ['my-releases', auth.email],
     queryFn: ({ signal }) =>
-      apiFetch<{ hosts: string[] }>(
+      apiFetch<{ hosts: string[]; standby?: boolean }>(
         endpoint,
         { signal, cache: 'no-store' },
         'Couldn’t load your machines.',
@@ -76,7 +77,9 @@ export function GuestUpdates({
               <>
                 <p className={styles.quiet} role="status">
                   {machines.error?.message ??
-                    'No personal VM is linked to this account.'}
+                    (machines.data?.standby
+                      ? 'This is the standby hub. Personal VM updates are available on the primary hub.'
+                      : 'No personal VM is linked to this account.')}
                 </p>
                 <button
                   type="button"
@@ -117,6 +120,18 @@ export function GuestUpdates({
   )
 }
 
+// A guest restart can interrupt Fleet or the guest web service. Keep reading
+// status while the sheet is open. An access change must clear the prior view.
+function pollPeriod(data: AicoReleaseStatus | undefined, error: unknown) {
+  if (
+    isPermanentRefusal(error) &&
+    !(error instanceof ApiError && error.status === 409)
+  )
+    return false
+  if (data?.activeOp?.status === 'running') return guestPoll.active
+  return data?.queuedInstall ? guestPoll.queued : false
+}
+
 function GuestRelease({
   host,
   account,
@@ -145,11 +160,10 @@ function GuestRelease({
     },
     retry: false,
     gcTime: 0,
-    refetchInterval: ({ state }) =>
-      !state.error && state.data?.activeOp?.status === 'running'
-        ? ACTIVE_OP_POLL_MS
-        : false,
+    refetchInterval: ({ state }) => pollPeriod(state.data, state.error),
   })
+  const reconnecting =
+    !!release.error && !!pollPeriod(release.data, release.error)
   const change = useMutation({
     retry: false,
     networkMode: 'always',
@@ -187,12 +201,13 @@ function GuestRelease({
     <AicoReleaseView
       host={host}
       aico={{
-        status: release.error ? null : (release.data ?? null),
-        loadError: release.error?.message ?? null,
+        status: release.error && !reconnecting ? null : (release.data ?? null),
+        loadError: reconnecting ? null : (release.error?.message ?? null),
         actionError: change.error?.message ?? null,
         opBusy: change.isPending,
-        reconnecting: false,
-        refresh: async () => (await release.refetch()).data ?? null,
+        reconnecting,
+        refresh: async () =>
+          (await release.refetch({ cancelRefetch: false })).data ?? null,
         triggerOp: (action, digest) =>
           change.mutateAsync({ action, digest }).catch(() => null),
       }}
