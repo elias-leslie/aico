@@ -121,6 +121,34 @@ def drill(root):
         check(revision.read_bytes() == marker + str(number).encode(), "Wrong generation of matching file.")
     print("PASS independent restore of older and latest files with committed database rows", flush=True)
 
+    # Resume from the recovered selection with independent credentials and an
+    # empty local state. Do not take over the old device's backup history.
+    replacement = rescue / "replacement.json"
+    new_repo = root / "replacement-replica"
+    new_keys = [rescue / "new-local.key", rescue / "new-replica.key"]
+    for key in new_keys:
+        key.write_text(os.urandom(32).hex())
+        forbidden.append(key.read_bytes())
+    replacement.write_text(json.dumps({
+        **config, "device": "replacement", "root": str(rescue / "restored-2"),
+        "passwordFile": str(new_keys[0]),
+        "replica": {"repository": str(new_repo), "passwordFile": str(new_keys[1])},
+    }))
+    subprocess.run(["restic", "-r", new_repo, "init"], check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL, env={**env, "RESTIC_PASSWORD_FILE": str(new_keys[1])})
+    check(cli("enroll", "--file", replacement)["enrolled"], "Replacement enrollment failed.")
+    (rescue / "restored-2/data/revision").write_bytes(marker + b"3")
+    resumed = cli("run")
+    check(resumed["verifiedAt"] and resumed["pending"] == 0 and resumed["snapshot"] != latest["snapshot"],
+          "Replacement did not verify its own changes.")
+    cli("enroll", "--file", policy, fail=True)
+    check(cli("status")["localId"] == resumed["localId"], "Prior policy replaced a new enrollment.")
+    check(cli("list", *options) == points, "Old recovery history changed during replacement.")
+    rebuilt = rescue / "rebuilt"
+    cli("restore", "latest", "--target", "replica", "--to", rebuilt)
+    check((rebuilt / "data/revision").read_bytes() == marker + b"3", "Handback lost the new edit.")
+    print("PASS fresh enrollment, new edit and second recovery with original history intact", flush=True)
+
     wrong = rescue / "wrong.key"
     wrong.write_text(os.urandom(32).hex())
     forbidden.append(wrong.read_bytes())
