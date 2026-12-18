@@ -62,6 +62,58 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual((self.dest / "data/inventory.txt").read_bytes(), b"approved")
         self.assertFalse((self.dest / "outside").exists())
 
+    def test_selected_source_and_ignored_private_entries_are_distinct(self):
+        keep = ["src/auth.ts", "src/env.ts", "src/auth/index.ts", "src/auth/login.tsx",
+                "src/auth/styles.css", ".gitignore", "src/.editorconfig", "src/nested/.gitattributes"]
+        excluded = ["src/auth.json", "src/auth/settings.json", "src/env.production",
+                    "src/legacyApiKey.json", "src/personalSecrets.json", "src/GitHubOAuthToken.txt",
+                    "src/backupAccessToken", "src/ownerCredentials.json", "src/sshPrivateKey.txt",
+                    "src/CUSTOMToken.json", "src/auth/prod.env.ts", "src/.env.production",
+                    "src/config/apiKeyBackup.js", "src/clientSecret.json", "src/auth/private.pem",
+                    "src/auth/local.config.js", "src/oauth.settings.ts", "src/auth/production.ts",
+                    "src/GitHubSessionCookie.json", "src/userPassphrase.txt", "src/BackupSshKey"]
+        for name in keep + excluded + ["src/.git/config", "src/node_modules/index.js"]:
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(b"code" if name in keep else b"excluded")
+        self.config = (self.root, ["src", ".gitignore", "src/auth"], keep)
+        preview = engine.summary(*self.config)
+        self.assertEqual(preview["files"], len(keep))
+        self.assertEqual(preview["bytes"], len(keep) * 4)
+        self.assertEqual(preview["excluded"], len(excluded) + 2)
+        self.assertEqual(sum(preview["excludedByCategory"].values()), preview["excluded"])
+        self.assertTrue({"private", "hidden", "dependencies"} <= preview["excludedByCategory"].keys())
+        self.assertNotIn("clientSecret", str(preview))
+        receipt = self.capture()
+        self.assertEqual(receipt["files"], preview["files"])
+        self.assertNotIn(b"excluded", self.archive.read_bytes())
+        self.assertGreaterEqual(preview["estimatedScratchBytes"], self.archive.stat().st_size + receipt["bytes"])
+        self.assertEqual(engine.restore(self.archive, self.dest), receipt)
+        for name in keep:
+            self.assertEqual((self.dest / name).read_bytes(), b"code")
+        for name in excluded:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                engine.fingerprint(self.root, ["src", name], [])
+
+    def test_normal_journal_names_and_orphan_database_sidecars(self):
+        (self.data / "exchange-journal").write_bytes(b"notes")
+        (self.data / "exchange").write_bytes(b"catalog")
+        receipt = self.capture()
+        self.assertEqual(receipt["files"], 3)
+        self.assertEqual(engine.restore(self.archive, self.dest), receipt)
+        self.assertEqual((self.dest / "data/exchange-journal").read_bytes(), b"notes")
+        self.assertEqual(engine.summary(self.root, ["data/exchange-journal"], [])["files"], 1)
+        self.assertEqual(engine.summary(self.root, ["data/exchange"], [])["files"], 1)
+        for name in ["missing.db-journal", "ledger.sqlite-wal", "pilot.sqlite3-shm", "lost-wal"]:
+            orphan = self.data / name
+            orphan.write_bytes(b"orphan")
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                engine.summary(*self.config)
+            orphan.unlink()
+        (self.data / "ledger-journal").write_bytes(bytes.fromhex("d9d505f920a163d7") + b"truncated")
+        with self.assertRaises(ValueError):
+            engine.summary(*self.config)
+
     def test_wal_only_commits_captured_without_writing_live_database(self):
         path = self.data / "pilot.sqlite"
         conn = sqlite3.connect(path)
@@ -71,6 +123,9 @@ class ArchiveTests(unittest.TestCase):
         before = engine.fingerprint(*self.config)
         conn.executescript("INSERT INTO venue VALUES (123);")
         with_data = engine.fingerprint(*self.config)
+        preview = engine.summary(*self.config)
+        self.assertEqual(preview["files"], 1)
+        self.assertEqual(preview["bytes"], path.stat().st_size + (self.data / "pilot.sqlite-wal").stat().st_size)
         self.assertNotEqual(with_data, before)
         conn.execute("INSERT INTO venue VALUES (456)")
         receipt = self.capture()
@@ -149,16 +204,16 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual((foreign / "inventory.txt").read_bytes(), b"excluded")
 
     def test_rollback_journal_keeps_committed_state_only(self):
-        path = self.data / "pilot.db"
+        path = self.data / "pilot"
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
         conn.executescript("PRAGMA journal_mode=DELETE; CREATE TABLE venue(id); INSERT INTO venue VALUES (123);")
         conn.execute("INSERT INTO venue VALUES (456)")
-        self.assertTrue((self.data / "pilot.db-journal").is_file())
+        self.assertTrue((self.data / "pilot-journal").is_file())
         receipt = self.capture()
         self.assertEqual(receipt["files"], 2)
         self.assertEqual(engine.restore(self.archive, self.dest), receipt)
-        check = sqlite3.connect(self.dest / "data/pilot.db")
+        check = sqlite3.connect(self.dest / "data/pilot")
         self.addCleanup(check.close)
         self.assertEqual(check.execute("SELECT * FROM venue").fetchall(), [(123,)])
 
