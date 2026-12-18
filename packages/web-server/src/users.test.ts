@@ -557,6 +557,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
     const authPartner = await httpRequest(port, 'GET', '/api/auth/session', edgeHeaders(partnerJwt))
     expect(authPartner.status).toBe(200)
     expect(authPartner.json).toEqual({
+      localMachine: 'collab-gem',
       enabled: true,
       mode: 'cloudflare-access',
       authenticated: true,
@@ -586,6 +587,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       edgeHeaders(unconfiguredJwt),
     )
     expect(authUnconfigured.status).toBe(200)
+    expect(authUnconfigured.json).not.toHaveProperty('localMachine')
     expect(authUnconfigured.json.permissions).toEqual({
       projects: [],
       hosts: [],

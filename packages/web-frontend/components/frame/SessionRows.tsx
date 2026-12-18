@@ -5,12 +5,7 @@ import { clsx } from 'clsx'
 import {
   ChevronRight,
   Clock,
-  CloudOff,
-  Ellipsis,
   ExternalLink,
-  Eye,
-  Keyboard,
-  LockKeyhole,
   PanelsTopLeft,
   Pencil,
   Pin,
@@ -32,17 +27,13 @@ import { CHAT_STATE } from '@/lib/chat'
 import { useLiveSessions } from '@/lib/frame/live'
 import { usePinnedSessions } from '@/lib/frame/pinned-sessions'
 import { useServerReach } from '@/lib/frame/server-reach'
-import {
-  type SessionInput,
-  useShownSessionInput,
-} from '@/lib/frame/session-input'
+import { useShownSessionInput } from '@/lib/frame/session-input'
 import { askText, type MarkTone, rowState } from '@/lib/frame/triage'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { timesLabel } from '@/lib/hooks/use-check-ins'
 import { useClock } from '@/lib/hooks/use-clock'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
-import { sessionHostLabel } from '@/lib/machines'
 import {
   getSlotSessionId,
   type PaneSlot,
@@ -52,9 +43,7 @@ import { AgentIcon, getAgentColor } from '../AgentIcon'
 import { CheckInBadge } from '../CheckInBadge'
 import { CheckInPanel } from '../CheckInPanel'
 import { ConfirmationDialog } from '../ConfirmationDialog'
-import { CoordinatorBadge } from '../CoordinatorBadge'
 import { SessionJoinPanel, sessionJoinTarget } from '../collab/SessionJoinPanel'
-import { HostBadge } from '../HostBadge'
 import { alsoRunningText, alsoRunningTip, useTeamFolds } from '../SessionList'
 import { pinKeyOf } from './project-tree'
 import { usePopoverClose } from './RailPopover'
@@ -66,6 +55,7 @@ import {
   useIsActionSheet,
   useRowActionTrigger,
 } from './RowActionMenu'
+import { InputBadge, SessionMachine } from './SessionMachine'
 import {
   laneTitle,
   type TeamEntry,
@@ -84,69 +74,10 @@ const CHIP: Record<MarkTone, { kind: string; text: string }> = {
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
 
-const INPUT = {
-  type: {
-    icon: Keyboard,
-    label: 'Can type',
-    tip: 'You can type in this session.',
-  },
-  watch: {
-    icon: Eye,
-    label: 'Read only',
-    tip: 'You can watch this session but can’t type.',
-  },
-  join: {
-    icon: UserPlus,
-    label: 'Can join',
-    tip: 'Choose Join in this session to start typing.',
-  },
-  offline: {
-    icon: CloudOff,
-    label: 'Offline',
-    tip: 'This session is disconnected.',
-  },
-  checking: {
-    icon: Ellipsis,
-    label: 'Checking',
-    tip: 'Checking your access to this session.',
-  },
-  unavailable: {
-    icon: LockKeyhole,
-    label: 'Unavailable',
-    tip: 'This session is unavailable to you.',
-  },
-} satisfies Record<
-  SessionInput,
-  { icon: typeof Eye; label: string; tip: string }
->
-
-function InputBadge({ input }: { input: SessionInput }) {
-  const { icon: Icon, label, tip } = INPUT[input]
-  return (
-    <span
-      title={tip}
-      className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
-      style={{
-        color:
-          input === 'type'
-            ? 'var(--jade)'
-            : input === 'join'
-              ? 'var(--lantern)'
-              : 'inherit',
-      }}
-    >
-      <Icon size={15} aria-hidden="true" />
-      {label}
-    </span>
-  )
-}
-
 export interface RowsContext {
   currentId?: string
   onSelect: (slot: TerminalSlot | PaneSlot) => void
   onOpenWorkbench?: (slot: TerminalSlot | PaneSlot) => void
-  /** Sessions run in more than one place, so where one runs is worth saying. */
-  severalHosts: boolean
   /** Needs you is shown above this list, so sessions with open blocking asks stay calm here. */
   dedupeNeedsYou?: boolean
 }
@@ -196,11 +127,11 @@ export function SessionRow({
   const reach = useServerReach()
   const offline =
     reach.down || (slot.hostState && slot.hostState !== 'connected')
-  const input =
-    sessionId &&
-    (offline && shownInput !== 'unavailable'
+  const input = sessionId
+    ? offline && shownInput !== 'unavailable'
       ? 'offline'
-      : (shownInput ?? slot.inputAccess))
+      : (shownInput ?? slot.inputAccess)
+    : undefined
   const pinKey = pinKeyOf(row.item)
   const isPinned =
     pinnedStore.isPinned(pinKey) || pinnedStore.isPinned(entry.id)
@@ -236,13 +167,16 @@ export function SessionRow({
     entry.state?.group === 'needs-you' ||
     (isTeam && !teamOpen && row.group === 'needs-you')
   const needs = rawNeeds && !askShownInNeedsYou
-  const chip = askShownInNeedsYou
-    ? { kind: 'unknown', text: 'Ask open' }
-    : needs
-      ? CHIP.need
-      : entry.state?.workerActivity
-        ? { kind: 'running', text: entry.state.workerActivity }
-        : CHIP[state.tone]
+  const chip =
+    offline || input === 'offline'
+      ? { kind: 'off', text: 'Offline' }
+      : askShownInNeedsYou
+        ? { kind: 'unknown', text: 'Ask open' }
+        : needs
+          ? CHIP.need
+          : entry.state?.workerActivity
+            ? { kind: 'running', text: entry.state.workerActivity }
+            : CHIP[state.tone]
   const name = lead ? laneTitle(label, lead.entry.label) : label
   const chat = slot.chatSummary
   const doing =
@@ -254,21 +188,29 @@ export function SessionRow({
     isTeam && !teamOpen
       ? teamMembers(row).flatMap((member) => member.entry.slot.checkIns ?? [])
       : slot.checkIns
-  const meta = chat
-    ? `${chat.role} · ${chat.model ?? '—'} · ${CHAT_STATE[chat.state] ?? chat.state}`
-    : [
-        agent,
-        state.quiet === null ? null : `quiet ${state.quiet} min`,
-        askText(entry.asks),
-        alsoRunningText(slot, agentTools),
-        showProject ? slot.projectLabel : null,
-        slot.host || !ctx.severalHosts ? null : sessionHostLabel(null),
-        isTeam ? row.summary : null,
-        row.orphaned ? 'coordinator ended' : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-
+  const role =
+    lead && slot.badge?.label.startsWith('↳') ? null : slot.badge?.label
+  const context = [
+    showProject && slot.projectLabel,
+    role,
+    state.quiet !== null && `quiet ${state.quiet} min`,
+    askText(entry.asks),
+    isTeam && row.summary,
+    row.orphaned && 'coordinator ended',
+    chat?.role,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const detail = [
+    agent,
+    context,
+    chat?.model,
+    chat && (CHAT_STATE[chat.state] ?? chat.state),
+    alsoRunningText(slot, agentTools),
+    doing || chat?.last,
+  ]
+    .filter(Boolean)
+    .join(' · ')
   const paneId = paneIdOf(slot)
   const joinSession = menuAnchor
     ? sessionJoinTarget(auth, slot, name)
@@ -512,123 +454,131 @@ export function SessionRow({
 
   return (
     <div className={clsx('lantern-row-wrap', isTeam && 'lantern-team')}>
-      {renaming ? (
-        <form
-          className={clsx('lantern-row', needs && 'needs', isTeam && 'lead')}
-          onSubmit={onRenameSubmit}
-        >
-          <AgentIcon
-            slug={mode}
-            size={16}
-            color={getAgentColor(mode, tool?.color)}
-          />
-          <input
-            ref={renameInputRef}
-            type="text"
-            aria-label="Session name"
-            className="lantern-rename-input"
-            value={draftName}
-            onChange={(event) => setDraftName(event.target.value)}
-            onBlur={() => void commitRename()}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault()
-                setRenaming(false)
-              }
-            }}
-          />
-        </form>
-      ) : (
-        <button
-          type="button"
-          onClick={() => {
-            ctx.onSelect(slot)
-            closePopover?.()
-          }}
-          aria-current={entry.id === ctx.currentId ? 'true' : undefined}
-          data-testid="project-session"
-          data-pinned={isPinned ? 'true' : undefined}
-          className={clsx(
-            'lantern-row with-actions',
-            needs && 'needs',
-            isTeam && 'lead',
-          )}
-          {...trigger}
-        >
-          <AgentIcon
-            slug={mode}
-            size={16}
-            color={getAgentColor(mode, tool?.color)}
-          />
-          <span className="name" title={chat?.last ?? name}>
-            {prefix && (
-              <>
-                <b style={{ fontWeight: 600 }}>{prefix}</b>
-                {' · '}
-              </>
-            )}
-            {name}
-          </span>
-          <span className="when">
-            {isPinned && (
-              <Pin
-                className="lantern-pin-mark"
-                strokeWidth={1.8}
-                aria-label="Pinned"
-              />
-            )}
-            {entry.state?.age ?? ''}
-          </span>
-          <span
-            className="meta"
-            style={input ? { gridColumn: '1 / 4' } : undefined}
+      <div className="session-line">
+        {renaming ? (
+          <form
+            className={clsx('lantern-row', needs && 'needs', isTeam && 'lead')}
+            onSubmit={onRenameSubmit}
           >
-            {input && <InputBadge input={input} />}
-            <span className={`status-chip ${chip.kind}`}>{chip.text}</span>
-            {!(lead && slot.badge?.label.startsWith('↳')) && (
-              <CoordinatorBadge badge={slot.badge} ownLine={!input} />
-            )}
-            <HostBadge host={slot.host} state={slot.hostState} />
+            <AgentIcon
+              slug={mode}
+              size={16}
+              color={getAgentColor(mode, tool?.color)}
+            />
+            <input
+              ref={renameInputRef}
+              type="text"
+              aria-label="Session name"
+              className="lantern-rename-input"
+              value={draftName}
+              onChange={(event) => setDraftName(event.target.value)}
+              onBlur={() => void commitRename()}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setRenaming(false)
+                }
+              }}
+            />
+          </form>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              ctx.onSelect(slot)
+              closePopover?.()
+            }}
+            aria-current={entry.id === ctx.currentId ? 'true' : undefined}
+            data-testid="project-session"
+            data-pinned={isPinned ? 'true' : undefined}
+            className={clsx('lantern-row', needs && 'needs', isTeam && 'lead')}
+            {...trigger}
+          >
+            <AgentIcon
+              slug={mode}
+              size={16}
+              color={getAgentColor(mode, tool?.color)}
+            />
             <span
-              className="truncate"
-              style={{ flexShrink: 100 }}
-              title={alsoRunningTip(slot)}
+              className="session-title"
+              title={[name, detail, alsoRunningTip(slot)]
+                .filter(Boolean)
+                .join(' · ')}
             >
-              {meta}
+              <span className="name">
+                {prefix && (
+                  <>
+                    <b style={{ fontWeight: 600 }}>{prefix}</b>
+                    {' · '}
+                  </>
+                )}
+                {name}
+              </span>
+              <span className="sr-only">{agent}</span>
+              {isPinned && (
+                <Pin
+                  className="lantern-pin-mark"
+                  strokeWidth={1.8}
+                  aria-label="Pinned"
+                />
+              )}
+              <CheckInBadge checkIns={checkIns} compact />
             </span>
-            <CheckInBadge checkIns={checkIns} />
-          </span>
-          {doing && (
-            <span className="doing" title={doing}>
-              {doing}
+            <span className="meta">
+              <span className={`status-chip ${chip.kind}`}>
+                <span>{chip.text}</span>
+              </span>
+              {context && (
+                <span className="session-context" title={context}>
+                  {context}
+                </span>
+              )}
+              <span className="when">
+                {entry.state?.age}
+                {input && input !== 'offline' && (
+                  <InputBadge input={input} compact />
+                )}
+              </span>
             </span>
-          )}
-        </button>
-      )}
-      {!renaming && (
-        <RowActionButton
-          label={`Actions for ${name}`}
-          expanded={menuAnchor !== null}
-          className={clsx('lantern-row-more', isTeam && 'with-fold')}
-          onOpen={openMenu}
-        />
-      )}
-      {isTeam && (
-        <button
-          type="button"
-          className="lantern-fold"
-          aria-expanded={teamOpen}
-          aria-label={`${teamOpen ? 'Hide' : 'Show'} ${name} team`}
-          title={teamOpen ? 'Hide team' : 'Show team'}
-          onClick={() => folds.toggle(sessionKey)}
-        >
-          <ChevronRight
-            aria-hidden="true"
-            className="h-4 w-4"
-            strokeWidth={1.7}
+          </button>
+        )}
+        {!renaming && sessionId && (
+          <SessionMachine
+            name={name}
+            host={slot.host}
+            localMachine={auth.localMachine}
+            state={reach.down ? 'offline' : slot.hostState}
+            input={input}
+            mobile={isMobile}
+            checkIns={checkIns}
+            detail={detail}
           />
-        </button>
-      )}
+        )}
+        {!renaming && (
+          <RowActionButton
+            label={`Actions for ${name}`}
+            expanded={menuAnchor !== null}
+            className="lantern-row-more"
+            onOpen={openMenu}
+          />
+        )}
+        {isTeam && (
+          <button
+            type="button"
+            className="lantern-fold"
+            aria-expanded={teamOpen}
+            aria-label={`${teamOpen ? 'Hide' : 'Show'} ${name} team`}
+            title={teamOpen ? 'Hide team' : 'Show team'}
+            onClick={() => folds.toggle(sessionKey)}
+          >
+            <ChevronRight
+              aria-hidden="true"
+              className="h-4 w-4"
+              strokeWidth={1.7}
+            />
+          </button>
+        )}
+      </div>
       {teamOpen && (
         <div
           role="group"

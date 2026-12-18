@@ -26,17 +26,66 @@ const WORKSTATION_MACHINE = 'davion-sidarli'
  * file). None now: the `aico` link reaches CT 190 (the aico-gem ssh alias), which is its own machine. */
 const SESSION_HOST_MACHINE: Record<string, string> = {}
 
-/** What a machine is for, where Aico's data does not already say. */
-const PURPOSE: Record<string, string> = {
-  'davion-sidarli': 'Runs Aico, your agents and their projects.',
-  'davion-gem': 'Runs the VMs and containers. Its watchdog reports to Aico.',
-  aico: 'The standby: a second Aico on its own container (CT 190) that keeps working while the workstation is down.',
-  'neri-hunters': 'The security hunt.',
-  'ominull-hub': 'Detection and paging (OmniNull).',
-  apps: 'Portfolio and other apps.',
-  jobinator: 'Job scans and screening (Jobinator).',
+/** Stable identities across the Machines page and session rows. An unknown
+ * link gets a generic network icon, never a guess from its hostname. */
+const MACHINE_INFO = {
+  [WORKSTATION_MACHINE]: {
+    kind: 'desktop',
+    purpose: 'Runs Aico, your agents and their projects.',
+  },
+  'davion-gem': {
+    kind: 'server',
+    purpose: 'Runs the VMs and containers. Its watchdog reports to Aico.',
+  },
+  aico: {
+    kind: 'standby',
+    purpose:
+      'A second Aico in its own container (CT 190) keeps working while the workstation is down.',
+  },
+  'collab-kasadis-gem': {
+    kind: 'vm',
+    purpose: 'A virtual machine on Gem for shared project sessions.',
+  },
+  'collab-nate-mbp': {
+    kind: 'laptop',
+    purpose: 'Runs shared sessions in a virtual machine on Nate’s Mac.',
+  },
+  'agent-work': {
+    kind: 'worker',
+    purpose: 'A virtual machine for agent sessions.',
+  },
+  'neri-hunters': { kind: 'hunt', purpose: 'The security hunt.' },
+  'ominull-hub': {
+    kind: 'server',
+    purpose: 'Detection and paging (OmniNull).',
+  },
+  apps: { kind: 'server', purpose: 'Portfolio and other apps.' },
+  jobinator: {
+    kind: 'server',
+    purpose: 'Job scans and screening (Jobinator).',
+  },
+} as const
+
+function machineInfo(key: string) {
+  return Object.hasOwn(MACHINE_INFO, key)
+    ? MACHINE_INFO[key as keyof typeof MACHINE_INFO]
+    : undefined
 }
 const SESSION_HOST_PURPOSE = 'Runs sessions away from the workstation.'
+
+export function sessionMachine(host?: string, localMachine?: string) {
+  const name = host || localMachine
+  const info = name ? machineInfo(name) : undefined
+  return {
+    name: name ?? 'This server',
+    kind: info?.kind ?? (host ? 'remote' : 'server'),
+    purpose:
+      info?.purpose ??
+      (host
+        ? 'Runs this session on a linked machine.'
+        : 'Runs Aico and this session on the same machine.'),
+  } as const
+}
 
 /** The standby machine and the Status rows that keep it ready: its link, its release, the copy of
  * the owner's context, and the repo copies and checkouts sent to it. */
@@ -416,7 +465,7 @@ export function buildMachines(
         : (MACHINE_LABEL[key] ?? inventory?.label ?? key),
       up,
       purpose:
-        PURPOSE[key] ??
+        machineInfo(key)?.purpose ??
         (host || link ? SESSION_HOST_PURPOSE : (row?.meaning ?? '')),
       note,
       sessionHost,

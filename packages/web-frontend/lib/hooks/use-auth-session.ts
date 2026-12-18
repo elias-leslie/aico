@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from 'react'
 import type { UserPermissions, UserRole } from '@/lib/api/collab'
 
 export interface AuthSession {
+  localMachine?: string
   status: 'checking' | 'ready' | 'failed'
   role: UserRole
   publicHost?: string
@@ -16,6 +17,7 @@ export interface AuthSession {
 }
 
 interface AuthSessionResponse {
+  localMachine?: string
   enabled?: boolean
   multiUser?: boolean
   role?: UserRole
@@ -79,6 +81,7 @@ function sameSession(a: AuthSession, b: AuthSession): boolean {
     a.status === b.status &&
     a.role === b.role &&
     a.publicHost === b.publicHost &&
+    a.localMachine === b.localMachine &&
     a.isCollaborator === b.isCollaborator &&
     a.multiUser === b.multiUser &&
     a.name === b.name &&
@@ -103,6 +106,7 @@ function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
   return {
     status: 'ready',
     publicHost: raw.publicHost,
+    localMachine: raw.localMachine,
     role,
     isCollaborator: role === 'collaborator',
     multiUser,

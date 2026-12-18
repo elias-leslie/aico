@@ -640,26 +640,102 @@ select {
   position: relative;
 }
 
-.lantern-row.with-actions {
-  padding-right: 36px;
-}
-
 .lantern-row.lead {
   padding-right: 44px;
 }
 
-.lantern-row.with-actions.lead {
-  padding-right: 72px;
+/* The session, machine, actions and (optional) team fold have separate targets. */
+.session-line {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+  color: var(--bone);
 }
-
-.lantern-row-more {
-  position: absolute;
-  top: 10px;
-  right: 4px;
+.session-line:hover,
+.session-line:focus-within {
+  background: var(--paper);
 }
-
-.lantern-row-more.with-fold {
-  right: 40px;
+.session-line:has(> [aria-current="true"]) {
+  background: color-mix(in srgb, var(--lantern) 12%, transparent);
+}
+.session-line:has(> .needs) {
+  box-shadow: inset 0 0 0 1px rgb(var(--lantern-rgb) / 0.32);
+}
+.session-line > .lantern-row {
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: 17px minmax(0, 1fr);
+  padding: 8px 4px 8px 8px;
+  column-gap: 8px;
+  background: transparent;
+  box-shadow: none;
+  container-type: inline-size;
+}
+.session-line .session-title,
+.session-line .meta {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.session-line .meta {
+  color: color-mix(in srgb, var(--bone) 30%, var(--mist));
+}
+.session-line .meta .status-chip {
+  min-width: 0;
+  padding: 0;
+  height: 18px;
+  background: transparent;
+  border: 0;
+  font-weight: 500;
+  font-size: 12px;
+}
+.session-line .status-chip.running {
+  color: color-mix(in srgb, var(--jade) 50%, var(--helm));
+}
+.session-line .status-chip.unknown {
+  color: inherit;
+}
+.session-line .status-chip.unknown::before {
+  border-style: solid;
+}
+.session-line .status-chip span,
+.session-context {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.session-context {
+  border-left: 1px solid rgb(var(--bone-rgb) / 0.24);
+  padding-left: 6px;
+  flex-shrink: 8;
+}
+.session-line .when {
+  margin-left: auto;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+}
+.session-line .lantern-fold {
+  position: static;
+  flex: none;
+}
+@container (max-width: 198px) {
+  .session-context {
+    display: none;
+  }
+}
+@container (max-width: 150px) {
+  .session-line .meta {
+    grid-column: 1 / -1;
+  }
+}
+@media (min-width: 1024px) and (hover: hover) and (pointer: fine) {
+  .session-line:not(:hover, :focus-within)
+    .lantern-row-more:not([aria-expanded="true"]) {
+    opacity: 0;
+  }
 }
 
 .lantern-row .when {
@@ -677,7 +753,7 @@ select {
 }
 
 .lantern-rename-input {
-  grid-column: 2 / 4;
+  grid-column: 2 / -1;
   width: 100%;
   min-width: 0;
   height: 28px;
@@ -696,21 +772,9 @@ select {
 }
 
 @media (max-width: 1023px), (hover: none) and (pointer: coarse) {
-  .lantern-row.with-actions {
-    padding-right: 50px;
-  }
-
-  .lantern-row.with-actions.lead {
-    padding-right: 92px;
-  }
-
-  .lantern-row-more {
-    top: 6px;
-    right: 2px;
-  }
-
-  .lantern-row-more.with-fold {
-    right: 44px;
+  .session-line .lantern-fold {
+    width: 44px;
+    height: 44px;
   }
 }
 

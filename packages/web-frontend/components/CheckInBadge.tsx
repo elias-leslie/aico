@@ -7,7 +7,9 @@ import type { SessionCheckIn } from '@/lib/hooks/use-terminal-sessions'
  * time is in the tooltip and the label. */
 export function CheckInBadge({
   checkIns,
+  compact = false,
 }: {
+  compact?: boolean
   checkIns: SessionCheckIn[] | undefined
 }) {
   if (!checkIns?.length) return null
@@ -24,6 +26,18 @@ export function CheckInBadge({
   const tooltip = waiting
     ? `${summary}. It goes in once the session is idle and nothing is typed.`
     : summary
+  if (compact)
+    return (
+      <span
+        role="img"
+        aria-label={summary}
+        title={tooltip}
+        className="shrink-0"
+        style={{ color: waiting ? 'var(--lantern)' : 'var(--bone)' }}
+      >
+        <Clock size={13} aria-hidden="true" />
+      </span>
+    )
   return (
     <span
       data-testid="check-in-badge"

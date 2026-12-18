@@ -501,7 +501,7 @@ export function GlobalSearch({
   onNewSession?: () => void
   rail?: boolean
 }) {
-  const { isCollaborator, permissions, status } = useAuthSession()
+  const { isCollaborator, permissions, status, localMachine } = useAuthSession()
   const searchLabel = isCollaborator
     ? 'Search sessions, projects and pages'
     : 'Search sessions, projects, pages and notes'
@@ -560,11 +560,11 @@ export function GlobalSearch({
             (slot.type === 'project' ? slot.projectName : slot.projectKey),
           branch: branchOf(slot),
           firstPrompt: slot.doing ?? slot.chatSummary?.last ?? null,
-          host: slot.host ?? null,
+          host: slot.host ?? localMachine ?? null,
           state: loaded.slotStates.get(id),
         }
       }),
-    [loaded.slotStates, slots],
+    [loaded.slotStates, slots, localMachine],
   )
 
   const pages = useMemo(

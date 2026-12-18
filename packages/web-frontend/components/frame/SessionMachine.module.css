@@ -1,0 +1,68 @@
+.wrap {
+  display: flex;
+  flex: none;
+}
+.trigger,
+.close {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 36px;
+  border-radius: 8px;
+}
+.trigger:hover,
+.trigger:focus-visible,
+.trigger[aria-expanded="true"],
+.close {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.trigger:focus-visible,
+.close:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+.card {
+  display: grid;
+  gap: 12px;
+  padding: 11px;
+  line-height: 1.45;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.head,
+.foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.head svg {
+  flex: none;
+}
+.head strong {
+  font-size: 15px;
+}
+.head p,
+.detail {
+  font-size: 13px;
+  color: color-mix(in srgb, var(--mist) 60%, var(--bone));
+}
+.close {
+  margin-left: auto;
+}
+.foot {
+  border-top: 1px solid var(--paper-veil);
+  padding-top: 10px;
+  justify-content: space-between;
+  font-size: 13px;
+}
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
+  .trigger,
+  .close {
+    width: 44px;
+    height: 44px;
+  }
+  .card {
+    font-size: 15px;
+  }
+}

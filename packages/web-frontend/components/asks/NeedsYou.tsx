@@ -481,7 +481,6 @@ export function NeedsYouSection({
                   showProject
                   ctx={{
                     currentId,
-                    severalHosts: false,
                     onSelect: (slot) => {
                       onSelect?.(slot)
                       if (frame && !frame.docked) frame.close()

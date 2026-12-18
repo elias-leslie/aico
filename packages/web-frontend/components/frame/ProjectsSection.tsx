@@ -351,7 +351,6 @@ export function ProjectsSection({
     currentId,
     onSelect,
     onOpenWorkbench,
-    severalHosts: slots.some((slot) => slot.host),
     dedupeNeedsYou,
   }
   const openProjects = (event: MouseEvent<HTMLAnchorElement>) => {

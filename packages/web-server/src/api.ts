@@ -1098,9 +1098,13 @@ export function buildApi(deps: ApiDeps): Router {
     'GET',
     '/api/auth/session',
     (ctx) => {
+      // A local session has no routing host. Give the sidebar its display name
+      // once, and only to viewers who can see this machine.
+      const localMachine = canAccessHost(ctx.user, null, localHostName) ? localHostName : undefined
       if (ctx.user?.multiUser) {
         return {
           enabled: true,
+          localMachine,
           mode: ctx.user.mode,
           authenticated: true,
           identity: ctx.user.email ?? 'local',
@@ -1117,6 +1121,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       return {
         enabled: false,
+        localMachine,
         mode: 'none',
         authenticated: true,
         identity: 'local',

@@ -139,6 +139,98 @@ afterEach(() => {
 })
 
 describe('ProjectsSection', () => {
+  it('shows distinct machine shapes and colors and previews them without opening the session', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({ enabled: false, localMachine: 'davion-sidarli' }),
+      ),
+    )
+    const onSelect = vi.fn()
+    render(
+      <ProjectsSection
+        slots={[
+          slot('local', 'Main', 'aico', { inputAccess: 'type' }),
+          slot('vm', 'Team work', 'aico', {
+            host: 'collab-kasadis-gem',
+            inputAccess: 'watch',
+          }),
+          slot('mac', 'Review', 'aico', {
+            host: 'collab-nate-mbp',
+            hostState: 'offline',
+            inputAccess: 'type',
+          }),
+        ]}
+        onSelect={onSelect}
+      />,
+    )
+    const local = await screen.findByRole('button', {
+      name: /Machine for Main · davion-sidarli/,
+    })
+    const vm = screen.getByRole('button', {
+      name: /Machine for Team work · collab-kasadis-gem/,
+    })
+    const mac = screen.getByRole('button', {
+      name: /Machine for Review · collab-nate-mbp/,
+    })
+    const machines = [local, vm, mac]
+    expect(new Set(machines.map((b) => b.style.color)).size).toBe(3)
+    expect(
+      new Set(machines.map((b) => b.querySelector('svg')?.innerHTML)).size,
+    ).toBe(3)
+    fireEvent.pointerEnter(vm, { pointerType: 'mouse' })
+    const preview = screen.getByRole('tooltip')
+    expect(preview).toHaveTextContent('virtual machine on Gem')
+    expect(preview).toHaveTextContent('Read only')
+    fireEvent.pointerLeave(vm)
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    act(() => local.focus())
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Workstation')
+    expect(local).toHaveFocus()
+    fireEvent.keyDown(local, { key: 'Escape' })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.click(mac)
+    const details = screen.getByRole('dialog', { name: /Machine for Review/ })
+    expect(details).toHaveTextContent('Offline')
+    expect(details).not.toHaveTextContent('Can type')
+    fireEvent.click(
+      within(details).getByRole('button', { name: 'Close machine details' }),
+    )
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(mac).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Review' }))
+    expect(screen.getByRole('menuitem', { name: 'Pin' })).toBeVisible()
+    expect(onSelect).not.toHaveBeenCalled()
+  })
+
+  it('opens the phone machine sheet on tap and keeps the row and menu separate', () => {
+    vi.stubGlobal('matchMedia', (query: string) =>
+      Object.assign(new EventTarget(), {
+        matches: query.includes('max-width: 767px'),
+      }),
+    )
+    const onSelect = vi.fn()
+    const slots = [
+      slot('remote', 'Draft', 'aico', {
+        host: 'new-peer',
+        inputAccess: 'join',
+      }),
+    ]
+    render(<ProjectsSection slots={slots} onSelect={onSelect} />)
+    const machine = screen.getByRole('button', { name: /Machine for Draft/ })
+    fireEvent.pointerEnter(machine, { pointerType: 'touch' })
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    fireEvent.click(machine)
+    const sheet = screen.getByRole('dialog', { name: /Machine for Draft/ })
+    expect(sheet).toHaveTextContent('new-peer')
+    expect(sheet).toHaveTextContent('Can join')
+    expect(onSelect).not.toHaveBeenCalled()
+    fireEvent.keyDown(sheet, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId('project-session'))
+    expect(onSelect).toHaveBeenCalledWith(slots[0])
+  })
+
   it('shows viewer input rights per run and drops a Join when the view closes or the run changes', () => {
     const slots = [
       slot('mine', 'Preview', 'aico', { inputAccess: 'type' }),

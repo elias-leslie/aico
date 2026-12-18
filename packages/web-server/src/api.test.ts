@@ -48,6 +48,7 @@ beforeEach(async () => {
   api = buildApi({
     tether: tether.client,
     store,
+    localHostName: 'main-box',
     uploads: {
       dir: '/nonexistent/uploads',
       remoteDir: '~/uploads',
@@ -74,6 +75,7 @@ describe('guard and headers', () => {
     const ok = await call('GET', '/api/auth/session')
     expect(ok.status).toBe(200)
     expect(ok.body).toEqual({
+      localMachine: 'main-box',
       enabled: false,
       mode: 'none',
       authenticated: true,

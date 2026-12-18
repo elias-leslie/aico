@@ -211,6 +211,7 @@ export function RowActionMenu({
   title,
   items,
   subview,
+  tooltipId,
   onClose,
 }: {
   open: boolean
@@ -220,6 +221,8 @@ export function RowActionMenu({
   items: readonly RowActionItem[]
   /** Optional inline subview (e.g. Check in later panel) shown in place of items. */
   subview?: ReactNode
+  /** A passive preview beside the row. Keep keyboard focus on the trigger. */
+  tooltipId?: string
   onClose: () => void
 }) {
   const isSheet = useIsActionSheet()
@@ -248,6 +251,13 @@ export function RowActionMenu({
         x = rect.right - width
         y = rect.bottom + 4
         if (y + height > vh - VIEWPORT_MARGIN) y = rect.top - height - 4
+        if (tooltipId && rect.right + width + VIEWPORT_MARGIN <= vw) {
+          x = rect.right
+          y =
+            rect.bottom + height < vh - VIEWPORT_MARGIN
+              ? rect.bottom
+              : rect.top - height
+        }
       }
       const left = Math.max(
         VIEWPORT_MARGIN,
@@ -265,14 +275,14 @@ export function RowActionMenu({
     const observer = new ResizeObserver(position)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [open, isSheet, anchor])
+  }, [open, isSheet, anchor, tooltipId])
 
   useEffect(() => {
     if (!open) return
     const first = menuRef.current?.querySelector<HTMLElement>(
       '[role="menuitem"]:not([disabled]), button:not([disabled])',
     )
-    first?.focus()
+    if (!tooltipId) first?.focus()
 
     const onDown = (event: globalThis.MouseEvent | globalThis.TouchEvent) => {
       const target = event.target as Node | null
@@ -309,7 +319,7 @@ export function RowActionMenu({
       window.removeEventListener('scroll', onScroll, true)
       window.removeEventListener('resize', onClose)
     }
-  }, [open, isSheet, onClose])
+  }, [open, isSheet, onClose, tooltipId])
 
   if (!open || typeof document === 'undefined') return null
 
@@ -342,8 +352,9 @@ export function RowActionMenu({
       {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: menu keyboard navigation */}
       <div
         ref={menuRef}
-        role={subview ? 'dialog' : 'menu'}
-        aria-label={label}
+        id={tooltipId}
+        role={tooltipId ? 'tooltip' : subview ? 'dialog' : 'menu'}
+        aria-label={tooltipId ? undefined : label}
         data-testid="row-action-menu"
         className={clsx(
           'lantern-sheet',
