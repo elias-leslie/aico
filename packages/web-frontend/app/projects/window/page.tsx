@@ -13,6 +13,7 @@ function ProjectWindow() {
   if (!id)
     return <p className="files-state">Open a project from the chat sidebar.</p>
   const settings = params.get('settings') === '1'
+  const section = params.get('section')
   const startSession = (project: string) => {
     // The session dialog belongs in the chat that opened this project.
     try {
@@ -37,10 +38,19 @@ function ProjectWindow() {
         <ProjectDetail
           key={id}
           id={id}
-          initialSettingsOpen={settings}
+          initialTab={params.get('tab')}
+          initialSettingsOpen={
+            settings &&
+            (section === 'environments' || section === 'billing'
+              ? section
+              : true)
+          }
           onSettingsClosed={() => {
-            if (settings)
-              router.replace('/projects/window?id=' + encodeURIComponent(id))
+            if (!settings) return
+            const next = new URLSearchParams(params.toString())
+            next.delete('settings')
+            next.delete('section')
+            router.replace('/projects/window?' + next)
           }}
           onNewSession={startSession}
         />

@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import { useLayoutEffect, useRef, useState } from 'react'
+import { openProjectWindow } from '@/lib/frame/project-window'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { type ProblemKind, splitProjects } from '@/lib/projects'
 import { ProjectDetail } from './ProjectDetail'
@@ -110,6 +111,12 @@ function Overview({
         }
         currentId={current}
         onPick={(id, badge) => {
+          // Badges open a specific popover within the overview.
+          if (
+            !badge &&
+            openProjectWindow('/projects?id=' + encodeURIComponent(id))
+          )
+            return
           setOpen(badge ?? null)
           onSelect(id)
         }}
@@ -123,8 +130,9 @@ function Overview({
             key={`${current}:${initialSettingsOpen ? 'settings' : ''}`}
             id={current}
             openProblem={current === selected ? open : null}
-            initialSettingsOpen={initialSettingsOpen}
-            editEnvironments={editEnvironments}
+            initialSettingsOpen={
+              initialSettingsOpen && (editEnvironments ? 'environments' : true)
+            }
             onSettingsClosed={onSettingsClosed}
             initialTab={initialTab}
             onBack={() => {

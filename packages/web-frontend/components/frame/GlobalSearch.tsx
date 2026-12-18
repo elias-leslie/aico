@@ -32,6 +32,7 @@ import {
   type SearchRecentSession,
 } from '@/lib/frame/global-search'
 import { useLiveSessions } from '@/lib/frame/live'
+import { openProjectWindow } from '@/lib/frame/project-window'
 import { useGlobalSearchRequests } from '@/lib/frame/search-request'
 import { shownProject } from '@/lib/frame/shown-project'
 import { rowState } from '@/lib/frame/triage'
@@ -394,6 +395,7 @@ function useSearchNavigation({
         openFilesWindow({ project: shownProject() })
         return
       }
+      if (hit.kind === 'project' && openProjectWindow(hit.href)) return
       if ('href' in hit && hit.href) {
         if (frame) frame.open(hit.href)
         else window.location.assign(hit.href)

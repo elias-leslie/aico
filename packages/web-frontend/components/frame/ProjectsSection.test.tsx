@@ -138,7 +138,7 @@ afterEach(() => {
 })
 
 describe('ProjectsSection', () => {
-  function settingsMenu(pointer: 'fine' | 'coarse' | 'none') {
+  function projectMenu(pointer: 'fine' | 'coarse' | 'none') {
     vi.stubGlobal('matchMedia', (query: string) =>
       Object.assign(new EventTarget(), {
         matches: query === `(pointer: ${pointer})`,
@@ -152,21 +152,56 @@ describe('ProjectsSection', () => {
         onSelect={vi.fn()}
       />,
     )
-    const select = (project: string) => {
+    const select = (project: string, name = 'Project settings') => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Actions for ' + project }),
       )
-      fireEvent.click(
-        screen.getByRole('menuitem', { name: 'Project settings' }),
-      )
+      fireEvent.click(screen.getByRole('menuitem', { name }))
     }
     return { open, select }
   }
 
+  it('opens active and quiet projects beside chat, preserving a draft when switching to settings', () => {
+    const { open, select } = projectMenu('fine')
+    const location = { pathname: 'blank', search: '', replace: vi.fn() }
+    const popup = {
+      location,
+      history: { replaceState: vi.fn() },
+      focus: vi.fn(),
+    }
+    open.mockReturnValue(popup)
+    select('Aico', 'Open project')
+    expect(location.replace).toHaveBeenCalledWith('/projects/window?id=aico')
+    location.pathname = '/projects/window/'
+    location.search = '?id=aico'
+    select('Aico')
+    expect(popup.history.replaceState).toHaveBeenCalledWith(
+      null,
+      '',
+      '/projects/window?id=aico&settings=1',
+    )
+    location.search = '?id=aico&settings=1'
+    select('Aico', 'Open project')
+    expect(location.replace).toHaveBeenCalledTimes(1)
+    expect(popup.history.replaceState).toHaveBeenCalledTimes(1)
+    expect(popup.focus).toHaveBeenCalledTimes(3)
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+    select('Docs', 'Open project')
+    expect(open).toHaveBeenLastCalledWith(
+      '',
+      'aico-project-docs',
+      expect.stringContaining('popup'),
+    )
+    expect(location.replace).toHaveBeenLastCalledWith(
+      '/projects/window?id=docs',
+    )
+    expect(hooks.openFrame).not.toHaveBeenCalled()
+  })
+
   it.each(['fine', 'none'] as const)(
     'reuses the desktop settings window without reloading edits or navigating chat (pointer: %s)',
     (pointer) => {
-      const { open, select } = settingsMenu(pointer)
+      const { open, select } = projectMenu(pointer)
       const location = { pathname: 'blank', search: '', replace: vi.fn() }
       const popup = { location, focus: vi.fn() }
       open.mockReturnValue(popup)
@@ -200,17 +235,19 @@ describe('ProjectsSection', () => {
   )
 
   it.each(['phone', 'blocked', 'restricted'])(
-    'keeps project settings inline when %s',
+    'keeps project details and settings inline when %s',
     (reason) => {
-      const { open, select } = settingsMenu(
+      const { open, select } = projectMenu(
         reason === 'phone' ? 'coarse' : 'fine',
       )
       open.mockImplementation(() => {
         if (reason === 'restricted') throw new Error('Window unavailable')
         return null
       })
+      select('Aico', 'Open project')
+      expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=aico')
       select('Aico')
-      expect(open).toHaveBeenCalledTimes(reason === 'phone' ? 0 : 1)
+      expect(open).toHaveBeenCalledTimes(reason === 'phone' ? 0 : 2)
       expect(hooks.openFrame).toHaveBeenCalledWith(
         '/projects?id=aico&settings=1',
       )
@@ -225,7 +262,7 @@ describe('ProjectsSection', () => {
     ({ width, agent }) => {
       vi.stubGlobal('innerWidth', width)
       vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(agent)
-      const { open, select } = settingsMenu('none')
+      const { open, select } = projectMenu('none')
       select('Aico')
       expect(open).not.toHaveBeenCalled()
       expect(hooks.openFrame).toHaveBeenCalledWith(

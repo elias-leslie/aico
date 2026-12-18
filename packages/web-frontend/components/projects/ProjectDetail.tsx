@@ -4,6 +4,7 @@ import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { lazy, Suspense, useState } from 'react'
 import { requestNewSession } from '@/lib/frame/new-session-request'
+import { openProjectWindow } from '@/lib/frame/project-window'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectDetail } from '@/lib/hooks/use-projects'
@@ -184,13 +185,14 @@ function Machines({
 /** Rows a popover lists before "+ N more". */
 const MAX_ROWS = 5
 
+type SettingsSection = 'billing' | 'environments'
+
 type Open = { type: 'problem'; kind: ProblemKind } | { type: 'agents' } | null
 
 export function ProjectDetail({
   id,
   openProblem,
   initialSettingsOpen = false,
-  editEnvironments,
   onSettingsClosed,
   initialTab,
   onBack,
@@ -200,8 +202,7 @@ export function ProjectDetail({
   /** A badge tapped in the list opens its rows here once they arrive. */
   openProblem?: ProblemKind | 'agents' | null
   /** Opens Project Settings automatically (e.g. from `?settings=1`). */
-  initialSettingsOpen?: boolean
-  editEnvironments?: boolean
+  initialSettingsOpen?: boolean | SettingsSection
   onSettingsClosed?: () => void
   initialTab?: string | null
   onBack?: () => void
@@ -213,13 +214,20 @@ export function ProjectDetail({
   const now = useClock(30_000)
   const [open, setOpen] = useState<Open>(null)
   const [seenFor, setSeenFor] = useState<string>('')
-  const [settingsOpen, setSettingsOpen] = useState<
-    boolean | 'billing' | 'environments'
-  >(
-    initialSettingsOpen &&
-      isOwner &&
-      (editEnvironments ? 'environments' : true),
-  )
+  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen)
+  const [lastSettings, setLastSettings] = useState(initialSettingsOpen)
+  // A reused project window can receive another request from the main chat.
+  if (lastSettings !== initialSettingsOpen) {
+    setLastSettings(initialSettingsOpen)
+    if (initialSettingsOpen) setSettingsOpen(initialSettingsOpen)
+  }
+  const openSettings = (section?: SettingsSection) => {
+    const settings = '/projects?id=' + encodeURIComponent(id) + '&settings=1'
+    if (
+      !openProjectWindow(section ? settings + '&section=' + section : settings)
+    )
+      setSettingsOpen(section ?? true)
+  }
   const [requestedTab, setRequestedTab] = useState<string | null>(
     initialTab ?? null,
   )
@@ -312,7 +320,7 @@ export function ProjectDetail({
                   className={styles.iconBtn}
                   aria-label="Project settings"
                   title="Project settings"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => openSettings()}
                 >
                   <Settings size={17} aria-hidden="true" />
                 </button>
@@ -324,7 +332,7 @@ export function ProjectDetail({
           )}
           <ProjectServices
             project={project}
-            onEdit={isOwner ? () => setSettingsOpen('environments') : undefined}
+            onEdit={isOwner ? () => openSettings('environments') : undefined}
           />
           <Machines
             project={project}
@@ -535,7 +543,7 @@ export function ProjectDetail({
               <LazyProjectTimeTab
                 project={project}
                 isOwner={isOwner}
-                onOpenSettings={() => setSettingsOpen('billing')}
+                onOpenSettings={() => openSettings('billing')}
               />
             </Suspense>
           )}

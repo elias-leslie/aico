@@ -220,6 +220,25 @@ function expectReadOnly() {
   expect(posts).toHaveLength(0)
 }
 describe('Services directory', () => {
+  it('opens the project or its environment settings without leaving Services on desktop', async () => {
+    const replace = vi.fn()
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => ({
+        location: { pathname: 'blank', search: '', replace },
+        focus: vi.fn(),
+      })),
+    )
+    show(demo)
+    await expand()
+    fireEvent.click(screen.getByRole('link', { name: 'Open project' }))
+    expect(replace).toHaveBeenLastCalledWith('/projects/window?id=demo')
+    fireEvent.click(screen.getByRole('link', { name: 'Environment settings' }))
+    expect(replace).toHaveBeenLastCalledWith(
+      '/projects/window?id=demo&settings=1&section=environments#environments',
+    )
+  })
+
   it('preserves the project filter, fresh and all in a single API request', async () => {
     await fetchServices({ project: 'team/site', fresh: true, all: true })
     expect(reads).toEqual(['/api/services?project=team%2Fsite&fresh=1&all=1'])

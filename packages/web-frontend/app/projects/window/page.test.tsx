@@ -4,10 +4,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import ProjectWindowPage from './page'
 
-const nav = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }))
+const nav = vi.hoisted(() => ({
+  replace: vi.fn(),
+  push: vi.fn(),
+  query: 'id=pilot',
+}))
 vi.mock('next/navigation', () => ({
   useRouter: () => nav,
-  useSearchParams: () => new URLSearchParams('id=pilot&settings=1'),
+  useSearchParams: () => new URLSearchParams(nav.query),
 }))
 
 afterEach(() => {
@@ -15,7 +19,7 @@ afterEach(() => {
   resetAuthSessionForTest()
 })
 
-it('opens settings, keeps the project tabs after closing and starts new sessions in the original chat', async () => {
+it('opens settings over a project without resetting edits, then starts sessions in the original chat', async () => {
   const opener = Object.assign(new EventTarget(), {
     location: window.location,
     focus: vi.fn(),
@@ -51,15 +55,29 @@ it('opens settings, keeps the project tabs after closing and starts new sessions
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, retryDelay: 0 } },
   })
-  render(
+  const page = () => (
     <QueryClientProvider client={client}>
       <ProjectWindowPage />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
+  const view = render(page())
+  expect(await screen.findByRole('heading', { name: 'Pilot' })).toBeVisible()
+  expect(screen.queryByRole('dialog')).toBeNull()
+  nav.query = 'id=pilot&settings=1'
+  view.rerender(page())
   const settings = await screen.findByRole('dialog', {
     name: 'Project settings',
   })
   expect(within(settings).getByLabelText('Name')).toHaveValue('Pilot')
+  fireEvent.change(within(settings).getByLabelText('Name'), {
+    target: { value: 'Pilot draft' },
+  })
+  nav.query += '&section=environments'
+  view.rerender(page())
+  expect(within(settings).getByLabelText('Name')).toHaveValue('Pilot draft')
+  expect(
+    within(settings).getByText('Environments').closest('details'),
+  ).toHaveAttribute('open')
   fireEvent.click(within(settings).getByRole('button', { name: 'Close' }))
   expect(nav.replace).toHaveBeenCalledWith('/projects/window?id=pilot')
   expect(screen.queryByRole('dialog')).toBeNull()

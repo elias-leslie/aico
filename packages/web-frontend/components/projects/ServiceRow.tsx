@@ -5,16 +5,29 @@ import {
   isLocalAddress,
 } from '@aico/shared/project-environment'
 import Link from 'next/link'
-import { useState } from 'react'
+import { type MouseEvent, useState } from 'react'
 import type {
   ServiceComponent,
   ServiceEntry,
   ServiceState,
   ServiceTier,
 } from '@/lib/api/services'
+import { openProjectWindow } from '@/lib/frame/project-window'
 import { useServiceChange } from '@/lib/hooks/use-services'
 import { ServiceActionDialog } from './ServiceActionDialog'
 import styles from './ServicesDirectory.module.css'
+
+function followProject(event: MouseEvent<HTMLAnchorElement>) {
+  if (
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey ||
+    event.button !== 0
+  )
+    return
+  if (openProjectWindow(event.currentTarget.href)) event.preventDefault()
+}
 
 export const tiers: Record<ServiceTier, string> = {
   live: 'Live',
@@ -338,7 +351,11 @@ export function ServiceRow({
                 Set up
               </button>
             ) : (
-              <Link className="lantern-btn" href={settings}>
+              <Link
+                className="lantern-btn"
+                href={settings}
+                onClick={followProject}
+              >
                 Set up
               </Link>
             ))}
@@ -408,9 +425,15 @@ export function ServiceRow({
                 ) && <Link href={links.backups}>Backups</Link>}
               </>
             )}
-            {!scoped && <Link href={links.project}>Open project</Link>}
+            {!scoped && (
+              <Link href={links.project} onClick={followProject}>
+                Open project
+              </Link>
+            )}
             {!scoped && owner && (
-              <Link href={settings}>Environment settings</Link>
+              <Link href={settings} onClick={followProject}>
+                Environment settings
+              </Link>
             )}
           </div>
         </div>

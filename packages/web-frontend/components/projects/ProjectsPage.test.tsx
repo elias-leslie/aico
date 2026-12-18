@@ -127,6 +127,10 @@ let routes: Record<
 >
 beforeEach(() => {
   resetAuthSessionForTest()
+  vi.stubGlobal(
+    'open',
+    vi.fn(() => null),
+  )
   routes = {
     '/api/auth/session': () => Response.json({ enabled: false }),
     '/api/projects/overview': () => Response.json(OVERVIEW),
@@ -283,6 +287,28 @@ describe('list', () => {
     routes['/api/projects/overview'] = () => Response.json([])
     show()
     expect(await screen.findByText('No projects yet')).toBeInTheDocument()
+  })
+
+  it('opens project rows and settings in a window without replacing the desktop overview', async () => {
+    const replace = vi.fn()
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => ({
+        location: { pathname: 'blank', search: '', replace },
+        focus: vi.fn(),
+      })),
+    )
+    const onSelect = show('portfolio')
+    fireEvent.click(await screen.findByText('OmniNull'))
+    expect(replace).toHaveBeenLastCalledWith('/projects/window?id=omninull')
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Project settings' }),
+    )
+    expect(replace).toHaveBeenLastCalledWith(
+      '/projects/window?id=portfolio&settings=1',
+    )
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('opens a project when its row is picked', async () => {

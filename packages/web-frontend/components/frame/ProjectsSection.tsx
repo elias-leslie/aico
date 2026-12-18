@@ -11,13 +11,13 @@ import Link from 'next/link'
 import { type MouseEvent, useCallback, useMemo, useState } from 'react'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { usePinnedSessions } from '@/lib/frame/pinned-sessions'
+import { openProjectWindow } from '@/lib/frame/project-window'
 import { agoAt } from '@/lib/history'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useSessionAttention } from '@/lib/hooks/use-session-attention'
 import { plural } from '@/lib/status'
-import { canOpenSideWindow } from '@/lib/utils/device'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { waitingSessionPanelIds } from '../asks/NeedsYou'
 import { TeamActivity, TeamButton } from '../collab/TeamPresence'
@@ -67,33 +67,6 @@ function countIn(
     .filter((member) => member.entry.state?.group === group).length
 }
 
-/** Give each project its own reusable window. Refocusing an open settings
- * sheet must not reload the form or discard edits to another project. */
-function openSettingsWindow(projectId: string): boolean {
-  if (!canOpenSideWindow()) return false
-  const id = encodeURIComponent(projectId)
-  const href = `/projects/window?id=${id}&settings=1`
-  try {
-    const popup = window.open(
-      '',
-      'aico-project-' + id,
-      'popup,width=720,height=860',
-    )
-    if (!popup || popup.closed) return false
-    popup.opener = window
-    if (
-      popup.location.pathname.replace(/\/$/, '') + popup.location.search !==
-      href
-    )
-      popup.location.replace(href)
-    popup.focus()
-    return true
-  } catch {
-    // A restricted browser or a window now at another origin. Keep settings inline.
-    return false
-  }
-}
-
 /** The active and quiet project menus offer the same permitted actions. */
 function useProjectMenu(projectId: string) {
   const frame = useFrame()
@@ -118,6 +91,12 @@ function useProjectMenu(projectId: string) {
 
   const menuItems = useMemo<RowActionItem[]>(() => {
     if (!hasProject) return []
+    const visit = (href: string) => {
+      closePopover?.()
+      if (openProjectWindow(href)) return
+      if (frame) frame.open(href)
+      else window.location.assign(href)
+    }
     const projectHref = `/projects?id=${encodeURIComponent(projectId)}`
     const settingsHref = `${projectHref}&settings=1`
     const items: RowActionItem[] = []
@@ -135,11 +114,7 @@ function useProjectMenu(projectId: string) {
       icon: (
         <FolderOpen className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
       ),
-      onSelect: () => {
-        closePopover?.()
-        if (frame) frame.open(projectHref)
-        else window.location.assign(projectHref)
-      },
+      onSelect: () => visit(projectHref),
     })
     if (!isCollaborator) {
       items.push({
@@ -148,12 +123,7 @@ function useProjectMenu(projectId: string) {
         icon: (
           <Settings className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
         ),
-        onSelect: () => {
-          closePopover?.()
-          if (openSettingsWindow(projectId)) return
-          if (frame) frame.open(settingsHref)
-          else window.location.assign(settingsHref)
-        },
+        onSelect: () => visit(settingsHref),
       })
     }
     return items
