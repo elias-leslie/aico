@@ -240,7 +240,8 @@ def read_status(base, project):
 
 
 def save_status(base, record):
-    record['checkedAt'] = now()
+    record.update(checkedAt=now(), intervalMinutes=POLICY['everyMinutes'],
+                  targetMinutes=POLICY['targetMinutes'])
     write(base / 'status.json', record)
 
 
@@ -372,6 +373,11 @@ def enroll(cfg, profile, base):
     if 'replica' in cfg:
         Store(cfg, base, True).points()
     if not profile.exists():
+        # A restored state directory can outlive its policy. An old queue
+        # must never be delivered under a new device or destination.
+        existing = read_status(base, cfg['project'])
+        binding = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+        require(existing.get('policy', binding) == binding, 'This recovery queue belongs to a different policy.')
         write(profile, cfg)
     return dict(**details, enrolled=True)
 
@@ -424,13 +430,18 @@ def execute(args):
             return result
     with locked(base):
         if args.verb == 'enroll':
-            return enroll(cfg, profile, base)
+            result = enroll(cfg, profile, base)
+            if args.schedule:
+                result.update(schedule(project))
+            return result
         require(args.verb == 'run', 'Choose a protection command.')
         return run(cfg, base, read_status(base, project))
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, prog='st -P PROJECT protection')
+    parser = argparse.ArgumentParser(description=__doc__, prog='st -P PROJECT protection',
+                                     allow_abbrev=False,
+                                     epilog='st protection machines shows authorized machine and project reports.')
     parser.add_argument('--project', default=os.environ.get('ST_PROJECT_ID'))
     commands = parser.add_subparsers(dest='verb', required=True)
     for verb, hint in (
@@ -446,6 +457,8 @@ def main():
     ):
         command = commands.add_parser(verb, help=hint)
         command.set_defaults(file=None)
+        if verb == 'enroll':
+            command.add_argument('--schedule', action='store_true', help='also register recurring project copies')
         if verb in ('plan', 'enroll', 'list', 'retention', 'verify', 'restore'):
             command.add_argument('--file', type=Path, required=verb == 'enroll', help='absolute private policy path')
         if verb in ('list', 'retention', 'verify', 'restore'):
