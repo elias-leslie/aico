@@ -13,7 +13,7 @@ node_ready() {
   '
 }
 
-tools=(curl git gh rg jq tmux openssl make g++ python3 caddy)
+tools=(curl git gh rg jq tmux openssl make g++ python3 caddy restic)
 if [ "$1" = tunnel ]; then tools+=(cloudflared); fi
 ready=true
 for tool in "${tools[@]}"; do
@@ -25,7 +25,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl git gh ripgrep jq tmux openssl build-essential python3 python3-venv \
-  caddy gnupg lsb-release "$go_package"
+  caddy restic gnupg lsb-release "$go_package"
 # Only the user service in collab-join.sh should be serving previews.
 systemctl --no-ask-password disable --now caddy.service
 if ! node_ready; then

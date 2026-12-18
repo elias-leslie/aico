@@ -468,6 +468,8 @@ it('repairs missing GitHub and Go tools and avoids package downloads on a prepar
   stub('dpkg-query', 'echo "deinstall ok config-files"')
   expect(prepare()).toContain('golang-1.26-go')
   stub('dpkg-query', '[[ "$3" == golang-1.26-go ]] && echo "install ok installed"')
+  expect(prepare()).toContain('restic')
+  stub('restic')
   expect(prepare()).toBe('')
 })
 
