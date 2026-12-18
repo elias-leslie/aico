@@ -50,6 +50,7 @@ export interface SessionCompanion {
 interface SessionMetadata {
   /** The active run, which may be the shell beside a different paneAgent. */
   liveGeneration?: string
+  inputAccess?: TerminalSession['input_access']
   temporaryJoin?: boolean
   /** Tether's name alone (the rename input), without the project. */
   task?: string | null
@@ -212,6 +213,7 @@ function sessionMetadata(
       ? { liveGeneration: session.generation }
       : {}),
     ...(session.temporary_join ? { temporaryJoin: true } : {}),
+    ...(session.input_access ? { inputAccess: session.input_access } : {}),
     task: session.task,
     projectLabel: session.project_name ?? null,
     projectKey: session.project_id ?? null,

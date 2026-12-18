@@ -6,6 +6,7 @@ import type { JoinTarget } from '@/components/collab/SessionJoinPanel'
 import { WatchModeNotice } from '@/components/TerminalNotice'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { type ChatMessage, type ChatView, chatCall } from '@/lib/chat'
+import { useReportSessionInput } from '@/lib/frame/session-input'
 import { useDraftInsertion } from '@/lib/insert-chat'
 import { ChatAttachmentSheet } from './ChatAttachments'
 import { ChatBranchDialog } from './ChatBranchDialog'
@@ -46,6 +47,7 @@ class ChatGuard extends Component<
 }
 interface ChatOptions {
   id: string
+  generation?: string
   joinSession?: JoinTarget
   temporaryJoin?: boolean
   project?: string | null
@@ -64,6 +66,7 @@ export function ChatSession(props: ChatOptions) {
 }
 function ChatSessionBody({
   id,
+  generation,
   joinSession,
   temporaryJoin,
   project,
@@ -105,6 +108,19 @@ function ChatSessionBody({
   const { disconnected, connectedAt, reconnect, revoked, revoke } =
     useChatStream(id, Boolean(chat), denied)
   const joined = chat?.temporary_join && joinedRun === chat.startedAt
+  useReportSessionInput(
+    id,
+    generation,
+    revoked || chat?.state === 'ended' || opened.isError
+      ? 'unavailable'
+      : disconnected
+        ? 'offline'
+        : !chat
+          ? 'checking'
+          : shared && !joined
+            ? 'join'
+            : 'type',
+  )
   const scroll = useChatScroll(chat)
   const { draft, setDraft, files, savingDraft, saveDraft } = useChatDraft(
     id,

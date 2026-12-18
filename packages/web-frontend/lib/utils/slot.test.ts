@@ -534,14 +534,20 @@ it('lists a temporarily shared shell separately while its companion is active', 
     id: 'shared',
     mode: 'shell',
     temporary_join: true,
+    input_access: 'join',
     can_end: false,
     can_respawn: false,
     can_rename: false,
   })
-  const agent = makeSession('tether', { id: 'agent', mode: 'codex' })
+  const agent = makeSession('tether', {
+    id: 'agent',
+    mode: 'codex',
+    input_access: 'watch',
+  })
   const pane = makePane('project', [shell, agent], { active_mode: 'codex' })
   const rows = buildActiveSessions([pane], [shell, agent], [])
   expect(rows.map((row) => row.sessionId)).toEqual(['agent', 'shared'])
+  expect(rows.map((row) => row.inputAccess)).toEqual(['watch', 'join'])
   expect(rows[1]).toMatchObject({
     canSwitchMode: false,
     companions: [],

@@ -286,6 +286,25 @@ export function isOwnSession(
   )
 }
 
+/** How a visible terminal opens. Other people's sessions always start in Watch.
+ * A Join grant is specific to this run. Recheck it at attach and on every input. */
+export function terminalInputAccess(
+  user: RequestUser | undefined,
+  session: { project_id?: string | null; owner_email?: string | null },
+  hostAllowsInteractive: boolean,
+  temporary: boolean,
+): 'type' | 'join' | 'watch' {
+  const collaborator = user?.multiUser && user.role !== 'owner'
+  const own = isOwnSession(user, session.owner_email)
+  if (collaborator && !temporary) {
+    if (!hostAllowsInteractive || user.permissions?.interactiveTerminals !== true) return 'watch'
+    if (!own && sessionVisibilityFor(user, session.project_id) !== 'join') return 'watch'
+  }
+  return user?.multiUser && user.email && (session.owner_email ? !own : collaborator)
+    ? 'join'
+    : 'type'
+}
+
 /**
  * True when `user` may see a session (in lists, direct GET, or WS attach).
  * Collaborators see their own regular sessions (within granted project/host);

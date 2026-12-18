@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Attention } from '@/lib/attention'
 import { resetPinnedSessionsForTest } from '@/lib/frame/pinned-sessions'
+import { useReportSessionInput } from '@/lib/frame/session-input'
 import {
   resetAuthSessionForTest,
   updateWorkAccess,
@@ -138,6 +139,42 @@ afterEach(() => {
 })
 
 describe('ProjectsSection', () => {
+  it('shows viewer input rights per run and drops a Join when the view closes or the run changes', () => {
+    const slots = [
+      slot('mine', 'Preview', 'aico', { inputAccess: 'type' }),
+      slot('other', 'Research', 'aico', { inputAccess: 'watch' }),
+      slot('shared', 'Shell', 'aico', {
+        inputAccess: 'join',
+        liveGeneration: 'new',
+        sessionMode: 'shell',
+      }),
+      slot('away', 'Remote', 'aico', {
+        inputAccess: 'type',
+        host: 'remote',
+        hostState: 'offline',
+      }),
+    ]
+    const onSelect = vi.fn()
+    function Sidebar({ generation }: { generation?: string }) {
+      useReportSessionInput(generation ? 'shared' : null, generation, 'type')
+      return <ProjectsSection slots={slots} onSelect={onSelect} />
+    }
+    const { rerender } = render(<Sidebar generation="old" />)
+    const row = (name: string) =>
+      within(screen.getByRole('button', { name: new RegExp('^' + name) }))
+    expect(row('Preview').getByRole('img', { name: 'Can type' })).toBeVisible()
+    expect(
+      row('Research').getByRole('img', { name: 'Read only' }),
+    ).toBeVisible()
+    expect(row('Remote').getByRole('img', { name: 'Offline' })).toBeVisible()
+    fireEvent.click(row('Shell').getByRole('img', { name: 'Can join' }))
+    expect(onSelect).toHaveBeenCalledWith(slots[2])
+    rerender(<Sidebar generation="new" />)
+    expect(row('Shell').getByRole('img', { name: 'Can type' })).toBeVisible()
+    rerender(<Sidebar />)
+    expect(row('Shell').getByRole('img', { name: 'Can join' })).toBeVisible()
+  })
+
   function projectMenu(pointer: 'fine' | 'coarse' | 'none') {
     vi.stubGlobal('matchMedia', (query: string) =>
       Object.assign(new EventTarget(), {

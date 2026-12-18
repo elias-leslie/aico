@@ -273,6 +273,7 @@ describe('Aico chat routes', () => {
         project_id: 'example',
         generation,
         temporary_join: true,
+        input_access: 'join',
         can_rename: false,
         can_end: false,
         asks: [],

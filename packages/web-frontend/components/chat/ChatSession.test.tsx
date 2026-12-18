@@ -1,9 +1,17 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchCapture, uploadCapture } from '@/lib/api/captures'
 import type { ChatView } from '@/lib/chat'
 import { setFilesOpener } from '@/lib/files-opener'
+import { useShownSessionInput } from '@/lib/frame/session-input'
 import { addToDraft } from '@/lib/insert-chat'
 import { ChatSession } from './ChatSession'
 
@@ -155,6 +163,8 @@ describe('desktop chat', () => {
   it('starts shared chats in Watch, allows only text after Join and removes the view on revocation', async () => {
     const chat = view({ temporary_join: true, state: 'working' })
     const { fetcher } = show(chat, vi.fn())
+    const badge = renderHook(() => useShownSessionInput(chat.id)).result
+    expect(badge.current).toBe('join')
     expect(screen.getByText('First question')).toBeInTheDocument()
     expect(screen.queryByRole('textbox')).toBeNull()
     expect(screen.queryByLabelText('Session menu')).toBeNull()
@@ -163,6 +173,7 @@ describe('desktop chat', () => {
     expect(screen.queryByText('Stop')).toBeNull()
     expect(screen.queryByLabelText('Details: tokens, models, run')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    expect(badge.current).toBe('type')
     const input = screen.getByRole('textbox', { name: 'Message' })
     expect(screen.queryByLabelText('Add photos or files')).toBeNull()
     expect(screen.queryByLabelText('Stop this reply')).toBeNull()
@@ -185,6 +196,7 @@ describe('desktop chat', () => {
       stream.dispatchEvent(new Event('revoked'))
     })
     expect(stream.close).toHaveBeenCalled()
+    expect(badge.current).toBe('unavailable')
     expect(
       screen.getByText('This chat is no longer shared with you'),
     ).toBeInTheDocument()

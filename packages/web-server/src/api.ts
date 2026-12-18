@@ -46,6 +46,7 @@ import {
   type RequestUser,
   resolvePermissions,
   sessionVisibilityFor,
+  terminalInputAccess,
   type UserDirectory,
 } from './users'
 
@@ -131,7 +132,7 @@ export function buildApi(deps: ApiDeps): Router {
 
   // -- Panes (tabs) -----------------------------------------------------------
 
-  function paneResponse(pane: PaneView, order: number) {
+  function paneResponse(pane: PaneView, order: number, user: RequestUser | undefined) {
     return {
       id: pane.id,
       pane_type: pane.project_id ? 'project' : 'adhoc',
@@ -141,7 +142,7 @@ export function buildApi(deps: ApiDeps): Router {
       active_mode: pane.active_mode,
       is_detached: false,
       created_at: pane.created_at,
-      sessions: pane.sessions,
+      sessions: pane.sessions.map((session) => sessionForViewer(user, session)),
       width_percent: 100,
       height_percent: 100,
       grid_row: 0,
@@ -203,10 +204,18 @@ export function buildApi(deps: ApiDeps): Router {
 
   // A temporary Join authorizes the terminal alone. Don't advertise lifecycle
   // actions or include the owner's pending decisions in the recipient's sidebar.
-  const sessionForViewer = (user: RequestUser | undefined, session: WebSession): WebSession =>
-    deps.sessionControl?.allows(user, session)
+  const sessionForViewer = (user: RequestUser | undefined, session: WebSession): WebSession => {
+    const temporary = deps.sessionControl?.allows(user, session) === true
+    const input_access = terminalInputAccess(
+      user,
+      session,
+      canCollaboratorInteractOnHost(user, session.host, interactiveBoundary),
+      temporary,
+    )
+    return temporary
       ? {
           ...session,
+          input_access,
           temporary_join: true,
           asks: [],
           check_ins: [],
@@ -214,7 +223,8 @@ export function buildApi(deps: ApiDeps): Router {
           can_respawn: false,
           can_end: false,
         }
-      : session
+      : { ...session, input_access }
+  }
 
   // The sidebar requests panes and sessions together. Share only the pending
   // Tether read for that viewer. Lifecycle and access checks keep their own reads.
@@ -228,9 +238,7 @@ export function buildApi(deps: ApiDeps): Router {
       displayReads.set(viewer, read)
       return read
     })
-    return sessions
-      .filter((session) => canSeeSession(user, session))
-      .map((session) => sessionForViewer(user, session))
+    return sessions.filter((session) => canSeeSession(user, session))
   }
 
   const requireSessionView = (
@@ -309,7 +317,7 @@ export function buildApi(deps: ApiDeps): Router {
         .filter((pane) => canAccessProject(ctx.user, pane.project_id))
         .map((pane, order) => ({ pane: withSessions(pane, known, byPane), order }))
         .filter(({ pane }) => pane.sessions.length > 0)
-        .map(({ pane, order }) => paneResponse(pane, order))
+        .map(({ pane, order }) => paneResponse(pane, order, ctx.user))
       const work = deps.sessionControl?.work(ctx.user)
       return {
         items,
@@ -550,11 +558,8 @@ export function buildApi(deps: ApiDeps): Router {
           store.setSessionOwner(session.id, ctx.user.email, ctx.user.name, scoped)
       }
       const { pane: view, order } = await paneById(created.id, false, seenEmail(ctx.user))
-      if (scoped) {
-        requirePaneView(ctx.user, view)
-        view.sessions = view.sessions.map((session) => sessionForViewer(ctx.user, session))
-      }
-      return paneResponse(view, order)
+      if (scoped) requirePaneView(ctx.user, view)
+      return paneResponse(view, order, ctx.user)
     },
     { collaborator: true },
   )
@@ -565,13 +570,7 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
       requirePaneView(ctx.user, pane)
-      return paneResponse(
-        {
-          ...pane,
-          sessions: pane.sessions.map((session) => sessionForViewer(ctx.user, session)),
-        },
-        order,
-      )
+      return paneResponse(pane, order, ctx.user)
     },
     { collaborator: true },
   )
@@ -613,7 +612,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       if (name !== undefined || activeMode !== undefined) store.updatePane(id, { name, activeMode })
       const { pane: view, order } = await paneById(id, false)
-      return paneResponse(view, order)
+      return paneResponse(view, order, ctx.user)
     },
     { collaborator: true },
   )
@@ -698,7 +697,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       store.updatePane(id, { activeMode: slug })
       const { pane: view, order } = await paneById(id, false)
-      return paneResponse(view, order)
+      return paneResponse(view, order, ctx.user)
     },
     { collaborator: true },
   )
@@ -712,7 +711,9 @@ export function buildApi(deps: ApiDeps): Router {
       // Tabs are never detached any more, so include_detached changes nothing.
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
-      const items: unknown[] = await displaySessions(ctx.user)
+      const items: unknown[] = (await displaySessions(ctx.user)).map((session) =>
+        sessionForViewer(ctx.user, session),
+      )
       if (deps.chats && isCollaborator(ctx.user)) {
         const allowed = await chatAccess(deps.sessionControl, tether, ctx.user)
         if (allowed)
@@ -818,7 +819,7 @@ export function buildApi(deps: ApiDeps): Router {
           () => tether.rename(id, String(session.generation), name.trim() || null),
           `Session ${id} not found`,
         )
-      return getSession(id)
+      return sessionForViewer(ctx.user, await getSession(id))
     },
     { collaborator: true },
   )
@@ -879,7 +880,7 @@ export function buildApi(deps: ApiDeps): Router {
       requireInteractive(ctx.user)
       const session = await getSession(ctx.params.sessionId)
       requireSessionInteract(ctx.user, session)
-      return respawn(session)
+      return sessionForViewer(ctx.user, await respawn(session))
     },
     { collaborator: true },
   )

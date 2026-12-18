@@ -62,9 +62,8 @@ import {
   canAccessProject,
   canCollaboratorInteractOnHost,
   canViewSession,
-  isOwnSession,
   type RequestUser,
-  sessionVisibilityFor,
+  terminalInputAccess,
 } from './users'
 
 export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
@@ -585,8 +584,6 @@ export class TerminalHub {
       return
     }
     const isCollab = Boolean(user?.multiUser && user.role !== 'owner')
-    const ownSession = isOwnSession(user, owner?.email)
-    const visibility = sessionVisibilityFor(user, descriptor.projectId)
     const sharedTarget = {
       id: sessionId,
       generation: descriptor.generation,
@@ -651,22 +648,10 @@ export class TerminalHub {
       )
       return
     }
-    const canInteract =
-      !isCollab ||
-      temporary ||
-      (hostAllowsInteractive &&
-        user?.permissions?.interactiveTerminals === true &&
-        (ownSession || visibility === 'join'))
-    const otherOwnersSession = Boolean(
-      user?.multiUser && user.email && (owner?.email ? !ownSession : isCollab),
-    )
-    let readOnly = !canInteract
-      ? true
-      : requestedMode === 'watch'
-        ? true
-        : requestedMode === 'join'
-          ? false
-          : otherOwnersSession
+    const input = terminalInputAccess(user, sharedTarget, hostAllowsInteractive, temporary)
+    const canInteract = input !== 'watch'
+    let readOnly =
+      !canInteract || requestedMode === 'watch' || (requestedMode !== 'join' && input === 'join')
     if (!validRun(sharedTarget.generation ?? '')) return
     ws.send(
       controlFrame({ __ctrl: true, transport: 'control', history_lines: this.deps.historyLines }),

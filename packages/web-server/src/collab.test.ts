@@ -1719,6 +1719,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         expect(response.status).toBe(200)
         const { sessions } = (await response.json()) as { sessions: { id: string; mode: string }[] }
         expect(sessions).toHaveLength(2)
+        for (const session of sessions) expect(session).toMatchObject({ input_access: 'type' })
         const creates = tether
           .callsOf('request')
           .filter(([method, path]) => method === 'POST' && path === '/v1/sessions')
@@ -1746,6 +1747,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
         const shared = connect()
         expect(await nextControl(shared)).toMatchObject({ access_mode: 'watch', can_join: true })
+        expect(await (await call('/api/sessions/aaaa1111')).json()).toMatchObject({
+          input_access: 'join',
+        })
         const ws = connect(agent.id)
         expect(await nextControl(ws)).toMatchObject({
           access_mode: 'interactive',
@@ -2200,7 +2204,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect((await allow(true)).status).toBe(403)
       const watching = connect()
       expect(await nextControl(watching)).toMatchObject({ access_mode: 'watch', can_join: false })
+      expect(await (await call(path)).json()).toMatchObject({ input_access: 'watch' })
       signIn('owner@example.com')
+      expect(await (await call(path)).json()).toMatchObject({ input_access: 'type' })
       expect(await (await call(picker)).json()).toMatchObject({
         generation: 'g1',
         collaborators: expect.arrayContaining([
@@ -2219,8 +2225,15 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         ]),
       })
       signIn(email)
+      expect(await (await call('/api/sessions')).json()).toMatchObject({
+        items: expect.arrayContaining([
+          expect.objectContaining({ id, input_access: 'join' }),
+          expect.objectContaining({ id: 'another', input_access: 'watch' }),
+        ]),
+      })
       expect(await (await call(path)).json()).toMatchObject({
         temporary_join: true,
+        input_access: 'join',
         can_end: false,
         can_respawn: false,
         can_rename: false,
@@ -2246,6 +2259,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(sibling.readyState).toBe(WebSocket.OPEN)
       signIn(email)
       expect(await nextControl(connect())).toMatchObject({ access_mode: 'watch', can_join: false })
+      expect(await (await call(path)).json()).toMatchObject({ input_access: 'watch' })
       signIn('owner@example.com')
       expect((await allow(true, 15)).status).toBe(200)
       signIn(email)
@@ -2253,7 +2267,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(await nextControl(timed)).toMatchObject({ can_join: true })
       now += 900_000
       expect(await nextControl(connect())).toMatchObject({ access_mode: 'watch', can_join: false })
-      expect(await (await call(path)).json()).toMatchObject({ generation: 'g1', is_alive: true })
+      expect(await (await call(path)).json()).toMatchObject({
+        generation: 'g1',
+        is_alive: true,
+        input_access: 'watch',
+      })
       expect(typed).toEqual(['message to Codex'])
     } finally {
       await close()

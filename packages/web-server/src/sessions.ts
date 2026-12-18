@@ -68,6 +68,8 @@ export interface WebSession {
   can_rename: boolean
   can_respawn: boolean
   can_end: boolean
+  /** This viewer's default terminal mode. Joining changes only the active connection. */
+  input_access?: 'type' | 'join' | 'watch'
   /** Show this shared run independently of the owner’s chosen pane mode. */
   temporary_join?: boolean
   /** Launched under a machine grant. Attribution alone grants no access. */

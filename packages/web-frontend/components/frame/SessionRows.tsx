@@ -5,7 +5,12 @@ import { clsx } from 'clsx'
 import {
   ChevronRight,
   Clock,
+  CloudOff,
+  Ellipsis,
   ExternalLink,
+  Eye,
+  Keyboard,
+  LockKeyhole,
   PanelsTopLeft,
   Pencil,
   Pin,
@@ -26,6 +31,11 @@ import { apiFetch } from '@/lib/api-fetch'
 import { CHAT_STATE } from '@/lib/chat'
 import { useLiveSessions } from '@/lib/frame/live'
 import { usePinnedSessions } from '@/lib/frame/pinned-sessions'
+import { useServerReach } from '@/lib/frame/server-reach'
+import {
+  type SessionInput,
+  useShownSessionInput,
+} from '@/lib/frame/session-input'
 import { askText, type MarkTone, rowState } from '@/lib/frame/triage'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
@@ -73,6 +83,65 @@ const CHIP: Record<MarkTone, { kind: string; text: string }> = {
 }
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' }
+
+const INPUT = {
+  type: {
+    icon: Keyboard,
+    label: 'Can type',
+    tip: 'You can type in this session.',
+  },
+  watch: {
+    icon: Eye,
+    label: 'Read only',
+    tip: 'You can watch this session but can’t type.',
+  },
+  join: {
+    icon: UserPlus,
+    label: 'Can join',
+    tip: 'Choose Join in this session to start typing.',
+  },
+  offline: {
+    icon: CloudOff,
+    label: 'Offline',
+    tip: 'This session is disconnected.',
+  },
+  checking: {
+    icon: Ellipsis,
+    label: 'Checking',
+    tip: 'Checking your access to this session.',
+  },
+  unavailable: {
+    icon: LockKeyhole,
+    label: 'Unavailable',
+    tip: 'This session is unavailable to you.',
+  },
+} satisfies Record<
+  SessionInput,
+  { icon: typeof Eye; label: string; tip: string }
+>
+
+function InputBadge({ input }: { input: SessionInput }) {
+  const { icon: Icon, label, tip } = INPUT[input]
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={tip}
+      className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium"
+      style={{
+        color:
+          input === 'type'
+            ? 'var(--jade)'
+            : input === 'join'
+              ? 'var(--lantern)'
+              : 'inherit',
+      }}
+    >
+      <Icon size={15} aria-hidden="true" />
+      {label}
+    </span>
+  )
+}
 
 export interface RowsContext {
   currentId?: string
@@ -125,6 +194,12 @@ export function SessionRow({
   const sessionKey = getSlotSessionId(slot) ?? entry.id
   const teamOpen = isTeam && folds.isOpen(sessionKey)
   const sessionId = getSlotSessionId(slot)
+  const shownInput = useShownSessionInput(sessionId, slot.liveGeneration)
+  const reach = useServerReach()
+  const offline =
+    reach.down || (slot.hostState && slot.hostState !== 'connected')
+  const input =
+    sessionId && (shownInput ?? (offline ? 'offline' : slot.inputAccess))
   const pinKey = pinKeyOf(row.item)
   const isPinned =
     pinnedStore.isPinned(pinKey) || pinnedStore.isPinned(entry.id)
@@ -503,10 +578,14 @@ export function SessionRow({
             )}
             {entry.state?.age ?? ''}
           </span>
-          <span className="meta">
+          <span
+            className="meta"
+            style={input ? { gridColumn: '1 / 4' } : undefined}
+          >
+            {input && <InputBadge input={input} />}
             <span className={`status-chip ${chip.kind}`}>{chip.text}</span>
             {!(lead && slot.badge?.label.startsWith('↳')) && (
-              <CoordinatorBadge badge={slot.badge} ownLine />
+              <CoordinatorBadge badge={slot.badge} ownLine={!input} />
             )}
             <HostBadge host={slot.host} state={slot.hostState} />
             <span

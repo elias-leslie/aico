@@ -1,6 +1,14 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openFiles } from '@/lib/files-opener'
+import { useShownSessionInput } from '@/lib/frame/session-input'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
 import { addToDraft } from '@/lib/insert-chat'
@@ -349,9 +357,12 @@ describe('SessionView', () => {
       />,
     )
     const keyboard = () => screen.queryByLabelText('Type into the session')
+    const badge = renderHook(() => useShownSessionInput('session-1')).result
+    expect(badge.current).toBe('checking')
     expect(keyboard()).toBeNull()
     const watch = { mode: 'watch', canJoin: false, owner: null } as const
     act(() => sizeHolderHooks.accessChange?.(watch))
+    expect(badge.current).toBe('watch')
     expect(screen.queryByRole('button', { name: 'Join' })).toBeNull()
     expect(screen.queryByTestId('mobile-bar-upload')).toBeNull()
     expect(fileInputRef.current).toBeDisabled()
@@ -370,6 +381,7 @@ describe('SessionView', () => {
     act(() => sizeHolderHooks.accessChange?.({ ...watch, canJoin: true }))
     fireEvent.click(screen.getByRole('button', { name: 'Join' }))
     expect(sizeHolderHooks.setInteractive).toHaveBeenCalledWith(true)
+    expect(badge.current).toBe('join')
     expect(keyboard()).toBeNull()
     act(() =>
       sizeHolderHooks.accessChange?.({
@@ -380,6 +392,7 @@ describe('SessionView', () => {
       }),
     )
     expect(keyboard()).toBeInTheDocument()
+    expect(badge.current).toBe('type')
     expect(screen.queryByTestId('mobile-bar-upload')).toBeNull()
     expect(fileInputRef.current).toBeDisabled()
     for (const handler of [
@@ -391,6 +404,7 @@ describe('SessionView', () => {
       expect(headerProps.at(-1)?.[handler]).toBeUndefined()
     }
     act(() => sizeHolderHooks.accessChange?.(watch))
+    expect(badge.current).toBe('watch')
     expect(keyboard()).toBeNull()
     act(() =>
       sizeHolderHooks.accessChange?.({
@@ -404,6 +418,7 @@ describe('SessionView', () => {
     expect(fileInputRef.current).toBeEnabled()
     expect(screen.queryByTestId('owner-ask')).toBeNull()
     act(() => sizeHolderHooks.accessChange?.(null))
+    expect(badge.current).toBe('checking')
     expect(keyboard()).toBeNull()
   })
   it('shows size-holder state while connected and claims size via Use here', () => {
@@ -441,12 +456,14 @@ describe('SessionView', () => {
     const statuses = new Map([['session-1', 'connected' as const]])
     renderView({ sessions: [ownSession('1')], terminalStatuses: statuses })
     const status = () => headerProps[headerProps.length - 1]?.connectionStatus
+    const badge = renderHook(() => useShownSessionInput('session-1')).result
     expect(status()).toBe('connected')
 
     act(() =>
       sizeHolderHooks.hostChange?.({ host: 'agent-work', state: 'offline' }),
     )
     expect(status()).toBe('disconnected')
+    expect(badge.current).toBe('offline')
 
     act(() =>
       sizeHolderHooks.hostChange?.({ host: 'agent-work', state: 'connecting' }),
@@ -455,6 +472,7 @@ describe('SessionView', () => {
 
     act(() => sizeHolderHooks.hostChange?.(null))
     expect(status()).toBe('connected')
+    expect(badge.current).toBe('type')
   })
 
   it('renders only the active session and never auto-opens an external View unasked', () => {

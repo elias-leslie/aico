@@ -40,6 +40,10 @@ import {
   type OpenRequest,
   setFilesOpener,
 } from '@/lib/files-opener'
+import {
+  type SessionInput,
+  useReportSessionInput,
+} from '@/lib/frame/session-input'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
@@ -84,6 +88,21 @@ const LazyLinkedFile = lazy(() =>
     default: mod.LinkedFile,
   })),
 )
+
+function terminalInput(
+  status: ConnectionStatus | undefined,
+  away: HostAway | null,
+  canType: boolean,
+  access: AccessModeState | null,
+): SessionInput {
+  if (status === 'access_denied' || status === 'session_dead')
+    return 'unavailable'
+  if (!status || status === 'connecting') return 'checking'
+  if (status !== 'connected' || away) return 'offline'
+  if (canType) return 'type'
+  if (access?.mode === 'watch') return access.canJoin ? 'join' : 'watch'
+  return 'checking'
+}
 
 /** How long "Now sized for this window" stays after Use here. */
 const SIZE_CLAIMED_MS = 6000
@@ -504,6 +523,11 @@ export function SessionView({
     (authStatus === 'checking' && !access) ||
     (multiUser && !!sessionId && (status !== 'connected' || !access))
   const inputSession = !chat && !readOnly && !awayHere ? sessionId : null
+  useReportSessionInput(
+    chat ? null : sessionId,
+    session?.liveGeneration,
+    terminalInput(status, awayHere, !!inputSession, access),
+  )
   const temporaryJoin = !!(session?.temporaryJoin || access?.temporaryJoin)
   const canManage = !readOnly && !temporaryJoin
   useDraftInsertion(
@@ -595,6 +619,7 @@ export function SessionView({
           <LazyChatSession
             key={sessionId}
             id={sessionId}
+            generation={session.liveGeneration}
             joinSession={joinSession}
             temporaryJoin={session.temporaryJoin === true}
             onFind={conversation ? openFind : undefined}
