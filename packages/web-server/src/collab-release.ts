@@ -70,6 +70,8 @@ export interface AicoReleaseOp {
 /** Returned by GET /api/collab/release (and POST /api/collab/release/mode). Backward-compatible with existing fields. */
 export interface AicoReleaseStatus {
   platform: string
+  /** Type only. The release configuration, repository and login paths stay local. */
+  source?: 'directory' | 'github' | 'unconfigured' | 'unknown'
   enabled: boolean
   installKind: AicoInstallKind
   mode: AicoUpdateMode
@@ -764,15 +766,25 @@ function readPeerOp(home: string, host: string): LinkedPeerOp | null {
 
 // The updater owns the channel. Opening Settings never starts a check, reads
 // its credentials, or mistakes a stale result for an enabled subscription.
+function sourceKind(path: string): AicoReleaseStatus['source'] {
+  if (!existsSync(path)) return 'unconfigured'
+  const config = readJsonSafe<Record<string, unknown> | null>(path, null)
+  if (text(config?.directory) && !config?.repository) return 'directory'
+  if (text(config?.repository) && !config?.directory) return 'github'
+  return 'unknown'
+}
+
 export function collabReleaseStatus(
   home = homedir(),
   options: CollabReleaseStatusOptions = {},
 ): AicoReleaseStatus {
   const dir = stateDirOf(home)
-  const configExists = existsSync(join(configDirOf(home), 'collab-release.json'))
-  const enabled = configExists && !existsSync(join(dir, 'disabled'))
+  const configPath = join(configDirOf(home), 'collab-release.json')
   const platform = `${process.platform}-${process.arch}`
   const installKind = detectInstallKind(home, options)
+  const source = installKind === 'collab-guest' ? sourceKind(configPath) : undefined
+  const configExists = source ? source !== 'unconfigured' : existsSync(configPath)
+  const enabled = configExists && !existsSync(join(dir, 'disabled'))
   const busySessions = Math.max(0, Math.trunc(options.busySessions ?? 0))
   const team = readTeamBaselineStatus(home, options.dataDir, options.teamBaselineFile)
   const activeOp = readActiveOp(home)
@@ -810,6 +822,7 @@ export function collabReleaseStatus(
     'state' | 'detail' | 'available' | 'availableCommit' | 'availableDigest' | 'checkedAt'
   > = {
     platform,
+    ...(source ? { source } : {}),
     enabled,
     installKind,
     mode: pin.mode,
@@ -881,7 +894,10 @@ export function collabReleaseStatus(
       availableCommit: null,
       availableDigest: null,
       checkedAt: null,
-      detail: 'Automatic updates are off.',
+      detail:
+        installKind === 'collab-guest' && !configExists
+          ? 'No signed Aico update source is configured on this machine.'
+          : 'Automatic updates are off.',
     }
   }
 
@@ -891,7 +907,8 @@ export function collabReleaseStatus(
       rowState &&
       ['Current', 'Ready to update', 'Deferred', 'Offline', 'Fault'].includes(rowState) &&
       text(cachedRow.installed) === installed &&
-      (rowState !== 'Current' || installed) &&
+      (rowState !== 'Current' ||
+        (installed && cachedAvailable === installed && source !== 'unknown')) &&
       (rowState !== 'Ready to update' || cachedAvailable) &&
       (rowState !== 'Deferred' || cachedAvailable || installed)
     ) {
@@ -914,7 +931,7 @@ export function collabReleaseStatus(
     availableCommit: null,
     availableDigest: null,
     checkedAt: null,
-    detail: 'No verified update status. Run st collab-release check.',
+    detail: 'No verified release yet. Check for Aico updates.',
   }
 }
 
@@ -1045,12 +1062,12 @@ export function setAicoReleaseMode(
         mode === 'manual'
           ? 'Switched to manual mode. Newer release is ready to install.'
           : 'Switched to automatic mode. Newer release is ready to install.'
-    } else if (current.installed) {
+    } else if (current.installed && current.available === current.installed) {
       nextState = 'Current'
       nextDetail = mode === 'manual' ? 'Switched to manual mode.' : 'Switched to automatic mode.'
     } else {
       nextState = 'Fault'
-      nextDetail = 'No verified update status. Run st collab-release check.'
+      nextDetail = 'No verified release yet. Check for Aico updates.'
     }
   }
   writeJsonAtomic(
@@ -1455,12 +1472,12 @@ function resolveLinkedPeers(
     const isStandby =
       !isIndependentCollab &&
       (syncPeer?.standby === true || name === 'aico' || fleetPeer?.personal === true)
-    const isWorkstation = !isStandby && !isIndependentCollab && PERSONAL_WORKSTATION_HOSTS.has(name)
+    const isWorkstation = !isStandby && PERSONAL_WORKSTATION_HOSTS.has(name)
     const isHostedGuest = !isIndependentCollab && !isStandby && name.startsWith('collab-')
 
     let kind: LinkedPeerRelease['kind']
-    if (isIndependentCollab) kind = 'collaborator-vm'
-    else if (isWorkstation) kind = 'workstation'
+    if (isWorkstation) kind = 'workstation'
+    else if (isIndependentCollab) kind = 'collaborator-vm'
     else if (isStandby) kind = 'standby'
     else if (isHostedGuest) kind = 'hosted-guest'
     else kind = 'worker'
@@ -1503,7 +1520,7 @@ function resolveLinkedPeers(
       hostState = 'offline'
     }
 
-    const online = hostState === 'connected' || syncPeer?.state === 'ok'
+    const online = hostState === 'connected'
     const release = sanitizePeerReleaseSnapshot(syncPeer?.release) ?? null
     const observedMs =
       typeof syncPeer?.releaseObservedAt === 'number' && Number.isFinite(syncPeer.releaseObservedAt)
@@ -1515,7 +1532,15 @@ function resolveLinkedPeers(
 
     let drift: PeerDriftState
     let detail: string
-    if (!online) {
+    if (hostState === 'unknown' || hostState === 'identity_changed' || hostState === 'connecting') {
+      drift = 'unknown'
+      detail =
+        hostState === 'identity_changed'
+          ? 'Machine identity changed. Verify the link before updating.'
+          : hostState === 'connecting'
+            ? 'Connecting to this machine.'
+            : 'No connection report from this machine.'
+    } else if (!online) {
       drift = 'offline'
       detail = hostState === 'powered_off' ? 'Powered off.' : 'Offline.'
     } else if (isPinned) {
@@ -1530,7 +1555,12 @@ function resolveLinkedPeers(
     } else if (observedMs !== null && nowMs - observedMs > STALE_RELEASE_MS) {
       drift = 'stale'
       detail = 'Release status is stale.'
-    } else if (localStatus.installedCommit && release.commit) {
+    } else if (
+      !localIsCollab &&
+      !isIndependentCollab &&
+      localStatus.installedCommit &&
+      release.commit
+    ) {
       if (release.commit === localStatus.installedCommit) {
         drift = 'current'
         detail = 'Matches this Aico release.'

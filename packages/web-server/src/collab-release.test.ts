@@ -62,6 +62,29 @@ it('reports the local verified installation, excluding config and obsolete check
   })
 })
 
+it('reports only the signed source type and requires evidence before claiming Current', () => {
+  const home = tempHome()
+  const options = { home, hostName: 'collab-guest' }
+  const status = () => collabReleaseStatus(home, options)
+  expect(status()).toMatchObject({ state: 'Disabled', source: 'unconfigured' })
+  const dir = join(home, '.local/state/aico/collab-release')
+  const config = join(home, '.config/aico/collab-release.json')
+  mkdirSync(dir, { recursive: true })
+  mkdirSync(join(home, '.config/aico'), { recursive: true })
+  writeFileSync(config, JSON.stringify({ directory: '/private/dir' }))
+  writeFileSync(join(dir, 'active.json'), '{"current":{"id":"one"}}')
+  writeFileSync(join(dir, 'status.json'), '{"installed":"one","state":"Current"}')
+  expect(status()).toMatchObject({ state: 'Fault', source: 'directory' })
+  expect(setAicoReleaseMode({ mode: 'manual' }, options)).toMatchObject({ state: 'Fault' })
+  writeFileSync(config, JSON.stringify({ repository: 'private/repo', ghConfigDir: '/private/gh' }))
+  writeFileSync(join(dir, 'status.json'), '{"installed":"one","state":"Current","available":"one"}')
+  expect(status()).toMatchObject({ state: 'Current', source: 'github' })
+  expect(JSON.stringify(status())).not.toContain('private')
+  expect(toPeerReleaseSnapshot(status())).not.toHaveProperty('source')
+  writeFileSync(config, 'invalid')
+  expect(status()).toMatchObject({ state: 'Fault', source: 'unknown' })
+})
+
 it('reads installKind, real sourceCommit, team baseline receipt (read-only), and fail-closed corrupt pin', () => {
   const home = tempHome()
   const sha = 'a'.repeat(40)
@@ -352,6 +375,52 @@ it('dispatches the exact selected release while busy, wakes the existing service
     'systemd-run',
     expect.arrayContaining(['cancel-install', '--digest', digest]),
   )
+})
+
+it('does not judge the workstation by a guest build or mistake an unknown link for a powered-off VM', () => {
+  const home = tempHome()
+  const hostName = 'collab-own'
+  const hub = 'davion-sidarli'
+  const options = {
+    home,
+    hostName,
+    fleetConfigPath: join(home, 'fleet.json'),
+    fleetAllowlistPath: join(home, 'pins.json'),
+    tetherHosts: [{ name: hub, peerHub: true }],
+  }
+  const guest = collabReleaseStatus(home, { hostName, installedCommit: 'a'.repeat(40) })
+  expect(listLinkedPeerReleases(guest, options).peers[0]).toMatchObject({
+    kind: 'workstation',
+    managedByOwner: false,
+    canRemoteUpdate: false,
+    drift: 'unknown',
+  })
+  const connected = {
+    ...options,
+    syncPeers: [
+      {
+        name: hub,
+        host: hub,
+        state: 'ok' as const,
+        lastSyncAt: Date.now(),
+        release: toPeerReleaseSnapshot(
+          collabReleaseStatus(home, { hostName: hub, installedCommit: 'b'.repeat(40) }),
+        ),
+      },
+    ],
+  }
+  expect(listLinkedPeerReleases(guest, connected).peers[0]).toMatchObject({
+    kind: 'workstation',
+    online: true,
+    drift: 'unknown',
+    canRemoteUpdate: false,
+  })
+  expect(
+    listLinkedPeerReleases(guest, {
+      ...connected,
+      tetherHosts: [{ name: hub, state: 'identity_changed' }],
+    }).peers[0],
+  ).toMatchObject({ online: false, canRemoteUpdate: false, drift: 'unknown' })
 })
 
 it('enforces owner-managed allowlist for peer release listing and detached remote updates', async () => {

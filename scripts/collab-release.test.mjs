@@ -554,6 +554,17 @@ it('refuses a portable build missing aico-web-cli.mjs or aico-caretaker.mjs', ()
   }
 })
 
+it('identifies only the source type and never promotes a failed check to Current on mode change', () => {
+  const { run, pack, enable, manifest } = fixture()
+  expect(run('status')).toMatchObject({ state: 'Disabled', source: 'unconfigured' })
+  pack(1)
+  expect(enable()).toMatchObject({ state: 'Current', source: 'directory' })
+  put(manifest, '{}')
+  expect(run('check').state).toBe('Fault')
+  expect(run('mode', 'manual')).toMatchObject({ state: 'Fault', mode: 'manual' })
+  expect(run('status')).toMatchObject({ state: 'Fault', available: null })
+})
+
 it('defaults enable to manual mode without installing, and migrates + obeys timer across all 4 modes', () => {
   const { run, pack, enableDefault, home, current, state, log, commit } = fixture()
   pack(1)

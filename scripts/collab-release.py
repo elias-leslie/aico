@@ -836,6 +836,16 @@ def enabled():
     return CONFIG.is_file() and not (STATE / "disabled").exists()
 
 
+def source_kind():
+    if not CONFIG.is_file():
+        return "unconfigured"
+    try:
+        config = validate(read(CONFIG))
+        return "directory" if "directory" in config else "github"
+    except ERRORS:
+        return "unknown"
+
+
 def status():
     result = {}
     try:
@@ -851,6 +861,7 @@ def status():
     installed, installed_commit, installed_sequence, can_rollback = installed_meta(active)
     pin = read_pin_state()
     is_enabled = enabled()
+    source = source_kind()
     available = result.get("available") if isinstance(result.get("available"), str) else None
     raw_avail_commit = result.get("availableCommit")
     available_commit = (
@@ -880,9 +891,18 @@ def status():
         if not detail or detail == "Automatic updates are off.":
             detail = (f"Pinned: {pin['pinReason']}"
                       if pin["pinReason"] else "Updates are pinned.")
-    elif not is_enabled or not state:
+    elif not is_enabled:
         state = "Disabled"
-        detail = "Automatic updates are off."
+        detail = ("No signed Aico update source is configured on this machine."
+                  if source == "unconfigured" else "Automatic updates are off.")
+        available = None
+        available_commit = None
+        available_digest = None
+        checked_at = None
+    elif (not state or result.get("installed") != installed or
+          (state == "Current" and (not installed or available != installed or source == "unknown"))):
+        state = "Fault"
+        detail = "Run check to verify the latest signed release."
         available = None
         available_commit = None
         available_digest = None
@@ -890,6 +910,7 @@ def status():
 
     return {
         "platform": HOST,
+        "source": source,
         "enabled": is_enabled,
         "mode": pin["mode"],
         "state": state,
@@ -963,7 +984,7 @@ def apply_mode(mode_value, reason_raw, active):
                 if mode_value == "manual"
                 else "Switched to automatic mode. Newer release is ready to install."
             )
-        elif installed:
+        elif installed and installed == available:
             next_state = "Current"
             next_detail = (
                 "Switched to manual mode."
