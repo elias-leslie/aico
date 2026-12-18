@@ -494,6 +494,17 @@ it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json 
   expect(JSON.parse(stripped)).toEqual({ jobs: [] })
 })
 
+// Stand in for the guest's own checked Team installer. Only the active release
+// may provide its instructions, skills and adapters.
+const guestInstaller = `set -eu
+active=$(readlink -f "$HOME/.local/lib/aico/ops")
+[[ $0 == "$active/scripts/collab-team.sh" && $* == "--apply $active/team --root $active" ]]
+[[ -f $active/team/context.json ]]
+echo "guest-only details"
+echo "$active" >> "$HOME/applies"
+[[ ! -f $HOME/fail-apply ]]
+`
+
 function autoGuest(installed = false) {
   const dir = mkdtempSync(join(tmpdir(), 'peer-cache-'))
   dirs.push(dir)
@@ -511,6 +522,7 @@ function autoGuest(installed = false) {
   writeFileSync(join(releases, '.accepted'), `${sha}\n`)
   writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
   chmodSync(join(workDir, 'peer-release.sh'), 0o755)
+  writeFileSync(join(bin, 'guest-installer'), guestInstaller)
   // Like deploy-remote.sh, reactivating an installed SHA keeps its directory.
   writeFileSync(
     join(workDir, 'deploy-remote.sh'),
@@ -523,6 +535,8 @@ if [ ! -d "$release" ]; then
   mkdir -p "$release"
   cp -R "$7/team" "$release/team"
 fi
+mkdir -p "$release/scripts"
+cp "${bin}/guest-installer" "$release/scripts/collab-team.sh"
 ln -sfn "$release" "$base/ops"
 `,
     { mode: 0o755 },
@@ -668,6 +682,7 @@ it('reconciles a reactivated release’s stale Team settings in the same deploym
   })
   expect(readFileSync(join(release, 'team/team-drive.json'), 'utf8')).toBe(JSON.stringify(drive))
   expect(existsSync(join(prior, '.hosted-team.json'))).toBe(false)
+  expect(readFileSync(join(peerHome, 'applies'), 'utf8')).toBe(`${release}\n`)
 })
 
 function currentGuest() {
@@ -678,6 +693,8 @@ function currentGuest() {
   const context = join(release, 'team/context.json')
   const overlay = join(release, '.hosted-team.json')
   mkdirSync(join(release, 'team'), { recursive: true })
+  mkdirSync(join(release, 'scripts'))
+  writeFileSync(join(release, 'scripts/collab-team.sh'), guestInstaller)
   symlinkSync(release, ops)
   writeFileSync(context, '{"project":"site"}', { mode: 0o600 })
   // A settings-only refresh needs neither a toolkit export nor a build.
@@ -685,6 +702,23 @@ function currentGuest() {
   rmSync(join(workDir, 'collab-bundle.py'))
   return { ...guest, ops, release, context, overlay }
 }
+
+it('reconciles the bundled baseline after deployment and with unchanged settings, without rebuilding', () => {
+  const { run, build, log, peerHome, sha } = autoGuest(true)
+  build('site')
+  const deploy = readFileSync(log, 'utf8')
+  const release = join(peerHome, '.local/lib/aico/releases', sha)
+  const result = run('site')
+  expect(result.status, result.stderr).toBe(0)
+  expect(readFileSync(join(peerHome, 'applies'), 'utf8')).toBe(`${release}\n${release}\n`)
+  expect(readFileSync(log, 'utf8')).toBe(deploy)
+  expect(result.stdout + result.stderr).not.toContain('guest-only details')
+  writeFileSync(join(peerHome, 'fail-apply'), '')
+  const failure = run('site')
+  expect(failure.status).toBe(1)
+  expect(failure.stdout + failure.stderr).toContain('Team baseline')
+  expect(failure.stdout + failure.stderr).not.toContain('guest-only details')
+})
 
 it('refreshes and removes only the current guest project’s presets over Fleet without a rebuild', () => {
   const { run, config, peerHome, release, overlay, log } = currentGuest()
@@ -741,13 +775,23 @@ it('refreshes and removes only the current guest project’s presets over Fleet 
 })
 
 it('refuses a different project, a linked destination or a lookalike guest release', () => {
-  const { run, overlay, context, peerHome, ops, sha } = currentGuest()
+  const { run, overlay, context, peerHome, ops, sha, release } = currentGuest()
   expect(run('other').status).not.toBe(0)
   expect(existsSync(overlay)).toBe(false)
   symlinkSync(context, overlay)
   expect(run('site').status).not.toBe(0)
   expect(readFileSync(context, 'utf8')).toBe('{"project":"site"}')
   rmSync(overlay)
+  const installer = join(release, 'scripts/collab-team.sh')
+  rmSync(installer)
+  const foreign = join(peerHome, 'other-installer')
+  writeFileSync(foreign, 'touch "$HOME/unexpected"')
+  symlinkSync(foreign, installer)
+  expect(run('site').status).not.toBe(0)
+  expect(existsSync(join(peerHome, 'unexpected'))).toBe(false)
+  expect(existsSync(overlay)).toBe(false)
+  rmSync(installer)
+  writeFileSync(installer, guestInstaller)
   const alternate = join(peerHome, 'other', sha)
   mkdirSync(join(alternate, 'team'), { recursive: true })
   writeFileSync(join(alternate, 'team/context.json'), '{"project":"site"}')
@@ -756,6 +800,7 @@ it('refuses a different project, a linked destination or a lookalike guest relea
   expect(run('site').status).not.toBe(0)
   expect(existsSync(overlay)).toBe(false)
   expect(existsSync(join(alternate, '.hosted-team.json'))).toBe(false)
+  expect(existsSync(join(peerHome, 'applies'))).toBe(false)
 })
 
 it('runs installed packers with the registered source checkout when the job has no Git tree', () => {

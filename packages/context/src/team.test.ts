@@ -178,6 +178,12 @@ it('routes local defaults, delivers all launch and hook surfaces and scopes proj
       expect(result.text).toContain('SeeYouSunday')
       expect(result.text).toContain('st delivery production --revision SHA')
       expect(result.text).toContain('st -P seeyousunday records save|remove|share < JSON')
+      expect(result.text).toContain('st -P seeyousunday overview')
+      expect(result.text).toContain('st -P seeyousunday team thread list --search TEXT')
+      expect(result.text).toContain('st -P seeyousunday team thread show ID')
+      expect(result.text).toContain('st -P seeyousunday team read --at MESSAGE_ID --agent')
+      expect(result.text).toContain('st prompt team status --project seeyousunday')
+      expect(result.text).toContain('Leave provider sign-ins to the user')
       expect(result.text).not.toContain('Review and verification')
       expect(result.text).not.toContain('pipeline migrations')
       const limited = deliver(db, { tool, hook, role: 'verification', project: 'unknown' })
@@ -204,16 +210,19 @@ it('supports independent project scopes on one guest without copying other proje
   expect(deliver(db, { tool: 'pi', project: 'sibling' }).project).toBeNull()
 })
 
-it('upgrades the v2 records reminder to v3 Team work guidance on the same project row', () => {
+it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (version) => {
   const db = fresh()
   const previous = structuredClone(baseline)
-  previous.version = 2
+  previous.version = version
   const memory = previous.memories[previous.memories.length - 1]
-  memory.content = `Use st -P ${project} records list or st -P ${project} records sync for shared work. For st -P ${project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material.`
+  memory.content =
+    version === 2
+      ? `Use st -P ${project} records list`
+      : `Before editing on an enrolled project, run st -P ${project} team work list`
   syncTeam(db, previous, 'apply', at)
 
   expect(syncTeam(db, baseline, 'apply', later)).toMatchObject({
-    installedVersion: 3,
+    installedVersion: 4,
     applied: [`memory:${memory.id}`],
     preserved: [],
   })
@@ -223,12 +232,15 @@ it('upgrades the v2 records reminder to v3 Team work guidance on the same projec
     'work check --branch NAME --path RELATIVE',
     'work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]',
     'work finish --id ID',
+    'thread list --search TEXT',
+    'thread show ID',
     'read --at MESSAGE_ID',
     'read --topic NAME',
   ]) {
     expect(text).toContain(`st -P ${project} team ${command}`)
   }
-  expect(text).toContain(memory.content)
+  expect(text).toContain(`st -P ${project} records list`)
+  expect(text).toContain(`st -P ${project} records sync`)
   expect(() => teamBaseline(project, JSON.stringify(previous))).toThrow(
     'approved project and release',
   )

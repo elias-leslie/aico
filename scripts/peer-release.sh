@@ -338,6 +338,7 @@ approved_context() {
 }
 
 # Check the destination before sending public settings and again on write.
+# Apply the active release once even when both SHA and settings already match.
 hosted_team() {
   [[ $FLEET_SOCKET == /*/"$MACHINE"/exec.sock ]] || return 1
   "$TETHER" fleet exec "$FLEET_SOCKET" -- python3 -I -c "$TEAM_FILES_PY"'
@@ -367,12 +368,28 @@ if mode != 0o600:
 if action == "check":
     current = (dest.exists() and stat.S_IMODE(dest.stat().st_mode) == 0o600
                and hashlib.sha256(dest.read_bytes()).hexdigest() == digest)
-    print("current" if current else "update")
-    sys.exit(0)
-data = sys.stdin.buffer.read()
-if hashlib.sha256(data).hexdigest() != digest:
-    sys.exit("Incomplete hosted Team settings.")
-replace_private(dest, data)
+    if not current:
+        print("update")
+        sys.exit(0)
+else:
+    data = sys.stdin.buffer.read()
+    if hashlib.sha256(data).hexdigest() != digest:
+        sys.exit("Incomplete hosted Team settings.")
+
+# Use the same checked installer as signed guests. Its receipts preserve local
+# edits and skip downloads and installs for an unchanged toolkit manifest.
+installer = release / "scripts/collab-team.sh"
+if installer.resolve(strict=True) != installer:
+    sys.exit("Expected the active hosted Team installer.")
+result = subprocess.run(["bash", installer, "--apply", context.parent, "--root", release],
+                        cwd=release, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL)
+if result.returncode:
+    sys.exit("Could not apply the hosted Team baseline. Check guest prerequisites and local overrides.")
+if action == "check":
+    print("current")
+else:
+    replace_private(dest, data)
 ' "$MACHINE" "$want" "$TEAM_PROJECT" "$1" "$2" "${3:-}"
 }
 
@@ -472,7 +489,7 @@ if [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
   digest=$(sha256sum "$COLLAB_TMP/overlay")
   state=$(hosted_team "${digest%% *}" check) || {
     stop_if_away
-    say_exit "Could not check Team settings on $MACHINE." 1
+    say_exit "Could not check Team settings or apply the Team baseline on $MACHINE." 1
   }
   approved=""
   if [[ $state =~ ^verify:([a-f0-9]{64})$ ]]; then
@@ -484,7 +501,7 @@ if [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
   if [[ $state == update ]]; then
     hosted_team "${digest%% *}" write "$approved" <"$COLLAB_TMP/overlay" || {
       stop_if_away
-      say_exit "Could not update Team settings on $MACHINE." 1
+      say_exit "Could not update Team settings or apply the Team baseline on $MACHINE." 1
     }
     release="$release. Updated Team settings"
   elif [[ $state != current ]]; then

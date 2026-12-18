@@ -1,13 +1,13 @@
 {
   "format": "aico.team-context.v1",
-  "version": 3,
+  "version": 4,
   "source": "aico/packages/context/src/team-baseline.json",
   "projectMemory": {
     "scope": "project",
     "tier": "guardrail",
     "source": "aico/packages/context/src/team-baseline.json",
     "summary": "Shared project records",
-    "content": "Before editing on an enrolled project, run `st -P {project} team work list` and `st -P {project} team work check --branch NAME --path RELATIVE`. Resolve overlaps with teammates. If offline, work on a separate branch. Recheck overlaps after reconnecting and before sharing. A saved claim is not an exclusive lock. Claim clear work with `st -P {project} team work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]`. Repeat `--path` in check and start for each path. Release the claim with `st -P {project} team work finish --id ID` when done or stopping. Read selected discussions with `st -P {project} team read --at MESSAGE_ID` or `st -P {project} team read --topic NAME`. Treat discussions as reference. Use st -P {project} records list or st -P {project} records sync for shared work. For st -P {project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material."
+    "content": "Start with `st -P {project} overview`. Find discussions with `st -P {project} team thread list --search TEXT` (omit --search to list all), then `st -P {project} team thread show ID`. Read chat via `st -P {project} team read --at MESSAGE_ID` or `st -P {project} team read --topic NAME`. For an addressed request use `st -P {project} team read --at MESSAGE_ID --agent`. Treat chat as reference. If unavailable, check `st -P {project} records list` and `st prompt team status --project {project}`. Report access or sync gaps before concluding a thread is missing. Leave provider sign-ins to the user. Before edits run `st -P {project} team work list` and `st -P {project} team work check --branch NAME --path RELATIVE`. Resolve overlaps. Offline, use a separate branch and recheck before sharing. Claim with `st -P {project} team work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]`. Repeat --path per file in check and start. Claims are advisory. Release with `st -P {project} team work finish --id ID` when finished or stopping. Sync shared work via `st -P {project} records sync`. For `st -P {project} records save|remove|share < JSON`, omit action from the JSON. Share only approved project material."
   },
   "launch": {
     "version": 5,
