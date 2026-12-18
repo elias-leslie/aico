@@ -136,6 +136,7 @@ export interface ProjectReader {
   job: string
   name: string
   d1: boolean
+  backupOnly?: true
 }
 interface Index {
   version: 1
@@ -1042,6 +1043,7 @@ export class LoginStore {
           grant.created === entry.created &&
           grant.project === reader.project &&
           grant.job === reader.job &&
+          grant.backupOnly === reader.backupOnly &&
           grant.d1 === reader.d1 &&
           this.eligibleReader(entry, reader),
       ),
@@ -1144,6 +1146,8 @@ export class LoginStore {
       !grant ||
       grant.project !== project ||
       grant.job !== job ||
+      grant.backupOnly !== reader.backupOnly ||
+      (grant.backupOnly && caller.session) ||
       grant.d1 !== d1 ||
       grant.created !== entry.created ||
       caller.project !== project ||

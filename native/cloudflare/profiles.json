@@ -22,6 +22,12 @@
       "metadataJob": "seeyousunday-sites",
       "d1Job": "seeyousunday-d1",
       "d1Login": "cloudflare-d1-read-seeyousunday",
+      "d1Backups": [
+        {
+          "job": "seeyousunday-review-d1",
+          "name": "cloudflare-d1-backup-seeyousunday-review"
+        }
+      ],
       "login": "cloudflare-mcp-oauth-seeyousunday",
       "file": "st-cloudflare-login-seeyousunday.json",
       "scopes": "offline_access user:read account:read zone.read dns.read access-app.read access-policy.read access-group.read argotunnel.read workers-scripts.metadata_read workers-routes.read workers-r2.metadata_read"

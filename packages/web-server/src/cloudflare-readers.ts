@@ -30,6 +30,7 @@ function bind(ctx: RequestContext, proof: Binding, clear = false) {
 }
 type Target = {
   project: string
+  job?: string
   label: string
   account: string
   database: string
@@ -60,7 +61,7 @@ const adapter = (): Promise<Flow> =>
 // Use the registered project and the exact production binding used by the backup.
 // The owner sees both IDs before approving. Request data never selects a path or login.
 function targets(opts: Options, flow: Flow): Target[] {
-  return policy.projects.flatMap(({ project, config, binding }) => {
+  return policy.projects.flatMap(({ project, config, binding, job }) => {
     const registered = opts.project(project)
     if (!registered?.root_path || !flow.readerProfiles().some((r) => r.project === project))
       return []
@@ -80,6 +81,7 @@ function targets(opts: Options, flow: Flow): Target[] {
       return [
         {
           project,
+          job,
           label: registered.name,
           account: raw.account_id,
           database: db.database_id,
@@ -93,7 +95,12 @@ function targets(opts: Options, flow: Flow): Target[] {
 }
 
 function matches(t: Target, b: Record<string, unknown>) {
-  return t.project === b.project && t.account === b.account && t.database === b.database
+  return (
+    t.project === b.project &&
+    t.job === b.job &&
+    t.account === b.account &&
+    t.database === b.database
+  )
 }
 
 export function registerCloudflareReaders(router: Router, opts: Options) {
@@ -147,7 +154,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     async (ctx) => {
       if (!origin || !ctx.user?.multiUser || ctx.user.role !== 'owner') return { readers: [] }
       const flow = await adapter()
-      const items = targets(opts, flow)
+      const items = targets(opts, flow).filter((t) => !t.job)
       if (!items.length) return { readers: [] }
       if (!onHub(ctx)) return { ownerUrl: origin + '/grants', readers: [] }
       const logins = store()
@@ -155,7 +162,9 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         localApproval: ctx.user.mode === 'local',
         readers: items.map((t) => {
           const status = (d1: boolean) => {
-            const reader = flow.readerProfiles().find((r) => r.project === t.project && r.d1 === d1)
+            const reader = flow
+              .readerProfiles()
+              .find((r) => r.project === t.project && !r.backupOnly && r.d1 === d1)
             return reader ? logins.projectReadState(reader, owner, t) : undefined
           }
           const metadata = status(false),
@@ -240,20 +249,27 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       ? ['project', 'reader', 'enabled']
       : ['project', 'account', 'database', 'reader', 'enabled']
     const both = body.reader === 'both'
+    const flow = await adapter()
+    const backup = fromAgent
+      ? flow
+          .readerProfiles()
+          .find((r) => r.backupOnly && r.project === body.project && r.job === body.reader)
+      : undefined
     if (
       Object.keys(body).some((k) => !allowed.includes(k)) ||
-      (body.reader !== 'metadata' && body.reader !== 'd1' && !both) ||
+      (body.reader !== 'metadata' && body.reader !== 'd1' && !both && !backup) ||
       typeof body.enabled !== 'boolean' ||
       (both && !body.enabled)
     )
       throw new HttpError(400, 'Choose which backup access to change.')
-    const flow = await adapter()
     const target = targets(opts, flow).find((t) =>
-      fromAgent ? t.project === body.project : matches(t, body),
+      fromAgent ? t.project === body.project && t.job === backup?.job : matches(t, body),
     )
     const profile = (d1: boolean) =>
-      flow.readerProfiles().find((r) => r.project === target?.project && r.d1 === d1)
-    const reader = profile(body.reader !== 'metadata')
+      flow
+        .readerProfiles()
+        .find((r) => r.project === target?.project && !r.backupOnly && r.d1 === d1)
+    const reader = backup ?? profile(body.reader !== 'metadata')
     const metadata = both ? profile(false) : undefined
     if (!target || !reader || (both && !metadata)) throw stale()
     const logins = store()
@@ -297,7 +313,9 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     const subjects = [
       ...(!reader.d1 || both ? ['site settings for scheduled backups'] : []),
       ...(reader.d1
-        ? [`D1 ${target.databaseName} for backups and verified local project agents`]
+        ? [
+            `D1 ${target.databaseName} for ${reader.backupOnly ? 'scheduled backups only' : 'backups and verified local project agents'}`,
+          ]
         : []),
     ].join(' and ')
     const reason = `${target.label} · ${target.account.slice(0, 6)}…${target.account.slice(-4)}. ${change.enabled ? 'Allow' : 'Stop'} read-only access to ${subjects}.${change.enabled ? ' Until turned off.' : ''}`

@@ -4,6 +4,12 @@
       "project": "seeyousunday",
       "config": "web/preview/service/wrangler.jsonc",
       "binding": "DB"
+    },
+    {
+      "project": "seeyousunday",
+      "job": "seeyousunday-review-d1",
+      "config": "ops/launch-recovery/review.json",
+      "binding": "DB"
     }
   ]
 }

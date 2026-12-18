@@ -347,6 +347,46 @@ it('requires an actual matching scheduled unit or a verified local owner session
       .code,
   ).toBe(0)
 })
+it('keeps a secondary database exclusive to its approved backup job', async () => {
+  configureHub()
+  const backupJob = 'seeyousunday-review-d1'
+  const backupName = 'cloudflare-d1-backup-seeyousunday-review'
+  const second = database.replace('1', '9')
+  const read = [...query.slice(0, -1), second]
+  request.mockResolvedValueOnce(Response.json({ url: approval }))
+  expect((await run([...ask, '--reader', backupJob], localAgent)).out).toContain(approval)
+  expect((await run([...ask, '--reader', job], localAgent)).code).toBe(1)
+  request.mockClear()
+  await provision()
+  const options = ['project-read', backupName, '--project', project]
+  expect(
+    (
+      await run([...options, '--account', account, '--database', second], {
+        caller: owner,
+        input: async () => synthetic,
+      })
+    ).code,
+  ).toBe(0)
+  expect((await run(read)).code).toBe(1)
+  env.AICO_JOB_KIND = backupJob
+  expect((await run(query)).code).toBe(1)
+  expect((await run(read, { jobUnit: () => `aico-job-${job}.service` })).code).toBe(1)
+  expect(
+    (
+      await run(read, {
+        caller: { ...caller, session: 'local' },
+        localSession: () => true,
+        sessionProject: () => project,
+      })
+    ).code,
+  ).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+  expect((await run(read)).code).toBe(0)
+  expect((await run([...options, '--off'], { caller: owner })).code).toBe(0)
+  expect((await run(read)).code).toBe(1)
+  env.AICO_JOB_KIND = job
+  expect((await run(query)).code).toBe(0)
+})
 it('denies wrong targets, write attempts, multiple statements, comments and command injection before transport', async () => {
   await provision()
   for (const bad of [

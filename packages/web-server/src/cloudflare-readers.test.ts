@@ -421,6 +421,56 @@ it('a local settings change in another tab does not overwrite a D1 callback cook
   expect((await list()).readers[0]).toMatchObject({ metadata: true, d1: true })
 })
 
+it('binds a backup-only approval to its own database without changing standard readers', async () => {
+  const job = 'seeyousunday-review-d1'
+  const second = database.replace('1', '8')
+  const dir = join(home, 'ops/launch-recovery')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    join(dir, 'review.json'),
+    JSON.stringify({
+      account_id: account,
+      d1_databases: [{ binding: 'DB', database_name: 'pilot-review', database_id: second }],
+    }),
+  )
+  expect((await list()).readers).toHaveLength(1)
+  expect((await post({ ...d1, reader: job, database: second })).status).toBe(400)
+  user = { ...identity, mode: 'local' }
+  hostname = '127.0.0.1:3002'
+  const ask = (reader: string) =>
+    local(base + path + '/request', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ project, reader, enabled: true }),
+    })
+  expect((await ask('unknown-job')).status).toBe(400)
+  expect((await ask(job)).status).toBe(200)
+  expect(hostCall.mock.calls[0]?.[0].reason).toContain('pilot-review for scheduled backups only')
+  hostname = host
+  user = identity
+  const decision = await confirm('')
+  const auth = new URL(((await decision.json()) as { authorize: string }).authorize)
+  const result = await local(
+    base + callback + '?state=' + auth.searchParams.get('state') + '&code=mock',
+    {
+      headers: { cookie: decision.headers.get('set-cookie')!.split(';')[0]! },
+      redirect: 'manual',
+    },
+  )
+  expect(result.headers.get('location')).toBe('/grants?cloudflare=connected')
+  const backup = {
+    ...reader,
+    name: 'cloudflare-d1-backup-seeyousunday-review',
+    job,
+    backupOnly: true as const,
+  }
+  expect(store.projectReadState(backup, owner, { account, database: second })).toMatchObject({
+    enabled: true,
+    changed: false,
+  })
+  expect((await list()).readers[0]).toMatchObject({ metadata: false, d1: false })
+})
+
 it('local ST requests only start a signed prompt, then the approving browser owns consent', async () => {
   saveMetadata()
   user = { ...identity, mode: 'local' }

@@ -69,10 +69,10 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   rotate NAME                         replace through hidden input or stdin (not a key or tool login)
   get NAME                            only to an owner-only file; never a session log
   run --with NAME[=ENV] ... -- CMD      inject into one command's environment
-  request-read --project PROJECT [--reader both|metadata|d1] [--off]
+  request-read --project PROJECT [--reader both|metadata|d1|JOB] [--off]
                                       Ask the owner to approve Cloudflare backup access in Aico.
-                                      Defaults to both readers. To stop one, specify metadata or d1
-                                      with --off. No token input or direct access.
+                                      Defaults to both standard readers. Use the configured job name for
+                                      a backup-only database. To stop one, add --off. No token input.
   project-read NAME --project PROJECT [--off]
                                       owner on this hub only. Enable or stop the configured Cloudflare reader.
                                       For a new D1 reader add --account ID --database UUID and enter the
@@ -734,16 +734,18 @@ async function requestReader(run: LoginRun): Promise<number> {
   const project = one(f, '--project')
   const reader = one(f, '--reader') ?? 'both'
   const profiles: ProjectReader[] = (await cloudflareAdapter()).readerProfiles()
-  const configured = (d1: boolean) => profiles.some((r) => r.project === project && r.d1 === d1)
+  const configured = (d1: boolean) =>
+    profiles.some((r) => r.project === project && r.d1 === d1 && !r.backupOnly)
+  const backup = profiles.some((r) => r.project === project && r.backupOnly && r.job === reader)
   if (
     !project ||
-    !['both', 'metadata', 'd1'].includes(reader) ||
+    (!backup && !['both', 'metadata', 'd1'].includes(reader)) ||
     (off && reader === 'both') ||
-    (reader !== 'd1' && !configured(false)) ||
-    (reader !== 'metadata' && !configured(true))
+    (!backup && reader !== 'd1' && !configured(false)) ||
+    (!backup && reader !== 'metadata' && !configured(true))
   )
     throw new LoginError(
-      'Use a configured project and reader. To stop one, specify metadata or d1.',
+      'Use a configured project and reader. To stop one, specify metadata, d1 or a backup job.',
     )
 
   // The public host only verifies the approval link. Never send the request there.
@@ -844,6 +846,7 @@ async function runCloudflareReader(run: LoginRun): Promise<number> {
     if (session) {
       if (
         !reader.d1 ||
+        reader.backupOnly ||
         !io.localSession?.(session, env) ||
         io.sessionProject?.(session, env) !== reader.project
       )
@@ -862,6 +865,7 @@ async function runCloudflareReader(run: LoginRun): Promise<number> {
   }
   try {
     await adapter.main(rest, false, io.input, {
+      job: env.AICO_JOB_KIND,
       load,
       output: io.out,
       refresh: (reader: ProjectReader, value: string) =>
