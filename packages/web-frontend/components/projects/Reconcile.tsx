@@ -17,7 +17,18 @@ function overlaps(a: string, b: string) {
   const right = words(b)
   const [title, line] =
     left.length <= right.length ? [left, right] : [right, left]
-  return title.length > 0 && title.every((word) => line.includes(word))
+  if (!title.length) return false
+  if (title.every((word) => line.includes(word))) return true
+  // A single earlier entry can cover several milestones. A shared trigram
+  // catches phrases like “rehearse the reveal” amid different surrounding text.
+  const padded = ' ' + line.join(' ') + ' '
+  return title.some(
+    (word, i) =>
+      i >= 2 &&
+      padded.includes(
+        ' ' + title[i - 2] + ' ' + title[i - 1] + ' ' + word + ' ',
+      ),
+  )
 }
 
 // Only compare a date or a same-month range written before the title.
@@ -104,8 +115,8 @@ export function Reconcile({
         {checks > 0 && <strong> · Check dates ({checks})</strong>}
       </summary>
       <p>
-        Only you can see this comparison. Check possible matches by title. You
-        can draft unmatched entries in Plan before sharing them.
+        Only you can see this comparison. Similar wording suggests a possible
+        match. You can draft unmatched entries in Plan before sharing them.
       </p>
       <ul>
         {lines.map((line) => (

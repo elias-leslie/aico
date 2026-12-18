@@ -98,6 +98,10 @@ function sharedPlan(owner: boolean) {
         source: 'roadmap:one',
       },
       { text: 'Prepare the launch', source: 'roadmap:two' },
+      {
+        text: 'Dec 18–25 · Rehearse the reveal with the team and check service times',
+        source: 'roadmap:four',
+      },
     ],
     later: [{ text: 'Dec 25 · Check site links', source: 'roadmap:three' }],
   }
@@ -119,7 +123,15 @@ function sharedPlan(owner: boolean) {
     if (url.endsWith('/milestones'))
       return Response.json({
         today: '2026-12-17',
-        milestones: [privateItem],
+        milestones: [
+          privateItem,
+          {
+            ...privateItem,
+            id: 'rehearsal',
+            title: 'Check the site and rehearse the reveal',
+            target: '2026-12-18',
+          },
+        ],
       })
     if (url.includes('/timeline')) return Response.json({ days: [], end: true })
     if (url.endsWith('/records') && !init?.method)
@@ -179,6 +191,9 @@ it('flags different dates and only offers drafts for unmatched Git lines', async
   fireEvent.click(await screen.findByText(/Review earlier entries/))
   expect(screen.getByText(/Compare dates/)).toBeVisible()
   expect(screen.getByText(/Private · Dec 16, 2026/)).toBeVisible()
+  expect(
+    screen.getByText(/Private · Dec 18, 2026 · Check the site/),
+  ).toBeVisible()
   expect(screen.getByText(/Team · Dec 25, 2026/)).toBeVisible()
   expect(screen.queryByText('Confidential notes')).toBeNull()
   expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()

@@ -243,6 +243,7 @@
   font-weight: 400;
 }
 .plan .title {
+  color: var(--bone);
   align-items: flex-start;
   text-align: left;
   display: flex;

@@ -175,7 +175,7 @@
 }
 .back {
   order: -1;
-  margin-left: -6px;
+  margin-inline: -6px 10px;
   min-height: 44px;
   gap: 2px;
 }
