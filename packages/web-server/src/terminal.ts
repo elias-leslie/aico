@@ -64,6 +64,7 @@ import {
   canAccessProject,
   canCollaboratorInteractOnHost,
   canViewSession,
+  isOwnSession,
   type RequestUser,
   terminalInputAccess,
 } from './users'
@@ -659,7 +660,7 @@ export class TerminalHub {
     const nativeImagePaste =
       !sessionHost &&
       !descriptor.peer &&
-      (!owner || owner.email === user.email) &&
+      (!owner || isOwnSession(user, owner.email)) &&
       (descriptor.tool === 'codex' || descriptor.tool === 'claude-code') &&
       isLocalDesktopRequest({ req, user }) &&
       hasDesktopOpener()
@@ -672,7 +673,7 @@ export class TerminalHub {
     const sendAccessMode = (joinRefused?: 'personal_host' | 'not_allowed') => {
       if (!validSocket()) return
       leaveJoin?.()
-      if (temporary && !readOnly && userKey && sharedTarget.generation)
+      if ((temporary || input === 'join') && !readOnly && userKey && sharedTarget.generation)
         leaveJoin = this.deps.sessionControl?.joinedTerminal(
           userKey,
           sessionId,

@@ -249,7 +249,11 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         },
         onStatusChange,
         onDisconnect,
-        onBeforeReconnectData: restartStream,
+        onBeforeReconnectData: () => {
+          inputPeriod.current = {}
+          nativeImageSocket.current = null
+          restartStream()
+        },
         onMessage: (data) => {
           if (!terminalRef.current) return
           enqueueWrite(data)
@@ -420,11 +424,15 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
 
     const handleTerminalData = useCallback(
       (data: string) => {
-        // A paste is delivered by onPaste, never by a stray Ctrl+V byte.
-        if (!isFocusedRef.current || data === '\x16') return
+        // Shell editors use raw Ctrl+V. Agents must use the verified clipboard path.
+        if (
+          !isFocusedRef.current ||
+          (data === '\x16' && sessionMode !== 'shell')
+        )
+          return
         sendUsedInput(data)
       },
-      [sendUsedInput],
+      [sendUsedInput, sessionMode],
     )
 
     const { isReady } = useTerminalInstance(

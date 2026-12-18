@@ -928,7 +928,7 @@ describe('single-session Join on a workstation', () => {
     const viewer = users.resolve({ email, viaCloudflare: true })
     if (!viewer.ok) throw new Error('Missing test viewer')
     const access = () =>
-      deps.sessionControl?.uploadAccess(viewer.user, {
+      deps.sessionControl?.joinedInput(viewer.user, {
         id: session.id,
         generation: session.generation,
         project_id: projectId,

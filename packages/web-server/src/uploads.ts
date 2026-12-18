@@ -212,8 +212,8 @@ export function uploadTargets(
       const target = session.host?.trim() || localHostName?.trim() || 'this host'
       throw new HttpError(403, `Access to host ${target} is not granted`)
     }
-    const joined = control?.uploadAccess(user, session)
-    if (joined) return joined
+    const joined = control?.joinedInput(user, session)
+    if (joined && control?.allows(user, session)) return joined
     if (!user.permissions.interactiveTerminals)
       throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
     if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
@@ -231,13 +231,10 @@ export function uploadTargets(
         `Interactive collaborator access is not allowed on personal host ${target}`,
       )
     }
-    if (
-      user?.multiUser &&
-      user.role !== 'owner' &&
-      !isOwnSession(user, session.owner_email) &&
-      sessionVisibilityFor(user, session.project_id) !== 'join'
-    ) {
-      throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
+    if (user?.multiUser && user.role !== 'owner' && !isOwnSession(user, session.owner_email)) {
+      if (sessionVisibilityFor(user, session.project_id) !== 'join' || !joined)
+        throw new HttpError(403, 'Join this session before uploading a file')
+      return joined
     }
     return null
   }

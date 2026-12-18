@@ -169,6 +169,12 @@ describe('registry', () => {
       selected.command,
     )
     expect(resumeLaunchLine(selected)).toContain('--no-alt-screen resume')
+    expect(toolSpec(tool({ slug: 'codex', argv: [...argv, '--', 'prompt'] })).command).toEqual([
+      ...argv,
+      '--no-alt-screen',
+      '--',
+      'prompt',
+    ])
     expect(toolSpec(tool({ slug: 'shell', argv: [] })).command).toEqual([])
   })
 

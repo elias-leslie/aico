@@ -100,11 +100,14 @@ export function collectTerminalRendererStatus(
 
 // Returning false leaves the browser's default paste intact. Otherwise xterm
 // sends Ctrl+V (0x16) to the TUI, which tries to read the VM's clipboard.
-export function allowTerminalKey(event: KeyboardEvent): boolean {
+export function allowTerminalKey(
+  event: KeyboardEvent,
+  mac = navigator.platform.startsWith('Mac'),
+): boolean {
   return !(
-    (event.ctrlKey || event.metaKey) &&
+    (event.metaKey || (!mac && event.ctrlKey)) &&
     !event.altKey &&
-    (event.key.toLowerCase() === 'v' || event.code === 'KeyV')
+    (event.key ? event.key.toLowerCase() === 'v' : event.code === 'KeyV')
   )
 }
 
@@ -215,34 +218,6 @@ export function replaceScrollingHandlers(
   }
 
   return setupScrolling(container)
-}
-
-// ---------------------------------------------------------------------------
-// Scrollbar auto-hide setup
-// ---------------------------------------------------------------------------
-
-export function setupScrollbarAutoHide(
-  container: HTMLElement,
-): (() => void) | null {
-  const viewport = container.querySelector<HTMLElement>('.xterm-viewport')
-  let scrollTimer: ReturnType<typeof setTimeout> | null = null
-
-  if (!viewport || isMobileDevice()) return null
-
-  const onScroll = () => {
-    viewport.classList.add('scrolling')
-    if (scrollTimer) clearTimeout(scrollTimer)
-    scrollTimer = setTimeout(() => {
-      viewport.classList.remove('scrolling')
-    }, 1500)
-  }
-  viewport.addEventListener('scroll', onScroll, { passive: true })
-
-  return () => {
-    viewport.removeEventListener('scroll', onScroll)
-    if (scrollTimer) clearTimeout(scrollTimer)
-    viewport.classList.remove('scrolling')
-  }
 }
 
 // ---------------------------------------------------------------------------

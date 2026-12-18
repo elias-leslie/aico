@@ -305,6 +305,8 @@ describe('upload for a session on another host', () => {
         project_id: 'example',
         owner_email: owner.email,
       })
+      expect((await upload('there')).status).toBe(403)
+      control.joinedTerminal(guest.email, 'there', 'run', () => true)
       expect((await upload('there')).status).toBe(200)
       const hosts = tether.hosts.bind(tether)
       vi.spyOn(tether, 'hosts').mockImplementationOnce(async () => {

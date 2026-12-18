@@ -1017,13 +1017,6 @@ select {
   z-index: 11;
 }
 
-.xterm-viewport {
-  /* Keep the viewport width stable while scrolling so xterm's fitted
-     character grid doesn't shift when the native scrollbar activates. */
-  overflow-y: scroll;
-  scrollbar-gutter: stable;
-}
-
 /* xterm.css paints the viewport black; the strip under the last whole row
    should be the terminal's ink. Outranks xterm.css, which loads later. */
 div.xterm .xterm-viewport {
@@ -1061,66 +1054,6 @@ div.xterm .xterm-viewport {
 .xterm .xterm-screen .terminal-native-selection.is-frozen {
   color: var(--terminal-fg);
   background: var(--terminal-bg);
-}
-
-/* Auto-hiding scrollbar: fades in on scroll, fades out after idle */
-.xterm-viewport::-webkit-scrollbar {
-  width: 10px;
-  background: transparent;
-}
-
-.xterm-viewport::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-.xterm-viewport::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: 4px;
-  border: 2px solid transparent;
-  transition: background 200ms ease;
-}
-
-.xterm-viewport:hover::-webkit-scrollbar-thumb,
-.xterm-viewport.scrolling::-webkit-scrollbar-thumb {
-  background: var(--paper-veil);
-  border-color: var(--ink);
-}
-
-.xterm-viewport:hover::-webkit-scrollbar-thumb:hover,
-.xterm-viewport.scrolling::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--bone-rgb) / 0.3);
-}
-
-/* Firefox scrollbar */
-.xterm-viewport {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-
-.xterm-viewport:hover,
-.xterm-viewport.scrolling {
-  scrollbar-color: var(--paper-veil) transparent;
-}
-
-/* Mobile terminal needs a persistent, wider drag target. Hover/fade behavior
-   is unreliable on touch devices and makes the scrollbar feel unresponsive. */
-.xterm-viewport.mobile-terminal-viewport::-webkit-scrollbar {
-  width: 20px;
-}
-
-.xterm-viewport.mobile-terminal-viewport::-webkit-scrollbar-thumb {
-  background: var(--paper-veil);
-  border-radius: 999px;
-  border: 5px solid var(--ink);
-}
-
-.xterm-viewport.mobile-terminal-viewport::-webkit-scrollbar-thumb:hover {
-  background: rgb(var(--bone-rgb) / 0.3);
-}
-
-.xterm-viewport.mobile-terminal-viewport {
-  scrollbar-width: auto;
-  scrollbar-color: var(--paper-veil) transparent;
 }
 
 /* A spinner while an action runs (mode switch). */

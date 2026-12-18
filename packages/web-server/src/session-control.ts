@@ -164,8 +164,9 @@ export class SessionControl {
     return () => this.joined.delete(input)
   }
 
-  uploadAccess(user: RequestUser | undefined, session: Target) {
-    if (!user?.email || !this.allows(user, session)) return null
+  // Presence only. The upload route also checks the current grant.
+  joinedInput(user: RequestUser | undefined, session: Target) {
+    if (!user?.email) return null
     for (const input of this.joined) {
       if (
         input.email === user.email.toLowerCase() &&

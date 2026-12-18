@@ -120,6 +120,8 @@ describe('createWheelAccumulator', () => {
     expect(wheel(-20)).toBe(-1)
     expect(wheel(-19)).toBe(-0)
     expect(wheel(-3, 1)).toBe(-3)
+    expect(wheel(0.25, 1)).toBe(0)
+    expect(wheel(0.75, 1)).toBe(1)
     expect(wheel(-1, 2)).toBe(-30)
     expect(wheel(-14, 0, 0)).toBe(-1)
   })
@@ -328,6 +330,7 @@ describe('useTerminalScrolling', () => {
       expect(payload).not.toContain(copyModePrefix)
     }
     const wheelUpPrefix = `${String.fromCharCode(27)}[<64;`
+    expect(send).toHaveBeenCalledTimes(1)
     expect(
       send.mock.calls.some(
         ([payload]) =>
@@ -459,6 +462,19 @@ describe('useTerminalScrolling touch taps', () => {
     container.dispatchEvent(createTouchEvent('touchend', 200, 90))
     container.dispatchEvent(new WheelEvent('wheel', { deltaY: 60 }))
     expect(container.scrollTop).toBe(160)
+    expect(send).not.toHaveBeenCalled()
+    cleanup.touchCleanup()
+    cleanup.wheelCleanup()
+  })
+
+  it('leaves a touch on the scrollbar to xterm without sending mouse input', () => {
+    const { container, send, cleanup } = setup()
+    const bar = document.createElement('div')
+    bar.className = 'scrollbar vertical'
+    container.append(bar)
+    bar.dispatchEvent(createTouchEvent('touchstart', 255, 345))
+    bar.dispatchEvent(createTouchEvent('touchmove', 400, 345))
+    bar.dispatchEvent(createTouchEvent('touchend', 400, 345))
     expect(send).not.toHaveBeenCalled()
     cleanup.touchCleanup()
     cleanup.wheelCleanup()

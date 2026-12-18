@@ -173,15 +173,22 @@ export function getMouseWheelTickCount(
 
 /** Carry sub-row movement between events. A trackpad may deliver one pixel
  * at a time. Rounding each one to a row makes slow scrolling the fastest. */
+export function wheelUnit(mode: number, height: number, rows: number) {
+  const cell = height || DESKTOP_WHEEL_LINE_HEIGHT_PX
+  if (mode === WHEEL_DELTA_MODE_PAGE) return rows * cell
+  return mode === WHEEL_DELTA_MODE_LINE ? cell : 1
+}
+
 export function createWheelAccumulator() {
   let remainder = 0
+  let mode = 0
   return (event: WheelEvent, cellHeight: number, rows: number) => {
     const { deltaY, deltaMode } = event
-    if (deltaMode || Math.sign(remainder) !== Math.sign(deltaY)) remainder = 0
+    if (deltaMode !== mode || Math.sign(remainder) !== Math.sign(deltaY))
+      remainder = 0
+    mode = deltaMode
     const height = cellHeight || DESKTOP_WHEEL_LINE_HEIGHT_PX
-    if (deltaMode === WHEEL_DELTA_MODE_PAGE) return Math.trunc(deltaY * rows)
-    if (deltaMode === WHEEL_DELTA_MODE_LINE) return Math.trunc(deltaY)
-    remainder += deltaY
+    remainder += deltaY * wheelUnit(mode, height, rows)
     const lines = Math.trunc(remainder / height)
     remainder -= lines * height
     return lines
@@ -195,9 +202,11 @@ export function panViewer(
   deltaX: number,
   deltaY: number,
 ): boolean {
-  if (container.scrollWidth > container.clientWidth && deltaX) {
+  if (deltaX && container.scrollWidth > container.clientWidth) {
+    const left = container.scrollLeft
     container.scrollLeft += deltaX
-    if (Math.abs(deltaX) > Math.abs(deltaY)) return true
+    if (left !== container.scrollLeft && Math.abs(deltaX) > Math.abs(deltaY))
+      return true
   }
   const buffer = terminal.buffer.active
   const inHistory = buffer.viewportY < buffer.baseY
@@ -206,8 +215,9 @@ export function panViewer(
     (deltaY < 0 && container.scrollTop > 0) ||
     (deltaY > 0 && container.scrollTop < maxTop && !inHistory)
   ) {
+    const top = container.scrollTop
     container.scrollTop += deltaY
-    return true
+    return top !== container.scrollTop
   }
   return false
 }
@@ -224,6 +234,7 @@ export interface TouchScrollDeps {
     direction: 'up' | 'down',
     column: number,
     row: number,
+    ticks: number,
   ) => void
   /** Report a left click at a cell to a program that tracks the mouse. */
   sendMouseClick?: (column: number, row: number) => void
@@ -247,6 +258,10 @@ export function setupTouchHandlers(
   // swallowed every later keystroke — the session looked like it had stopped
   // accepting input entirely.
   const handleTouchStart = (e: TouchEvent) => {
+    if (e.target instanceof Element && e.target.closest('.scrollbar')) {
+      tap = null
+      return
+    }
     const touch = e.touches[0]
     tap =
       e.touches.length === 1
@@ -259,6 +274,7 @@ export function setupTouchHandlers(
   }
 
   const handleTouchMove = (e: TouchEvent) => {
+    if (e.target instanceof Element && e.target.closest('.scrollbar')) return
     const terminal = deps.terminalRef.current
     if (!terminal) return
     // Long-press then drag extends the browser's text selection.
@@ -318,9 +334,7 @@ export function setupTouchHandlers(
           touch.clientY,
         )
         const direction = deltaY > 0 ? 'down' : 'up'
-        for (let tick = 0; tick < ticks; tick += 1) {
-          deps.sendMouseWheel(direction, column, row)
-        }
+        deps.sendMouseWheel(direction, column, row, ticks)
         // Keep the sub-line remainder so a slow drag still tracks the content
         // one row at a time instead of snapping on every event.
         const consumed =

@@ -74,8 +74,18 @@ describe('setupFocusAndPasteTracking', () => {
       expect(allowTerminalKey(event)).toBe(false)
       expect(event.defaultPrevented).toBe(false)
     }
-    for (const options of [{ key: 'v' }, { key: 'c', ctrlKey: true }])
+    for (const options of [
+      { key: 'v' },
+      { key: 'c', ctrlKey: true },
+      { key: 'k', code: 'KeyV', ctrlKey: true },
+    ])
       expect(allowTerminalKey(new KeyboardEvent('keydown', options))).toBe(true)
+    expect(
+      allowTerminalKey(
+        new KeyboardEvent('keydown', { key: 'v', ctrlKey: true }),
+        true,
+      ),
+    ).toBe(true)
   })
 
   it('captures copied files once and ignores the file manager text representation', () => {

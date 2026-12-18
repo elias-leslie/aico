@@ -168,6 +168,8 @@ export function setupMobileNativeSelection(
   // --- touch lifecycle -----------------------------------------------------
 
   const handleTouchStart = (event: TouchEvent) => {
+    if (event.target instanceof Element && event.target.closest('.scrollbar'))
+      return
     // Any page touch while selecting means "done": a tap elsewhere or a
     // scroll. The browser's own handles and action bar don't send page touches.
     // Don't re-arm on this touch; it started on a row that must stay attached.

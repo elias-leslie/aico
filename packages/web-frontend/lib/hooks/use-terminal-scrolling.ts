@@ -14,6 +14,7 @@ import {
   panViewer,
   pointToCell,
   setupTouchHandlers,
+  wheelUnit,
 } from './terminal-scrolling-utils'
 
 type XtermTerminal = InstanceType<typeof import('@xterm/xterm').Terminal>
@@ -62,9 +63,11 @@ export function useTerminalScrolling({
   )
 
   const sendMouseWheel = useCallback(
-    (direction: 'up' | 'down', column: number, row: number) => {
+    (direction: 'up' | 'down', column: number, row: number, ticks: number) => {
       if (wsRef.current?.readyState !== WebSocket.OPEN) return
-      wsRef.current.send(buildMouseWheelSequence(direction, column, row))
+      wsRef.current.send(
+        buildMouseWheelSequence(direction, column, row).repeat(ticks),
+      )
     },
     [wsRef],
   )
@@ -108,9 +111,7 @@ export function useTerminalScrolling({
         )
         const direction = e.deltaY > 0 ? 'down' : 'up'
         // One WebSocket frame for the whole notch, including on a WAN.
-        const ws = wsRef.current
-        if (ws?.readyState === WebSocket.OPEN)
-          ws.send(buildMouseWheelSequence(direction, column, row).repeat(ticks))
+        sendMouseWheel(direction, column, row, ticks)
       }
 
       // The wheel is routed here, ahead of xterm, whose own viewport would
@@ -122,7 +123,15 @@ export function useTerminalScrolling({
         if (e.ctrlKey || e.metaKey) return
         const watching = isReadOnly?.()
         if (watching || container.dataset.viewSize) {
-          const panned = panViewer(container, terminal, e.deltaX, e.deltaY)
+          const unit = e.deltaMode
+            ? wheelUnit(e.deltaMode, rowHeight(terminal), terminal.rows)
+            : 1
+          const panned = panViewer(
+            container,
+            terminal,
+            e.deltaX * unit,
+            e.deltaY * unit,
+          )
           if (panned || (watching && isAlternateScreen(terminal))) {
             pixels = 0
             e.preventDefault()
@@ -172,7 +181,7 @@ export function useTerminalScrolling({
       }
 
       let touchCleanup = () => {}
-      if (isMobile) {
+      if (isMobile || navigator.maxTouchPoints > 0) {
         touchCleanup = setupTouchHandlers(container, {
           terminalRef,
           sendPage: page,

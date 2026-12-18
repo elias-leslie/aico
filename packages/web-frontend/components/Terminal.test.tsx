@@ -279,6 +279,7 @@ describe('TerminalComponent', () => {
       <TerminalComponent
         ref={ref}
         sessionId="shared"
+        sessionMode="codex"
         onFilePaste={onFilePaste}
       />,
     )

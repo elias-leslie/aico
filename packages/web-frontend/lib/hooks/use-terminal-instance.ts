@@ -13,7 +13,6 @@ import {
   replaceScrollingHandlers,
   setupFocusAndPasteTracking,
   setupMobileTerminal,
-  setupScrollbarAutoHide,
   type TerminalInstanceOptions,
   type TerminalInstanceRefs,
 } from './terminal-instance-utils'
@@ -53,7 +52,6 @@ export function useTerminalInstance(
   } | null>(null)
   const focusPasteCleanupRef = useRef<FocusPasteCleanup | null>(null)
   const nativeSelectionCleanupRef = useRef<(() => void) | null>(null)
-  const scrollbarCleanupRef = useRef<(() => void) | null>(null)
   const bootstrapWheelCleanupRef = useRef<(() => void) | null>(null)
   const webglDisposeRef = useRef<(() => void) | null>(null)
 
@@ -135,7 +133,6 @@ export function useTerminalInstance(
         bootstrapWheelCleanupRef.current = null
       }
 
-      scrollbarCleanupRef.current = setupScrollbarAutoHide(containerRef.current)
       setupMobileTerminal(containerRef.current)
       // Join can change the available callbacks without recreating xterm.
       const onPaste = (text: string) => optionsRef.current.onPaste(text)
@@ -183,8 +180,6 @@ export function useTerminalInstance(
       nativeSelectionCleanupRef.current = null
       mouseCleanupRef.current?.()
       mouseCleanupRef.current = null
-      scrollbarCleanupRef.current?.()
-      scrollbarCleanupRef.current = null
       if (scrollCleanupRef.current) {
         scrollCleanupRef.current.wheelCleanup()
         scrollCleanupRef.current.touchCleanup()
