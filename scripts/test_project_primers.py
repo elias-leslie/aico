@@ -50,3 +50,18 @@ class Catalog(unittest.TestCase):
         self.assertTrue(local.is_symlink())
         with self.assertRaises(ValueError):
             p.catalogue([{"id":"../escape"}], {"../escape"}, self.library, self.local)
+
+    def test_operating_details_are_project_scoped_and_outside_the_startup_summary(self):
+        guide = {"app": {"purpose":"Sample", "access":"Use the sample deployment.",
+                         "recovery":"Check the synthetic archive."}}
+        p.update(self.library / "guides.json", json.dumps(guide).encode())
+        p.catalogue(self.rows, {"app"}, self.library, self.local)
+        summary, full = (self.local / "app.md").read_text().split("<!-- overview-end -->")
+        self.assertNotIn("deployment", summary)
+        self.assertIn("Use the sample deployment.", full)
+        self.assertIn("Check the synthetic archive.", full)
+        self.assertNotIn("sample deployment", (self.local / "old.md").read_text())
+        guide["app"]["access"] = "Use the updated deployment."
+        p.update(self.library / "guides.json", json.dumps(guide).encode())
+        self.assertEqual(p.catalogue(self.rows, {"app"}, self.library, self.local)["changed"], 1)
+        self.assertIn("updated deployment", (self.library / "guides/app.md").read_text())

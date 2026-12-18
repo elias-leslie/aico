@@ -129,8 +129,16 @@ def refresh(all_rows, active, library, local):
         if present:
             body.append("## Setup and reference\n\n" + "\n".join(f"- `{path}`" for path in present))
         if name in active:
-            body += ["## Checks", entry.get("checks", "Inspect the project's test configuration."),
+            body += ["## Access and environments",
+                     entry.get("access", "Check the project README for the source of truth and approved environments."),
+                     (f"Use `st projects show {name}` locally for registration details. Keep account information "
+                      "out of chat. Confirm your checkout, audience and permissions before making changes."),
+                     "## Checks", entry.get("checks", "Inspect the project's test configuration."),
                      "## Operations", entry.get("operations", "Confirm the destination and recovery path before delivery."),
+                     "## Recovery",
+                     entry.get("recovery", "Check the project recovery guide and restore a separate copy before handback."),
+                     ("Confirm the latest independent copy for each required data source. A primer only "
+                      "describes the workflow. It cannot restore source, accounts or live data."),
                      (f"Check `st -P {name} team work list` where available. Search project decisions with "
                       f"`st memory search QUERY -s project --scope-id {name}`.")]
         data = ("\n\n".join(body) + "\n").encode()
