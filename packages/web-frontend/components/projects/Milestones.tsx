@@ -39,6 +39,7 @@ interface Milestone extends Fields {
   id: string
   version: string
   done: boolean
+  archived?: boolean
   review?: {
     outlook: keyof typeof outlook
     why: string
@@ -48,7 +49,7 @@ interface Milestone extends Fields {
   }
 }
 type Result = { today: string; milestones: Milestone[] }
-type Action = 'save' | 'complete' | 'reopen' | 'remove' | 'review'
+type Action = 'save' | 'archive' | 'complete' | 'reopen' | 'remove' | 'review'
 type Identity = Pick<Milestone, 'id' | 'version'>
 type Change =
   | {
@@ -61,6 +62,7 @@ type Edit = { item: Milestone | null; proposed?: string }
 function due(item: Milestone, day: string | null, today: string) {
   return (
     !item.done &&
+    !item.archived &&
     !!day &&
     day <= today &&
     (!item.review || day > item.review.asOf)
@@ -320,7 +322,7 @@ function MilestoneRow({
             </div>
           )}
           <div className={css.actions}>
-            {!done && (
+            {!done && !item.archived && (
               <>
                 <button
                   className="lantern-btn small"
@@ -349,10 +351,20 @@ function MilestoneRow({
               type="button"
               className="lantern-btn small ghost"
               disabled={busy}
-              onClick={() => run(done ? 'reopen' : 'complete')}
+              onClick={() => run(done || item.archived ? 'reopen' : 'complete')}
             >
-              {done ? 'Reopen' : 'Mark complete'}
+              {item.archived ? 'Restore' : done ? 'Reopen' : 'Mark complete'}
             </button>
+            {!item.archived && (
+              <button
+                type="button"
+                className="lantern-btn small ghost"
+                disabled={busy}
+                onClick={() => run('archive')}
+              >
+                Archive
+              </button>
+            )}
             <button
               type="button"
               className="lantern-btn small ghost"
@@ -393,7 +405,9 @@ export function Milestones({
   const [expanded, setExpanded] = useState<string>()
   const [editing, setEditing] = useState<Edit>()
   const sharing = useIsMutating({ mutationKey: sharingKey(project) }) > 0
-  const milestones = query.data?.milestones ?? []
+  const all = query.data?.milestones ?? []
+  const milestones = all.filter((m) => !m.archived)
+  const archived = all.filter((m) => m.archived)
   const active = milestones.filter((m) => !m.done)
   const finished = milestones.filter((m) => m.done)
   const update = useMutation({
@@ -412,13 +426,13 @@ export function Milestones({
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, data)
       setEditing(undefined)
-      if (action === 'complete' || action === 'remove') setExpanded(undefined)
+      if (action === 'archive' || action === 'complete' || action === 'remove')
+        setExpanded(undefined)
       else
         setExpanded(
           milestone.id ??
-            data.milestones.find(
-              (m) => !milestones.some((old) => old.id === m.id),
-            )?.id,
+            data.milestones.find((m) => !all.some((old) => old.id === m.id))
+              ?.id,
         )
     },
     onError: (error) => {
@@ -468,9 +482,7 @@ export function Milestones({
   const original = editing?.item
   const changed =
     original &&
-    milestones.find(
-      (m) => m.id === original.id && m.version !== original.version,
-    )
+    all.find((m) => m.id === original.id && m.version !== original.version)
   const move = (id: string, target: string) => {
     const item = active.find((m) => m.id === id)
     if (!item || item.target === target || update.isPending || sharing) return
@@ -575,7 +587,7 @@ export function Milestones({
             className="lantern-btn small"
             onClick={() => {
               update.reset()
-              setEditing({ item: changed })
+              setEditing(changed.archived ? undefined : { item: changed })
             }}
           >
             Discard edits and reload
@@ -620,6 +632,13 @@ export function Milestones({
             <details className={css.finished}>
               <summary>Completed milestones · {finished.length}</summary>
               {finished.map(row)}
+            </details>
+          )}
+          {!!archived.length && (
+            <details className={css.finished}>
+              <summary>Archived · {archived.length}</summary>
+              <p>Restoring an open milestone turns its reminders back on.</p>
+              {archived.map(row)}
             </details>
           )}
         </>

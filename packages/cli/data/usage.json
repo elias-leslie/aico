@@ -180,7 +180,7 @@
   {
     "surface": "st.milestones",
     "tier": "reference",
-    "cmd": "st milestones list | show ID | add < fields.json | edit ID < fields.json | dates ID --target DATE | complete|reopen|readiness|review ID",
+    "cmd": "st milestones list | show ID | add < fields.json | edit ID < fields.json | dates ID --target DATE | archive|complete|reopen|readiness|review ID",
     "when": "manage the owner's private project timeline, check-ins and milestone readiness",
     "precautions": [
       "Use readiness for the saved assessment. Only review requests a new AI assessment. Pass --version VERSION to guard an edit against changes since your last read.",

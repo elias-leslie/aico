@@ -161,6 +161,19 @@ it('limits a sent snapshot to its authenticated contact and revokes both reading
   expect(asks.create).not.toHaveBeenCalled()
 })
 
+it('excludes archived milestones from new shares without changing an earlier snapshot', async () => {
+  const { publish, call, manage, setPlan } = fixture()
+  const path = await publish()
+  setPlan({ ...privatePlan, archived: true, version: 'archived' })
+  expect((await call(path, contact)).body.milestones).toEqual([visible])
+  expect((await manage()).body.milestoneVersions).toEqual({})
+  setPlan({ ...privatePlan, id: 'later', title: 'Second milestone' })
+  const next = await publish()
+  expect((await call(next, contact)).body.milestones).toEqual([
+    { ...visible, id: 'later', title: 'Second milestone' },
+  ])
+})
+
 it.each([
   date,
   { kind: 'add', title: 'Training', target: '2027-01-19' },

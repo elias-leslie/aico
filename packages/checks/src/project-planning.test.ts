@@ -146,6 +146,20 @@ it.each(['complete', 'reopen', 'review'])(
   },
 )
 
+it('lists and restores archived private milestones by version without exposing notes', async () => {
+  const archive = { milestones: [{ ...item, archived: true, version: 'v2' }] }
+  const h = fixture(snapshot, archive, archive, archive, snapshot)
+  expect(await h.run('milestones', ['archive', 'one', '--version', 'v1'])).toBe(0)
+  expect(h.body()).toEqual({ action: 'archive', milestone: ref })
+  expect(h.result()).toMatchObject({ archived: true, done: false, version: 'v2' })
+  expect(await h.run('milestones', ['list'])).toBe(0)
+  expect(h.result().milestones[0]).toMatchObject({ archived: true, done: false })
+  expect(JSON.stringify(h.result())).not.toContain('Private')
+  expect(await h.run('milestones', ['reopen', 'one'])).toBe(0)
+  expect(h.body()).toEqual({ action: 'reopen', milestone: { id: 'one', version: 'v2' } })
+  expect(h.result().archived).toBeUndefined()
+})
+
 it('rejects stale or absent items and never retries a conflict or exposes private denial detail', async () => {
   const denied = (status: number) => Response.json({ detail: 'Private details' }, { status })
   const h = fixture(snapshot, snapshot, snapshot, denied(409), denied(403))

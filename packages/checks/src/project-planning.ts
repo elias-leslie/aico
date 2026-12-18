@@ -17,10 +17,11 @@ export const planningHelp = {
 st -P PROJECT milestones add < fields.json
 st -P PROJECT milestones edit ID [--version VERSION] < fields.json
 st -P PROJECT milestones dates ID [--target DATE] [--confirmed | --tentative] [--check-on DATE] [--version VERSION]
-st -P PROJECT milestones complete|reopen|review ID [--version VERSION]
+st -P PROJECT milestones archive|complete|reopen|review ID [--version VERSION]
 Private on the local owner hub. List omits notes and assessment details unless you request --full.
 Readiness reads the saved assessment. Review requests a new AI assessment and stores it.
-Add requires title. Edit only the fields you send. Editing or reopening clears the assessment.
+Archive pauses reminders and hides the item from the timeline. Reopen restores it with its notes and status.
+Add requires title. Edit only the fields you send. Editing or reopening a completed item clears the assessment.
 {"title":"Pilot","target":"2027-01-20","confirmed":false,"checkOn":"2027-01-10","scope":"Review the form","waitingOn":""}
 Use YYYY-MM-DD for dates. Clear a date with none (null in JSON). A changed target is tentative unless confirmed.
 Writes check the latest version. Pass the version from list to also catch changes since you read it.
@@ -53,6 +54,7 @@ type Milestone = {
   version: string
   title: string
   done: boolean
+  archived?: boolean
   target: string | null
   confirmed: boolean
   checkOn: string | null
@@ -83,12 +85,23 @@ function fields(input: () => string, allowed: string[]) {
   return data
 }
 
-function summary({ id, version, title, done, target, confirmed, checkOn, review }: Milestone) {
+function summary({
+  id,
+  version,
+  title,
+  done,
+  archived,
+  target,
+  confirmed,
+  checkOn,
+  review,
+}: Milestone) {
   return {
     id,
     version,
     title,
     done,
+    archived,
     target,
     confirmed,
     checkOn,
@@ -137,7 +150,7 @@ async function milestones(api: Api, [action, ...args]: string[], input: () => st
   const id = add ? undefined : args.shift()
   if (
     (!add && (!id || id.startsWith('-'))) ||
-    (!save && !read && !['complete', 'reopen', 'review'].includes(action))
+    (!save && !read && !['archive', 'complete', 'reopen', 'review'].includes(action))
   )
     throw new UsageError()
   let version: string | undefined
@@ -164,6 +177,8 @@ async function milestones(api: Api, [action, ...args]: string[], input: () => st
   if (prior && action === 'show') return prior
   if (prior && action === 'readiness')
     return { id, version: prior.version, review: prior.review ?? null }
+  if (prior?.archived && action !== 'reopen')
+    throw new RequestError('This milestone is archived. Use milestones reopen ID to restore it.')
 
   const ref = prior ? { id, version: prior.version } : {}
   // The UI route replaces the editable fields. Never copy a review, done flag or identity from stdin.

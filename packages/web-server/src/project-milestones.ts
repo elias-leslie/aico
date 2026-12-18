@@ -18,6 +18,7 @@ export interface Milestone {
   scope: string
   waitingOn: string
   done: boolean
+  archived?: boolean
   review?: {
     outlook: 'unknown' | 'on-track' | 'at-risk' | 'blocked'
     why: string
@@ -59,7 +60,7 @@ function read(store: WebStore, key: string): Row | null {
   return JSON.parse(store.ownerBilling(key) ?? 'null')
 }
 
-export function projectMilestones(store: WebStore, projectId: string): Milestone[] {
+function allMilestones(store: WebStore, projectId: string): Milestone[] {
   return store
     .listOwnerBilling(kind)
     .map(({ data }) => JSON.parse(data) as Row)
@@ -71,6 +72,12 @@ export function projectMilestones(store: WebStore, projectId: string): Milestone
         (a.target ?? 'z').localeCompare(b.target ?? 'z') ||
         a.title.localeCompare(b.title),
     )
+}
+
+// Only the owner's milestone manager needs the archive. Leave it out of
+// timeline snapshots, shared records, readiness reviews and billing drafts.
+export function projectMilestones(store: WebStore, projectId: string): Milestone[] {
+  return allMilestones(store, projectId).filter((item) => !item.archived)
 }
 
 // Named timeline invitations omit private reminders, assessments and notes.
@@ -126,7 +133,8 @@ export function applyTimelineChange(
 ) {
   const key = kind + ':' + id
   const prior = read(store, key)
-  if (prior && (prior.projectId !== projectId || prior.milestone.done)) throw changed()
+  if (prior && (prior.projectId !== projectId || prior.milestone.done || prior.milestone.archived))
+    throw changed()
   const confirmed = !!target && prior?.milestone.target === target
   const milestone = edit({ ...prior?.milestone, title, target, confirmed }, id, false)
   store.saveOwnerBilling(key, { ...prior, projectId, milestone })
@@ -134,7 +142,7 @@ export function applyTimelineChange(
 
 // A missed check-in and a due target need one current card, even after downtime.
 function due(m: Milestone, today: string) {
-  if (m.done) return
+  if (m.done || m.archived) return
   return [m.checkOn, m.target]
     .filter((d): d is string => !!d && d <= today)
     .sort()
@@ -185,7 +193,7 @@ function planningEvidence(
   previous: Milestone | undefined,
   action: string,
 ) {
-  if (m.done || !store.billingEnabled(id)) return
+  if (m.done || m.archived || !store.billingEnabled(id)) return
   const plan = agreement(store, id)
   if (!plan || today < plan.first) return
   const facts: string[] = []
@@ -215,7 +223,7 @@ export function registerMilestones(router: Router, deps: Deps): () => Promise<vo
     if (!project) throw new HttpError(404, 'Project not found.')
     if (archived(project)) throw new HttpError(409, 'The project is archived.')
   }
-  const response = (id: string) => ({ today: today(), milestones: projectMilestones(store, id) })
+  const response = (id: string) => ({ today: today(), milestones: allMilestones(store, id) })
   router.on(
     'GET',
     path,
@@ -246,6 +254,8 @@ export function registerMilestones(router: Router, deps: Deps): () => Promise<vo
       }
       let row = priorId !== undefined ? current() : null
       const prior = row?.milestone
+      if (prior?.archived && action !== 'reopen' && action !== 'remove')
+        throw new HttpError(409, 'Restore the archived milestone before editing it.')
       let milestone: Milestone | null
       if (action === 'save') {
         if (!prior && input.version != null) throw changed()
@@ -253,7 +263,12 @@ export function registerMilestones(router: Router, deps: Deps): () => Promise<vo
       } else {
         if (!prior) throw new HttpError(422, 'Choose a saved milestone.')
         if (action === 'remove') milestone = null
-        else if (action === 'complete' || action === 'reopen') {
+        else if (action === 'archive')
+          milestone = { ...prior, archived: true, version: randomUUID() }
+        else if (action === 'reopen' && prior.archived) {
+          milestone = { ...prior, version: randomUUID() }
+          delete milestone.archived
+        } else if (action === 'complete' || action === 'reopen') {
           milestone = { ...prior, done: action === 'complete', version: randomUUID() }
           if (!milestone.done) delete milestone.review
         } else if (action === 'review') {

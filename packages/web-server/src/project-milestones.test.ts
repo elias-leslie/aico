@@ -4,7 +4,12 @@ import type { AskPort } from '@aico/notify'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebStore } from './db'
 import { Router } from './http'
-import { type Milestone, projectMilestones, registerMilestones } from './project-milestones'
+import {
+  applyTimelineChange,
+  type Milestone,
+  projectMilestones,
+  registerMilestones,
+} from './project-milestones'
 import type { RequestUser } from './users'
 
 const milestone = {
@@ -110,6 +115,44 @@ it('records a historical completion in one save without sending a late reminder'
   expect(saved.done).toBe(true)
   const edited = await act('save', { ...saved, title: 'Launch', done: false })
   expect(edited.done).toBe(true)
+  await due()
+  expect(create).not.toHaveBeenCalled()
+})
+
+it('archives unfinished work without losing private notes or the assessment, and withdraws reminders', async () => {
+  const { act, call, at, close, create, due, store, review } = fixture()
+  const saved = await act('save', milestone)
+  const checked = await act('review', saved)
+  at('2026-12-15')
+  await due()
+  expect((await call('archive', saved)).status).toBe(409)
+  expect((await call('archive', checked, 'app', true)).status).toBe(403)
+  const archived = await act('archive', checked)
+  expect(archived).toEqual({ ...checked, version: expect.any(String), archived: true })
+  expect(archived.version).not.toBe(checked.version)
+  expect(archived.done).toBe(false)
+  expect(close).toHaveBeenCalledWith('ask-1', 'withdraw')
+  expect((await call()).milestones).toEqual([archived])
+  expect(projectMilestones(store, 'app')).toEqual([])
+  expect(() => applyTimelineChange(store, 'app', saved.id, 'Updated', null)).toThrow()
+  for (const action of ['save', 'review', 'complete'])
+    expect((await call(action, archived)).status).toBe(409)
+  expect(review).toHaveBeenCalledTimes(1)
+  at('2026-12-17')
+  await due()
+  expect(create).toHaveBeenCalledTimes(1)
+  const restored = await act('reopen', archived)
+  expect(restored).toEqual({ ...checked, version: expect.any(String) })
+  expect(projectMilestones(store, 'app')).toEqual([restored])
+  await due()
+  expect(create).toHaveBeenCalledTimes(2)
+})
+
+it('restores completed milestones without turning them into open work', async () => {
+  const { act, create, due } = fixture()
+  const done = await act('save', { ...milestone, done: true, target: '2026-12-13' })
+  const restored = await act('reopen', await act('archive', done))
+  expect(restored).toEqual({ ...done, version: expect.any(String) })
   await due()
   expect(create).not.toHaveBeenCalled()
 })

@@ -223,6 +223,30 @@ it('uses current versions for completion, reopening and removal', async () => {
     [{ action: 'remove', milestone: { id: 'pilot', version: 'three' } }],
   ])
 })
+it('moves an unfinished milestone off the timeline and keeps its details under Archived', async () => {
+  const { post } = show()
+  post
+    .mockReturnValueOnce(result([{ ...pilot, archived: true, version: 'two' }]))
+    .mockReturnValueOnce(result([{ ...pilot, version: 'three' }]))
+  fireEvent.click(await screen.findByRole('button', { name: /Pilot launch/ }))
+  fireEvent.click(button('Archive'))
+  const archive = await screen.findByText('Archived · 1')
+  expect(archive.closest('details')).not.toHaveAttribute('open')
+  expect(screen.queryByText(/Completed milestones/)).toBeNull()
+  expect(screen.queryByRole('slider')).toBeNull()
+  fireEvent.click(archive)
+  fireEvent.click(button(/Pilot launch/))
+  expect(screen.getByText(pilot.scope)).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Check readiness' })).toBeNull()
+  fireEvent.click(button('Restore'))
+  expect(
+    await screen.findByRole('slider', { name: 'Move Pilot launch' }),
+  ).toBeVisible()
+  expect(post.mock.calls).toEqual([
+    [{ action: 'archive', milestone: { id: 'pilot', version: 'one' } }],
+    [{ action: 'reopen', milestone: { id: 'pilot', version: 'two' } }],
+  ])
+})
 it('preserves a draft when another edit wins a version conflict', async () => {
   const records = [pilot]
   const { post } = show(records)
