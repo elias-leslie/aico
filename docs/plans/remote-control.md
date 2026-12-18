@@ -13,3 +13,7 @@ The normal launch sequence is **New session → Runs on → Agent or Shell → P
 On December 17, the primary and standby served the updated build. The primary launched a SeeYouSunday shell on the standby. The remote CLI attached to that same shell. A separate shell kept its state through detach and resume. Both test shells ended. The Mac guest's tunnel presented the expected TLS key, and its authenticated roster showed the VM first and the hosted backup second. This verifies transport and placement preferences. An end-to-end session on the Mac guest still requires a verified management handshake.
 
 The project delivery configuration uses the guest’s existing GitHub CLI sign-in for the reviewed personal preview. Check it against the [delivery policy](../collab/delivery.md) independently of shell availability. Preserve live sessions during signed updates and leave personal agent sign-ins alone.
+
+## December 18 follow-up
+
+Check the Mac VM’s connection from the hub and identify where enrollment stops. Verify the actual target, project, installed tools, records and update status without disturbing open terminals. Show whether each sidebar session accepts input, offers Join or permits watching only. Distinguish the installed app, its signed update feed, tool upgrades and the connection to other machines. Test the access transitions and update states, deploy through the managed service and check the live routes. Have Gemini review the results independently and record any outstanding field checks.

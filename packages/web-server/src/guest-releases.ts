@@ -1,0 +1,204 @@
+// A collaborator's own VM can be updated from the shared hub. A session Join,
+// a hosted fallback or an invitation alone does not establish VM ownership.
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { promisify } from 'node:util'
+import { execArgv } from '@aico/fleet/exec'
+import { controlSocketPath } from '@aico/tether-client/term'
+import type { AicoReleaseOp, AicoReleaseStatus } from './collab-release'
+import type { CollabInviteRow } from './db'
+import { objectBody, type RequestContext, type Router } from './http'
+import type { SharingRoster } from './machine-sharing'
+import { HttpError } from './tether'
+import { canAccessHost, canCollaboratorInteractOnHost, type UserDirectory } from './users'
+
+const base = '/api/collab/my-releases'
+const actions = ['check', 'update', 'install-when-idle', 'cancel-install'] as const
+type Action = (typeof actions)[number]
+type Invite = Pick<CollabInviteRow, 'status' | 'email' | 'enrolled_device'>
+type Guest = { host: string; ownerHash: string; action?: Action; digest?: string }
+type Dependencies = {
+  invites: () => Invite[]
+  roster: () => Promise<SharingRoster>
+  resolve: UserDirectory['resolve']
+  run?: (guest: Guest) => Promise<unknown>
+}
+
+// Use the guest's existing detached updater. Check its *own* owner on every
+// request, before contacting the local service. No shell, proxy settings,
+// redirects, arbitrary URL, credentials or user-supplied command arguments.
+const guestRequest = `
+import hashlib,http.client,json,pathlib,socket,sys
+host,owner,action,digest=sys.argv[1:]
+config=pathlib.Path.home()/".config/aico"
+users=json.loads((config/"users.json").read_text())["users"]
+if socket.gethostname().split(".")[0].lower() not in (host,"lima-"+host) or not any(
+    u["role"]=="owner" and hashlib.sha256(u["email"].strip().lower().encode()).hexdigest()==owner
+    for u in users):
+    print('{"status":403}')
+    sys.exit()
+port=json.loads((config/"identity.json").read_text())["runtime"]["backend_port"]
+client=http.client.HTTPConnection("127.0.0.1",port)
+path="/api/collab/release"
+if action:
+    client.request("POST",path+"/"+action,json.dumps({"digest":digest} if digest else {}),
+                   {"Content-Type":"application/json"})
+else:
+    client.request("GET",path)
+response=client.getresponse()
+print(json.dumps({"status":response.status,"data":json.load(response) if response.status<300 else None}))
+`
+
+async function runGuest({ host, ownerHash, action, digest }: Guest) {
+  const [bin, ...args] = execArgv(controlSocketPath(host), [
+    '/usr/bin/python3',
+    '-I',
+    '-c',
+    guestRequest,
+    host,
+    ownerHash,
+    action ?? '',
+    digest ?? '',
+  ])
+  if (!bin) throw new Error('Missing Fleet client')
+  const { stdout } = await promisify(execFile)(bin, args, { maxBuffer: 1 << 20 })
+  return JSON.parse(stdout) as unknown
+}
+
+function operation(op: AicoReleaseOp | null) {
+  if (!op) return null
+  const { id, action, status, startedAt, finishedAt } = op
+  return { id, action, status, startedAt, finishedAt }
+}
+
+function summary(data: AicoReleaseStatus) {
+  if (
+    data.installKind !== 'collab-guest' ||
+    !Number.isInteger(data.busySessions) ||
+    data.busySessions < 0
+  )
+    throw new HttpError(502, 'This machine did not report its Aico version.')
+  const {
+    platform,
+    source,
+    enabled,
+    mode,
+    state,
+    installed,
+    installedSequence,
+    installedCommit,
+    available,
+    availableCommit,
+    availableDigest,
+    checkedAt,
+    busySessions,
+    queuedInstall,
+    activeOp,
+  } = data
+  return {
+    platform,
+    source,
+    enabled,
+    mode,
+    state,
+    installed,
+    installedSequence,
+    installedCommit,
+    available,
+    availableCommit,
+    availableDigest,
+    checkedAt,
+    busySessions,
+    queuedInstall: queuedInstall ? { id: queuedInstall.id, digest: queuedInstall.digest } : null,
+    activeOp: operation(activeOp),
+  }
+}
+
+export function registerGuestReleases(router: Router, d: Dependencies) {
+  const owned = ({ user }: RequestContext) => {
+    if (!user?.multiUser || user.role !== 'collaborator' || !user.email) return []
+    const live = d.resolve({ viaCloudflare: true, email: user.email })
+    if (
+      !live.ok ||
+      live.user.role !== 'collaborator' ||
+      !live.user.permissions.linkPeerHub ||
+      !live.user.permissions.interactiveTerminals
+    )
+      return []
+    const hosts = new Set<string>()
+    for (const invite of d.invites()) {
+      if (
+        invite.status === 'revoked' ||
+        invite.status === 'pending' ||
+        !invite.enrolled_device ||
+        invite.email.toLowerCase() !== user.email.toLowerCase()
+      )
+        continue
+      const host = 'collab-' + invite.enrolled_device
+      if (
+        /^collab-[a-z0-9][a-z0-9-]{0,24}$/.test(host) &&
+        canAccessHost(live.user, host) &&
+        canCollaboratorInteractOnHost(live.user, host)
+      )
+        hosts.add(host)
+    }
+    return [...hosts]
+  }
+  const call = async (ctx: RequestContext, action?: Action) => {
+    const host = ctx.params.host
+    const email = ctx.user?.email?.toLowerCase()
+    if (!email || !host || !owned(ctx).includes(host))
+      throw new HttpError(403, 'Choose your own linked VM.')
+    const digest = action && action !== 'check' ? objectBody(await ctx.body()).digest : undefined
+    if (
+      action &&
+      action !== 'check' &&
+      (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))
+    )
+      throw new HttpError(422, 'Choose a verified release first.')
+    const roster = await d.roster()
+    const matches = roster.items.filter((p) => p.name === host)
+    const peer = matches[0] as
+      | (SharingRoster['items'][number] & { peerHub?: boolean; control?: string })
+      | undefined
+    if (
+      matches.length !== 1 ||
+      !peer?.peerHub ||
+      peer.control !== controlSocketPath(host) ||
+      peer.state !== 'connected' ||
+      !(peer.hostname === host || peer.hostname === 'lima-' + host) ||
+      !/^[a-f0-9]{64}$/.test(peer.machineFingerprint ?? '') ||
+      !/^[a-f0-9]{64}$/.test(roster.machineFingerprint ?? '') ||
+      peer.machineFingerprint === roster.machineFingerprint
+    )
+      throw new HttpError(409, 'Your VM is not connected to this hub. Check My machines.')
+    if (!owned(ctx).includes(host)) throw new HttpError(403, 'Access to this VM changed.')
+    const ownerHash = createHash('sha256').update(email).digest('hex')
+    try {
+      const result = (await (d.run ?? runGuest)({
+        host,
+        ownerHash,
+        action,
+        digest: typeof digest === 'string' ? digest : undefined,
+      })) as { status: number; data: AicoReleaseStatus & { op: AicoReleaseOp } }
+      if (!owned(ctx).includes(host) || result.status === 403)
+        throw new HttpError(403, 'Only this VM’s owner can manage its updates.')
+      if (result.status === 409 || result.status === 422)
+        throw new HttpError(
+          result.status,
+          'Check the current release and active sessions before trying again.',
+        )
+      if (![200, 202].includes(result.status) || !result.data) throw new Error()
+      if (!action) return summary(result.data)
+      if (!result.data.op || result.data.op.action !== action) throw new Error()
+      return { op: operation(result.data.op) }
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(502, 'Could not confirm the update status. Refresh before trying again.')
+    }
+  }
+  router.on('GET', base, (ctx) => ({ hosts: owned(ctx) }), { collaborator: true })
+  router.on('GET', base + '/:host', (ctx) => call(ctx), { collaborator: true })
+  for (const action of actions)
+    router.on('POST', base + '/:host/' + action, (ctx) => call(ctx, action), { collaborator: true })
+}

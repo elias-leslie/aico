@@ -44,6 +44,7 @@ import {
   normalizePersonId,
 } from './collab-state-sync'
 import type { CollabInviteRow, WebStore } from './db'
+import { registerGuestReleases } from './guest-releases'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import type { SharingRoster } from './machine-sharing'
 import { registerMaintenance } from './maintenance'
@@ -827,6 +828,13 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       .sort((a, b) => a.name.localeCompare(b.name))
 
   const roster = options.tether?.hostRoster?.bind(options.tether)
+  if (roster && !options.standby) {
+    registerGuestReleases(router, {
+      invites: () => store.listCollabInvites(),
+      roster: () => roster({ machineFingerprints: true }),
+      resolve: users.resolve.bind(users),
+    })
+  }
   if (options.standby)
     router.on(
       'GET',
