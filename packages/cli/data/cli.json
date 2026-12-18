@@ -155,7 +155,7 @@
         ["roadmap", "alias for plan"],
         ["timeline", "page through the project's commit history by day"],
         ["time", "inspect project time and evidence, correct a note or log a nonbillable draft"],
-        ["team", "read project Team chat and coordinate shared work"],
+        ["team", "read Team chat, manage threads, requests and references, coordinate shared work"],
         ["nightly", "the nightly full gate and live checks"],
         ["snapshots", "Btrfs work points of a project: take, list, restore"]
       ]

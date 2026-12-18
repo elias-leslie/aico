@@ -191,9 +191,10 @@ export function answeredAsks(
 }
 
 export function useOwnerAsks() {
+  const enabled = useOwnerQueries()
   const query = useQuery({
     queryKey: ASKS_KEY,
-    enabled: useOwnerQueries(),
+    enabled,
     queryFn: ({ signal }) =>
       apiFetch<unknown>('/api/asks', { signal, cache: 'no-store' }).then(
         parseAsks,
@@ -202,27 +203,29 @@ export function useOwnerAsks() {
     refetchOnWindowFocus: true,
   })
   return {
-    asks: query.data ?? [],
+    // A disabled observer can still read a previous viewer's cached data.
+    asks: enabled ? (query.data ?? []) : [],
     /** The list has been read at least once (an empty list is a known zero). */
-    known: query.data !== undefined,
+    known: enabled && query.data !== undefined,
     isLoading: query.isLoading,
-    isError: query.isError && !query.data,
+    isError: enabled && query.isError && !query.data,
     refetch: query.refetch,
   }
 }
 
 export function useApprovals() {
+  const enabled = useOwnerQueries()
   const query = useQuery({
     queryKey: APPROVALS_KEY,
-    enabled: useOwnerQueries(),
+    enabled,
     queryFn: ({ signal }) =>
       apiFetch<Approvals>('/api/approvals', { signal, cache: 'no-store' }),
     refetchInterval: POLL_MS,
     refetchOnWindowFocus: true,
   })
   return {
-    approvals: query.data ?? null,
-    known: query.data !== undefined,
+    approvals: enabled ? (query.data ?? null) : null,
+    known: enabled && query.data !== undefined,
     isLoading: query.isLoading,
   }
 }

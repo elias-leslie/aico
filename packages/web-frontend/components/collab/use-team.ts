@@ -9,6 +9,7 @@ import {
   teamAction,
   teamProjects,
 } from '@/lib/api/project-team'
+import type { PlanDiscussion } from '@/lib/api/team-threads'
 import { isPermanentRefusal } from '@/lib/api-fetch'
 
 const EMPTY_TEAM_PROJECTS: TeamProject[] = []
@@ -30,10 +31,16 @@ export type TeamAct = (
 export function teamWindowHref(
   projectId?: string | null,
   topic?: string,
+  discussion?: PlanDiscussion,
 ): string {
   if (!projectId) return '/team'
   const params = new URLSearchParams({ project: projectId })
   if (topic) params.set('topic', topic)
+  if (discussion?.action === 'thread') params.set('thread', discussion.id)
+  else if (discussion) {
+    params.set('plan', discussion.plan)
+    if (discussion.action !== 'plan') params.set('action', discussion.action)
+  }
   return `/team?${params}`
 }
 
@@ -41,12 +48,13 @@ export function teamWindowHref(
 export function openTeamWindow(
   projectId?: string | null,
   topic?: string,
+  discussion?: PlanDiscussion,
 ): boolean {
   try {
     // A URL passed to open reloads an existing named window and clears its drafts.
     const popup = window.open('', TEAM_WINDOW, TEAM_WINDOW_FEATURES)
     if (!popup || popup === window || popup.closed) return false
-    const href = teamWindowHref(projectId, topic)
+    const href = teamWindowHref(projectId, topic, discussion)
     if (popup.location.pathname.replace(/\/$/, '') !== '/team') {
       popup.location.replace(href)
     } else if (projectId) {
@@ -54,7 +62,7 @@ export function openTeamWindow(
       const projectChanged = current.get('project') !== projectId
       const topicChanged =
         topic !== undefined && (current.get('topic') ?? '') !== topic
-      if (projectChanged || topicChanged) {
+      if (projectChanged || topicChanged || discussion) {
         // The App Router reflects this change in useSearchParams without a reload.
         popup.history.replaceState(null, '', href)
       }
@@ -220,6 +228,15 @@ export function useProjectPresence(
     gcTime: 0,
   })
   const room = isPermanentRefusal(query.error) ? undefined : query.data?.roomId
+  const revision = query.data?.revision
+  const previous = useRef<string>(undefined)
+  useEffect(() => {
+    if (previous.current && revision && previous.current !== revision) {
+      void client.invalidateQueries({ queryKey: ['team-threads', project] })
+      void client.invalidateQueries({ queryKey: ['team-requests'] })
+    }
+    previous.current = revision
+  }, [client, project, revision])
   useEffect(() => {
     if (!project || !room || !visible || typeof EventSource !== 'function')
       return

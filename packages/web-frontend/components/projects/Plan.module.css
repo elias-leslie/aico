@@ -53,6 +53,7 @@
   font-weight: 400;
 }
 .plan :focus-visible,
+.plan [data-item]:focus,
 .editor :focus-visible {
   outline: 2px solid var(--beacon);
   outline-offset: -2px;
@@ -167,21 +168,21 @@
 .phase {
   padding: 6px 0 4px;
 }
-.phase button[aria-expanded],
+.phase > button[aria-expanded],
 .plan .toggle {
   width: 100%;
   justify-content: flex-start;
   text-align: left;
   padding: 4px 2px;
 }
-.phase button[aria-expanded] {
+.phase > button[aria-expanded] {
   font-size: 16px;
 }
-.phase button[aria-expanded] small {
+.phase > button[aria-expanded] small {
   margin-left: auto;
   white-space: nowrap;
 }
-.phase svg {
+.phase > button svg {
   color: var(--beacon);
   flex: none;
 }
@@ -220,6 +221,49 @@
 }
 .row + .row {
   border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+}
+.discussion,
+.discussActions {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  margin: -8px 0 4px -3px;
+  min-width: 0;
+  color: var(--beacon);
+  font-size: 13px;
+}
+.discussion :is(button, a) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+  gap: 6px;
+  padding: 0 6px;
+  font-weight: 600;
+  border-radius: 8px;
+}
+.discussion button[aria-expanded] {
+  color: var(--muted);
+  font-weight: 400;
+}
+.discussion a:hover {
+  background: var(--wash);
+}
+.thread,
+.refs,
+.discussActions {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 0;
+}
+.thread svg {
+  flex: none;
+}
+.thread span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .plan .check {
   padding: 0;

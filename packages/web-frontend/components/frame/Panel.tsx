@@ -14,7 +14,7 @@ import { SidebarFooter } from './SidebarFooter'
 
 /** The left side's Panel, top to bottom:
  * - Top bar: [ + ] New session + global Search (Alt+K).
- * - Unified scroll list: Needs you (top group, owner only) + Projects (heading links to /projects).
+ * - Unified scroll list: personal Needs you + Projects (heading links to /projects).
  * - Pinned footer: [System•] [Changes] [History] [Usage] [Settings] (+ P4a update slot) for owner,
  *   or [Changes] + subtle Collaborator badge for collaborators.
  * On a phone Settings opens as a page inside the sheet, with Back. */
@@ -55,14 +55,12 @@ export function Panel({
         onNewSession={startNewSession}
       />
       <div className={styles.scroll}>
-        {!auth.isCollaborator && (
-          <NeedsYouSection
-            onListVisibleChange={setNeedsListVisible}
-            slots={slots}
-            currentId={currentId}
-            onSelect={onSelect}
-          />
-        )}
+        <NeedsYouSection
+          onListVisibleChange={setNeedsListVisible}
+          slots={slots}
+          currentId={currentId}
+          onSelect={onSelect}
+        />
         <ProjectsSection
           slots={slots}
           currentId={currentId}

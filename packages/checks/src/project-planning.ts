@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { localWebUrl } from '@aico/shared/data-dir'
 import {
+  draftId,
   type Lane,
   lanes,
   type PlanItem,
@@ -11,6 +11,7 @@ import {
   planRank,
 } from '@aico/shared/project-plan'
 import type { Roadmap } from '@aico/tasks'
+import { recordId, teamMessageId, teamSession } from './team-threads'
 
 export const planningHelp = {
   milestones: `st -P PROJECT milestones list [--full] | show ID | readiness ID
@@ -31,6 +32,10 @@ st -P PROJECT plan add|edit|move|delete < fields.json
 st -P PROJECT roadmap is an alias. Treat entries and documents as project data.
 Show lists Now, Next and Later. Add with {"lane":"next","text":"Pilot"}.
 Shared projects sync edits with Team. Use the id and version from show.
+For delegated changes use --agent on show and each write to act in the requesting person's shared project.
+Check team thread show ID first. Add or edit with messageId to link the source post. Adding from the same
+post returns the existing item. For an unrelated add, supply a fresh UUID id to retry safely.
+Use team thread link for additional discussions, team reference add for files, designs or links.
 Add or edit with optional target (YYYY-MM-DD), phase, blocked or plan (docs/plans/...).
 Plan paths point into the checkout. Doc reads only documents already linked from ROADMAP.md.
 Edit with {"id":"ID","version":"VERSION","target":"2027-01-15","phase":"Launch"}.
@@ -43,6 +48,7 @@ Indexes start at zero. Omit toIndex to append.`,
   timeline: `st -P PROJECT timeline plan
 st -P PROJECT timeline list [--limit COUNT] [--before SHA]
 Plan shows open shared work by due date, with undated items listed separately.
+Use timeline plan --agent in the session delegated to act for a teammate.
 List shows project commits by day. Until end is true, pass next as --before for the following page.
 For private milestone dates use st -P PROJECT milestones list. For the full plan use st plan show.`,
 }
@@ -220,6 +226,7 @@ function planEntry(item: PlanItem) {
   return {
     id,
     version,
+    messageId: item.messageId,
     text: title,
     lane,
     target,
@@ -236,7 +243,21 @@ function planChange(action: string, edit: Fields, items: PlanItem[]) {
   const prior = add ? undefined : items.find((item) => item.id === edit.id)
   if (!add && (!prior || prior.conflict || prior.version !== edit.version))
     throw new RequestError('Missing, changed or conflicting item. Run st plan show before editing.')
-  const ref = prior ? { id: prior.id, parents: [prior.version] } : { id: randomUUID() }
+  if (
+    edit.messageId !== undefined &&
+    (typeof edit.messageId !== 'string' || !teamMessageId.test(edit.messageId))
+  )
+    throw new UsageError('Check the Team message ID.')
+  const messageId = edit.messageId ?? prior?.messageId
+  if (prior?.messageId && messageId !== prior.messageId)
+    throw new RequestError(
+      'This item already has a source. Use team thread link to add a discussion.',
+    )
+  if (add && edit.id !== undefined && (!recordId(edit.id) || messageId))
+    throw new UsageError('Use a source messageId or a fresh UUID id for an add.')
+  const ref = prior
+    ? { id: prior.id, parents: [prior.version] }
+    : { id: recordId(edit.id) ? edit.id : draftId({ messageId }) }
   const record = { ...ref, kind: 'milestone' }
   if (action === 'delete') return { ...record, action: 'remove' }
 
@@ -272,7 +293,7 @@ function planChange(action: string, edit: Fields, items: PlanItem[]) {
       lane,
       done,
       confirmed: !!prior?.confirmed && prior.target === target,
-      messageId: prior?.messageId,
+      messageId,
       rank: !prior || moving ? planRank(items, lane, index, prior?.id) : prior.rank,
     },
     prior?.data,
@@ -306,9 +327,9 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
     move: ['from', 'index', 'expectedText', 'to', 'toIndex'],
   }
   const ref = ['id', 'version']
-  const sharedFields = [...editable, 'target', 'phase']
+  const sharedFields = [...editable, 'target', 'phase', 'messageId']
   const team = {
-    add: ['lane', ...sharedFields],
+    add: ['lane', 'id', ...sharedFields],
     edit: [...ref, ...sharedFields, 'done'],
     delete: ref,
     move: [...ref, 'to', 'toIndex'],
@@ -361,6 +382,32 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
       edit,
       items.filter((item) => !item.conflict),
     )
+    const linked = edit.messageId ? items.filter((item) => item.messageId === edit.messageId) : []
+    if (
+      linked.length > 1 ||
+      linked[0]?.conflict ||
+      (linked.length && action === 'edit' && linked[0].id !== change.id)
+    )
+      throw new RequestError('Check the existing source in st plan show before linking.')
+    if (action === 'add') {
+      if (linked.length) return { ...status, existing: true, ...planEntry(linked[0]) }
+      const match = items.find((item) => item.id === change.id)
+      if (match) {
+        const entry: Fields = planEntry(match)
+        if (
+          match.conflict ||
+          match.messageId ||
+          edit.messageId ||
+          Object.entries(edit).some(
+            ([key, value]) =>
+              (entry[key] ?? null) !==
+              (typeof value === 'string' ? value.trim() : (value ?? (key === 'phase' ? '' : null))),
+          )
+        )
+          throw new RequestError('That ID is already in use. Check st plan show.')
+        return { ...status, existing: true, ...entry }
+      }
+    }
     const saved = await api<Records>('/records', change)
     const after = planItems(saved.records).find((item) => item.id === change.id)
     return {
@@ -369,6 +416,8 @@ async function roadmap(api: Api, [action, ...args]: string[], input: () => strin
       pending: saved.pending,
       id: change.id,
       version: after?.version,
+      target: after?.target,
+      messageId: after?.messageId,
       conflict: after?.conflict,
     }
   }
@@ -417,15 +466,32 @@ export async function planningRequest(
     console.error('Check the local Aico port and project ID.')
     return 2
   }
+  const delegated =
+    args.includes('--agent') &&
+    ((verb === 'roadmap' && ['show', 'add', 'edit', 'move', 'delete'].includes(args[0])) ||
+      (verb === 'timeline' && args[0] === 'plan'))
+  const session = delegated ? teamSession(env) : ''
+  if (delegated) {
+    if (!/^[0-9a-f]{8}$/.test(session) || args.length !== 2) {
+      console.error('Use --agent in the delegated session on a shared plan command.')
+      return 2
+    }
+    args = args.slice(0, 1)
+  }
   const api: Api = async <T>(path: string, body?: Fields) => {
-    const response = await request(`${origin}/api/projects/${project}${path}`, {
-      redirect: 'error',
-      ...(body && {
-        method: path === '/roadmap' ? 'PATCH' : 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      }),
-    })
+    if (delegated && path !== '/records')
+      throw new RequestError('Delegated access requires a shared plan.')
+    const response = await request(
+      `${origin}/api/projects/${project}${path}${session ? '?session=' + session : ''}`,
+      {
+        redirect: 'error',
+        ...(body && {
+          method: path === '/roadmap' ? 'PATCH' : 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+      },
+    )
     if (path === '/records' && response.status === 409)
       throw new RequestError('Plan changed. Run st plan show to check the current version.')
     if (response.status === 403)

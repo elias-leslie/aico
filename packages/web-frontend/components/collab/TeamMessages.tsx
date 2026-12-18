@@ -1,5 +1,6 @@
 'use client'
 
+import type { TeamThread } from '@aico/shared/team-threads'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
   ArrowDown,
@@ -9,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   Maximize2,
+  MessagesSquare,
   Search,
   X,
 } from 'lucide-react'
@@ -46,7 +48,9 @@ import {
   type SharedReview,
 } from './TeamReviewData'
 import { TeamReviewCard } from './TeamReviewViewer'
+import type { ThreadEntry } from './TeamThreads'
 import { splitTopic } from './TeamTopics'
+import { replyCount } from './ThreadList'
 import { formatFileSize, isPreviewableImageType } from './team-clipboard'
 
 const delivery = {
@@ -390,6 +394,7 @@ export function TeamMessages({
   visible,
   read,
   plan,
+  threads,
   reply,
   addPin,
   revise,
@@ -397,8 +402,13 @@ export function TeamMessages({
   searching,
   closeSearch,
 }: {
+  threads?: {
+    byMessage: ReadonlyMap<string, TeamThread>
+    canStart: boolean
+    open: (entry: ThreadEntry) => void
+  }
   plan?: {
-    open: (request: PlanRequest) => void
+    open: (request?: PlanRequest, focusItem?: string) => void
     compact: boolean
     canAdd: boolean
     linked: ReadonlySet<string>
@@ -823,9 +833,13 @@ export function TeamMessages({
             const mine = message.author === team.me
             const { topic: subject } = message.subject
             const { prose: text, version, pins } = message.review
-            const linked = plan?.linked.has(message.id)
+            const thread = threads?.byMessage.get(message.id)
+            const exact = plan?.linked.has(message.id)
+            const linked = plan && (exact || thread?.planIds[0])
             const openPlan = () =>
-              plan?.open({ messageId: message.id, title: planTitle(text) })
+              typeof linked === 'string'
+                ? plan?.open(undefined, linked)
+                : plan?.open({ messageId: message.id, title: planTitle(text) })
             const versions =
               version &&
               reviews.versions.get(JSON.stringify([subject, version.id]))
@@ -993,6 +1007,29 @@ export function TeamMessages({
                     ))}
                     {remoteFiles && remoteFiles.count > 0 && (
                       <RemoteFiles files={remoteFiles} />
+                    )}
+                    {threads && (thread || threads.canStart) && (
+                      <button
+                        type="button"
+                        className={styles.planLink}
+                        data-start={!thread}
+                        onClick={() =>
+                          threads.open(
+                            thread
+                              ? { action: 'thread', id: thread.id }
+                              : { action: 'start', message },
+                          )
+                        }
+                      >
+                        <MessagesSquare size={15} aria-hidden />
+                        {!thread
+                          ? 'Start thread'
+                          : thread.settled
+                            ? 'Settled thread'
+                            : thread.replies.length
+                              ? replyCount(thread.replies.length) + ' in thread'
+                              : 'View thread'}
+                      </button>
                     )}
                     {linked && (
                       <button

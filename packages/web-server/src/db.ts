@@ -457,6 +457,8 @@ CREATE TABLE IF NOT EXISTS project_records (
 CREATE INDEX IF NOT EXISTS project_records_message_id
   ON project_records(scope, json_extract(document, '$.change.id'))
   WHERE json_extract(document, '$.change.kind') = 'message';
+CREATE INDEX IF NOT EXISTS project_records_nonchat ON project_records(scope)
+  WHERE json_extract(document, '$.change.kind')!='message';
 CREATE INDEX IF NOT EXISTS project_records_activity
   ON project_records(scope, state, json_extract(document, '$.change.at') DESC);
 
@@ -2686,6 +2688,40 @@ export class WebStore {
       .all(scope) as unknown as ProjectRecordRow[]
   }
 
+  // Refresh links on arrival of either discussion metadata or Plan edits.
+  // Signed clocks can differ between hubs.
+  teamThreadRevision(scope: string) {
+    return this.db
+      .prepare(`SELECT max(rowid) AS revision FROM project_records WHERE scope=?
+        AND json_extract(document, '$.change.kind')!='message'`)
+      .get(scope)?.revision
+  }
+
+  teamThreadEvents(scope: string) {
+    return this.db
+      .prepare(`SELECT version,document FROM project_records WHERE scope=?
+        AND json_extract(document, '$.change.kind')!='message'
+        AND json_extract(document, '$.change.kind')='comment'
+        AND json_extract(document, '$.change.data.source')='team-thread'`)
+      .all(scope) as unknown as Pick<ProjectRecordRow, 'version' | 'document'>[]
+  }
+
+  teamFilePost(scope: string, id: string) {
+    const row = this.db
+      .prepare(`SELECT m.id FROM team_messages AS m, json_each(m.data,'$.local') AS f
+        WHERE m.scope=? AND m.version IS NOT NULL AND json_extract(f.value,'$.id')=? LIMIT 1`)
+      .get(scope, id)
+    return row?.id as string | undefined
+  }
+
+  teamSharedPost(scope: string, id: string) {
+    return this.db
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,p.state,0 AS unread
+      FROM team_messages AS m JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
+      WHERE m.scope=? AND m.id=?`)
+      .get(scope, id) as (TeamMessageView & { unread: number }) | undefined
+  }
+
   // Record timestamps are the signed change times, not transfer receipts.
   // The expression index lets each poll count just the queue and look up
   // the two newest changes without parsing every signed record again.
@@ -2733,7 +2769,7 @@ export class WebStore {
     prepare: (rows: ProjectRecordRow[]) => ProjectRecordRow | null,
   ) {
     this.transaction(() => {
-      this.insertProjectRecord(scope, prepare(this.projectRecords(scope)))
+      this.insertProjectRecord(scope, prepare(this.projectRecords(scope, 'records')))
     })
   }
 

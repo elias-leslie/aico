@@ -4,6 +4,10 @@ import { openNeedsYou } from '@/lib/frame/needs-you-request'
 import type { Approvals, OwnerAsk } from '@/lib/hooks/use-asks'
 import { NeedsYouLauncher, NeedsYouPage, NeedsYouSection } from './NeedsYou'
 
+vi.mock('@/lib/hooks/use-team-requests', () => ({
+  useTeamRequests: () => ({ requests: [], known: true }),
+}))
+
 const state = vi.hoisted(() => ({
   asks: [] as OwnerAsk[],
   isLoading: false,

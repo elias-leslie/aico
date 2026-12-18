@@ -1,5 +1,12 @@
 import { expect, it } from 'vitest'
-import { planData, planItems, planMeta, planRank } from './project-plan'
+import { draftId, planData, planItems, planMeta, planRank } from './project-plan'
+
+it('gives an exact source the same Plan id on each hub while keeping unrelated drafts separate', () => {
+  const hash = 'a'.repeat(64)
+  expect(draftId({ messageId: hash })).toBe('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+  expect(draftId({ source: 'roadmap:' + hash })).toBe(draftId({ messageId: hash }))
+  expect(draftId({})).not.toBe(draftId({}))
+})
 
 const legacy = { title: 'Release', target: null, confirmed: false, done: false }
 const entry = (id: string, data: unknown) => ({

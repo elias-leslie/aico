@@ -1598,3 +1598,352 @@ it('shares a query-free discussion link in signed chat and opens it only for roo
   expect((await alpha.open(path, outsider)).status).toBe(403)
   expect((await alpha.open('/team/discussion/app/Launch%2Fplan/', editor)).status).toBe(422)
 })
+
+it('keeps one signed discussion across hubs and resolves requests separately from replies and settlement', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha'),
+    beta = await hub('beta')
+  const path = '/projects/app/team/threads'
+  const requests = '/team/requests'
+  const call = (body?: unknown, user = localOwner, status = 200) =>
+    alpha.request(body, user, status, path)
+  const source = (
+    await alpha.request(
+      { action: 'send', id: randomUUID(), text: 'Where should hours appear?' },
+      editor,
+    )
+  ).messages[0]
+  const start = {
+    action: 'start',
+    id: randomUUID(),
+    messageId: source.id,
+    requested: ['ali', 'beck'],
+  }
+  const first = await call(start)
+  expect(first.threads).toMatchObject([
+    { id: source.id, root: { author: 'ali', text: source.text }, requested: ['ali', 'beck'] },
+  ])
+  expect(await call(start)).toEqual(first)
+  expect((await alpha.request()).messages).toHaveLength(1)
+  await call({ ...start, requested: ['ali'] }, localOwner, 409)
+  await call(undefined, stranger, 403)
+  await call(start, reader, 403)
+  expect((await alpha.request(undefined, editor, 200, requests)).requests).toMatchObject([
+    { threadId: source.id, project: 'app' },
+  ])
+  expect((await alpha.request(undefined, localOwner, 200, requests)).requests).toEqual([])
+  const base = { threadId: source.id, version: first.threads[0].version }
+  const reply = await call(
+    { ...base, id: randomUUID(), action: 'reply', text: 'Which screen?' },
+    editor,
+  )
+  expect(reply.threads[0].requested).toHaveLength(2)
+  await call({ ...base, id: randomUUID(), action: 'settle', outcome: 'noted' }, localOwner, 409)
+  expect((await alpha.syncRecords()).records).toEqual([])
+  await beta.syncRecords()
+  expect((await beta.request(undefined, localOwner, 200, requests)).requests).toHaveLength(1)
+  const answer = {
+    ...base,
+    version: reply.threads[0].version,
+    id: randomUUID(),
+    action: 'answer',
+    text: 'The map.',
+  }
+  const result = await call(answer, editor)
+  expect(result.threads[0].requested).toEqual(['beck'])
+  expect((await alpha.request(undefined, editor, 200, requests)).requests).toHaveLength(0)
+  // The second person can answer offline. Neither response undoes the other.
+  await beta.request({ ...answer, id: randomUUID(), text: 'Agreed.' }, localOwner, 200, path)
+  await beta.syncRecords()
+  await alpha.syncRecords()
+  const [combined] = (await call()).threads
+  expect(combined.replies).toHaveLength(3)
+  expect(combined.requested).toEqual([])
+  const answerId = result.threads[0].replies[1].id
+  const settled = await call({
+    ...base,
+    version: combined.version,
+    id: randomUUID(),
+    action: 'settle',
+    outcome: 'answered',
+    answerId,
+  })
+  expect(settled.threads[0].settled).toMatchObject({ outcome: 'answered', answerId, by: 'alex' })
+  const reopen = await call({
+    ...base,
+    version: settled.threads[0].version,
+    id: randomUUID(),
+    action: 'reopen',
+  })
+  expect(reopen.threads[0]).toMatchObject({ requested: [], replies: combined.replies })
+  expect(reopen.threads[0].settled).toBeUndefined()
+})
+
+it('links current Plan records and original Team files without sharing private attachment bytes', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha'),
+    beta = await hub('beta')
+  const path = '/projects/app/team/threads'
+  const call = (body?: unknown, status = 200) => alpha.request(body, localOwner, status, path)
+  const form = new FormData()
+  form.append('file', new Blob(['photo']), 'map.png')
+  const file = await alpha.request(form, editor, 200, '/projects/app/team/files')
+  const reference = { kind: 'file', id: file.id }
+  const start = {
+    id: randomUUID(),
+    action: 'start',
+    text: 'Try this.',
+    references: [reference, { kind: 'link', url: 'https://example.org/mockup' }],
+  }
+  await call(start, 422)
+  expect((await call()).threads).toEqual([])
+  const first = await alpha.request(start, editor, 200, path)
+  expect(first.threads[0].references).toMatchObject([
+    { kind: 'file', title: 'map.png', available: true },
+    { kind: 'link' },
+  ])
+  const id = randomUUID()
+  await alpha.request(
+    {
+      action: 'save',
+      kind: 'milestone',
+      id,
+      data: { title: 'Check hours', target: '2027-01-01', done: false, confirmed: true },
+    },
+    localOwner,
+    200,
+    '/projects/app/records',
+  )
+  const [item] = (await call()).plans
+  const plan = { planId: id, planVersion: item.version }
+  // A second person can attach the existing file without uploading or reposting.
+  const add = await call({
+    ...plan,
+    action: 'reference',
+    references: [reference],
+    id: randomUUID(),
+  })
+  expect(add.plans[0].references).toMatchObject([
+    { title: 'map.png', fileId: file.id, author: 'ali' },
+  ])
+  expect((await alpha.request()).messages).toHaveLength(1)
+  const link = {
+    ...plan,
+    id: randomUUID(),
+    action: 'settle',
+    outcome: 'planned',
+    threadId: first.threadId,
+    version: first.threads[0].version,
+  }
+  await call({ ...link, planVersion: 'old' }, 409)
+  expect((await call()).threads[0].settled).toBeUndefined()
+  await call(link)
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  const remote = await beta.request(undefined, localOwner, 200, path)
+  expect(remote.threads[0]).toMatchObject({
+    planIds: [id],
+    settled: { outcome: 'planned' },
+    references: [{ kind: 'file', available: false }, { kind: 'link' }],
+  })
+  expect(remote.plans[0]).toMatchObject({ id, title: 'Check hours', target: '2027-01-01' })
+  expect(JSON.stringify(remote)).not.toContain('map.png')
+})
+
+it('delivers a Plan request once and attaches the authorized agent response after a decision', async () => {
+  const session = {
+    id: 'aabb1234',
+    projectId: 'app',
+    tool: 'codex',
+    generation: 'one',
+    available: true,
+    status: 'running',
+    visibility: 'owner',
+  } as SessionDescriptor & { visibility: string }
+  const transport = vi.fn(async (method: string, path: string) =>
+    method === 'GET' && path === '/v1/tools'
+      ? { body: { items: [{ slug: 'codex', deliveries: true }], defaultSlug: 'codex' } }
+      : { body: { id: '123456abcdef', sessionId: session.id } },
+  )
+  const agentTether: TeamAgentTether = {
+    getSession: async () => session,
+    hostRoster: async () => ({ hostname: 'alpha', items: [] }),
+    projects: async () => [{ id: 'app', name: 'App', root: '/fixture/app' }],
+    listSessions: async () => [session],
+    request: transport as unknown as TeamAgentTether['request'],
+  }
+  let verified = false
+  const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => verified })
+  const path = '/projects/app/team/threads'
+  const call = (body?: unknown, status = 200) => alpha.request(body, localOwner, status, path)
+  const id = randomUUID()
+  await alpha.request(
+    {
+      action: 'save',
+      kind: 'milestone',
+      id,
+      data: { title: 'Review hours', target: null, done: false, confirmed: false },
+    },
+    localOwner,
+    200,
+    '/projects/app/records',
+  )
+  const [item] = (await call()).plans
+  const ask = {
+    id: randomUUID(),
+    action: 'ask-agent',
+    text: 'Check this.',
+    mode: 'review',
+    target: { kind: 'session', id: session.id, generation: session.generation },
+    planId: id,
+    planVersion: item.version,
+  }
+  const form = new FormData()
+  form.append('file', new Blob(['Hours to check']), 'hours.txt')
+  const upload = await alpha.request(form, localOwner, 200, '/projects/app/team/files')
+  const resource = {
+    kind: 'design',
+    id: '012345abcdef',
+    host: 'alpha',
+    title: 'Preview',
+    updatedAt: '2026-12-10T09:00:00.000Z',
+  }
+  await call({
+    action: 'reference',
+    id: randomUUID(),
+    planId: id,
+    planVersion: item.version,
+    references: [{ kind: 'file', id: upload.id }, resource],
+  })
+  const snap = await call(ask)
+  await call(ask)
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
+  const read = { at: snap.threadId, session: session.id }
+  await alpha.request(read, localOwner, 403, '/projects/app/team/agent-read', 'POST')
+  await alpha.request(undefined, localOwner, 403, path + '?session=' + session.id)
+  const filePath = '/projects/app/team/files/' + upload.id + '?session=' + session.id
+  const planPath = '/projects/app/records?session=' + session.id
+  await alpha.request(undefined, localOwner, 403, filePath)
+  await alpha.request(undefined, localOwner, 403, planPath)
+  verified = true
+  expect(await alpha.request(undefined, localOwner, 200, filePath)).toBe('Hours to check')
+  const edit = await alpha.request(
+    {
+      action: 'save',
+      kind: 'milestone',
+      id,
+      parents: [item.version],
+      data: { title: 'Review hours', target: '2027-01-02', done: false, confirmed: false },
+    },
+    localOwner,
+    200,
+    planPath,
+    'POST',
+  )
+  const updated = edit.records[0].heads[0].version
+  expect(updated).not.toBe(item.version)
+  const context = (
+    await alpha.request(read, localOwner, 200, '/projects/app/team/agent-read', 'POST')
+  ).context
+  expect(context).toMatchObject({
+    roomId: snap.roomId,
+    thread: { id: read.at },
+    plans: [
+      {
+        id,
+        version: updated,
+        target: '2027-01-02',
+        references: expect.arrayContaining([
+          expect.objectContaining({ designId: resource.id, updatedAt: resource.updatedAt }),
+          expect.objectContaining({ fileId: upload.id }),
+        ]),
+      },
+    ],
+    source: { requester: 'alex', planId: id, planVersion: item.version },
+    mode: 'review',
+  })
+  const { version } = snap.threads[0]
+  await call({ threadId: read.at, version, id: randomUUID(), action: 'settle', outcome: 'noted' })
+  const reply = { ...read, text: 'Verified.' }
+  await alpha.request(reply, localOwner, 200, '/projects/app/team/agent-reply', 'POST')
+  await alpha.request(reply, localOwner, 200, '/projects/app/team/agent-reply', 'POST')
+  expect((await call()).threads[0]).toMatchObject({
+    settled: { outcome: 'noted' },
+    replies: [{ text: reply.text, author: 'alex', agent: expect.stringMatching(/^Codex /) }],
+  })
+  const agent = await call({
+    session: session.id,
+    id: randomUUID(),
+    action: 'start',
+    requested: ['alex'],
+    text: 'One detail?',
+  })
+  const thread = agent.threads.find((t: { id: string }) => t.id === agent.threadId)
+  expect(thread.root.agent).toMatch(/^Codex /)
+  await call(
+    {
+      session: session.id,
+      id: randomUUID(),
+      threadId: thread.id,
+      version: thread.version,
+      action: 'answer',
+      text: 'I approve.',
+    },
+    403,
+  )
+})
+
+it('does not silently settle over a concurrent request and refreshes a quiet Team room', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha'),
+    beta = await hub('beta')
+  const path = '/projects/app/team/threads'
+  const start = { id: randomUUID(), action: 'start', text: 'Choose a preview.' }
+  const first = await alpha.request(start, localOwner, 200, path)
+  const base = { threadId: first.threadId, version: first.threads[0].version }
+  await alpha.request(
+    { ...base, id: randomUUID(), action: 'request', requested: ['rick'] },
+    localOwner,
+    422,
+    path,
+  )
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  const before = (await alpha.request()).revision
+  await alpha.request(
+    { ...base, id: randomUUID(), action: 'settle', outcome: 'noted' },
+    localOwner,
+    200,
+    path,
+  )
+  expect((await alpha.request()).revision).not.toBe(before)
+  await beta.request(
+    { ...base, id: randomUUID(), action: 'request', requested: ['alex'] },
+    localOwner,
+    200,
+    path,
+  )
+  await beta.syncRecords()
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  const [current] = (await alpha.request(undefined, localOwner, 200, path)).threads
+  expect(current.settled).toBeUndefined()
+  expect(current.requested).toEqual(['alex'])
+  expect((await beta.request(undefined, localOwner, 200, path)).threads[0].version).toEqual(
+    current.version,
+  )
+  await alpha.request(
+    {
+      action: 'save',
+      kind: 'comment',
+      id: randomUUID(),
+      data: { title: 'Fake', source: 'team-thread', body: '{}' },
+    },
+    localOwner,
+    403,
+    '/projects/app/records',
+  )
+  alpha.local()
+  await alpha.request(undefined, localOwner, 409, path)
+  expect((await alpha.request(undefined, localOwner, 200, '/team/requests')).requests).toEqual([])
+})

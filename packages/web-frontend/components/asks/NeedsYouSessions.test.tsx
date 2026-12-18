@@ -7,6 +7,10 @@ import type { AdHocSlot } from '@/lib/utils/slot'
 import { SLOT_BASE } from '@/test-stubs/session-fixtures'
 import { NeedsYouSection } from './NeedsYou'
 
+vi.mock('@/lib/hooks/use-team-requests', () => ({
+  useTeamRequests: () => ({ requests: [], known: true }),
+}))
+
 const state = vi.hoisted(() => ({ attention: {} as Record<string, unknown> }))
 vi.mock('@/lib/hooks/use-session-attention', () => ({
   useSessionAttention: () => state.attention,

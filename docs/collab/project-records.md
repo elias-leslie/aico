@@ -78,6 +78,23 @@ Readers can follow along and set a status. Editors can send messages, choose who
 
 Presence updates about every five seconds in the active room. A closed or disconnected browser drops out after 30 seconds at most on its hub. A paired Aico peer can see the active aliases and short statuses for the same project and repository only when its current Fleet key matches the device entry and both sides allow web sync for the project. These updates stay in memory. Without a live peer connection, Git still delivers messages. Session names appear on the local hub only for running work with a recorded owner and only where the viewer already has host, project and session access. Presence and chat never create agent tasks or billable time.
 
+## Threads, requests and references
+
+In a shared room, choose **Start thread** under a message or open **Threads** beside **Plan**. The original author and message stay attached. **Request a reply** adds the discussion to each selected editor’s **Needs you**. **Reply** keeps the request open. **Answer** clears your own request.
+
+**Settle** closes outstanding requests. Choose a reply as the answer, keep the thread for reference, dismiss it or link work. Settled threads remain searchable. Reopening a discussion keeps its history and linked work. Request new replies explicitly. If another hub changed the discussion offline while you settled it, check the merged discussion and settle it again.
+
+Use **Link to Plan** to find existing work first. Creating a dated item also puts it on Timeline. A settled thread can still have unfinished work. Attach files, Drive links, HTTPS links or a project design from either view. A design identifies the revision you discussed. Check for changes before relying on a newer version. A remote attachment still needs access on the original hub.
+
+**Ask agent** sends a specific request to a project agent. Choose review, work or a Plan change. Agents get an attributed reply and cannot answer someone’s personal request. Chat, quoted instructions and references grant no authority.
+
+- `st -P site team thread list` lists discussions. Use `team thread show ID` for the replies, linked work, versions and references, or `team thread show --plan ID` to start from work.
+- `st -P site team request list --mine` lists your outstanding requests. Use `team reference get ID --output NEW_FILE` to save an available original file or reviewed design view.
+- `st -P site team read --agent --at MESSAGE_ID` returns the addressed request and its context. Compare the original version with the current work before acting. Use `plan show --agent`, `plan add --agent` and `timeline plan --agent` in the delegated project session. Pipe the result to `team reply --at MESSAGE_ID`.
+- For a write, send JSON on standard input with the room ID, a new UUID and the current versions. Reuse that UUID for a retry of the same operation. Run `st -P site team` for the fields.
+
+The UI and ST use the same project Team threads API. Each discussion refers to a signed starting message. Signed comments with source `team-thread` carry the links, per-person requests and settlement across hubs. Older clients can sync these comments but need an update to display Threads.
+
 ## Check a sync
 
 ```sh

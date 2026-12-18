@@ -47,6 +47,7 @@ export function usePlanRecords(
       client.setQueryData(key, next)
       if ('kind' in action && action.kind === 'milestone') {
         void client.invalidateQueries({ queryKey: ['projects', 'overview'] })
+        void client.invalidateQueries({ queryKey: ['team-threads', project] })
       }
     },
     async onError(error) {

@@ -1,0 +1,328 @@
+import type {
+  TeamThread,
+  ThreadAction,
+  ThreadPlan,
+  ThreadSnapshot,
+} from '@aico/shared/team-threads'
+import { useState } from 'react'
+import type { Team, TeamAgentTarget, TeamMessage } from '@/lib/api/project-team'
+import { AgentPicker } from './TeamComposer'
+import { MessageText } from './TeamConversation'
+import { driveText } from './TeamDriveLinks'
+import css from './TeamThreads.module.css'
+import { byline, timestamp, title } from './ThreadList'
+import {
+  discussionReferences,
+  ReferencePicker,
+  type Selection,
+  ThreadReferences,
+} from './ThreadReferences'
+
+export type ThreadChange = Omit<ThreadAction, 'roomId' | 'id'>
+export type ThreadForm = 'start' | 'reference' | 'ask' | 'request'
+
+function Recipients({
+  snapshot,
+  selected,
+  change,
+}: {
+  snapshot: ThreadSnapshot
+  selected: string[]
+  change: (ids: string[]) => void
+}) {
+  return (
+    <fieldset className={css.recipients}>
+      <legend>Request a reply</legend>
+      {snapshot.members.map((member) => (
+        <label key={member.id}>
+          <input
+            type="checkbox"
+            checked={selected.includes(member.id)}
+            onChange={(e) =>
+              change(
+                e.target.checked
+                  ? [...selected, member.id]
+                  : selected.filter((id) => id !== member.id),
+              )
+            }
+          />
+          {member.name}
+          {member.id === snapshot.me ? ' · You' : ''}
+        </label>
+      ))}
+      <small>Only people you select will see this in Needs you.</small>
+    </fieldset>
+  )
+}
+
+export function ThreadFormView({
+  team,
+  snapshot,
+  view,
+  message,
+  thread,
+  plan,
+  save,
+  busy,
+  cancel,
+}: {
+  team: Team
+  snapshot: ThreadSnapshot
+  view: ThreadForm
+  message?: TeamMessage
+  thread?: TeamThread
+  plan?: ThreadPlan
+  save: (action: ThreadChange) => void
+  busy: boolean
+  cancel: () => void
+}) {
+  const [text, setText] = useState('')
+  const [pending, setPending] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const [selected, change] = useState<Selection[]>([])
+  const [requested, setRequested] = useState(thread?.requested ?? [])
+  const [agent, setAgent] = useState<TeamAgentTarget>()
+  const [mode, setMode] = useState<ThreadAction['mode']>('review')
+  const newRequest = view === 'request' && !!plan
+  const start = view === 'start' || newRequest
+  const ask = view === 'ask'
+  const reference = view === 'reference'
+  const source = thread?.root ?? message
+  const draft = driveText(text.trim(), 'wire')
+  const inputs = selected.map((item) => item.input)
+  const references = inputs.length ? { references: inputs } : {}
+  const caption = ask
+    ? 'Ask agent'
+    : reference
+      ? 'Attach to ' + (plan ? 'item' : 'thread')
+      : newRequest
+        ? 'Send request'
+        : start
+          ? 'Start thread'
+          : 'Save request'
+  const blocked =
+    busy ||
+    pending ||
+    (reference && !inputs.length) ||
+    (ask && (!agent || !draft || !snapshot.canAskAgent)) ||
+    (start && !message && !draft && (!inputs.length || newRequest)) ||
+    (newRequest && !requested.length)
+  function submit() {
+    if (blocked) return
+    if (ask)
+      save({
+        action: 'ask-agent',
+        text: draft,
+        mode,
+        target: agent,
+        ...references,
+      })
+    else if (reference) save({ action: 'reference', ...references })
+    else if (start)
+      save({
+        action: 'start',
+        requested,
+        ...references,
+        ...(message
+          ? { messageId: message.id }
+          : {
+              text:
+                draft ||
+                (inputs[0]?.kind === 'file'
+                  ? 'Shared a file'
+                  : selected[0].title),
+            }),
+      })
+    else save({ action: 'request', requested })
+  }
+  const existing = thread
+    ? discussionReferences(thread, snapshot)
+    : (plan?.references ?? [])
+  const picker = (
+    <ReferencePicker
+      project={snapshot.project}
+      team={team}
+      selected={selected}
+      change={change}
+      busy={busy}
+      pending={setPending}
+    />
+  )
+  return (
+    <>
+      <div className={css.scroll}>
+        <fieldset className={css.fields} disabled={busy}>
+          {source && (
+            <div className={css.body}>
+              <small>
+                {byline(source, snapshot.me)} · {timestamp(source.at)}
+              </small>
+              <MessageText text={title(source)} />
+              {message?.attachments.map((file) => (
+                <small key={file.id}>{file.name}</small>
+              ))}
+            </div>
+          )}
+          {plan && (
+            <p>
+              <small>Plan item</small>
+              <br />
+              <strong>{plan.title}</strong>
+            </p>
+          )}
+          {(reference || ask) && !!existing.length && (
+            <ThreadReferences
+              references={existing}
+              project={snapshot.project}
+              members={snapshot.members}
+            />
+          )}
+          {ask && (
+            <>
+              <AgentPicker
+                project={snapshot.project}
+                roomId={snapshot.roomId}
+                agent={agent}
+                choose={setAgent}
+                locked={busy}
+                context={
+                  plan
+                    ? 'Includes the Plan item and its available references.'
+                    : 'Includes the discussion, linked work and available references.'
+                }
+              />
+              <label>
+                What can the agent do?
+                <select
+                  value={mode}
+                  onChange={(e) =>
+                    setMode(e.target.value as ThreadAction['mode'])
+                  }
+                >
+                  <option value="review">Review and suggest</option>
+                  <option value="work">Do the work and report back</option>
+                  <option value="plan">Link or add to Plan</option>
+                </select>
+              </label>
+            </>
+          )}
+          {(ask || (start && !message)) && (
+            <label>
+              {ask
+                ? 'Instructions'
+                : newRequest
+                  ? 'What do you need?'
+                  : 'Start a discussion'}
+              <textarea
+                rows={4}
+                maxLength={3200}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder={
+                  ask
+                    ? 'What should the agent check or change?'
+                    : 'Ask a question, share an idea or paste a link…'
+                }
+              />
+            </label>
+          )}
+          {(start || view === 'request') && (
+            <Recipients
+              snapshot={snapshot}
+              selected={requested}
+              change={setRequested}
+            />
+          )}
+          {reference
+            ? picker
+            : (start || ask) && (
+                <details
+                  onToggle={(event) => {
+                    if (event.currentTarget.open) setAdding(true)
+                  }}
+                >
+                  <summary>
+                    Add reference
+                    {selected.length ? ' · ' + selected.length : ''}
+                    {pending && ' · Finish attaching'}
+                  </summary>
+                  {adding && picker}
+                </details>
+              )}
+        </fieldset>
+      </div>
+      <div className={css.footer}>
+        <button type="button" disabled={busy} onClick={cancel}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={blocked}
+          className={css.primary}
+          onClick={submit}
+        >
+          {caption}
+        </button>
+      </div>
+    </>
+  )
+}
+
+export function SettleThread({
+  snapshot,
+  thread,
+  link,
+  save,
+  busy,
+}: {
+  snapshot: ThreadSnapshot
+  thread: TeamThread
+  link: () => void
+  save: (action: ThreadChange) => void
+  busy: boolean
+}) {
+  const pending = thread.requested
+    .map((id) => snapshot.members.find((m) => m.id === id)?.name ?? id)
+    .join(', ')
+  return (
+    <div className={css.scroll}>
+      <fieldset className={css.fields} disabled={busy}>
+        <strong>{title(thread.root)}</strong>
+        <p>
+          {pending
+            ? 'Settling closes outstanding requests for ' + pending + '. '
+            : ''}
+          You can still find this thread in search.
+        </p>
+        <button type="button" onClick={link}>
+          Link or add to Plan
+        </button>
+        {thread.replies.map((post) => (
+          <button
+            className={css.choice}
+            type="button"
+            key={post.id}
+            onClick={() =>
+              save({ action: 'settle', outcome: 'answered', answerId: post.id })
+            }
+          >
+            <strong>Use as answer · {byline(post, snapshot.me)}</strong>
+            <span>{post.text}</span>
+          </button>
+        ))}
+        <button
+          type="button"
+          onClick={() => save({ action: 'settle', outcome: 'noted' })}
+        >
+          Keep for reference
+        </button>
+        <button
+          type="button"
+          onClick={() => save({ action: 'settle', outcome: 'dismissed' })}
+        >
+          Dismiss
+        </button>
+      </fieldset>
+    </div>
+  )
+}

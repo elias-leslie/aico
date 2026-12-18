@@ -4,6 +4,21 @@
 export const lanes = ['now', 'next', 'later'] as const
 export type Lane = (typeof lanes)[number]
 export const laneNames = { now: 'Now', next: 'Next', later: 'Later' }
+
+// The same message or original Git entry can be picked up on two offline hubs.
+// Derive a stable v4-shaped record id from the signed version or source digest.
+export function draftId(request: { messageId?: string; source?: string }) {
+  const hash = request.messageId ?? request.source?.replace(/^roadmap:/, '')
+  if (!hash || !/^[0-9a-f]{64}$/.test(hash)) return crypto.randomUUID()
+  return [
+    hash.slice(0, 8),
+    hash.slice(8, 12),
+    '4' + hash.slice(13, 16),
+    '8' + hash.slice(17, 20),
+    hash.slice(20, 32),
+  ].join('-')
+}
+
 export interface SharedMilestone {
   title: string
   target: string | null

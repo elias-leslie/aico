@@ -10,6 +10,7 @@ import {
 import { useClock } from '@/lib/hooks/use-clock'
 import { plural } from '@/lib/status'
 import { useSessionAttention } from './use-session-attention'
+import { useTeamRequests } from './use-team-requests'
 
 export interface NeedsYouCounts {
   /** Agent questions, notices and failed checks open now, each by itself. */
@@ -17,6 +18,7 @@ export interface NeedsYouCounts {
   /** Everything open in the Asks tab: all three kinds. */
   questions: number
   approvals: number
+  requests: number
   /** Sessions waiting on the owner with no question of their own. */
   sessions: number
   count: number
@@ -27,21 +29,22 @@ export interface NeedsYouCounts {
   summary: string
 }
 
-/** What waits on the owner: agent questions, notices, failed checks,
- * access requests and sessions that stopped for the owner. One count for the side button, the Rail and the side, so
- * they never disagree; the words name each kind for what it is. */
+/** One personal count for the side button, Rail and popover. */
 export function useNeedsYouCounts(): NeedsYouCounts {
+  const team = useTeamRequests()
   const { asks, known: asksKnown } = useOwnerAsks()
   const { approvals, known: approvalsKnown } = useApprovals()
   const now = useClock(30_000)
   const kinds = askCounts(asks, now)
   const questions = kinds.questions + kinds.notices + kinds.checks
   const taps = approvals?.taps.length ?? 0
-  const sessions = useSessionAttention().waitingNoAsk
-  const count = questions + taps + sessions
-  // Something counted is known to be waiting; zero only counts once both
-  // lists have been read.
-  const known = count > 0 || (asksKnown === true && approvalsKnown === true)
+  const attention = useSessionAttention()
+  const sessions = team.teamOnly ? 0 : attention.waitingNoAsk
+  const requests = team.requests.length
+  const count = questions + taps + sessions + requests
+  const known =
+    count > 0 ||
+    (team.known && (team.teamOnly || (asksKnown && approvalsKnown)))
   const summary = !known
     ? 'Needs you: not loaded yet'
     : count === 0
@@ -49,6 +52,7 @@ export function useNeedsYouCounts(): NeedsYouCounts {
       : `Needs you: ${[
           ...askCountsParts(kinds),
           taps ? plural(taps, 'grant') : null,
+          requests ? plural(requests, 'Team request') : null,
           sessions ? plural(sessions, 'waiting session') : null,
         ]
           .filter(Boolean)
@@ -57,6 +61,7 @@ export function useNeedsYouCounts(): NeedsYouCounts {
     asks: kinds,
     questions,
     approvals: taps,
+    requests,
     sessions,
     count,
     known,

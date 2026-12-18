@@ -1,7 +1,8 @@
 'use client'
 
 import { useSearchParams } from 'next/navigation'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { PlanDiscussion } from '@/lib/api/team-threads'
 import { isPermanentRefusal } from '@/lib/api-fetch'
 import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
 import styles from './Team.module.css'
@@ -17,6 +18,23 @@ import {
 export function TeamWindow() {
   const params = useSearchParams()
   const requested = params.get('project')?.trim() || null
+  const destination = useMemo<PlanDiscussion | undefined>(() => {
+    const id = params.get('thread')
+    if (id) return { action: 'thread', id }
+    const plan = params.get('plan')
+    if (!plan) return
+    const action = params.get('action')
+    return {
+      plan,
+      action:
+        action === 'ask' ||
+        action === 'reference' ||
+        action === 'request' ||
+        action === 'link'
+          ? action
+          : 'plan',
+    }
+  }, [params])
   const auth = useAuthSession()
   const actor = auth.email ?? auth.role
   const visible = useVisible()
@@ -182,6 +200,7 @@ export function TeamWindow() {
         standalone
         projects={projects}
         project={activeProject}
+        destination={requested === activeProject.id ? destination : undefined}
         selectedTopic={params.get('topic') ?? ''}
         selectTopic={(topic) => {
           const query = new URLSearchParams({ project: activeProject.id })

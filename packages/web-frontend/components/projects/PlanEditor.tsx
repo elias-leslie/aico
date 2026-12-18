@@ -31,6 +31,7 @@ export function PlanEditor({
   items,
   today,
   pending,
+  submitLabel,
   error,
   close,
   save,
@@ -39,6 +40,7 @@ export function PlanEditor({
   items: PlanItem[]
   today: string
   pending: boolean
+  submitLabel?: string
   error?: string
   close: () => void
   save: (fields: PlanFields) => void
@@ -255,7 +257,9 @@ export function PlanEditor({
                 className={css.primary}
                 disabled={tooLong || !!conflict || !title.trim() || pending}
               >
-                {pending ? 'Saving…' : item ? 'Save changes' : 'Add item'}
+                {pending
+                  ? 'Saving…'
+                  : (submitLabel ?? (item ? 'Save changes' : 'Add item'))}
               </button>
             </footer>
           </form>

@@ -311,7 +311,7 @@ export function registerTeamFiles(
   }: {
     dataDir: string
     access: RouteOptions
-    authorize: (ctx: RequestContext) => string
+    authorize: (ctx: RequestContext) => string | Promise<string>
     maxBytes?: number
     hostName?: string
     launch?: typeof launchDocument
@@ -353,7 +353,7 @@ export function registerTeamFiles(
     'POST',
     route,
     async (ctx) => {
-      const author = authorize(ctx)
+      const author = await authorize(ctx)
       const { file } = await readUploadForm(
         ctx.req,
         maxBytes,
@@ -375,8 +375,8 @@ export function registerTeamFiles(
   router.on(
     'GET',
     `${route}/:fileId`,
-    (ctx) => {
-      authorize(ctx)
+    async (ctx) => {
+      await authorize(ctx)
       const row = lookup(ctx.params.id, ctx.params.fileId)
       if (!row) throw new HttpError(404, 'Attachment not found.')
       return send(ctx, row.file, row.path)
@@ -393,7 +393,7 @@ export function registerTeamFiles(
           403,
           'Opening in a desktop app is only available when viewing Aico directly on this computer.',
         )
-      authorize(ctx)
+      await authorize(ctx)
       const row = lookup(ctx.params.id, ctx.params.fileId)
       if (!row) throw new HttpError(404, 'Attachment not found.')
       const safeName = safeDesktopFilename(row.file)

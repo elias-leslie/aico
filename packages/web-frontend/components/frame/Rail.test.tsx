@@ -151,7 +151,7 @@ describe('Rail', () => {
       expect(screen.getByTestId('rail-collaborator-badge')).toBeVisible()
     })
 
-    expect(screen.queryByRole('button', { name: /^Needs you/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /^Needs you/ })).toBeVisible()
     expect(screen.queryByTestId('rail-system')).toBeNull()
     expect(screen.queryByTestId('rail-usage')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()

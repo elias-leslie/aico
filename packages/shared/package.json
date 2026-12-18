@@ -33,6 +33,8 @@
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",
+    "./team-drive-links": "./src/team-drive-links.ts",
+    "./team-threads": "./src/team-threads.ts",
     "./team-work": "./src/team-work.ts",
     "./test-runs": "./src/test-runs.ts",
     "./time": "./src/time.ts",

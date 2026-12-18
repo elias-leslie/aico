@@ -300,7 +300,7 @@ describe('Panel', () => {
     expect(state.open).toHaveBeenCalledWith('/backups')
   })
 
-  it('scopes collaborators to Projects, Search, and permitted Changes', async () => {
+  it('scopes collaborators to personal requests, Projects, Search, and permitted Changes', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -328,8 +328,8 @@ describe('Panel', () => {
       expect(screen.getByTestId('collaborator-badge')).toBeVisible()
     })
 
+    expect(screen.getByRole('region', { name: 'Needs you' })).toBeVisible()
     // Owner-only chrome is hidden.
-    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
     expect(screen.queryByTestId('footer-system')).toBeNull()
     expect(screen.queryByTestId('footer-usage')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()

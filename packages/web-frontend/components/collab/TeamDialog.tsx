@@ -7,6 +7,7 @@ import {
   ClipboardList,
   Maximize,
   MessageCircle,
+  MessagesSquare,
   Minimize,
   Search,
   SquareArrowOutUpRight,
@@ -23,6 +24,7 @@ import {
   useState,
 } from 'react'
 import type { Team, TeamMessage, TeamProject } from '@/lib/api/project-team'
+import type { PlanDiscussion } from '@/lib/api/team-threads'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { shortWhen } from '@/lib/short-when'
 import { canOpenSideWindow } from '@/lib/utils/device'
@@ -39,10 +41,12 @@ import { TeamAvatar } from './TeamConversation'
 import { TeamMessages } from './TeamMessages'
 import { TeamReview } from './TeamReview'
 import type { ReviewVersion } from './TeamReviewData'
+import { TeamThreads, type ThreadEntry } from './TeamThreads'
 import { splitTopic, TeamTopics, validTopic } from './TeamTopics'
 import { activeWork, TeamWork } from './TeamWork'
 import { extractClipboardFiles } from './team-clipboard'
 import { openTeamWindow, type TeamAct } from './use-team'
+import { useTeamThreads } from './use-team-threads'
 
 function Members({
   team,
@@ -204,6 +208,7 @@ export interface TeamViewProps {
   retry: () => void
   act: TeamAct
   onSession: (id: string) => void
+  destination?: PlanDiscussion
   selectedTopic?: string
   selectTopic?: (name: string) => void
   standalone?: boolean
@@ -223,6 +228,7 @@ export function TeamView({
   retry,
   act,
   onSession,
+  destination,
   selectedTopic,
   selectTopic,
   standalone = false,
@@ -252,6 +258,7 @@ export function TeamView({
   }
   const draftKey = JSON.stringify([project.id, roomId, topic])
   const [replies, setReplies] = useState<Record<string, TeamMessage | null>>({})
+  const [threadDrafts, setThreadDrafts] = useState<Record<string, string>>({})
   const reply = replies[draftKey]
   const [searching, setSearching] = useState(false)
   const [hidePeople, setHidePeople] = useState(false)
@@ -259,7 +266,9 @@ export function TeamView({
     Object.values(drafts).some(
       (d) =>
         d.text || d.files.length || d.notify.length || d.sending || d.reviewPin,
-    ) || Object.values(replies).some(Boolean)
+    ) ||
+    Object.values(replies).some(Boolean) ||
+    Object.values(threadDrafts).some(Boolean)
   const draft = drafts[draftKey] ?? emptyDraft
   const [revising, setRevising] = useState<{
     key: string
@@ -287,30 +296,139 @@ export function TeamView({
       ),
     [records.items],
   )
+  const threads = useTeamThreads(canPlan ? project.id : undefined)
+  const snapshot =
+    threads.snapshot?.roomId === roomId && threads.snapshot?.me === team?.me
+      ? threads.snapshot
+      : undefined
+  const discussionByMessage = useMemo(() => {
+    const byMessage = new Map<
+      string,
+      NonNullable<typeof snapshot>['threads'][number]
+    >()
+    for (const thread of snapshot?.threads ?? []) {
+      for (const post of [thread.root, ...thread.replies])
+        byMessage.set(post.id, thread)
+    }
+    return byMessage
+  }, [snapshot])
+  const nextEntry = useRef(0)
   const [panel, setPanel] = useState<{
     key: string
     expanded: boolean
     request?: PlanRequest
+    entry?: ThreadEntry
+    entryId?: number
+    focusItem?: string
+    retainPlan?: boolean
   }>()
   const narrow = useMediaQuery('(max-width: 780px)', true)
   const panelId = useId()
   const trigger = useRef<HTMLButtonElement>(null)
+  const threadTrigger = useRef<HTMLButtonElement>(null)
   const back = useRef<HTMLButtonElement>(null)
-  const plan = canPlan && panel?.key === key ? panel : undefined
-  const covered = !!plan && (narrow || plan.expanded)
-  const work = plan ? activeWork(records.snapshot?.records ?? []) : []
-  const openPlan = (request?: PlanRequest) => {
+  const consumed = useRef<PlanDiscussion>(undefined)
+  const incoming =
+    destination && destination !== consumed.current && canPlan
+      ? destination
+      : undefined
+  const current = canPlan && panel?.key === key ? panel : undefined
+  const openPlan = (request?: PlanRequest, focusItem?: string) => {
     setPeople(false)
-    setPanel({ key, expanded: false, request })
+    setPanel({ key, expanded: current?.expanded ?? false, request, focusItem })
   }
-  const closePlan = () => setPanel(undefined)
-  const opened = !!plan
-  const wasOpen = useRef(false)
+  function discuss(entry: ThreadEntry) {
+    if (entry.action === 'plan') return openPlan(undefined, entry.plan)
+    setPeople(false)
+    threads.update.reset()
+    setPanel({
+      key,
+      expanded: current?.expanded ?? false,
+      entry,
+      entryId: ++nextEntry.current,
+      retainPlan: !!current && (!current.entry || current.retainPlan),
+    })
+  }
   useLayoutEffect(() => {
-    if (opened) back.current?.focus({ preventScroll: true })
-    else if (wasOpen.current) trigger.current?.focus({ preventScroll: true })
-    wasOpen.current = opened
-  }, [opened])
+    if (!incoming) return
+    consumed.current = incoming
+    setPeople(false)
+    setPanel({
+      key,
+      expanded: false,
+      ...(incoming.action === 'plan'
+        ? { focusItem: incoming.plan }
+        : { entry: incoming, entryId: ++nextEntry.current }),
+    })
+  }, [incoming, key])
+  const opened = !!current
+  const covered = !!(current || incoming) && (narrow || !!current?.expanded)
+  const plan = current?.entry ? undefined : current
+  const work = plan ? activeWork(records.snapshot?.records ?? []) : []
+  const closePanel = () => {
+    setPanel(undefined)
+    if (standalone && destination) selectTopic?.(topic)
+  }
+  const kind = current?.entry ? 'threads' : plan ? 'plan' : undefined
+  const previous = useRef<typeof kind>(undefined)
+  useLayoutEffect(() => {
+    if (kind) back.current?.focus({ preventScroll: true })
+    else if (previous.current)
+      (previous.current === 'threads' ? threadTrigger : trigger).current?.focus(
+        { preventScroll: true },
+      )
+    previous.current = kind
+  }, [kind])
+  const panelHeader = (name: string, goBack?: () => void) =>
+    current && (
+      <header className={styles.top}>
+        {goBack && (
+          <button
+            type="button"
+            className="lantern-icon-btn"
+            aria-label="Go back"
+            onClick={goBack}
+          >
+            <ChevronLeft size={19} aria-hidden />
+          </button>
+        )}
+        <h2>{name}</h2>
+        <strong title={project.name}>{project.name}</strong>
+        {!narrow && (
+          <button
+            type="button"
+            className="lantern-icon-btn"
+            aria-label={
+              current.expanded ? 'Show chat beside ' + kind : 'Expand ' + kind
+            }
+            title={
+              current.expanded ? 'Show chat beside ' + kind : 'Expand ' + kind
+            }
+            onClick={() =>
+              setPanel({ ...current, expanded: !current.expanded })
+            }
+          >
+            {current.expanded ? <Minimize size={17} /> : <Maximize size={17} />}
+          </button>
+        )}
+        <button
+          ref={back}
+          type="button"
+          className={narrow && !goBack ? styles.back : 'lantern-icon-btn'}
+          aria-label="Back to chat"
+          title="Back to chat"
+          onClick={closePanel}
+        >
+          {narrow && !goBack ? (
+            <>
+              <ChevronLeft size={18} aria-hidden /> Chat
+            </>
+          ) : (
+            <X size={18} aria-hidden />
+          )}
+        </button>
+      </header>
+    )
 
   useEffect(() => {
     if (!canPaste || covered) return
@@ -340,7 +458,7 @@ export function TeamView({
             aria-label="Project"
             value={project.id}
             onChange={(event) => {
-              closePlan()
+              closePanel()
               select(event.target.value)
             }}
           >
@@ -383,7 +501,7 @@ export function TeamView({
             </button>
           </>
         )}
-        {showPopOut && !plan && (
+        {showPopOut && !opened && (
           <button
             type="button"
             className="lantern-icon-btn"
@@ -507,11 +625,32 @@ export function TeamView({
                   {canPlan && (
                     <button
                       type="button"
+                      ref={threadTrigger}
+                      className={styles.planTrigger}
+                      aria-expanded={!!current?.entry}
+                      aria-controls={current?.entry ? panelId : undefined}
+                      onClick={() =>
+                        current?.entry
+                          ? closePanel()
+                          : discuss({ action: 'list' })
+                      }
+                    >
+                      <MessagesSquare size={16} aria-hidden /> Threads
+                      {snapshot && (
+                        <b>
+                          {snapshot.threads.filter((t) => !t.settled).length}
+                        </b>
+                      )}
+                    </button>
+                  )}
+                  {canPlan && (
+                    <button
+                      type="button"
                       ref={trigger}
                       className={styles.planTrigger}
-                      aria-expanded={opened}
-                      aria-controls={opened ? panelId : undefined}
-                      onClick={() => (plan ? closePlan() : openPlan())}
+                      aria-expanded={!!plan}
+                      aria-controls={plan ? panelId : undefined}
+                      onClick={() => (plan ? closePanel() : openPlan())}
                     >
                       <ClipboardList size={16} aria-hidden />
                       Plan
@@ -525,7 +664,7 @@ export function TeamView({
                   type="button"
                   className="lantern-btn small ghost"
                   onClick={() => {
-                    closePlan()
+                    closePanel()
                     setArchive(local ? null : roomId)
                   }}
                 >
@@ -539,6 +678,15 @@ export function TeamView({
                 team={team}
                 project={project.id}
                 visible={visible && !covered}
+                threads={
+                  snapshot && canPlan
+                    ? {
+                        byMessage: discussionByMessage,
+                        canStart: team.canSend && snapshot.canSend,
+                        open: discuss,
+                      }
+                    : undefined
+                }
                 plan={
                   canPlan && records.snapshot
                     ? {
@@ -671,77 +819,63 @@ export function TeamView({
       data-team-plan-open={opened}
       onKeyDown={(event) => {
         if (
-          plan &&
+          current &&
           event.key === 'Escape' &&
           !event.nativeEvent.isComposing &&
           event.currentTarget.contains(event.target as Node)
         ) {
           event.stopPropagation()
-          closePlan()
+          closePanel()
         }
       }}
     >
       {conversation}
-      {plan && (
+      {current && team && (
         <aside
           className={styles.planPane}
           id={panelId}
-          aria-label="Project plan"
+          aria-label={plan ? 'Project plan' : 'Project threads'}
           onPaste={(event) => event.stopPropagation()}
         >
-          <header className={styles.top}>
-            <h2>Plan</h2>
-            <strong title={project.name}>{project.name}</strong>
-            {!narrow && (
-              <button
-                type="button"
-                className="lantern-icon-btn"
-                title={plan.expanded ? 'Show chat beside plan' : 'Expand plan'}
-                aria-label={
-                  plan.expanded ? 'Show chat beside plan' : 'Expand plan'
-                }
-                onClick={() => setPanel({ ...plan, expanded: !plan.expanded })}
-              >
-                {plan.expanded ? (
-                  <Minimize size={17} />
-                ) : (
-                  <Maximize size={17} />
-                )}
-              </button>
-            )}
-            <button
-              ref={back}
-              type="button"
-              className={narrow ? styles.back : 'lantern-icon-btn'}
-              aria-label="Back to chat"
-              title="Back to chat"
-              onClick={closePlan}
-            >
-              {narrow ? (
-                <>
-                  <ChevronLeft size={18} aria-hidden /> Chat
-                </>
-              ) : (
-                <X size={18} aria-hidden />
-              )}
-            </button>
-          </header>
-          <Plan
-            project={project.id}
-            request={plan.request}
-            activity={{
-              count: work.length,
-              content: (
-                <TeamWork
-                  key={draftKey}
-                  project={project.id}
-                  topic={topic}
-                  records={records}
-                  work={work}
-                />
-              ),
-            }}
-          />
+          {current.entry && (
+            <TeamThreads
+              key={current.entryId}
+              team={team}
+              entry={current.entry}
+              threads={threads}
+              records={records}
+              header={panelHeader}
+              openPlan={(id) => openPlan(undefined, id)}
+              drafts={threadDrafts}
+              saveDraft={(id, text) =>
+                setThreadDrafts((existing) => ({ ...existing, [id]: text }))
+              }
+            />
+          )}
+          {plan && panelHeader('Plan')}
+          {(plan || current.retainPlan) && (
+            <div hidden={!plan} className={styles.panelBody}>
+              <Plan
+                project={project.id}
+                request={current.request}
+                focusItem={current.focusItem}
+                onDiscuss={discuss}
+                discussionSnapshot={snapshot ?? null}
+                activity={{
+                  count: work.length,
+                  content: (
+                    <TeamWork
+                      key={draftKey}
+                      project={project.id}
+                      topic={topic}
+                      records={records}
+                      work={work}
+                    />
+                  ),
+                }}
+              />
+            </div>
+          )}
         </aside>
       )}
     </div>

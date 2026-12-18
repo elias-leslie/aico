@@ -856,13 +856,12 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (verb === 'status')
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
     if (
-      verb === 'team' &&
-      (rest[0] === 'reply' ||
-        rest[0] === 'post' ||
-        (rest[0] === 'read' && rest.includes('--agent')))
+      (verb === 'team' &&
+        (['reply', 'post', 'thread', 'reference', 'request'].includes(rest[0]) ||
+          (rest[0] === 'read' && rest.includes('--agent')))) ||
+      (['plan', 'roadmap', 'timeline'].includes(verb) && rest.includes('--agent'))
     ) {
       cli.selectedEnv = (options.ownEnv ?? withOwnWidget)(cli.selectedEnv)
-      return delegate([verb, ...rest])
     }
     if (verb === 'mandates')
       return delegate([

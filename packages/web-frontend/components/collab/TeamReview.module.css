@@ -3,6 +3,15 @@
   gap: 6px;
   white-space: nowrap;
 }
+@container chat (max-width: 436px) {
+  .trigger span {
+    display: none;
+  }
+  button.trigger {
+    width: 36px;
+    padding: 0;
+  }
+}
 
 .overlay {
   position: fixed;

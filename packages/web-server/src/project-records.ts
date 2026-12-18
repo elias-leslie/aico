@@ -4,7 +4,13 @@ import { fingerprint, type Identity } from '@aico/fleet/identity'
 import { planItems } from '@aico/shared/project-plan'
 import { DEFAULT_SYNC_INTERVAL_SECONDS, defaultSecretsProvider } from './collab-state-sync'
 import { changeReviewVersion, type ProjectRecordRow, type WebStore } from './db'
-import { objectBody, optionalString, type Router, requiredString } from './http'
+import {
+  objectBody,
+  optionalString,
+  type RequestContext,
+  type Router,
+  requiredString,
+} from './http'
 import {
   active,
   configContents,
@@ -30,6 +36,7 @@ import {
 import { type RecordGitOptions, RecordsBlocked, syncProjectRecords } from './project-record-git'
 import { pairingInfo, pairRecords } from './project-record-pairing'
 import { selectedWorkflow } from './project-workflows'
+import { isThreadRecord } from './team-threads'
 import { HttpError } from './tether'
 import {
   canAccessProject,
@@ -226,7 +233,9 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       }
     const { scope } = current.project
     const rows = store.projectRecords(scope, 'records').filter((row) => {
-      const { kind } = decodeChange(row.document)
+      const change = decodeChange(row.document)
+      if (isThreadRecord(change)) return false
+      const { kind } = change
       return kind !== 'message' && (kind !== 'review' || canViewChanges(user))
     })
     const records = [...summarize(rows).items.values()]
@@ -384,6 +393,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       )
         return null
       const heads = items.get(kind + ':' + id)?.heads ?? []
+      if (kind === 'comment' && heads.some((h) => h.data?.source === 'team-thread')) throw denied()
       // An idempotent form retry can be acknowledged without making a second version.
       if (
         heads.some(
@@ -466,16 +476,20 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     },
     { ownerOnly: true },
   )
-  router.on('GET', route, ({ params: { id }, user }) => status(id, user), access)
+  let sessionUser: ((ctx: RequestContext, project: string) => Promise<RequestUser>) | undefined
+  async function caller(ctx: RequestContext) {
+    if (!ctx.query.has('session')) return ctx.user
+    if (!sessionUser) throw denied()
+    return sessionUser(ctx, ctx.params.id)
+  }
+  router.on('GET', route, async (ctx) => status(ctx.params.id, await caller(ctx)), access)
   router.on(
     'POST',
     route,
     async (ctx) => {
-      const {
-        params: { id },
-        user,
-      } = ctx
+      const { id } = ctx.params
       const body = objectBody(await ctx.body())
+      const user = await caller(ctx)
       let who: Actor | undefined
       try {
         who = actor(id, user)
@@ -483,7 +497,12 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         if (error instanceof RecordsBlocked) throw new HttpError(409, error.message)
         throw error
       }
-      if (!who || body.kind === 'message') throw denied()
+      if (
+        !who ||
+        body.kind === 'message' ||
+        (body.kind === 'comment' && objectBody(body.data ?? {}).source === 'team-thread')
+      )
+        throw denied()
       if (body.action === 'sync') await sync(id)
       else if (body.action === 'save' || body.action === 'remove' || body.action === 'share')
         save(who, body)
@@ -503,6 +522,26 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   }
   return {
     actor,
+    onSessionUser(resolve: NonNullable<typeof sessionUser>) {
+      sessionUser = resolve
+    },
+    threadEvent(id: string, user: RequestUser | undefined, operation: string, body: string) {
+      const who = actor(id, user)
+      if (!who) throw denied()
+      save(who, {
+        action: 'save',
+        kind: 'comment',
+        id: operation,
+        data: { title: 'Team discussion', source: 'team-thread', body },
+      })
+    },
+    planItems(id: string, user?: RequestUser) {
+      const who = actor(id, user)
+      if (!who) throw denied()
+      return planItems([
+        ...summarize(store.projectRecords(who.project.scope, 'milestones')).items.values(),
+      ])
+    },
     enrolled(id: string) {
       try {
         return projects().has(id)

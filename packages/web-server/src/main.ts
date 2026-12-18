@@ -622,6 +622,7 @@ function serve(): void {
   })
   registerLoginRoutes(api, process.env, tether, config.dataDir)
   registerMockupRoutes(api, {
+    sessionUser: team.sessionUser,
     dataDir: config.dataDir,
     tether,
     publicHost: config.publicHost,

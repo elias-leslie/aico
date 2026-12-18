@@ -665,6 +665,9 @@ describe('collaborator installations', () => {
     const rows = JSON.parse(h.output[0]).tools.map((row: { surface: string }) => row.surface)
     expect(rows).toContain('st.search')
     expect(rows).toContain('st.team')
+    expect(rows).toEqual(
+      expect.arrayContaining(['st.team.thread', 'st.team.reference', 'st.team.request']),
+    )
     expect(rows).not.toContain('st.browser')
     expect(rows).not.toContain('st.uilint')
     expect(rows).not.toContain('st.vm.status')
@@ -749,6 +752,33 @@ describe('root command contracts', () => {
     const outside = harness({ HOME: dir, AICO_TASKS_DB: file, AICO_PROJECT_ID: 'alpha' }, dir)
     expect(await outside.go(['team', 'read'])).toBe(0)
     expect(outside.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('alpha')
+  })
+  it('forwards the current widget for threads, references, requests and delegated Plan actions', async () => {
+    for (const args of [
+      ['team', 'thread', 'reply'],
+      ['team', 'reference', 'get', 'ref'],
+      ['team', 'request', 'list', '--mine'],
+      ['plan', 'edit', '--agent'],
+      ['timeline', 'plan', '--agent'],
+    ]) {
+      const calls: string[][] = []
+      expect(
+        await main(['-P', 'site', ...args], {
+          root,
+          env: {},
+          ownEnv: (env) => ({ ...env, AICO_WIDGET_ID: 'aico-widget-1234abcd' }),
+          execute: async (argv, env) => {
+            expect(env).toMatchObject({
+              AICO_PROJECT_ID: 'site',
+              AICO_WIDGET_ID: 'aico-widget-1234abcd',
+            })
+            calls.push(argv.slice(1))
+            return 0
+          },
+        }),
+      ).toBe(0)
+      expect(calls).toEqual([args[0] === 'plan' ? ['roadmap', ...args.slice(1)] : args])
+    }
   })
   it('picks the project: -P, then the project holding cwd, then the inherited id', async () => {
     const dir = temp(),

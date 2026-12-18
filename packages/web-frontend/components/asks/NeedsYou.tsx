@@ -1,6 +1,12 @@
 'use client'
 
-import { Check, ChevronDown, ChevronRight, Inbox } from 'lucide-react'
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Inbox,
+  MessagesSquare,
+} from 'lucide-react'
 import Link from 'next/link'
 import { useCallback, useMemo, useRef, useState } from 'react'
 import { useNeedsYouRequests } from '@/lib/frame/needs-you-request'
@@ -21,6 +27,7 @@ import {
   type SessionAttention,
   useSessionAttention,
 } from '@/lib/hooks/use-session-attention'
+import { useTeamRequests } from '@/lib/hooks/use-team-requests'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { at, plural } from '@/lib/status'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
@@ -34,6 +41,7 @@ import {
   type SessionListEntry,
   sortSessionEntries,
 } from '../frame/session-entries'
+import { TeamDiscussionLink } from '../projects/TeamDiscussionLink'
 import { ApprovalCard } from './ApprovalCard'
 import { AttachedFileView } from './AskAttached'
 import { AskCard } from './AskCard'
@@ -97,27 +105,72 @@ export function NeedsYouLauncher(props: Partial<WaitingSessions>) {
   )
 }
 
-function PendingGrants({
+type TeamRequests = ReturnType<typeof useTeamRequests>
+
+function TeamRequestStatus({ team }: { team: TeamRequests }) {
+  if (team.failed) {
+    return (
+      <Note>
+        Couldn’t refresh Team requests.{' '}
+        <button
+          type="button"
+          className="lantern-btn ghost small"
+          onClick={() => void team.refetch()}
+        >
+          Try again
+        </button>
+      </Note>
+    )
+  }
+  return team.known ? null : <Note>Loading Team requests…</Note>
+}
+
+/** Even if owner questions are unavailable, grants and Team requests stand alone. */
+function PriorityRows({
   taps,
+  team,
 }: {
   taps: React.ComponentProps<typeof ApprovalCard>['tap'][]
+  team: TeamRequests
 }) {
-  return taps.length ? (
-    <ul className="flex flex-col gap-2.5" aria-label="Pending approvals">
+  const frame = useFrame()
+  const close = usePopoverClose()
+  return (
+    <>
       {taps.map((tap) => (
         <ApprovalCard key={tap.id} tap={tap} />
       ))}
-    </ul>
-  ) : null
+      {team.requests.map((request) => (
+        <li key={request.project + ':' + request.threadId}>
+          <TeamDiscussionLink
+            className={styles.teamRequest}
+            project={request.project}
+            discussion={{ action: 'thread', id: request.threadId }}
+            onVisit={() => {
+              close?.()
+              if (frame && !frame.docked) frame.setSheetOpen(false)
+            }}
+          >
+            <span>
+              <MessagesSquare size={15} aria-hidden />
+              {request.projectName} · {request.from} asked for a reply
+            </span>
+            <strong>{request.title || 'Shared files'}</strong>
+          </TeamDiscussionLink>
+        </li>
+      ))}
+    </>
+  )
 }
 
 /** Needs you as a standalone page (`/needs-you`): FIDO key taps first, then open asks inline.
  * Answered asks now live in History (`/history?tab=answered`). */
 export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const frame = useFrame()
+  const team = useTeamRequests()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const { approvals, isLoading: approvalsLoading } = useApprovals()
-  const unreachable = useServerReach().down && !known
+  const unreachable = useServerReach().down && !known && !team.teamOnly
   const now = useClock(30_000)
   const waiting = orderFocused(openAsks(asks, now), focus)
   const snoozed = snoozedAsks(asks, now)
@@ -145,15 +198,21 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const blockedSessions = new Set(
     waiting.filter((ask) => ask.blocking && ask.session).map((a) => a.session),
   ).size
-  const summary = known
-    ? [
-        taps.length ? plural(taps.length, 'grant') : null,
-        ...askCountsParts(askCounts(asks, now)),
-        blockedSessions ? plural(blockedSessions, 'waiting session') : null,
-      ]
-        .filter(Boolean)
-        .join(' · ') || 'Nothing waiting'
-    : 'Not loaded yet'
+  const priority = <PriorityRows taps={taps} team={team} />
+  const waitingCount = taps.length + team.requests.length + waiting.length
+  const summary =
+    waitingCount || ((known || team.teamOnly) && team.known)
+      ? [
+          taps.length ? plural(taps.length, 'grant') : null,
+          team.requests.length
+            ? plural(team.requests.length, 'Team request')
+            : null,
+          ...askCountsParts(askCounts(asks, now)),
+          blockedSessions ? plural(blockedSessions, 'waiting session') : null,
+        ]
+          .filter(Boolean)
+          .join(' · ') || 'Nothing waiting'
+      : 'Not loaded yet'
 
   return (
     <section
@@ -173,19 +232,21 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
             {summary}
           </span>
         </div>
-        <Link
-          href="/history?tab=answered"
-          className="lantern-btn ghost small"
-          onClick={(event) => {
-            if (!frame) return
-            event.preventDefault()
-            frame.open('/history?tab=answered')
-          }}
-        >
-          Answered
-        </Link>
+        {!team.teamOnly && (
+          <Link
+            href="/history?tab=answered"
+            className="lantern-btn ghost small"
+            onClick={(event) => {
+              if (!frame) return
+              event.preventDefault()
+              frame.open('/history?tab=answered')
+            }}
+          >
+            Answered
+          </Link>
+        )}
       </div>
-      {viewing && (
+      {viewing && !team.teamOnly && (
         <AttachedFileView
           file={viewing.file}
           question={viewing.question}
@@ -193,13 +254,14 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
         />
       )}
       <div
-        hidden={viewing !== null}
+        hidden={viewing !== null && !team.teamOnly}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-2 pb-4"
       >
         <div className="mb-2.5 empty:hidden">
           <AsOfNote />
         </div>
-        {sent && (
+        <TeamRequestStatus team={team} />
+        {sent && !team.teamOnly && (
           <p role="status" className={`mb-2.5 ${styles.sent}`}>
             {sent}{' '}
             <Link
@@ -226,19 +288,25 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           isLoading={isLoading}
           isError={isError}
           refetch={refetch}
-          fallback={<PendingGrants taps={taps} />}
+          fallback={
+            taps.length + team.requests.length > 0 && (
+              <ul className={styles.list}>{priority}</ul>
+            )
+          }
         >
-          {taps.length === 0 && waiting.length === 0 ? (
-            <Note>
-              {sent
-                ? 'Nothing else waiting.'
-                : 'Nothing waiting for you. Check results are under Status.'}
-            </Note>
+          {waitingCount === 0 ? (
+            team.known && (
+              <Note>
+                {team.teamOnly
+                  ? 'Nothing waiting for you.'
+                  : sent
+                    ? 'Nothing else waiting.'
+                    : 'Nothing waiting for you. Check results are under Status.'}
+              </Note>
+            )
           ) : (
             <ul className="flex flex-col gap-2.5" aria-label="Needs you items">
-              {taps.map((tap) => (
-                <ApprovalCard key={tap.id} tap={tap} />
-              ))}
+              {priority}
               {waiting.map((ask) => (
                 <AskCard
                   key={ask.id}
@@ -306,14 +374,15 @@ export function NeedsYouSection({
   popout?: boolean
   onListVisibleChange?: (visible: boolean) => void
 } & Partial<WaitingSessions>) {
+  const team = useTeamRequests()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const attention = useSessionAttention()
   const waitingSessions = useMemo(
-    () => waitingSessionEntries(slots, attention),
-    [slots, attention],
+    () => (team.teamOnly ? [] : waitingSessionEntries(slots, attention)),
+    [slots, attention, team.teamOnly],
   )
   const { approvals } = useApprovals()
-  const unreachable = useServerReach().down && !known
+  const unreachable = useServerReach().down && !known && !team.teamOnly
   const frame = useFrame()
   const closePopover = usePopoverClose()
   const ref = useRef<HTMLDivElement>(null)
@@ -344,49 +413,57 @@ export function NeedsYouSection({
     )
   })
 
-  const total = waiting.length + taps.length + waitingSessions.length
-  const problem = unreachable || isError
+  const priority = <PriorityRows taps={taps} team={team} />
+  const total =
+    waiting.length + taps.length + waitingSessions.length + team.requests.length
+  const problem = unreachable || isError || team.failed
+  const checking = (isLoading && !known) || !team.known
   const head: GlanceHead =
-    problem && !taps.length
+    problem && !total
       ? { value: unreachable ? 'Can’t reach' : 'Couldn’t read', tone: 'failed' }
-      : isLoading && !known && !taps.length
+      : checking && !total
         ? { value: 'Checking…', tone: null }
         : total > 0
           ? { value: `${total} waiting`, tone: 'warn' }
           : { value: 'Nothing waiting', tone: null }
   const body = (
     <>
-      {sent && (
+      {sent && !team.teamOnly && (
         <p role="status" className={styles.sent}>
           {sent}
         </p>
       )}
       <AsOfNote />
+      <TeamRequestStatus team={team} />
       <AsksState
         unreachable={unreachable}
         isLoading={isLoading}
         isError={isError}
         refetch={refetch}
-        fallback={<PendingGrants taps={taps} />}
+        fallback={
+          taps.length + team.requests.length > 0 && (
+            <ul className={styles.list}>{priority}</ul>
+          )
+        }
       >
         {total === 0 ? (
-          <div className={styles.quiet}>
-            <Check
-              className="h-3.5 w-3.5 flex-none"
-              strokeWidth={1.8}
-              aria-hidden="true"
-            />
-            <span>{sent ? 'Nothing else waiting.' : 'Nothing waiting'}</span>
-          </div>
+          team.known && (
+            <div className={styles.quiet}>
+              <Check
+                className="h-3.5 w-3.5 flex-none"
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+              <span>{sent ? 'Nothing else waiting.' : 'Nothing waiting'}</span>
+            </div>
+          )
         ) : (
           <ul
             ref={listRef}
             className={styles.list}
             aria-label="Needs you items"
           >
-            {taps.map((tap) => (
-              <ApprovalCard key={tap.id} tap={tap} />
-            ))}
+            {priority}
             {waiting.map((ask) => (
               <AskCard
                 key={ask.id}
@@ -465,12 +542,12 @@ export function NeedsYouSection({
           />
           <span>Needs you</span>
           {total > 0 && <span className={styles.count}>{total}</span>}
-          {problem && (
+          {problem && !total && (
             <span className={`status-chip failed ${styles.statusChip}`}>
               {head.value}
             </span>
           )}
-          {!problem && isLoading && !known && (
+          {!problem && checking && !total && (
             <span className={styles.statusValue}>{head.value}</span>
           )}
         </button>

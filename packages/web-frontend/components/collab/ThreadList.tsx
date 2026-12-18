@@ -1,0 +1,196 @@
+import type {
+  TeamThread,
+  ThreadPost,
+  ThreadSnapshot,
+} from '@aico/shared/team-threads'
+import { threadList } from '@aico/shared/team-threads'
+import { Bot, Check, ChevronRight, Plus, Search, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import styles from './Team.module.css'
+import { dayLabel, SentAt, TeamAvatar } from './TeamConversation'
+import css from './TeamThreads.module.css'
+import { splitTopic } from './TeamTopics'
+
+export function byline(post: ThreadPost, me: string) {
+  return post.agent
+    ? post.agent + ' · Agent for ' + post.name
+    : post.name + (post.author === me ? ' · You' : '')
+}
+
+export function face(post: ThreadPost, me: string) {
+  return post.agent ? (
+    <span className={styles.avatar} data-tone="agent" aria-hidden>
+      <Bot size={19} />
+    </span>
+  ) : (
+    <TeamAvatar name={post.name} id={post.author} mine={me === post.author} />
+  )
+}
+
+export function timestamp(at: number) {
+  const day = dayLabel(at)
+  return (
+    <>
+      {day !== 'Today' && day + ' · '}
+      <SentAt at={at} />
+    </>
+  )
+}
+
+export function title(post: ThreadPost) {
+  return splitTopic(post.text).text || 'Shared files'
+}
+
+export function replyCount(total: number) {
+  return total === 0
+    ? 'No replies'
+    : total + (total === 1 ? ' reply' : ' replies')
+}
+
+export function RequestStatus({
+  thread,
+  snapshot,
+}: {
+  thread: TeamThread
+  snapshot: ThreadSnapshot
+}) {
+  if (!thread.requested.length || thread.settled) return null
+  const waiting = thread.requested.filter((id) => id !== snapshot.me)
+  return (
+    <>
+      {thread.requested.includes(snapshot.me) && (
+        <b className={css.needs}>Needs you</b>
+      )}
+      {!!waiting.length && (
+        <small>
+          Waiting on{' '}
+          {waiting
+            .map((id) => snapshot.members.find((p) => p.id === id)?.name ?? id)
+            .join(', ')}
+        </small>
+      )}
+    </>
+  )
+}
+
+export function ThreadList({
+  snapshot,
+  show,
+  start,
+  link,
+}: {
+  snapshot: ThreadSnapshot
+  show: (thread: TeamThread) => void
+  start?: () => void
+  link?: { id: string; title: string }
+}) {
+  const [filter, setFilter] = useState('')
+  const [mine, setMine] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (searching) input.current?.focus()
+  }, [searching])
+  const query = filter.toLocaleLowerCase().trim()
+  const matches = threadList(snapshot, query).filter(
+    (t) => !link || (!t.settled && !t.planIds.includes(link.id)),
+  )
+  const open = matches.filter((t) => !t.settled)
+  const yours = open.filter((t) => t.requested.includes(snapshot.me))
+  const settled = matches.filter((t) => t.settled)
+  const rows = mine ? yours : open
+  function row(t: TeamThread) {
+    return (
+      <button
+        className={css.row}
+        type="button"
+        key={t.id}
+        onClick={() => show(t)}
+      >
+        {face(t.root, snapshot.me)}
+        <span className={css.body}>
+          <span className={css.meta}>
+            <strong>{byline(t.root, snapshot.me)}</strong>
+            <RequestStatus thread={t} snapshot={snapshot} />
+          </span>
+          <strong className={css.title}>{title(t.root)}</strong>
+          <small>
+            {replyCount(t.replies.length)} · {timestamp(t.updatedAt)}
+          </small>
+        </span>
+        <ChevronRight size={15} aria-hidden />
+      </button>
+    )
+  }
+  return (
+    <>
+      {link && (
+        <div className={css.context}>
+          Choose a thread to link to <strong>{link.title}</strong>.
+        </div>
+      )}
+      <div className={css.tabs}>
+        <button
+          type="button"
+          aria-pressed={!mine}
+          onClick={() => setMine(false)}
+        >
+          Open <b>{open.length}</b>
+        </button>
+        <button type="button" aria-pressed={mine} onClick={() => setMine(true)}>
+          Needs you <b>{yours.length}</b>
+        </button>
+        <button
+          type="button"
+          aria-label={searching ? 'Close thread search' : 'Search threads'}
+          onClick={() => {
+            setSearching(!searching)
+            setFilter('')
+            if (!searching) setMine(false)
+          }}
+        >
+          {searching ? <X size={19} /> : <Search size={19} />}
+        </button>
+      </div>
+      {searching && (
+        <div className={css.search}>
+          <input
+            type="search"
+            placeholder="Search discussions and decisions"
+            aria-label="Search discussions and decisions"
+            value={filter}
+            ref={input}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+        </div>
+      )}
+      <div className={css.scroll}>
+        {rows.map(row)}
+        {!rows.length && (mine || !query || !settled.length) && (
+          <p className={css.empty}>
+            {query
+              ? 'No matching threads.'
+              : mine
+                ? 'No requests for you.'
+                : 'No open threads.'}
+          </p>
+        )}
+        {!mine && !!settled.length && (
+          <details className={css.settled} open={!!query}>
+            <summary>
+              Settled · {settled.length} <Check size={16} aria-hidden />
+            </summary>
+            {settled.map(row)}
+          </details>
+        )}
+      </div>
+      {start && (
+        <div className={css.footer}>
+          <button type="button" className={css.primary} onClick={start}>
+            <Plus size={18} /> New thread
+          </button>
+        </div>
+      )}
+    </>
+  )
+}

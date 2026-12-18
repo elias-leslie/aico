@@ -1,0 +1,378 @@
+.scene {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--bone);
+  font: 15px / 1.45 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.scene :is(p, h3, fieldset) {
+  margin: 0;
+}
+.scene :is(fieldset, legend) {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.scene :is(small, time),
+.references small,
+.empty {
+  font: 400 13px / 1.45 var(--font-ui);
+  color: var(--quiet, color-mix(in srgb, var(--mist) 75%, var(--bone)));
+}
+.scene button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.scene button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.scene button:enabled:hover,
+.references a:hover {
+  background: var(--paper-veil);
+}
+.scene :focus-visible,
+.references :focus-visible {
+  outline: 2px solid var(--beacon);
+  outline-offset: -2px;
+}
+.scene :is(svg),
+.references svg {
+  flex: none;
+}
+.scene :is(input:not([type="checkbox"]), textarea, select) {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  min-width: 0;
+  padding: 9px 11px;
+  font: 400 16px / 1.45 var(--font-ui);
+  color: var(--bone);
+  background: var(--paper);
+  border-radius: 8px;
+  border: 1px solid var(--frame-edge);
+}
+.scroll {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+  overscroll-behavior: contain;
+  padding-inline: 16px;
+}
+.tabs,
+.footer,
+.meta,
+.reply,
+.tools,
+.actions,
+.references,
+.line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tabs {
+  padding-inline: 14px;
+  gap: 14px;
+  border-bottom: 1px solid var(--paper-veil);
+}
+.tabs button {
+  padding: 0 2px;
+  min-height: 50px;
+  font-size: 14px;
+  color: var(--quiet);
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.tabs button[aria-pressed="true"] {
+  border-color: currentColor;
+  color: var(--beacon);
+}
+.tabs b,
+.needs {
+  padding: 2px 6px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: var(--paper-veil);
+}
+.tabs button:last-child:not([aria-pressed]) {
+  margin-left: auto;
+  width: 40px;
+}
+.search,
+.context,
+.empty,
+.error {
+  padding: 12px 14px;
+}
+.scene .error,
+.scene [role="alert"] {
+  color: var(--term-error-text);
+}
+.error {
+  max-height: 30%;
+  overflow: auto;
+  background: var(--paper);
+}
+.scene .row,
+.reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 16px 2px;
+  text-align: left;
+  font-weight: 400;
+  font-size: 15px;
+}
+.scene .row {
+  border-radius: 0;
+  border-bottom: 1px solid var(--paper-veil);
+  justify-content: flex-start;
+}
+.row > svg {
+  align-self: center;
+  color: var(--quiet);
+}
+.body,
+.rootPost,
+.fields,
+.scene button.choice,
+.recipients {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  min-width: 0;
+}
+.body {
+  flex: 1;
+}
+.meta {
+  flex-wrap: wrap;
+  color: var(--quiet);
+  font-size: 14px;
+  gap: 4px 7px;
+}
+.needs {
+  border-radius: 5px;
+  color: var(--beacon);
+  background: var(--beacon-tint);
+}
+.title {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.scene summary {
+  cursor: pointer;
+  min-height: 44px;
+  padding-block: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--quiet);
+}
+.settled summary svg {
+  float: right;
+  color: var(--jade);
+}
+.rootPost {
+  gap: 10px;
+  padding: 16px 0 8px;
+  border-bottom: 1px solid var(--paper-veil);
+}
+.subject {
+  font-size: 18px;
+  font-weight: 600;
+}
+.rootPost .tools {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tools button {
+  color: var(--beacon);
+  font-size: 13px;
+}
+.rootPost .tools button {
+  padding-inline: 5px;
+}
+.references {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.references > :is(a, span) {
+  display: flex;
+  padding: 6px 8px;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--frame-edge);
+  border-radius: 8px;
+  color: var(--bone);
+  font-size: 14px;
+  text-decoration: none;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.references svg {
+  color: var(--beacon);
+}
+.references small,
+.outcome small {
+  display: block;
+  font-size: 12px;
+}
+.reply {
+  padding-block: 9px;
+}
+.reply[data-accepted="true"],
+.outcome {
+  border-left: 2px solid var(--jade);
+  padding-left: 10px;
+  background: var(--paper);
+}
+.outcome {
+  padding-block: 7px;
+}
+.reply b {
+  color: var(--jade);
+}
+.actions {
+  padding-block: 16px;
+}
+.actions button,
+.footer button,
+.scene .secondary,
+.fields button {
+  background: var(--paper);
+  border: 1px solid var(--frame-edge);
+  color: var(--bone);
+}
+.actions button,
+.footer button {
+  flex: 1;
+}
+.compose,
+.footer {
+  flex: none;
+  padding: 10px 14px;
+  border-top: 1px solid var(--paper-veil);
+  overflow: auto;
+  max-height: 46%;
+}
+.scene button.primary {
+  color: var(--ink);
+  background: var(--beacon);
+  border: 0;
+}
+.scene button.primary:enabled:hover {
+  background: var(--lantern);
+}
+.compose {
+  padding: 10px;
+}
+.editor {
+  border: 1px solid var(--frame-edge);
+  border-radius: 12px;
+  padding: 6px;
+  margin-bottom: 4px;
+  background: var(--paper);
+}
+.editor:focus-within {
+  border-color: var(--beacon);
+}
+.scene .editor textarea {
+  resize: vertical;
+  border: none;
+  outline: none;
+  padding: 4px;
+  max-height: 125px;
+  field-sizing: content;
+}
+.editor .tools {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.editor .tools button:first-child:not(.primary, .secondary) {
+  margin-right: auto;
+  color: var(--quiet);
+}
+.fields {
+  gap: 12px;
+  padding-block: 16px;
+}
+.scene fieldset.fields {
+  padding-block: 16px;
+}
+.scene legend,
+.fields label {
+  display: grid;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  min-width: 0;
+}
+.scene legend {
+  float: left;
+}
+.scene .fields .tabs {
+  padding-inline: 0;
+}
+.scene .fields .tabs button {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+}
+.scene .fields .tabs button[aria-pressed="true"] {
+  color: var(--beacon);
+  border-color: currentColor;
+}
+.scene button.choice {
+  padding: 10px;
+  gap: 4px;
+  text-align: left;
+  max-width: 100%;
+  background: var(--paper);
+}
+.choice span {
+  color: var(--quiet);
+  font-weight: 400;
+}
+.line {
+  align-items: end;
+}
+.line label {
+  flex: 1;
+}
+.line button {
+  flex: none;
+}
+.recipients label {
+  display: flex;
+  align-items: center;
+  min-height: 38px;
+}
+.recipients input {
+  accent-color: var(--beacon);
+  width: 18px;
+  height: 18px;
+}
+
+.scene[hidden] {
+  display: none;
+}

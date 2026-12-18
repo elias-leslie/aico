@@ -1,7 +1,6 @@
 'use client'
 
 import { Folder, Plus } from 'lucide-react'
-import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { NeedsYouLauncher } from '../asks/NeedsYou'
 import { TeamButton } from '../collab/TeamPresence'
@@ -34,7 +33,6 @@ export function Rail({
   onSelect: (slot: TerminalSlot | PaneSlot) => void
   onNewSession?: () => void
 }) {
-  const auth = useAuthSession()
   const { tree } = useProjectTree(slots)
   const sessions = tree.groups.reduce(
     (total, group) => total + group.teams.length,
@@ -63,13 +61,11 @@ export function Rail({
       <TeamButton compact />
       <LogTimeButton compact />
       <Divider />
-      {!auth.isCollaborator && (
-        <NeedsYouLauncher
-          slots={slots}
-          currentId={currentId}
-          onSelect={onSelect}
-        />
-      )}
+      <NeedsYouLauncher
+        slots={slots}
+        currentId={currentId}
+        onSelect={onSelect}
+      />
       <RailPopover
         label={
           sessions

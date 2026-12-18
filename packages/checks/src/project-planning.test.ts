@@ -334,3 +334,58 @@ it('never writes a stale, conflicting, blocked or read-only shared plan to eithe
     h.request.mock.calls.every(([url, init]) => url === base + '/records' && !init?.method),
   ).toBe(true)
 })
+
+it('uses Team’s stable id and source and returns the existing item on retry, even after edits', async () => {
+  const messageId = 'a'.repeat(64)
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const row = {
+    kind: 'milestone',
+    id,
+    heads: [{ version: 'saved', data: planData({ ...planMeta(launch), ...launch, messageId }) }],
+  }
+  const saved = { ...shared, records: [...shared.records, row] }
+  const h = fixture(shared, saved, saved, saved, shared)
+  const input = { text: 'Launch', lane: 'now', messageId, target: launch.target }
+  expect(await h.run('roadmap', ['add'], input)).toBe(0)
+  expect(h.body().id).toBe(id)
+  expect(planMeta(h.body().data).messageId).toBe(messageId)
+  expect(h.result()).toMatchObject({ id, messageId, version: 'saved', target: launch.target })
+  expect(await h.run('roadmap', ['add'], { ...input, text: 'Different title' })).toBe(0)
+  expect(h.result()).toMatchObject({ id, existing: true, messageId, text: 'Launch' })
+  expect(await h.run('roadmap', ['edit'], { id: 'two', version: 'v2', messageId })).toBe(1)
+  expect(await h.run('roadmap', ['edit'], { ...ref, messageId })).toBe(1)
+  expect(h.request.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1)
+})
+
+it('ties delegated Plan and Timeline reads and signed edits to the calling session without solo fallback', async () => {
+  const h = fixture(shared, shared, shared, shared, { enabled: false, state: 'off', records: [] })
+  const run = (verb: 'roadmap' | 'timeline', action: string) =>
+    planningRequest(
+      verb,
+      'site',
+      [action, '--agent'],
+      { ...env, AICO_WIDGET_ID: 'aico-widget-1234abcd' },
+      () => JSON.stringify({ id: 'two', version: 'v2', messageId: 'b'.repeat(64) }),
+      h.request,
+    )
+  expect(await h.run('roadmap', ['show', '--agent'])).toBe(2)
+  expect(await run('roadmap', 'show')).toBe(0)
+  expect(await run('timeline', 'plan')).toBe(0)
+  expect(await run('roadmap', 'edit')).toBe(0)
+  expect(planMeta(h.body().data).messageId).toBe('b'.repeat(64))
+  expect(await run('roadmap', 'show')).toBe(1)
+  expect(h.request.mock.calls.map(([url]) => url)).toEqual(
+    Array(5).fill(base + '/records?session=1234abcd'),
+  )
+})
+
+it('allows identical retries with an explicit UUID without overwriting changed work', async () => {
+  const id = '32345678-1234-4234-8234-123456789abc'
+  const existing = { ...shared, records: [{ ...shared.records[2], id }] }
+  const h = fixture(existing, existing)
+  const add = { id, text: 'Launch', lane: 'next', target: null }
+  expect(await h.run('roadmap', ['add'], add)).toBe(0)
+  expect(h.result()).toMatchObject({ id, existing: true, version: 'v2' })
+  expect(await h.run('roadmap', ['add'], { ...add, target: '2027-01-01' })).toBe(1)
+  expect(h.request.mock.calls.every(([, opts]) => !opts?.method)).toBe(true)
+})

@@ -1,6 +1,7 @@
 'use client'
 
 import {
+  draftId,
   laneNames,
   lanes,
   type PlanFields,
@@ -9,15 +10,19 @@ import {
   planMeta,
   planRank,
 } from '@aico/shared/project-plan'
+import type { ThreadSnapshot } from '@aico/shared/team-threads'
 import { CalendarPlus, Check, ChevronDown, ChevronRight } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import type { RecordAction, SharedMilestone } from '@/lib/api/project-records'
-import { ApiError } from '@/lib/api-fetch'
+import type { PlanDiscussion } from '@/lib/api/team-threads'
+import { ApiError, isPermanentRefusal } from '@/lib/api-fetch'
 import { useClock } from '@/lib/hooks/use-clock'
 import { DETAIL_POLL_MS } from '@/lib/hooks/use-projects'
 import { dayLabel, localDay } from '@/lib/quota-usage'
+import { useTeamThreads } from '../collab/use-team-threads'
 import { MilestoneTimeline } from './MilestoneTimeline'
 import css from './Plan.module.css'
+import { PlanDiscussionRow } from './PlanDiscussionRow'
 import { type Edit, PlanEditor, type PlanRequest } from './PlanEditor'
 import { usePlanRecords } from './use-plan'
 
@@ -31,33 +36,33 @@ type Notice = {
   version?: string
 }
 
-// The same message or original Git entry can be picked up on two offline hubs.
-// Derive a stable v4-shaped record id from the signed version or source digest.
-function draftId(request: PlanRequest) {
-  const hash = request.messageId ?? request.source?.replace(/^roadmap:/, '')
-  if (!hash || !/^[0-9a-f]{64}$/.test(hash)) return crypto.randomUUID()
-  return [
-    hash.slice(0, 8),
-    hash.slice(8, 12),
-    '4' + hash.slice(13, 16),
-    '8' + hash.slice(17, 20),
-    hash.slice(20, 32),
-  ].join('-')
-}
-
 export function Plan({
   project,
   request,
   activity,
+  focusItem,
+  discussionSnapshot,
+  onDiscuss,
 }: {
   project: string
   request?: PlanRequest
   activity?: { count: number; content: ReactNode }
+  focusItem?: string
+  /** Team passes its current room or null. Projects reads the same API independently. */
+  discussionSnapshot?: ThreadSnapshot | null
+  onDiscuss?: (action: PlanDiscussion) => void
 }) {
   const { snapshot, items, openCount, live, query, update } = usePlanRecords(
     project,
     activity ? undefined : DETAIL_POLL_MS,
   )
+  const discussions = useTeamThreads(
+    discussionSnapshot === undefined && items.length ? project : undefined,
+    DETAIL_POLL_MS,
+  )
+  const team =
+    discussionSnapshot === undefined ? discussions.snapshot : discussionSnapshot
+  const [expanded, setExpanded] = useState<string>()
   const today = localDay(useClock())
   const [tab, setTab] = useState<Tab>('List')
   const [byPhase, setByPhase] = useState(false)
@@ -70,7 +75,7 @@ export function Plan({
   const [notice, setNotice] = useState<Notice>()
   const [focus, setFocus] = useState<string>()
   const list = useRef<HTMLDivElement>(null)
-  const handled = useRef<PlanRequest | undefined>(undefined)
+  const handled = useRef<PlanRequest | string | undefined>(undefined)
   const canEdit = !!snapshot?.canEdit
   const busy = update.isPending
   const error =
@@ -86,22 +91,30 @@ export function Plan({
   const phases = [...new Set(open.map((x) => x.phase).filter(Boolean)), '']
 
   useEffect(() => {
-    if (!request || !snapshot?.enabled || handled.current === request) return
-    handled.current = request
-    const match = items.find(
-      (x) =>
-        (request.messageId && x.messageId === request.messageId) ||
-        (request.source && x.data.source === request.source),
+    const destination = focusItem ?? request
+    if (!destination) {
+      handled.current = undefined
+      return
+    }
+    if (!snapshot?.enabled || handled.current === destination) return
+    const match = items.find((x) =>
+      typeof destination === 'string'
+        ? x.id === destination
+        : (destination.messageId && x.messageId === destination.messageId) ||
+          (destination.source && x.data.source === destination.source),
     )
+    // A linked item can arrive after the discussion. Never create a copy.
+    if (!match && typeof destination === 'string') return
+    handled.current = destination
     setTab('List')
     setByPhase(false)
     if (match) {
       setCompleted(match.done)
       setFocus(match.id)
-    } else if (canEdit) {
-      setEdit({ ...request, id: draftId(request) })
+    } else if (canEdit && typeof destination !== 'string') {
+      setEdit({ ...destination, id: draftId(destination) })
     }
-  }, [request, items, snapshot, canEdit])
+  }, [focusItem, request, items, snapshot?.enabled, canEdit])
   useEffect(() => {
     if (!focus || edit) return
     const node = Array.from(
@@ -204,7 +217,13 @@ export function Plan({
         ? dayLabel(preview, today)
         : preview)
     return (
-      <div key={id} className={css.row} data-done={done}>
+      <div
+        key={id}
+        className={css.row}
+        data-done={done}
+        data-item={!canEdit ? id : undefined}
+        tabIndex={!canEdit ? -1 : undefined}
+      >
         <button
           type="button"
           className={css.check}
@@ -217,7 +236,7 @@ export function Plan({
         <button
           type="button"
           className={css.title}
-          data-item={id}
+          data-item={canEdit ? id : undefined}
           disabled={!canEdit || busy}
           aria-label={(canEdit ? 'Edit ' : '') + title}
           onClick={() => openEditor({ ...item, original: item })}
@@ -249,6 +268,15 @@ export function Plan({
             <small>Confirmed</small>
           )}
         </button>
+        {tab === 'List' && team && (
+          <PlanDiscussionRow
+            item={item}
+            team={team}
+            expanded={expanded === id}
+            toggle={() => setExpanded(expanded === id ? undefined : id)}
+            onDiscuss={onDiscuss}
+          />
+        )}
       </div>
     )
   }
@@ -313,6 +341,24 @@ export function Plan({
             </div>
           )}
           <div ref={list} className={css.scroll}>
+            {focusItem && !items.some((item) => item.id === focusItem) && (
+              <p className={css.info} role="status">
+                This item isn’t in the current plan.
+              </p>
+            )}
+            {tab === 'List' &&
+              discussions.query.isError &&
+              !isPermanentRefusal(discussions.query.error) && (
+                <p className={css.info} role="status">
+                  Couldn’t refresh discussions.
+                  <button
+                    type="button"
+                    onClick={() => void discussions.query.refetch()}
+                  >
+                    Refresh
+                  </button>
+                </p>
+              )}
             {(!canEdit ||
               !live ||
               query.isError ||

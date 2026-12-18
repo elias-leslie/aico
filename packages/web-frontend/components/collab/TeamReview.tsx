@@ -326,10 +326,11 @@ export function TeamReview(props: TeamReviewProps) {
       <Dialog.Trigger asChild>
         <button
           className={`lantern-btn small ghost ${styles.trigger}`}
+          aria-label="Preview"
           type="button"
           disabled={!roomId}
         >
-          <Link2 size={15} aria-hidden /> Preview
+          <Link2 size={15} aria-hidden /> <span>Preview</span>
         </button>
       </Dialog.Trigger>
       <Dialog.Portal>

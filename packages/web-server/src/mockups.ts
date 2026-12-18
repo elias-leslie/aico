@@ -18,9 +18,16 @@ import {
   viewDocument,
   WRAPPED_CSP,
 } from './design-render'
-import { objectBody, optionalString, RAW, type Router, requiredString } from './http'
+import {
+  objectBody,
+  optionalString,
+  RAW,
+  type RequestContext,
+  type Router,
+  requiredString,
+} from './http'
 import { HttpError, toHttpError } from './tether'
-import { canAccessProject, isReservedForAnother } from './users'
+import { canAccessProject, isReservedForAnother, type RequestUser } from './users'
 
 export { MOCKUP_CSP }
 
@@ -471,6 +478,7 @@ export function registerMockupRoutes(
     tether: Pick<TetherClient, 'request'>
     /** Where the owner reaches Aico from outside, so a design's question can link to it. */
     publicHost?: string | null
+    sessionUser?: (ctx: RequestContext, project: string) => Promise<RequestUser>
     /** This hub's host name (for peer dedupe and host tagging). */
     host?: string | null
     /** Peer hubs for 1-hop read-only mockup aggregation and view proxy. */
@@ -615,11 +623,18 @@ export function registerMockupRoutes(
     }
   }
 
+  async function identify(ctx: RequestContext) {
+    if (!ctx.query.has('session')) return
+    if (!options.sessionUser) throw new HttpError(403, 'This agent is unavailable.')
+    ctx.user = await options.sessionUser(ctx, projectOf(ctx.query.get('project')))
+  }
+
   // Without a project: every accessible project's designs, for the Designs tab (1-hop peer fan-out).
   router.on(
     'GET',
     '/api/mockups',
     async (ctx) => {
+      await identify(ctx)
       const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
       const activePeers = localOnly
         ? []
@@ -860,6 +875,7 @@ export function registerMockupRoutes(
     'GET',
     '/api/mockups/:id/view',
     async (ctx) => {
+      await identify(ctx)
       const project = projectOf(ctx.query.get('project'))
       if (!canAccessProject(ctx.user, project)) {
         throw new HttpError(403, `Access to project ${project} is not granted`)

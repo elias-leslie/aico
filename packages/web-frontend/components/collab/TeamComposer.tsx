@@ -198,17 +198,19 @@ function PendingThumbnail({
   )
 }
 
-function AgentPicker({
+export function AgentPicker({
   project,
   roomId,
   select,
+  context,
   agent,
   locked,
   choose,
 }: {
   project: string
   roomId: string
-  select: RefObject<HTMLSelectElement | null>
+  select?: RefObject<HTMLSelectElement | null>
+  context?: string
   agent?: TeamAgentTarget
   locked: boolean
   choose: (target: TeamAgentTarget | undefined) => void
@@ -275,12 +277,12 @@ function AgentPicker({
           {(choices?.canStart || agent?.kind === 'fresh') && (
             <option value="fresh">Start a new agent</option>
           )}
-          <option value="">Team only</option>
+          {!context && <option value="">Team only</option>}
         </select>
       </label>
       <small id={contextId}>
-        Includes recent posts. The agent can search earlier messages in this
-        discussion.
+        {context ??
+          'Includes recent posts. The agent can search earlier messages in this discussion.'}
       </small>
     </fieldset>
   )
