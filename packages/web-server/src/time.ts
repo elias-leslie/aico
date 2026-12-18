@@ -3617,6 +3617,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         to: toIso,
         idle_min: project.settings.billing_idle_min || DEFAULT_BILLING_IDLE_MIN,
         entries: format(rows),
+        ...(!collab && { clock_from: agreement(deps.store, project.id)?.trackingFrom }),
         ...(!collab && { aliases: auditAliases(deps.store, project.id, rows, activity) }),
         activity,
       }

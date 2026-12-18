@@ -240,6 +240,25 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
       })
       return false
     }
+    // Input establishes activity, not its purpose. Evaluate after merging the
+    // whole quarter and honoring explicit choices, before any model can infer
+    // the work from a neighboring entry or the project plan.
+    if (
+      !choice &&
+      !item.conflict &&
+      !review.manual &&
+      entry.source === 'auto' &&
+      entry.status === 'draft' &&
+      entry.source_ref?.startsWith('clock:') &&
+      !evidence.length
+    ) {
+      item.decision = undefined
+      item.conflict =
+        entry.raw_minutes +
+        ' min recorded, ' +
+        effectiveMinutes(entry) +
+        ' min after daily rounding. There is no work description. Review the activity before deciding.'
+    }
     return true
   })
   // Check only actual work intervals still on the bill. Rounding never extends
@@ -318,29 +337,20 @@ export function monthlyReview(
     reconciled,
   }
   const groups = groupsFor(store, items, rules, period)
-  const step = items.length
-    ? (store.getProjectSettings(items[0].entry.project_id)?.billing_round_min ??
-      DEFAULT_BILLING_ROUND_MIN)
-    : DEFAULT_BILLING_ROUND_MIN
   for (const { entry, decision, review, conflict, evidence, choice, manualOverlap } of items) {
     const minutes = choice?.minutes ?? effectiveMinutes(entry)
     const group = groups.find((g) => g.title === decision?.title)
     const reason = conflict || decision?.reason || (!choice && group?.decision?.reason) || undefined
     if (reason) {
       status.flaggedMinutes += minutes
-      // A recommendation is private advice. Never guess a split or round
-      // an invalid model response into a charge.
-      const full =
-        entry.source === 'manual' || entry.status === 'approved' || !!(decision && !decision.reason)
-      const suggested =
-        decision?.recommendedMinutes ?? (!review.mixed && !manualOverlap && full ? minutes : 0)
-      const charge =
-        Number.isInteger(suggested) &&
-        suggested > 0 &&
-        suggested <= minutes &&
-        (suggested === minutes || suggested % step === 0)
-          ? suggested
-          : 0
+      // Zero also meant "unknown" in saved reviews. A split drops the
+      // remainder, so require the owner to enter it explicitly as well.
+      const supported =
+        !conflict &&
+        evidence.length > 0 &&
+        decision?.candidate &&
+        decision.recommendedMinutes === minutes &&
+        validWording(decision.candidate, rules)
       status.flags.push({
         id: entry.id,
         started_at: entry.started_at,
@@ -348,9 +358,9 @@ export function monthlyReview(
         reason,
         evidence,
         canInclude: true,
-        recommendation: { action: charge ? 'include' : 'omit', minutes: charge },
+        ...(supported && { recommendation: { action: 'include' as const, minutes } }),
         suggestion: manualOverlap
-          ? 'Leave this off if already counted, or adjust it to just the additional time.'
+          ? 'Compare the two intervals and count any shared time only once.'
           : reason,
       })
       work[entry.id] = {
@@ -469,11 +479,12 @@ export async function reviewMonthlyWork(
                     validWording(copy, rules)
                       ? { candidate: copy }
                       : {}),
-                    ...(answer.kind === 'unrelated'
-                      ? { recommendedMinutes: 0 }
-                      : !check.fixed && Number.isInteger(answer.recommendedMinutes)
-                        ? { recommendedMinutes: answer.recommendedMinutes }
-                        : {}),
+                    ...(answer.kind === 'uncertain' &&
+                    !check.fixed &&
+                    Number.isInteger(answer.recommendedMinutes) &&
+                    answer.recommendedMinutes > 0
+                      ? { recommendedMinutes: answer.recommendedMinutes }
+                      : {}),
                     reason:
                       typeof answer.reason === 'string' && rules.safe(answer.reason)
                         ? answer.reason

@@ -170,11 +170,14 @@ function combinedChecks(notes: string[]) {
     monitoring.checks.filter((c) => notes.some((n) => mentions(n, [c.label]))).map((c) => c.label),
   )
 }
+export function isCheckNote(line: string) {
+  return !!line && line === combinedChecks([line])
+}
 // Keep the check alongside other work even if later report lines fill the journal.
 export function mergeWorkNotes(prior: string[], lines: string[]) {
   const all = [...new Set([...prior, ...lines])]
   if (all.length <= policy.journal.maxSentences) return all
-  const checks = all.filter((n) => n === combinedChecks([n]))
+  const checks = all.filter(isCheckNote)
   const ordinary = all.filter(
     (n) => !checks.includes(n) && !(checks.length && /\d/u.test(n) && monitoringLine(n)),
   )
@@ -190,16 +193,29 @@ export function monitoringLine(text: string): boolean {
   )
 }
 export function siteCheckNote(text: string, rules: TextPolicy) {
+  // A link contains "https" and a planning report can mention verified
+  // records and future backup costs in different sentences. Require a result
+  // for the specific check, or a metric within a real status report.
+  const report = text.replace(/https?:\/\/\S+/giu, '')
   if (
     rules.foreign(text) ||
-    !mentions(text, monitoring.scope) ||
-    !mentions(text, monitoring.results) ||
-    /^(?:I[’']ll|I will|I plan to|I[’']m going to)\b/iu.test(text.trim()) ||
+    !mentions(report, monitoring.scope) ||
     mentions(text, monitoring.omit) ||
     mentions(text, policy.journal.excludeReport)
   )
     return ''
-  const labels = monitoring.checks.filter((c) => mentions(text, c.terms)).map((c) => c.label)
+  const statements = report
+    .split(/\n|(?<=[.!?])\s+/u)
+    .filter((s) => !/\b(?:I[’']ll|will|plan to|going to|would|could|should)\b|\?/iu.test(s))
+  const result = statements.filter((s) => mentions(s, monitoring.results))
+  const status = result.some((s) => monitoringLine(s))
+  const labels = monitoring.checks
+    .filter(
+      (c) =>
+        result.some((s) => mentions(s, c.terms)) ||
+        (status && statements.some((s) => mentions(s, c.terms) && /:\s*\d/u.test(s))),
+    )
+    .map((c) => c.label)
   const note = checked(labels)
   return rules.safe(note) && rules.clientCopy(note) ? note : ''
 }
@@ -304,16 +320,20 @@ export function reviewFor(
       )
     })
   const localMixed = overlap || subjects.some(policyForProject.foreignCommit)
-  const scoped = activity
-    .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
-    .filter(policyForProject.safe)
+  const turns = activity
+    .filter((event) => event.session_id)
+    .map((event) => workNotes(event.meta_json).filter(policyForProject.safe))
   // Only a complete canonical sentence can stand in for a sensitive status report.
-  const canonical = scoped.filter((line) => line === combinedChecks([line]))
-  const notes = scoped.filter(
-    (line) =>
-      !canonical.includes(line) &&
-      !policy.journal.privateTerms.some((term) => line.toLowerCase().includes(term)),
-  )
+  const canonical = turns.flat().filter(isCheckNote)
+  const notes = turns
+    .map((turn) =>
+      turn.filter(
+        (line) =>
+          !canonical.includes(line) &&
+          !policy.journal.privateTerms.some((term) => line.toLowerCase().includes(term)),
+      ),
+    )
+    .filter((turn) => turn.length)
   const localChecks =
     clock &&
     entry.source === 'auto' &&
@@ -325,7 +345,13 @@ export function reviewFor(
     policyForProject.clientCopy(monitoring.title)
       ? combinedChecks(canonical)
       : ''
-  const updates = [...new Set(notes)].slice(-policy.journal.maxSentences)
+  // Give each recent turn a place before filling remaining space with detail.
+  // A long final reply should not erase earlier research in the same clock.
+  const unique = [...new Set(notes.flat())]
+  const limit = policy.journal.maxSentences
+  const selected = new Set(notes.map(([first]) => first).slice(-limit))
+  for (let i = unique.length - 1; i >= 0 && selected.size < limit; i--) selected.add(unique[i])
+  const updates = unique.filter((line) => selected.has(line))
   if (canonical.length) updates.push(combinedChecks(canonical))
   const localLaunch = subjects.some((s) => mentions(s, policy.launchTerms))
   const localEvidence =

@@ -7,6 +7,7 @@ import policy from '../data/invoice-work.json' with { type: 'json' }
 import type { WebStore } from './db'
 import {
   fingerprint,
+  isCheckNote,
   mergeWorkNotes,
   monitoringLine,
   publicTextPolicy,
@@ -114,8 +115,8 @@ export async function collectWorkNotes(
   const margin = settings.contextMinutes * 60_000
   for await (const item of projectHistory(store, tether, project, owner)) {
     const session = item.sessionId
-    if (!session || item.parentId || isTestRun({ project, cwd: item.cwd }) || !item.startedAt)
-      continue
+    const startedAt = item.startedAt
+    if (!session || item.parentId || isTestRun({ project, cwd: item.cwd }) || !startedAt) continue
     const userEmail = store.sessionOwner(session)?.email ?? (item.project ? owner : undefined)
     if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
     const activity = store
@@ -123,27 +124,44 @@ export async function collectWorkNotes(
         projectId: project,
         sessionId: session,
         userEmail,
-        fromMs: item.startedAt,
+        // A terminal conversation can start on submission, after the owner
+        // typed the first prompt. Only actual input can bridge that boundary.
+        fromMs: startedAt - margin,
         toMs: item.endedAt ?? undefined,
       })
-      .filter((row) => row.kind !== 'git_commit')
+      .filter(
+        (row) =>
+          row.kind !== 'git_commit' &&
+          (row.at >= startedAt || (item.project === project && row.kind === 'ws_input')),
+      )
     if (!activity.some((row) => row.kind !== 'ws_visible')) continue
     // The transcript survives a resume under a different Tether session. Keep
     // its offset, but only reconnect a prompt to this exact session's activity.
     const suffix = fingerprint([project, item.id, userEmail.toLowerCase()]) + ':offset'
-    const cursor = 'work-journal:v5:' + suffix
+    const cursor = 'work-journal:v6:' + suffix
+    const previous = 'work-journal:v5:' + suffix
+    const priorOffset = Number(store.meta(previous))
     let from = Number(store.meta(cursor))
+    // Only revalidate machine-generated monitoring labels. For long sessions
+    // a partial transcript cannot disprove a check in the missing pages.
+    const recheck =
+      !from && priorOffset > 0 && activity.some((row) => workNotes(row.meta_json).some(isCheckNote))
+    if (!from && !recheck) from = priorOffset
     // Revisit one page for previously missed work, never the full history.
     const key = fingerprint([project, session, item.id, userEmail])
     const legacy = 'work-journal:v4:' + suffix
     const old = 'work-journal:v3:' + key
     let replay = from
       ? 0
-      : Number(store.meta(legacy) || store.meta(old) || store.meta('work-journal:v2:' + key))
+      : priorOffset ||
+        Number(store.meta(legacy) || store.meta(old) || store.meta('work-journal:v2:' + key))
     let index = -1
     let active = -1
     const savedTurn =
-      store.meta(cursor + ':turn') ?? store.meta(legacy + ':turn') ?? store.meta(old + ':turn')
+      store.meta(cursor + ':turn') ??
+      store.meta(previous + ':turn') ??
+      store.meta(legacy + ':turn') ??
+      store.meta(old + ':turn')
     let turn = activity.find((row) => row.id === savedTurn)
     for (;;) {
       const page = await tether.historyEvents(
@@ -153,6 +171,13 @@ export async function collectWorkNotes(
       const next = replay || (page.newer ?? page.size)
       if (next <= from || !store.billingEnabled(project)) break
       const notes = new Map<string, string[]>()
+      const verifying = recheck && replay > 0
+      if (verifying && (page.older !== null || page.size < replay)) {
+        store.recordWorkNotes(cursor, next, notes, turn?.id ?? '')
+        from = next
+        replay = 0
+        continue
+      }
       for (const event of page.items) {
         if (!event.at || event.kind !== 'text') continue
         while (index + 1 < activity.length && activity[index + 1].at <= event.at) {
@@ -170,11 +195,15 @@ export async function collectWorkNotes(
         if (event.role !== 'assistant') continue
         const prompt = turn && turn.at <= event.at ? turn : undefined
         const anchor = prompt ?? recent ?? (item.project ? activity[index] : undefined)
-        if (!anchor || (!prompt && event.at - anchor.at > margin)) continue
+        if (!anchor || (!prompt && (anchor.at < startedAt || event.at - anchor.at > margin)))
+          continue
         const lines = sentences(event.text, rules)
-        if (!lines.length) continue
-        const prior = notes.get(anchor.id) ?? workNotes(anchor.meta_json)
-        const merged = mergeWorkNotes(prior, lines)
+        const cached = workNotes(anchor.meta_json)
+        if (verifying && !notes.has(anchor.id) && !cached.some(isCheckNote)) continue
+        if (!verifying && !lines.length) continue
+        const prior =
+          notes.get(anchor.id) ?? (verifying ? cached.filter((line) => !isCheckNote(line)) : cached)
+        const merged = mergeWorkNotes(prior, verifying ? lines.filter(isCheckNote) : lines)
         notes.set(anchor.id, merged)
         anchor.meta_json = JSON.stringify({ workNotes: merged })
       }

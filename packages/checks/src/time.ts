@@ -13,6 +13,8 @@ For a local day, use both inclusive bounds with offsets. Example for a day in Fl
 st -P PROJECT time audit --from 2026-12-17T00:00:00-05:00 --to 2026-12-17T23:59:59.999-05:00
 List includes nonbillable agent drafts. --pending and --flagged filter work review only.
 Show includes saved review evidence and the note revision.
+Billable is draft eligibility. Owner resolution shows inclusion, omission or coverage separately.
+Resolution minutes are additional minutes after that decision. Recorded_minutes includes rounding.
 Inactive marks passive reconnects. Frozen marks closed review periods. Locked marks invoiced work.
 Audit groups clocks and local signals by person using project aliases for owners.
 Gaps are local activity outside recorded intervals.
@@ -34,6 +36,11 @@ type Entry = {
   source_ref: string | null
   status: string
   billable: boolean
+  resolution?: {
+    action: 'include' | 'omit' | 'covered' | 'inactive'
+    recorded_minutes: number
+    minutes: number
+  }
   note: string
   revision: string
   locked: boolean
@@ -52,6 +59,7 @@ type Snapshot = {
   from: string
   to: string
   idle_min: number
+  clock_from?: number
   aliases?: Record<string, string>
   entries: Entry[]
   activity: Signal[]
@@ -100,6 +108,11 @@ function view(row: Entry, detail = false) {
     inactive: row.inactive,
     frozen: row.frozen,
     billable: row.billable,
+    resolution: row.resolution && {
+      action: row.resolution.action,
+      recorded_minutes: row.resolution.recorded_minutes,
+      minutes: row.resolution.minutes,
+    },
     note: maskSecrets(row.note),
     use_note_for_review: row.use_note_for_review,
     pending: row.pending,
@@ -114,7 +127,7 @@ function view(row: Entry, detail = false) {
 
 // Use recorded clocks, never rounded minutes. Inclusive point coverage matters
 // because an automatic entry closes at the time of its last activity event.
-function audit({ entries, activity, from, to, idle_min, aliases = {} }: Snapshot) {
+function audit({ entries, activity, from, to, idle_min, aliases = {}, clock_from }: Snapshot) {
   const overlaps: { ids: string[]; from: string; to: string }[] = []
   const gaps: {
     user_email: string
@@ -161,6 +174,9 @@ function audit({ entries, activity, from, to, idle_min, aliases = {} }: Snapshot
   }
   const events = activity
     .filter((a) => a.kind !== 'ws_visible' && a.at >= start && a.at <= end)
+    // Match activeBlocks. A commit still appears in --events, but cannot
+    // create a gap under a separate Git identity after clock tracking starts.
+    .filter((a) => a.kind !== 'git_commit' || clock_from === undefined || a.at < clock_from)
     .map((a) => ({ ...a, user_email: person(a.user_email) }))
     .sort((a, b) => a.user_email.localeCompare(b.user_email) || a.at - b.at)
   let user = ''

@@ -102,6 +102,29 @@ it('keeps each reviewed detail behind the monthly brief and rechecks a changed s
   expect(store.listTimeEntries()).toEqual(before)
 })
 
+it('keeps several turns represented when a final report fills the evidence limit', () => {
+  const { store, block, drafts } = sample()
+  const { row } = block(13, 'Compared staffing scenarios for the directory.')
+  for (const [index, lines] of [
+    ['Reviewed renewal forms.'],
+    ['Tested directory search.', 'Added a field.', 'Checked the results.'],
+  ].entries()) {
+    store.recordTimeActivity({
+      projectId: row.project_id,
+      userEmail: row.user_email,
+      sessionId: 'directory',
+      at: Date.parse(row.started_at) + (index + 1) * 60000,
+      kind: 'ws_input',
+      metaJson: JSON.stringify({ workNotes: lines }),
+    })
+  }
+  expect(drafts([row]).get(row.id)?.view.evidence).toEqual([
+    'Compared staffing scenarios for the directory.',
+    'Reviewed renewal forms.',
+    'Tested directory search.',
+  ])
+})
+
 it('invalidates the reviewed wording when a late session note arrives', async () => {
   const { block, run, read } = sample()
   const { row, addNote } = block(13, search)
@@ -562,7 +585,56 @@ it('keeps passive restores out of a draft, preserves corroborated work and lets 
   expect(store.listTimeEntries()).toEqual(before)
 })
 
-it('offers bounded per-entry recommendations without charging for a recommendation or leaking its reason', async () => {
+it.each(['attention', 'ws_input'])(
+  'keeps a %s clock with no description for a human, even when it rounds up',
+  async (kind) => {
+    const { store, read, run } = sample()
+    const projectId = 'cedar'
+    const userEmail = 'owner@example.test'
+    const at = Date.parse('2026-12-18T12:06:33.107Z')
+    const activity = store.recordTimeActivity({ projectId, userEmail, kind, at, sessionId: 'ours' })
+    const row = store.createTimeEntry({
+      projectId,
+      userEmail,
+      source: 'auto',
+      sourceRef: 'clock:' + activity.id,
+      startedAt: new Date(at).toISOString(),
+      endedAt: new Date(at + 300000 - 1).toISOString(),
+      rawMinutes: 5,
+      billableMinutes: 15,
+    })
+    const reviewer = vi.fn(async () => ({ items: [answer(search)] }))
+    await run([row], reviewer)
+    const { status } = read([row])
+    expect(status).toMatchObject({ flaggedMinutes: 15, reviewedMinutes: 0, pendingMinutes: 0 })
+    expect(status.flags[0].reason).toMatch(/5 min.*15 min/)
+    expect(status.flags[0].recommendation).toBeUndefined()
+    expect(status.reconciled).toEqual([])
+    expect(reviewer).not.toHaveBeenCalled()
+    store.recordWorkNotes('journal', 1, new Map([[activity.id, [search]]]), activity.id)
+    await run([row], reviewer)
+    expect(read([row]).status).toMatchObject({ flaggedMinutes: 0, reviewedMinutes: 15 })
+    expect(store.getTimeEntry(row.id)).toEqual(row)
+  },
+)
+
+it('does not turn a missing, zero or negative estimate into a decision', async () => {
+  const { block, read, run } = sample()
+  const rows = [13, 14, 15].map((h) => block(h, search).row)
+  await run(rows, async () => ({
+    items: [undefined, 0, -1].map((recommendedMinutes, index) => ({
+      index,
+      recommendedMinutes,
+      kind: 'uncertain',
+      reason: 'Needs context.',
+    })),
+  }))
+  const { status } = read(rows)
+  expect(status.flags).toHaveLength(3)
+  expect(status.flags.every((f) => !f.recommendation)).toBe(true)
+})
+
+it('keeps even a valid model split out of bulk approval and accepts an explicit owner split', async () => {
   const { block, store, run, read } = sample()
   const rows = [13, 14, 15, 16, 17].map((hour) => block(hour, search, 30).row)
   const before = store.listTimeEntries()
@@ -580,11 +652,11 @@ it('offers bounded per-entry recommendations without charging for a recommendati
   const { status, work } = read(rows)
   expect(status.flaggedMinutes).toBe(150)
   expect(status.flags.map((f) => f.recommendation)).toEqual([
-    { action: 'include', minutes: 15 },
+    undefined,
     { action: 'include', minutes: 30 },
-    { action: 'omit', minutes: 0 },
-    { action: 'omit', minutes: 0 },
-    { action: 'omit', minutes: 0 },
+    undefined,
+    undefined,
+    undefined,
   ])
   expect(JSON.stringify(work)).not.toContain('Only the project')
   expect(JSON.stringify(work)).not.toContain(map)
@@ -593,15 +665,22 @@ it('offers bounded per-entry recommendations without charging for a recommendati
     store,
     'cedar',
     status,
-    status.flags.slice(0, 3).map(({ id, recommendation: r }) => ({
-      id,
-      action: r.action,
-      ...(r.action === 'include' ? { minutes: r.minutes } : {}),
-    })),
+    status.flags.flatMap(({ id, recommendation }) =>
+      recommendation ? [{ id, ...recommendation }] : [],
+    ),
     15,
     Date.now(),
   )
-  expect(read(rows).status).toMatchObject({ pendingMinutes: 45, flaggedMinutes: 60 })
+  expect(read(rows).status).toMatchObject({ pendingMinutes: 30, flaggedMinutes: 120 })
+  resolveTime(
+    store,
+    'cedar',
+    read(rows).status,
+    [{ id: rows[0].id, action: 'include', minutes: 15 }],
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status).toMatchObject({ pendingMinutes: 45, flaggedMinutes: 90 })
   await run(rows, async (lines) => {
     expect(lines[0].join(' ')).toContain(map)
     expect(lines[0].join(' ')).not.toContain('Only the project')
@@ -692,11 +771,11 @@ it('checks actual manual intersections, permits a partial owner decision, and ig
       {
         id: manual.id,
         reason: expect.stringMatching(/overlaps/),
-        recommendation: { action: 'omit', minutes: 0 },
       },
     ],
   })
   // The auto entry lasted 12 minutes, despite a 15-minute billing increment.
+  expect(read(rows).status.flags[0].recommendation).toBeUndefined()
   const span = { ...manual, source_ref: 'manual-range:2026-12-10:2026-12-13:sample' }
   expect(read([clock, span]).status.flags).toEqual([])
   expect(read([manual, { ...span, id: 'other' }]).status.flags).toEqual([])
@@ -708,9 +787,11 @@ it('checks actual manual intersections, permits a partial owner decision, and ig
     { ...clock, billable_minutes: 0 },
     { ...clock, billable: false },
     { ...clock, project_id: 'elsewhere' },
-    { ...clock, user_email: 'someone@example.test' },
   ])
     expect(read([manual, other]).status.flags).toEqual([])
+  // No manual overlap. The other person has no linked work of their own.
+  const other = { ...clock, user_email: 'someone@example.test' }
+  expect(read([manual, other]).status.flags.map((f) => f.id)).toEqual([other.id])
   const reviewer = vi.fn<WorkDrafter>(async (inputs) => ({
     items: inputs.map((_, index) => answer(search, index)),
   }))

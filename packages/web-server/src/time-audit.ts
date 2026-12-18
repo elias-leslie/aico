@@ -1,6 +1,7 @@
 import type { Registry } from '@aico/tasks'
 import { effectiveMinutes, workRange } from '@aico/time'
 import { agreement, billingCycle, ownerDay } from './billing-cycle'
+import type { Adjustment } from './billing-reconciliation'
 import type { TimeEntryRow, WebStore } from './db'
 import { draftReviews, fingerprint, preferences, publicTextPolicy } from './invoice-work'
 import { cycleEntry, monthlyReview } from './monthly-review'
@@ -68,7 +69,7 @@ export function auditTime(
   const plan = viewer && agreement(store, project.id)
   const reviews: ReturnType<typeof draftReviews> = new Map()
   const pending = new Set<string>()
-  const inactive = new Set<string>()
+  const resolutions = new Map<string, Adjustment>()
   const flags = new Map<string, string>()
   const monthly = new Set<string>()
   if (viewer && rules) {
@@ -111,8 +112,7 @@ export function auditTime(
           reviews.set(id, review)
         }
         for (const id of check.pending) pending.add(id)
-        for (const item of check.status.reconciled)
-          if (item.action === 'inactive') inactive.add(item.id)
+        for (const item of check.status.reconciled) resolutions.set(item.id, item)
         for (const flag of check.status.flags) flags.set(flag.id, flag.reason)
       }
     }
@@ -138,6 +138,7 @@ export function auditTime(
       use_note_for_review,
     } = row
     const review = reviews.get(id)?.view
+    const resolution = resolutions.get(id)
     const closed = frozen(row)
     const eligible =
       !locked(row) &&
@@ -165,7 +166,14 @@ export function auditTime(
       revision: noteRevision(row),
       locked: locked(row),
       ...(closed && { frozen: true }),
-      ...(inactive.has(id) && { inactive: true }),
+      ...(resolution?.action === 'inactive' && { inactive: true }),
+      ...(resolution && {
+        resolution: {
+          action: resolution.action,
+          recorded_minutes: resolution.recordedMinutes,
+          minutes: resolution.action === 'include' ? resolution.minutes : 0,
+        },
+      }),
       pending: monthly.has(id)
         ? pending.has(id)
         : eligible && (status === 'draft' || review?.state === 'suggested'),
@@ -173,7 +181,10 @@ export function auditTime(
       ...(review && {
         review: {
           state: review.state,
-          reason: flags.get(id) ?? review.reason,
+          reason:
+            resolution?.action === 'omit'
+              ? 'Left off this bill by the owner.'
+              : (flags.get(id) ?? review.reason),
           evidence: review.evidence,
         },
       }),

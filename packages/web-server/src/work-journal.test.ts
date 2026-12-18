@@ -17,6 +17,113 @@ import {
 } from './invoice-work'
 import { collectWorkNotes } from './work-journal'
 
+it('links first-turn work to the owner typing before the transcript starts, without copying the prompt', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const projectId = 'orchard',
+    sessionId = 'directory',
+    userEmail = 'owner@example.test'
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  const at = Date.parse('2026-12-17T14:23:34Z')
+  const input = { projectId, sessionId, userEmail, kind: 'ws_input' }
+  store.recordTimeActivity({ ...input, at: at - 13000 })
+  store.recordTimeActivity({ ...input, at: at + 430000 })
+  const history = async () => ({
+    items: [{ id: 'codex:one', project: projectId, sessionId, startedAt: at }],
+  })
+  const historyEvents = async () => ({
+    size: 60,
+    newer: null,
+    items: [
+      { role: 'assistant', kind: 'text', text: 'An earlier conversation.', at },
+      { role: 'user', kind: 'text', text: 'Keep my original prompt private.', at: at + 1000 },
+      { role: 'assistant', kind: 'text', text: 'Compared directory sources.', at: at + 510000 },
+    ],
+  })
+  await collectWorkNotes(
+    store,
+    { history, historyEvents } as unknown as TetherClient,
+    { list: () => [] },
+    projectId,
+    userEmail,
+  )
+  expect(store.listTimeActivity({ projectId }).map((r) => workNotes(r.meta_json))).toEqual([
+    ['Compared directory sources.'],
+    [],
+  ])
+  expect(store.listTimeEntries()).toEqual([])
+})
+
+it('does not turn directory verification, budget plans and links into completed monitoring', () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const rules = publicTextPolicy({ list: () => [] }, store, 'orchard')
+  expect(
+    siteCheckNote(
+      'Verified locations. Budget for backups and maps. [Hosting](https://example.org)',
+      rules,
+    ),
+  ).toBe('')
+  expect(siteCheckNote('Reviewed the directory. Backups are planned.', rules)).toBe('')
+  expect(siteCheckNote('Checked the website status. We will check backups.', rules)).toBe(
+    'Checked site availability.',
+  )
+})
+
+it.each([null, 42])(
+  'revalidates cached check labels only with a complete source page (older %s)',
+  async (older) => {
+    const store = new WebStore(':memory:', { hostName: 'sample' })
+    onTestFinished(() => store.close())
+    const projectId = 'orchard',
+      sessionId = 'analysis',
+      userEmail = 'owner@example.test'
+    store.upsertProjectSettings(projectId, { billingEnabled: true })
+    const at = Date.parse('2026-12-18T12:24:12Z')
+    const activity = store.recordTimeActivity({
+      projectId,
+      userEmail,
+      sessionId,
+      at,
+      kind: 'attention',
+    })
+    const previous = 'work-journal:v5:' + fingerprint([projectId, 'record', userEmail]) + ':offset'
+    const keep = 'Compared renewal schedules.'
+    const original = [keep, 'Checked site availability and backups.']
+    store.recordWorkNotes(previous, 80, new Map([[activity.id, original]]), '')
+    const historyEvents = vi.fn(async (_: string, { before }: { before?: number }) => ({
+      size: 80,
+      older,
+      newer: null,
+      items: before
+        ? [
+            {
+              at: at + 1000,
+              role: 'assistant',
+              kind: 'text',
+              text:
+                keep + ' Verified locations. Budget for backups. [Hosting](https://example.org)',
+            },
+          ]
+        : [],
+    }))
+    const tether = {
+      history: async () => ({
+        items: [{ id: 'record', project: projectId, sessionId, startedAt: at - 1 }],
+      }),
+      historyEvents,
+    } as unknown as TetherClient
+    for (let n = 0; n < 2; n++)
+      await collectWorkNotes(store, tether, { list: () => [] }, projectId, userEmail)
+    const notes = workNotes(store.listTimeActivity({ projectId })[0].meta_json)
+    expect(notes).toContain(keep)
+    if (older === null) expect(notes).not.toContain(original[1])
+    else expect(notes).toEqual(original)
+    expect(historyEvents.mock.calls.filter(([, query]) => query.before)).toHaveLength(1)
+    expect(store.listTimeEntries()).toEqual([])
+  },
+)
+
 it('recovers only owner-linked Antigravity updates missing a working directory', async () => {
   const store = new WebStore(':memory:', { hostName: 'sample' })
   onTestFinished(() => store.close())

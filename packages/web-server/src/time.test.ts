@@ -9,6 +9,7 @@ import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerTimeApi } from './api'
+import { resolveTime } from './billing-reconciliation'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
@@ -328,6 +329,37 @@ describe('TimeActivityRecorder & time routes', () => {
       const day = 'from=2026-12-08&to=2026-12-08'
       expect((await audit(day)).body.aliases).toEqual({ [NATE.email!]: OWNER.email })
       expect((await audit(day, NATE)).body).not.toHaveProperty('aliases')
+      resolveTime(
+        store,
+        projectId,
+        {
+          flags: [
+            {
+              id: enrolled.id,
+              started_at: enrolled.started_at,
+              minutes: 15,
+              canInclude: true,
+              reason: 'Check this interval.',
+              evidence: [],
+              suggestion: '',
+            },
+          ],
+          reconciled: [],
+        },
+        [{ id: enrolled.id, action: 'omit', reason: 'Private decision' }],
+        15,
+        at,
+      )
+      const decided = await get(enrolled.id)
+      expect(decided).toMatchObject({
+        billable: true,
+        pending: false,
+        flagged: false,
+        resolution: { action: 'omit', recorded_minutes: 15, minutes: 0 },
+      })
+      expect(JSON.stringify(decided)).not.toContain('Private decision')
+      expect((await audit(day)).body.clock_from).toBe(at)
+      expect((await audit(day, NATE)).body).not.toHaveProperty('clock_from')
     } finally {
       store.close()
     }
@@ -4084,7 +4116,14 @@ describe('Owner monthly billing', () => {
         body: { first: '2026-12-12', dueDays: 14 },
         user: OWNER,
       })
-      store.recordTimeActivity({ projectId, userEmail: OWNER.email!, kind: 'ws_input', at: wall })
+      store.recordTimeActivity({
+        projectId,
+        userEmail: OWNER.email!,
+        kind: 'ws_input',
+        at: wall,
+        sessionId: 'review',
+        metaJson: JSON.stringify({ workNotes: ['Checked the directory.'] }),
+      })
       wall += 60000
       expect((await run()).body).toEqual({ updated: 0 })
       expect(store.listTimeEntries({ projectId })[0].billable_minutes).toBe(15)

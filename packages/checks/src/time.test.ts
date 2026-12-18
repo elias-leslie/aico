@@ -112,6 +112,35 @@ it('reads only the project audit and limits private evidence to show', async () 
   expect(h.out.mock.calls.at(-1)?.[0]).not.toContain('one')
 })
 
+it('shows the actual owner decision separately from draft eligibility and keeps changes as context after clock tracking starts', async () => {
+  const resolution = { action: 'omit', recorded_minutes: 15, minutes: 0 }
+  const data = {
+    ...snapshot,
+    clock_from: at(15),
+    entries: [
+      {
+        ...row,
+        billable: true,
+        pending: false,
+        resolution: { ...resolution, reason: 'private explanation' },
+      },
+    ],
+    activity: [14, 15].map((m) => ({
+      at: at(m),
+      user_email: alex,
+      kind: 'git_commit',
+      session_id: null,
+    })),
+  }
+  const h = fixture(data, data)
+  expect(await h.run(['show', 'one'])).toBe(0)
+  expect(h.result().resolution).toEqual(resolution)
+  expect(await h.run(['audit', '--events'])).toBe(0)
+  expect(h.result().entries[0]).toMatchObject({ billable: true, resolution })
+  expect(h.result().activity).toEqual(data.activity)
+  expect(h.result().gaps).toMatchObject([{ first: iso(14), events: 1 }])
+})
+
 it('keeps an offset-defined local day distinct from a UTC day and includes nonbillable drafts outside review', async () => {
   const draft = { ...entry('draft', 4, 7), source: 'agent', billable: false, pending: false }
   const state = { ...snapshot, entries: [draft] }

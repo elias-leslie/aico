@@ -29,7 +29,7 @@ export type Flag = {
   evidence: string[]
   suggestion: string
   canInclude: boolean
-  recommendation: { action: Allocation['action']; minutes: number }
+  recommendation?: { action: Allocation['action']; minutes: number }
 }
 
 const key = (e: TimeEntryRow) => 'time-resolution:' + e.project_id + ':' + e.id
