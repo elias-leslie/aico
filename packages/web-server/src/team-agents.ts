@@ -225,10 +225,11 @@ export function teamAgents(
     return recipient
   }
 
-  async function tools(host?: string) {
-    const { items, defaultSlug } = await tetherCall(() =>
-      listTools(tether, host ? new URLSearchParams({ host }) : undefined),
-    )
+  async function tools(host?: string, availability = false) {
+    const query = new URLSearchParams()
+    if (host) query.set('host', host)
+    if (availability) query.set('availability', '1')
+    const { items, defaultSlug } = await tetherCall(() => listTools(tether, query))
     return items
       .filter(
         (tool): tool is Record<string, unknown> & { slug: string } =>
@@ -336,15 +337,19 @@ export function teamAgents(
               if (!host && !local && !canAskCoordinator(team, user)) return
               try {
                 const [supported, projects] = await Promise.all([
-                  tools(host),
+                  tools(host, !!host || local),
                   host || local ? tether.projects(false, host) : [],
                 ])
+                // A missing executable blocks new launches. An already-running
+                // session can still receive requests through its adapter.
+                const launchable = supported.filter((tool) => tool.launchable !== false)
                 return {
                   host,
                   supported,
+                  launchable,
                   canStart:
                     projects.some(({ id, root }) => id === project && !!root) &&
-                    supported.length > 0,
+                    launchable.length > 0,
                 }
               } catch (error) {
                 if (!host) throw error
@@ -360,7 +365,7 @@ export function teamAgents(
       )
       const launchTools = sources.flatMap((source) =>
         source?.canStart && (source.host || source.supported.length > 1)
-          ? [{ host: source.host, tools: source.supported.map((tool) => tool.slug) }]
+          ? [{ host: source.host, tools: source.launchable.map((tool) => tool.slug) }]
           : [],
       )
       return {
@@ -451,7 +456,7 @@ export function teamAgents(
     async start(
       project: string,
       user: RequestUser | undefined,
-      reauthorize: () => void,
+      beforeLaunch: () => void,
       host?: string,
       requestedTool?: string,
     ) {
@@ -462,18 +467,21 @@ export function teamAgents(
       const authorize =
         user && scoped(user) ? control?.authorizeLaunch(user, project, host || hostName) : undefined
       const [supported, projects] = await Promise.all([
-        tools(host),
+        tools(host, true),
         tetherCall(() => tether.projects(false, host)),
       ])
       const root = projects.find((entry) => entry.id === project)?.root
-      const tool =
-        requestedTool === undefined
-          ? supported[0]?.slug
-          : supported.find((t) => t.slug === requestedTool)?.slug
-      if (typeof tool !== 'string' || !root)
-        throw new HttpError(409, 'No available agent can start in this project.')
+      const tool = supported.find(
+        (t) => t.launchable !== false && (requestedTool === undefined || t.slug === requestedTool),
+      )?.slug
+      if (!tool && requestedTool)
+        throw new HttpError(
+          409,
+          'That tool is unavailable. Refresh agents and choose another tool.',
+        )
+      if (!tool || !root) throw new HttpError(409, 'No available agent can start in this project.')
       await authorize?.()
-      reauthorize()
+      beforeLaunch()
       const session = await tetherCall(() =>
         createSession(tether, {
           tool,

@@ -1350,10 +1350,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (session) return agents.authorize(team, session, current)
       if (!agents.canStart(id, current, host)) throw denied()
     }
-    reauthorize(selected ?? undefined)
-    const post = write ? write() : send(team, currentUser(ctx.user), body)
-    if (!store.reserveTeamAgent(team.scope, post, randomUUID(), team.roomId, email))
-      throw new HttpError(409, 'This post already has an agent request.')
+    // For a fresh session, wait for project, machine, tool and grant checks.
+    // Reserve the post before the first irreversible launch or delivery.
+    const publish = (session?: SessionDescriptor) => {
+      reauthorize(session)
+      const post = write ? write() : send(team, currentUser(ctx.user), body)
+      if (!store.reserveTeamAgent(team.scope, post, randomUUID(), team.roomId, email))
+        throw new HttpError(409, 'This post already has an agent request.')
+      return post
+    }
+    let post = selected ? publish(selected) : undefined
     let attempted = false
     try {
       const session =
@@ -1362,12 +1368,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           id,
           user,
           () => {
-            reauthorize()
+            post = publish()
             attempted = true
           },
           host,
           tool,
         ))
+      if (!post) throw new HttpError(500, 'Agent request missing.')
       const recipient = reauthorize(session)
       store.setTeamAgentSession(team.scope, post, session.id, session.generation, {
         ...teamAgentIdentity(session, team.scope),
@@ -1383,6 +1390,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       )
       store.confirmTeamAgent(team.scope, post, intent, delivery)
     } catch (error) {
+      if (!post) throw error
       // Refusals and failed preflight are safe to retry. Never duplicate a
       // launch or delivery when Tether may already have accepted it.
       if (!attempted || (error instanceof HttpError && error.status < 500))

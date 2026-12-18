@@ -18,7 +18,7 @@ function peerFixture() {
     available: true,
   } as SessionDescriptor
   const request = vi.fn(async (_method: string, path: string, _body?: unknown) => {
-    if (path === '/v1/tools?host=' + host)
+    if (path === '/v1/tools?host=' + host + '&availability=1')
       return {
         body: {
           defaultSlug: 'codex',
@@ -125,4 +125,30 @@ it('sends a brief single-line preview only to the requester’s own agent and po
     expect(line).toContain('st -P app team read --at ' + post + ' --agent')
     expect(line).toContain('st -P app team reply --at ' + post)
   }
+})
+
+it('skips a missing VM default and accepts a project-relative tool whose availability is unknown', async () => {
+  const { agents, host, actor, request } = peerFixture()
+  const inventory = {
+    body: {
+      defaultSlug: 'codex',
+      items: [
+        { slug: 'codex', deliveries: true, launchable: false },
+        { slug: 'claude-code', deliveries: true, launchable: null },
+      ],
+    },
+  }
+  request.mockResolvedValueOnce(inventory)
+  const team = { id: 'app', scope: 'app:123', config: {} }
+  expect(await agents.choices(team, actor)).toMatchObject({
+    launchTools: [{ host, tools: ['claude-code'] }],
+  })
+  request.mockResolvedValueOnce(inventory)
+  await agents.start('app', actor, () => {}, host)
+  expect(request.mock.calls.at(-1)).toEqual([
+    'POST',
+    '/v1/sessions',
+    expect.objectContaining({ host, tool: 'claude-code' }),
+    expect.anything(),
+  ])
 })

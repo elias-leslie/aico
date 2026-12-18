@@ -576,7 +576,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   const sessions = [current, unrelated, privateAgent]
   const transport = vi.fn(
     async (method: string, path: string, _body?: unknown, _options?: unknown) => {
-      if (method === 'GET' && path === '/v1/tools')
+      if (method === 'GET' && path === '/v1/tools?availability=1')
         return { body: { items: [{ slug: 'codex', deliveries: true }], defaultSlug: 'codex' } }
       if (path === '/v1/sessions') {
         sessions.push(fresh)
@@ -731,6 +731,9 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   const projects = vi.spyOn(agentTether, 'projects')
   projects.mockResolvedValueOnce([])
   await alpha.request(start, localOwner, 409)
+  expect((await alpha.request()).messages).not.toContainEqual(
+    expect.objectContaining({ text: start.text }),
+  )
   const freshPost = (await alpha.request(start)).messages.find(
     (m: { text: string }) => m.text === start.text,
   )
@@ -2338,4 +2341,28 @@ it('binds existing and new agent requests to a permitted online VM, with no fall
   await alpha.request(ask(target(remote)), member, 403)
   await alpha.request(ask({ kind: 'fresh', host: peer.name }), member, 403)
   expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(3)
+})
+
+it('keeps the draft out of Team if a VM tool can no longer launch, while leaving the existing agent reachable', async () => {
+  const { alpha, member, peer, transport, remote, picker, ask } = await teamAgentHub()
+  const tools = { body: { items: [{ slug: 'codex', deliveries: true, launchable: false }] } }
+  const paths: string[] = []
+  transport.mockImplementation(async (method, path) => {
+    paths.push(method + ' ' + path)
+    return tools
+  })
+  const choices = await picker()
+  expect(choices.sessions).toContainEqual(
+    expect.objectContaining({ id: remote.id, host: peer.name }),
+  )
+  expect(choices.startOn).toBeUndefined()
+  expect(choices.launchTools).toBeUndefined()
+  const askAgent = ask({ kind: 'fresh', host: peer.name, tool: 'codex' })
+  const refused = await alpha.request(askAgent, member, 409)
+  expect(refused.detail).toMatch(/tool is unavailable/)
+  expect((await alpha.request(undefined, member)).messages).toHaveLength(0)
+  expect(
+    paths.filter((path) => path === 'GET /v1/tools?host=' + peer.name + '&availability=1'),
+  ).toHaveLength(2)
+  expect(paths.some((path) => path.startsWith('POST '))).toBe(false)
 })
