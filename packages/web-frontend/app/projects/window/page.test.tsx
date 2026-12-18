@@ -84,6 +84,15 @@ it('opens settings over a project without resetting edits, then starts sessions 
   for (const name of ['Plan', 'Changes', 'Billing']) {
     expect(screen.getByRole('tab', { name })).toBeVisible()
   }
+  expect(screen.getByRole('tab', { name: 'Billing' })).toHaveAttribute(
+    'data-skip-work-activity',
+  )
+  expect(
+    screen.getByRole('button', { name: 'Project settings' }),
+  ).toHaveAttribute('data-skip-work-activity')
+  expect(screen.getByRole('tab', { name: 'Plan' })).not.toHaveAttribute(
+    'data-skip-work-activity',
+  )
   fireEvent.click(screen.getByRole('button', { name: 'New session' }))
   expect(start).toHaveBeenCalledWith(
     expect.objectContaining({ detail: { projectId: 'pilot' } }),

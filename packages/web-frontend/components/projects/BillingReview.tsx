@@ -42,29 +42,18 @@ const validCharge = (amount: number, recorded: number, step: number) =>
   amount === recorded ||
   (amount >= step && amount < recorded && amount % step === 0)
 
-function proposalFor(
-  { id, minutes, canInclude, recommendation }: Flag,
-  step: number,
-) {
-  if (!recommendation) return
-  const { action, minutes: charge } = recommendation
+// Older hubs used zero for both "unknown" and "omit". Deductions, including
+// the remainder of a split, always require an explicit owner action.
+function proposalFor({ id, minutes, canInclude, recommendation }: Flag) {
   if (
-    action === 'omit'
-      ? charge !== 0
-      : canInclude === false || !validCharge(charge, minutes, step)
+    canInclude === false ||
+    recommendation?.action !== 'include' ||
+    !Number.isInteger(minutes) ||
+    minutes <= 0 ||
+    recommendation.minutes !== minutes
   )
     return
-  return {
-    decision: {
-      id,
-      action,
-      ...(action === 'include' && charge !== minutes
-        ? { minutes: charge }
-        : {}),
-    },
-    charge,
-    off: minutes - charge,
-  }
+  return { decision: { id, action: 'include' as const }, charge: minutes }
 }
 
 function Timestamp({ start, entry }: { start: string; entry?: TimeEntryView }) {
@@ -147,7 +136,7 @@ function FlaggedTime({
   const [note, setNote] = useState('')
   const charge = Number(amount)
   const valid = validCharge(charge, minutes, step)
-  const proposal = proposalFor(flag, step)
+  const proposal = proposalFor(flag)
   const evidence = new Set([
     ...(flag.evidence ?? []),
     ...(entry?.review?.evidence ?? []),
@@ -189,13 +178,7 @@ function FlaggedTime({
       <p>{reason}</p>
       {proposal && (
         <strong className={css.recommended}>
-          Recommended ·{' '}
-          {proposal.charge
-            ? 'Bill ' + hours(proposal.charge)
-            : 'Leave ' + hours(proposal.off) + ' off bill'}
-          {!!proposal.charge &&
-            !!proposal.off &&
-            ' · ' + hours(proposal.off) + ' off bill'}
+          Recommended · Bill {hours(proposal.charge)}
         </strong>
       )}
       {suggestion && suggestion !== reason && <p>{suggestion}</p>}
@@ -270,19 +253,18 @@ function FlaggedTime({
                 Accept recommendation
               </button>
             )}
-            {flag.canInclude !== false &&
-              (adjust || !proposal || !!proposal.off) && (
-                <button
-                  type="button"
-                  className="lantern-btn small"
-                  disabled={disabled || (adjust && !valid)}
-                  onClick={() => void resolve('include')}
-                >
-                  Approve
-                  {(!adjust || valid) && ' ' + hours(adjust ? charge : minutes)}
-                  {adjust && valid && note.trim() && ' with note'}
-                </button>
-              )}
+            {flag.canInclude !== false && (adjust || !proposal) && (
+              <button
+                type="button"
+                className="lantern-btn small"
+                disabled={disabled || (adjust && !valid)}
+                onClick={() => void resolve('include')}
+              >
+                Approve
+                {(!adjust || valid) && ' ' + hours(adjust ? charge : minutes)}
+                {adjust && valid && note.trim() && ' with note'}
+              </button>
+            )}
             {flag.canInclude !== false && (
               <button
                 type="button"
@@ -294,17 +276,16 @@ function FlaggedTime({
                 {adjust ? 'Cancel adjustment' : 'Adjust or add note'}
               </button>
             )}
-            {(!adjust || !note.trim()) &&
-              (adjust || !proposal || !!proposal.charge) && (
-                <button
-                  type="button"
-                  className="lantern-btn small ghost"
-                  disabled={disabled}
-                  onClick={() => void resolve('omit')}
-                >
-                  Leave off bill
-                </button>
-              )}
+            {(!adjust || !note.trim()) && (
+              <button
+                type="button"
+                className="lantern-btn small ghost"
+                disabled={disabled}
+                onClick={() => void resolve('omit')}
+              >
+                Leave off bill
+              </button>
+            )}
           </div>
         </>
       )}
@@ -342,11 +323,9 @@ export function BillingReview({
     flags.length > 1 &&
     !flags.some((flag) => flag.id === adjusting && flag.canInclude !== false)
   const scope = group.length ? group : flags
-  const proposals = scope
-    .map((flag) => proposalFor(flag, step))
-    .filter((p) => p !== undefined)
+  const proposals = scope.map(proposalFor).filter((p) => p !== undefined)
   const charge = proposals.reduce((sum, p) => sum + p.charge, 0)
-  const off = proposals.reduce((sum, p) => sum + p.off, 0)
+  const undecided = scope.length - proposals.length
   const clear = () => {
     setSelected([])
     setNote('')
@@ -421,7 +400,9 @@ export function BillingReview({
               <strong>
                 {proposals.length !== scope.length && proposals.length + ' of '}
                 {scope.length} {group.length ? 'selected' : 'entries'} ·{' '}
-                {hours(charge)} to bill · {hours(off)} off bill
+                {hours(charge)} to bill
+                {undecided > 0 &&
+                  ` · ${undecided} still ${undecided === 1 ? 'needs' : 'need'} review`}
               </strong>
               <button
                 type="button"

@@ -276,7 +276,12 @@ export function ProjectDetail({
   return (
     <div className={styles.detail} ref={activity}>
       {onBack && (
-        <button type="button" className={styles.back} onClick={onBack}>
+        <button
+          type="button"
+          className={styles.back}
+          onClick={onBack}
+          data-skip-work-activity
+        >
           <BackIcon />
           Projects
         </button>
@@ -320,6 +325,7 @@ export function ProjectDetail({
                   className={styles.iconBtn}
                   aria-label="Project settings"
                   title="Project settings"
+                  data-skip-work-activity
                   onClick={() => openSettings()}
                 >
                   <Settings size={17} aria-hidden="true" />
@@ -486,6 +492,7 @@ export function ProjectDetail({
                 type="button"
                 role="tab"
                 aria-selected={activeTab === 'time'}
+                data-skip-work-activity
                 className={
                   activeTab === 'time' ? styles.subtabActive : undefined
                 }

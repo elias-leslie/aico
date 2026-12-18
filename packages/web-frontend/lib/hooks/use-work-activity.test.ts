@@ -16,10 +16,10 @@ function observe(webdriver: boolean, userAgent: string) {
   const signal = vi.fn()
   renderHook(() => useWorkActivity(true, signal, { current }))
   // Browser automation can produce trusted events. DOM dispatch in jsdom cannot.
-  const fire = (type: string, isTrusted = true) => {
+  const fire = (type: string, isTrusted = true, target: Element = current) => {
     const handler = listeners.mock.calls.find(([name]) => name === type)?.[1]
     if (typeof handler === 'function')
-      handler.call(current, { isTrusted } as Event)
+      handler.call(current, { type, isTrusted, target } as unknown as Event)
   }
   return { signal, fire }
 }
@@ -43,5 +43,17 @@ it('keeps trusted interactions in a focused human view and ignores focus alone',
   fire('pointerdown', false)
   expect(signal).not.toHaveBeenCalled()
   fire('keydown')
+  expect(signal).toHaveBeenCalledOnce()
+})
+
+it('ignores navigating to administration without suppressing the next project interaction', () => {
+  const { signal, fire } = observe(false, 'Chrome/130.0')
+  const button = document.createElement('button')
+  button.dataset.skipWorkActivity = ''
+  const icon = button.appendChild(document.createElement('span'))
+  fire('pointerdown', true, icon)
+  fire('keydown', true, button)
+  expect(signal).not.toHaveBeenCalled()
+  fire('pointerdown')
   expect(signal).toHaveBeenCalledOnce()
 })

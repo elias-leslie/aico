@@ -789,7 +789,7 @@ describe('Reviewing project time', () => {
     },
   )
   it.each(['single', 'selected', 'all'] as const)(
-    'applies %s recommendations from the draft and shows partial time on both sides',
+    'keeps legacy omissions and partial suggestions out of %s recommendations',
     async (mode) => {
       window.history.replaceState(null, '', '#billing-request')
       const flags: InvoiceWorkReview['flags'] = [15, 45, 30].map(
@@ -818,26 +818,25 @@ describe('Reviewing project time', () => {
       const { writes } = setupCycle({}, { workReview })
       const dialog = within(await screen.findByRole('dialog'))
       expect(
-        await dialog.findByText('3 entries · 45m to bill · 45m off bill'),
+        await dialog.findByText(
+          '1 of 3 entries · 15m to bill · 2 still need review',
+        ),
       ).toBeVisible()
       expect(dialog.getByText('Recommended · Bill 15m')).toBeVisible()
-      expect(
-        dialog.getByText('Recommended · Bill 30m · 15m off bill'),
-      ).toBeVisible()
-      expect(dialog.getByText('Recommended · Leave 30m off bill')).toBeVisible()
+      expect(dialog.queryByText(/Recommended · .*off bill/)).toBeNull()
       expect(
         dialog.getByText('Part of this session was unrelated.'),
       ).toBeVisible()
       expect(writes).toHaveBeenCalledTimes(1)
       const full = { id: 'entry-0', action: 'include' }
-      const partial = { id: 'entry-1', action: 'include', minutes: 30 }
-      const omit = { id: 'entry-2', action: 'omit' }
       let apply: HTMLElement
       if (mode === 'selected') {
         fireEvent.click(dialog.getByLabelText('Select all entries'))
-        fireEvent.click(dialog.getAllByRole('checkbox')[1])
+        fireEvent.click(dialog.getAllByRole('checkbox')[2])
         expect(
-          dialog.getByText(/2 selected · 30m to bill · 45m off bill/),
+          dialog.getByText(
+            /1 of 2 selected · 15m to bill · 1 still needs review/,
+          ),
         ).toBeVisible()
         apply = button('Accept selected recommendations')
       } else if (mode === 'single') {
@@ -851,28 +850,28 @@ describe('Reviewing project time', () => {
           dialog.queryByRole('button', { name: 'Accept all recommendations' }),
         ).toBeNull()
         fireEvent.click(row.getByRole('button', { name: 'Cancel adjustment' }))
-        apply = row.getByRole('button', { name: 'Accept recommendation' })
+        expect(
+          row.queryByRole('button', { name: 'Accept recommendation' }),
+        ).toBeNull()
+        apply = dialog.getByRole('button', { name: 'Accept recommendation' })
       } else apply = button('Accept all recommendations')
-      const expected =
-        mode === 'all'
-          ? [full, partial, omit]
-          : mode === 'single'
-            ? [partial]
-            : [partial, omit]
+      const expected = [full]
       const remaining = flags.filter(
         (f) => !expected.some((e) => e.id === f.id),
       )
       Object.assign(workReview, {
         flags: remaining,
         flaggedMinutes: remaining.reduce((sum, f) => sum + f.minutes, 0),
-        pendingMinutes: mode === 'all' ? 45 : 30,
+        pendingMinutes: 15,
       })
       fireEvent.click(apply)
       await waitFor(() =>
-        expect(
-          dialog.queryByText('Part of this session was unrelated.'),
-        ).toBeNull(),
+        expect(dialog.queryByText('Recommended · Bill 15m')).toBeNull(),
       )
+      expect(dialog.getByText('Setup for another project.')).toBeVisible()
+      expect(
+        dialog.getByText('Part of this session was unrelated.'),
+      ).toBeVisible()
       expect(writes).toHaveBeenLastCalledWith(
         '/api/time/projects/orchard/reconcile',
         expect.objectContaining({ revision: 'draft', entries: expected }),
@@ -1014,7 +1013,9 @@ describe('Reviewing project time', () => {
     const { writes } = setupCycle({}, { workReview })
     fireEvent.click(await screen.findByText(/Flagged entries/))
     fireEvent.click(screen.getByLabelText('Select all entries'))
-    expect(button('Accept selected recommendations')).toBeEnabled()
+    expect(
+      screen.queryByRole('button', { name: 'Accept selected recommendations' }),
+    ).toBeNull()
     const reason = 'Consulting and project planning outside Aico.'
     fireEvent.change(screen.getByLabelText('Shared work note (optional)'), {
       target: { value: reason },

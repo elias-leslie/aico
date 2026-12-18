@@ -22,7 +22,11 @@ export function useWorkActivity(
         !e.isTrusted ||
         document.hidden ||
         !document.hasFocus() ||
-        Date.now() < next
+        Date.now() < next ||
+        // Capture runs before the click changes to the non-work tab.
+        ((e.type === 'pointerdown' || e.type === 'keydown') &&
+          e.target instanceof Element &&
+          e.target.closest('[data-skip-work-activity]'))
       )
         return
       next = Date.now() + 30_000
