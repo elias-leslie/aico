@@ -537,6 +537,26 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   }
   return {
     actor,
+    async syncWork(id: string, user?: RequestUser) {
+      if (!actor(id, user)) throw denied()
+      await sync(id)
+    },
+    // The dedicated guest checks for overlaps. Keep full records, history,
+    // optional metadata, signatures and every other kind on this hub.
+    workSnapshot(id: string, user?: RequestUser) {
+      const snapshot = status(id, user)
+      const { enabled, state, pending, lastSyncAt } = snapshot
+      const records = snapshot.records.flatMap(({ kind, id, heads }) => {
+        if (kind !== 'work') return []
+        const active = heads.flatMap(({ author, at, state, data }) => {
+          if (data?.source !== 'team-work' || data.status !== 'active') return []
+          const { source, status, title, body, branch, files } = data
+          return [{ author, at, state, data: { source, status, title, body, branch, files } }]
+        })
+        return active.length ? [{ kind, id, heads: active, conflict: heads.length > 1 }] : []
+      })
+      return { enabled, state, pending, lastSyncAt, canEdit: false, records }
+    },
     onSessionUser(resolve: NonNullable<typeof sessionUser>) {
       sessionUser = resolve
     },

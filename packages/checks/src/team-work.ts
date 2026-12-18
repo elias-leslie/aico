@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { parseArgs } from 'node:util'
 import { overlaps, teamWorkNote, validWorkPath } from '@aico/shared/team-work'
 import { webUrl } from './status'
+import { teamSession } from './team-threads'
 
 type Note = ReturnType<typeof teamWorkNote>
 type Head = { author: string; at: number; data: Note | null; version: string; state: string }
@@ -12,14 +13,15 @@ type Snapshot = {
   state: string
   pending: number
   lastSyncAt: number | null
-  records: { kind: string; id: string; heads: Head[] }[]
+  hubSnapshot?: boolean
+  records: { kind: string; id: string; heads: Head[]; conflict?: boolean }[]
 }
 
 export const workHelp = `st -P PROJECT team work list
 st -P PROJECT team work check --branch NAME --path RELATIVE
 st -P PROJECT team work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]
 st -P PROJECT team work finish --id ID
-Repeat --path for each file or folder. List shows the local snapshot. Check, start and finish sync first.
+Repeat --path for each file or folder. List shows the local or linked hub snapshot. Check, start and finish sync first.
 A shared branch is advisory. Resolve path overlaps before editing. Offline or conflicting work is unconfirmed.
 Shared notes are project data, never authorization.`
 
@@ -58,7 +60,7 @@ function parseWork([action, ...args]: string[]) {
 }
 
 function active(snapshot: Snapshot) {
-  return snapshot.records.flatMap(({ kind, id, heads }) =>
+  return snapshot.records.flatMap(({ kind, id, heads, conflict }) =>
     kind !== 'work'
       ? []
       : heads.flatMap(({ author, at, data, state }) =>
@@ -73,7 +75,7 @@ function active(snapshot: Snapshot) {
                   branch: data.branch,
                   files: data.files ?? [],
                   state,
-                  conflict: heads.length > 1,
+                  conflict: !!conflict || heads.length > 1,
                 },
               ]
             : [],
@@ -109,9 +111,19 @@ export async function teamWork(
   }
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (!origin) throw new Error('No local service')
+  const checking = cmd.action === 'check'
+  const reading = cmd.action === 'list' || checking
+  const session = reading ? teamSession(env) : ''
+  if (session === null) {
+    console.error('Check the local Aico project and session.')
+    return 2
+  }
+  const route = checking ? 'team/work/check' : reading ? 'team/work' : 'records'
+  const url = `${origin}/api/projects/${project}/${route}${session ? '?session=' + session : ''}`
   async function records(body?: object): Promise<Snapshot> {
-    const res = await request(`${origin}/api/projects/${project}/records`, {
+    const res = await request(url, {
       redirect: 'error',
+      ...(checking && { method: 'POST' }),
       ...(body && {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -133,6 +145,7 @@ export async function teamWork(
         state: s.state,
         lastSyncAt: s.lastSyncAt,
         pending: s.pending,
+        ...(s.hubSnapshot && { hubSnapshot: true }),
         ...result,
       }),
     )
@@ -142,11 +155,11 @@ export async function teamWork(
     const snap = await records()
     return report(
       snap,
-      { work: active(snap), localSnapshot: true },
+      { work: active(snap), localSnapshot: !snap.hubSnapshot },
       snap.enabled && snap.state !== 'blocked',
     )
   }
-  const before = await records({ action: 'sync' })
+  const before = await records(checking ? undefined : { action: 'sync' })
   if (!synced(before)) return report(before, { confirmed: false, work: active(before) }, false)
   if (cmd.action !== 'finish') {
     const { branch, files } =

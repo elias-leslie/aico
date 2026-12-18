@@ -63,7 +63,7 @@ it('sees browser notes and checks path segments, not siblings, even for another 
     untrusted: true,
     work: [{ author: 'nate', files: ['web/maps'] }],
   })
-  expect(request.mock.calls[0][0]).toBe('http://127.0.0.1:4040/api/projects/app/records')
+  expect(request.mock.calls[0][0]).toBe('http://127.0.0.1:4040/api/projects/app/team/work')
   expect(await run(['check', ...paths])).toBe(1)
   expect(result().overlaps[0].id).toBe(id)
   expect(
@@ -118,4 +118,46 @@ it('never concludes that stale records are clear, never finishes another collabo
   snapshot.state = 'blocked'
   expect(await run(start)).toBe(1)
   expect(saves).toHaveLength(0)
+})
+
+it('reads only the selected project work snapshot as the agent and checks overlaps locally without sending paths', async () => {
+  const { request, snapshot, result } = setup(claim)
+  const env = { AICO_WEB_PORT: '4040', AICO_WIDGET_ID: 'aico-widget-aabb1234' }
+  const target = 'http://127.0.0.1:4040/api/projects/app/team/work'
+  const run = (args: string[]) => teamWork('app', args, env, request)
+  request.mockImplementation(async () =>
+    Response.json({
+      ...snapshot,
+      hubSnapshot: true,
+      canEdit: false,
+      records: [{ ...claim, conflict: true }],
+    }),
+  )
+  expect(await run(['list'])).toBe(0)
+  expect(result()).toMatchObject({
+    hubSnapshot: true,
+    localSnapshot: false,
+    work: [{ id, conflict: true }],
+  })
+  expect(request.mock.calls[0][0]).toBe(target + '?session=aabb1234')
+  expect(await run(['check', ...paths])).toBe(1)
+  expect(result()).toMatchObject({ clear: false, overlaps: [{ id, author: 'nate' }] })
+  expect(request.mock.calls[1]).toEqual([
+    target + '/check?session=aabb1234',
+    { method: 'POST', redirect: 'error' },
+  ])
+  snapshot.state = 'off'
+  expect(await run(['check', ...paths])).toBe(1)
+  expect(result().confirmed).toBe(false)
+  expect(result().clear).toBeUndefined()
+  env.AICO_WIDGET_ID = 'unknown'
+  expect(await run(['list'])).toBe(2)
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
+it('does not fall back to raw records after a refused Team work check', async () => {
+  const { request, run } = setup()
+  request.mockResolvedValueOnce(Response.json({}, { status: 403 }))
+  await expect(run(['check', ...paths])).rejects.toThrow('Could not access signed records')
+  expect(request).toHaveBeenCalledTimes(1)
 })

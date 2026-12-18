@@ -1618,3 +1618,56 @@ it('round trips one ordered Plan through two hubs, including dates cleared by an
   await a.call(finish, editor)
   expect(a.controls.planTop('app', owner)).toBeNull()
 })
+
+it('projects only active shared work for an authorized member before and after a signed exchange', async () => {
+  const { hub } = fixture()
+  const a = hub('alpha')
+  const b = hub('beta')
+  const note = {
+    title: 'Map',
+    body: 'Map review',
+    source: 'team-work',
+    status: 'active',
+    branch: 'feature',
+    files: ['web/maps'],
+  }
+  const created = await a.call(save('work', { ...note, title: 'Old title' }), editor)
+  const [
+    {
+      id,
+      heads: [{ version }],
+    },
+  ] = created.records
+  await a.call(save('work', { ...note, risk: 'other metadata' }, id, [version]), editor)
+  await a.call(save('work', { ...note, status: 'done', title: 'Closed' }))
+  await a.call(save('work', { ...note, source: 'other', title: 'Other kind' }))
+  await a.call(decision)
+  expect(a.controls.workSnapshot('app', reader)).toMatchObject({
+    enabled: true,
+    canEdit: false,
+    state: 'saved',
+  })
+  expect(b.controls.workSnapshot('app', reader).records).toEqual([])
+  await a.controls.syncWork('app', editor)
+  await b.controls.syncWork('app', reader)
+  const shared = b.controls.workSnapshot('app', reader)
+  expect(shared).toEqual({
+    enabled: true,
+    state: 'applied',
+    pending: 0,
+    lastSyncAt: expect.any(Number),
+    canEdit: false,
+    records: [
+      {
+        kind: 'work',
+        id,
+        conflict: false,
+        heads: [{ author: 'ali', at: expect.any(Number), state: 'applied', data: note }],
+      },
+    ],
+  })
+  expect(() => b.controls.workSnapshot('app', stranger)).toThrow()
+  await expect(b.controls.syncWork('app', outsider)).rejects.toMatchObject({ status: 403 })
+  b.configure({ members: {} })
+  expect(() => b.controls.workSnapshot('app', reader)).toThrow()
+})
