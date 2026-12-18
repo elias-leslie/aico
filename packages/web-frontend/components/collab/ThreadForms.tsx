@@ -104,6 +104,7 @@ export function ThreadFormView({
     snapshot.members.some((m) => m.id === id && m.canRespond !== false),
   )
   const [pending, setPending] = useState(false)
+  const [agentReady, setAgentReady] = useState(false)
   const [adding, setAdding] = useState(!!selected.length || !!url)
   const newRequest = view === 'request' && !!plan
   const start = view === 'start' || newRequest
@@ -127,7 +128,7 @@ export function ThreadFormView({
     pending ||
     !!url.trim() ||
     (reference && !inputs.length) ||
-    (ask && (!agent || !draft || !snapshot.canAskAgent)) ||
+    (ask && (!agentReady || !agent || !draft || !snapshot.canAskAgent)) ||
     (start && !message && !draft && (!inputs.length || newRequest)) ||
     (newRequest && !requested.length)
   function submit() {
@@ -207,6 +208,7 @@ export function ThreadFormView({
           {ask && (
             <>
               <AgentPicker
+                onReady={setAgentReady}
                 project={snapshot.project}
                 roomId={snapshot.roomId}
                 agent={agent}

@@ -634,3 +634,82 @@ it('turns an existing draft into a list and restores normal Enter without sendin
   enter()
   expect(send).toHaveBeenCalledTimes(1)
 })
+
+it('distinguishes asking a shared coordinator from starting a project agent on a chosen VM', async () => {
+  const { request, type, enter, send } = agentRoom()
+  request.mockImplementation(async () =>
+    Response.json({
+      sessions: [
+        {
+          id: 'aabb1133',
+          generation: 'g',
+          name: 'via owner',
+          agent: 'Codex AABBCC',
+          agentRole: 'coordinator',
+          requestOnly: true,
+        },
+      ],
+      canStart: false,
+      startOn: ['collab-app'],
+    }),
+  )
+  type('Test @agent')
+  enter()
+  const coordinator = await screen.findByRole('option', {
+    name: /via owner · Request only/,
+  })
+  const picker = screen.getByRole('combobox', { name: 'Agent' })
+  fireEvent.change(picker, {
+    target: { value: coordinator.getAttribute('value') },
+  })
+  expect(screen.getByText(/Your session access stays the same/)).toBeVisible()
+  expect(screen.queryByRole('option', { name: 'Start a new agent' })).toBeNull()
+  const vm = screen.getByRole('option', {
+    name: 'Start a new agent on collab-app',
+  })
+  fireEvent.change(picker, { target: { value: vm.getAttribute('value') } })
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'ask-agent',
+        target: { kind: 'fresh', host: 'collab-app' },
+      }),
+    ),
+  )
+})
+
+it('keeps the draft and blocks stale VM requests when a refresh finds no available agents', async () => {
+  const { request, type, enter, send, input } = agentRoom()
+  request
+    .mockImplementationOnce(async () =>
+      Response.json({
+        sessions: [
+          {
+            id: 'aabb1133',
+            generation: 'g',
+            host: 'collab-app',
+            name: 'Design',
+          },
+        ],
+        canStart: false,
+      }),
+    )
+    .mockImplementation(async () =>
+      Response.json({ sessions: [], canStart: false }),
+    )
+  type('Test @agent')
+  enter()
+  await screen.findByRole('option', { name: 'collab-app · Design' })
+  fireEvent.change(screen.getByRole('combobox', { name: 'Agent' }), {
+    target: { value: 'aabb1133' },
+  })
+  const post = screen.getByRole('button', { name: 'Post and ask agent' })
+  expect(post).toBeEnabled()
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh agents' }))
+  await screen.findByText(/No project agents or machines are available/)
+  expect(input).toHaveValue('Test ')
+  expect(post).toBeDisabled()
+  enter()
+  expect(send).not.toHaveBeenCalled()
+})

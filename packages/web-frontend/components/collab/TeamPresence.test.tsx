@@ -589,7 +589,11 @@ it('keeps the sender’s agent delivery separate from publication and follows he
       ...mine,
       id: 'second',
       text: 'Check the design',
-      agentTarget: { agent: 'Codex D98BB9', agentRole: 'coordinator' },
+      agentTarget: {
+        agent: 'Codex D98BB9',
+        agentRole: 'coordinator',
+        host: 'collab-app',
+      },
       agentDelivery: 'queued',
       agentWaiting: 'busy',
     },
@@ -615,7 +619,7 @@ it('keeps the sender’s agent delivery separate from publication and follows he
   )
   await open()
   expect(
-    screen.getByText('To Community coordinator · Codex #D98BB9'),
+    screen.getByText('To Community coordinator · Codex #D98BB9 · collab-app'),
   ).toBeVisible()
   expect(screen.getAllByText('To agent')).toHaveLength(3)
   expect(screen.getAllByText('Published')).toHaveLength(4)
@@ -644,7 +648,7 @@ it('keeps the sender’s agent delivery separate from publication and follows he
   })
   expect(await screen.findByText('Read by agent')).toBeVisible()
   expect(
-    screen.getByText('To Community coordinator · Codex #D98BB9'),
+    screen.getByText('To Community coordinator · Codex #D98BB9 · collab-app'),
   ).toBeVisible()
   expect(screen.queryByText('Delivered to session')).toBeNull()
 })

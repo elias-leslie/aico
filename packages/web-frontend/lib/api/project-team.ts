@@ -33,7 +33,7 @@ export interface TeamMessage {
   name: string
   agent?: string
   agentRole?: string
-  agentTarget?: { agent: string; agentRole: string }
+  agentTarget?: { agent: string; agentRole: string; host?: string }
   agentDelivery?: 'queued' | 'delivered' | 'read' | 'dropped' | 'unknown'
   agentWaiting?: 'busy' | 'input'
   text: string
@@ -90,6 +90,8 @@ export type TeamAction =
     })
 
 type TeamAgentSession = {
+  host?: string
+  requestOnly?: boolean
   id: string
   name: string
   generation: string
@@ -97,8 +99,8 @@ type TeamAgentSession = {
   agentRole?: string
 }
 export type TeamAgentTarget =
-  | { kind: 'session'; id: string; generation: string }
-  | { kind: 'fresh' }
+  | { kind: 'session'; id: string; generation: string; host?: string }
+  | { kind: 'fresh'; host?: string }
 
 const teamPath = (project: string) =>
   `/api/projects/${encodeURIComponent(project)}/team`
@@ -111,7 +113,12 @@ export function teamAgents(
   roomId: string,
   signal?: AbortSignal,
 ) {
-  return apiFetch<{ sessions: TeamAgentSession[]; canStart: boolean }>(
+  return apiFetch<{
+    sessions: TeamAgentSession[]
+    canStart: boolean
+    startOn?: string[]
+    localHost?: string
+  }>(
     `${teamPath(project)}/agents?${new URLSearchParams({ roomId })}`,
     { signal, cache: 'no-store' },
     'Couldn’t read project agents.',

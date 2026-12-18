@@ -206,6 +206,7 @@ export function AgentPicker({
   agent,
   locked,
   choose,
+  onReady,
 }: {
   project: string
   roomId: string
@@ -214,6 +215,7 @@ export function AgentPicker({
   agent?: TeamAgentTarget
   locked: boolean
   choose: (target: TeamAgentTarget | undefined) => void
+  onReady: (ready: boolean) => void
 }) {
   const query = useQuery({
     queryKey: ['team-agents', project, roomId],
@@ -222,6 +224,38 @@ export function AgentPicker({
   })
   const choices = query.data
   const contextId = useId()
+  const selected =
+    agent?.kind === 'session'
+      ? choices?.sessions.find(
+          (session) =>
+            session.id === agent.id &&
+            session.generation === agent.generation &&
+            session.host === agent.host,
+        )
+      : undefined
+  const empty =
+    choices &&
+    !choices.sessions.length &&
+    !choices.canStart &&
+    !choices.startOn?.length
+  const value =
+    agent?.kind === 'session'
+      ? agent.id
+      : agent?.host
+        ? 'fresh:' + agent.host
+        : (agent?.kind ?? 'pending')
+  const unavailable =
+    choices &&
+    agent &&
+    (agent.kind === 'session'
+      ? !selected
+      : agent.host
+        ? !choices.startOn?.includes(agent.host)
+        : !choices.canStart)
+  const ready = !!agent && !!choices && !unavailable && !query.isError
+  useEffect(() => {
+    onReady(ready)
+  }, [onReady, ready])
   return (
     <fieldset className={styles.picker} disabled={locked}>
       <legend>Ask a project agent</legend>
@@ -235,54 +269,84 @@ export function AgentPicker({
         </button>
       )}
       {query.isPending && <span role="status">Reading project agents…</span>}
+      {choices && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          disabled={query.isFetching}
+          onClick={() => void query.refetch()}
+        >
+          Refresh agents
+        </button>
+      )}
       <label>
         Agent
         <select
           ref={select}
           aria-describedby={contextId}
-          value={
-            agent?.kind === 'session' ? agent.id : (agent?.kind ?? 'pending')
-          }
+          value={unavailable ? 'unavailable' : value}
           onChange={(event) => {
             const value = event.target.value
             const session = choices?.sessions.find(({ id }) => id === value)
-            choose(
-              session
-                ? {
-                    kind: 'session',
-                    id: session.id,
-                    generation: session.generation,
-                  }
-                : value === 'fresh' && choices?.canStart
+            const host = choices?.startOn?.find(
+              (host) => 'fresh:' + host === value,
+            )
+            if (session)
+              choose({
+                kind: 'session',
+                id: session.id,
+                generation: session.generation,
+                ...(session.host && { host: session.host }),
+              })
+            else if (host) choose({ kind: 'fresh', host })
+            else
+              choose(
+                value === 'fresh' && choices?.canStart
                   ? { kind: 'fresh' }
                   : undefined,
-            )
+              )
           }}
         >
           <option value="pending" disabled>
             Choose an agent…
           </option>
-          {agent?.kind === 'session' &&
-            !choices?.sessions.some(({ id }) => id === agent.id) && (
-              <option value={agent.id} disabled>
-                Previously selected agent
+          {unavailable && (
+            <option value="unavailable" disabled>
+              Selection unavailable
+            </option>
+          )}
+          {choices?.sessions.map(
+            ({ id, name, agent, agentRole, host, requestOnly }) => (
+              <option key={id} value={id}>
+                {host && host + ' · '}
+                {agent && `${agentByline(agent, agentRole).label} — `}
+                {name}
+                {requestOnly && ' · Request only'}
               </option>
-            )}
-          {choices?.sessions.map(({ id, name, agent, agentRole }) => (
-            <option key={id} value={id}>
-              {agent && `${agentByline(agent, agentRole).label} — `}
-              {name}
+            ),
+          )}
+          {choices?.canStart && (
+            <option value="fresh">
+              Start a new agent{choices.localHost && ' on ' + choices.localHost}
+            </option>
+          )}
+          {choices?.startOn?.map((host) => (
+            <option key={host} value={'fresh:' + host}>
+              Start a new agent on {host}
             </option>
           ))}
-          {(choices?.canStart || agent?.kind === 'fresh') && (
-            <option value="fresh">Start a new agent</option>
-          )}
           {!context && <option value="">Team only</option>}
         </select>
       </label>
       <small id={contextId}>
-        {context ??
-          'Includes recent posts. The agent can search earlier messages in this discussion.'}
+        {empty
+          ? 'No project agents or machines are available. Refresh when a machine connects.'
+          : unavailable
+            ? 'Choose another agent. Your request won’t move to a different machine.'
+            : (context ??
+              'Includes recent posts. The agent can search earlier messages in this discussion.')}
+        {selected?.requestOnly &&
+          ' The coordinator receives a Team request. Your session access stays the same.'}
       </small>
     </fieldset>
   )
@@ -316,6 +380,7 @@ export function TeamComposer({
   const [mention, setMention] = useState<Mention | null>(null)
   const [choosing, setChoosing] = useState(false)
   const [choosingAgent, setChoosingAgent] = useState(false)
+  const [agentReady, setAgentReady] = useState(false)
   const [optionIndex, setOptionIndex] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState<LightboxImage | null>(null)
@@ -504,7 +569,7 @@ export function TeamComposer({
 
   const ready =
     !locked &&
-    (!showAgentPicker || !!agent) &&
+    (!showAgentPicker || (!!agent && agentReady)) &&
     !agentUnavailable &&
     !privateLink &&
     !textTooLong &&
@@ -651,6 +716,7 @@ export function TeamComposer({
             project={project}
             roomId={team.roomId}
             select={agentSelect}
+            onReady={setAgentReady}
             agent={agent}
             locked={!!locked}
             choose={(target) => {

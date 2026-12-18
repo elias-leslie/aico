@@ -514,7 +514,12 @@ export function TeamMessages({
         ...message,
         byline: senderName(message, projectName),
         recipient: target
-          ? agentByline(target.agent, target.agentRole, projectName).label
+          ? [
+              agentByline(target.agent, target.agentRole, projectName).label,
+              target.host,
+            ]
+              .filter(Boolean)
+              .join(' · ')
           : undefined,
         senderKey: message.agent
           ? JSON.stringify([message.author, message.agent])
