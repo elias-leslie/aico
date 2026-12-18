@@ -1,5 +1,6 @@
 import type { PlanItem } from '@aico/shared/project-plan'
 import type { ThreadSnapshot } from '@aico/shared/team-threads'
+import { threadSubject } from '@aico/shared/team-threads'
 import {
   Bot,
   ChevronDown,
@@ -87,11 +88,10 @@ export function PlanDiscussionRow({
               <MessagesSquare size={16} aria-hidden />
               <span>
                 {thread.settled ? 'Settled thread' : 'Open thread'}
-                {threads.length > 1 &&
-                  ' · ' + (thread.root.text || 'Shared files')}
+                {threads.length > 1 && ' · ' + threadSubject(thread)}
               </span>
             </>,
-            thread.root.text,
+            threadSubject(thread),
           )}
         </div>
       ))}

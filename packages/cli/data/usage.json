@@ -263,7 +263,7 @@
   {
     "surface": "st.team.thread",
     "tier": "reference",
-    "cmd": "st -P PROJECT team thread list [--search TEXT] | show [--plan] ID | start|reply|request|answer|settle|reopen|link|ask-agent < fields.json",
+    "cmd": "st -P PROJECT team thread list [--search TEXT] | show [--plan] ID | start|edit|reply|request|answer|settle|reopen|link|ask-agent < fields.json",
     "when": "read or update a Team discussion, request replies, or link existing work",
     "precautions": [
       "Use roomId and exact versions from show. Reuse the same UUID id and fields on retry. Agents may start threads, reply, link or attach references. Include at (the original request ID) on an addressed result with files or designs."

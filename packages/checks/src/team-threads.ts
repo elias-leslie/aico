@@ -19,7 +19,7 @@ import { designReference, parseReferenceUrl, threadList } from '@aico/shared/tea
 export const threadHelp = `st -P PROJECT team thread list [--search TEXT]
 st -P PROJECT team thread show ID | show --plan ID
 st -P PROJECT team request list --mine
-st -P PROJECT team thread start|reply|request|answer|settle|reopen|link|ask-agent < fields.json
+st -P PROJECT team thread start|edit|reply|request|answer|settle|reopen|link|ask-agent < fields.json
 st -P PROJECT team reference add [--file PATH] < fields.json
 st -P PROJECT team reference get REF_ID [--output NEW_FILE]
 List includes settled discussions. Show includes linked items, versions and reference IDs.
@@ -27,11 +27,14 @@ Use roomId from list, plus threadId and version for an existing thread, planId a
 Include a fresh UUID id and reuse it with the same fields on retry. Without id one is generated.
 Start with {"roomId":"ROOM","messageId":"POST"} or use text. You can include requested (member IDs)
 and link an existing Plan item with planId and planVersion.
+Edit your open discussion with title, text or both. Use an empty title to remove it.
+The signed chat post and sent agent instructions stay unchanged.
 Reply or answer with text. Request replaces requested (use [] to clear). Link takes both versions.
 Settle with outcome (answered, noted, dismissed or planned). Answered needs answerId, planned needs a
 Plan link. Include summary if useful. You can keep both an accepted reply and a linked item.
 Ask-agent takes a thread or Plan item, text, mode (review, work or plan) and target {"kind":"fresh"}
 or {"kind":"session","id":"SESSION","generation":"GENERATION"}.
+Include host on a target to select a specific authorized machine.
 Add a reference to a thread or Plan item, or include references with start, reply, answer or ask-agent.
 Use --file PATH to upload, or "references":[{"kind":"file","id":"FILE_ID"},{"kind":"link","url":"https://…"},
 {"kind":"design","id":"DESIGN_ID","updatedAt":"REVISION"}]. Omit updatedAt for the current design.
@@ -99,7 +102,8 @@ function reference(r: ThreadReference) {
 }
 function thread(t: TeamThread) {
   return {
-    ...pick(t, 'id', 'version', 'requested', 'planIds', 'filePostIds', 'updatedAt'),
+    ...pick(t, 'id', 'version', 'requested', 'planIds', 'filePostIds', 'updatedAt', 'canEdit'),
+    revision: t.revisions?.length ? pick(t.revisions.at(-1)!, 'title', 'text', 'at') : undefined,
     conflict: t.conflict && pick(t.conflict, 'by', 'at', 'outcome'),
     root: post(t.root),
     replies: t.replies.map(post),
@@ -138,6 +142,7 @@ const work = ['planId', 'planVersion']
 const message = ['text', 'references']
 const allowed = {
   start: ['messageId', 'requested', ...message, ...work],
+  edit: [...source, 'title', 'text'],
   reply: [...source, ...message, 'at'],
   answer: [...source, ...message],
   request: [...source, 'requested'],
@@ -168,6 +173,8 @@ function parseAction(
     typeof data.roomId !== 'string' ||
     !data.roomId ||
     (data.text !== undefined && typeof data.text !== 'string') ||
+    (action === 'edit' &&
+      (data.title === undefined ? !data.text?.trim() : typeof data.title !== 'string')) ||
     (data.summary !== undefined && typeof data.summary !== 'string') ||
     (data.id !== undefined && !recordId(data.id)) ||
     (data.at !== undefined &&
@@ -191,7 +198,7 @@ function parseAction(
     throw new Usage('Agents can start discussions, reply, link work and add references.')
   if (session && data.messageId && data.requested?.length)
     throw new Usage('An agent can request a reply only on its own new post.')
-  for (const key of ['text', 'summary'] as const) {
+  for (const key of ['text', 'summary', 'title'] as const) {
     if (data[key] !== undefined) {
       const text = driveText(data[key].trim(), 'wire')
       if (hasPrivateDriveLink(text))

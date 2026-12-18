@@ -1031,6 +1031,9 @@ export function TeamMessages({
                             : thread.replies.length
                               ? replyCount(thread.replies.length) + ' in thread'
                               : 'View thread'}
+                        {thread?.id === message.id &&
+                          !!thread.revisions?.length &&
+                          ' · Edited'}
                       </button>
                     )}
                     {linked && (

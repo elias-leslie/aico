@@ -391,3 +391,18 @@ it('normalizes shared Drive and Workbench URLs before attaching without forwardi
   expect(refs[1]).toEqual({ kind: 'design', ...design })
   expect(h.urls().join()).not.toContain('aico.example.org')
 })
+
+it('edits with a human identity and projects the latest revision alongside the original post', async () => {
+  const revision = { title: 'Visit', text: 'Check the dates', at: 5 }
+  const h = setup({
+    ...snapshot,
+    threads: [{ ...thread, canEdit: true, revisions: [{ id: 'edit', ...revision }] }],
+  })
+  const body = { roomId, id, ...source, title: revision.title }
+  expect(await h.run(['thread', 'edit'], body)).toBe(2)
+  expect(await h.run(['thread', 'edit'], { ...body, requested: ['sam'] }, env)).toBe(2)
+  expect(h.request).not.toHaveBeenCalled()
+  expect(await h.run(['thread', 'edit'], body, env)).toBe(0)
+  expect(h.sent()).toEqual({ ...body, action: 'edit' })
+  expect(h.result().thread).toMatchObject({ root: post, revision, canEdit: true })
+})

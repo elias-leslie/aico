@@ -51,6 +51,10 @@ it('uses one search and priority order for open requests, discussions and settle
   expect(threadList(snapshot, '  LAUNCH ').map((t) => t.id)).toEqual(['mine'])
   expect(threadList(snapshot, 'confirmed').map((t) => t.id)).toEqual(['closed'])
   expect(snapshot.threads[0].id).toBe('closed')
+  discussion.revisions = [{ id: 'edit', title: 'Largo', text: 'Check Sunday hours', at: 15 }]
+  expect(threadList(snapshot, 'largo')).toEqual([discussion])
+  expect(threadList(snapshot, 'sunday')).toEqual([discussion])
+  expect(threadList(snapshot, 'question')).toContain(discussion)
 })
 
 it('resolves public links, canonical Drive wire links and accessible project design revisions only', () => {

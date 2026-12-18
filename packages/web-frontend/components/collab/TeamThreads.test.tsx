@@ -54,11 +54,12 @@ const item = {
   references: [],
 }
 
-function fixture(query = '', canSend = true) {
+function fixture(query = '', canSend = true, mine = false) {
   nav.params = new URLSearchParams('project=app&' + query)
   const thread: TeamThread = {
     id: post.id,
-    root: post,
+    root: mine ? { ...post, author: 'me', name: 'Elias' } : post,
+    canEdit: mine && canSend,
     version: 'v1',
     replies: [reply],
     requested: ['me', 'nate'],
@@ -109,18 +110,19 @@ function fixture(query = '', canSend = true) {
       lastSeen: null,
       sessions: [],
     })),
-    messages: [post, { ...post, id: 'new', text: 'Add service details' }].map(
-      (m) => ({
-        ...m,
-        unread: false,
-        notified: false,
-        mentions: [],
-        state: 'published',
-        attachments: [
-          { id: 'file', name: 'Poster.pdf', type: 'application/pdf', size: 30 },
-        ],
-      }),
-    ),
+    messages: [
+      thread.root,
+      { ...post, id: 'new', text: 'Add service details' },
+    ].map((m) => ({
+      ...m,
+      unread: false,
+      notified: false,
+      mentions: [],
+      state: 'published',
+      attachments: [
+        { id: 'file', name: 'Poster.pdf', type: 'application/pdf', size: 30 },
+      ],
+    })),
   }
   const records = {
     enabled: true,
@@ -783,4 +785,80 @@ it('opens a reference carrier in its original discussion, reveals an offline con
   await click('Change request')
   expect(screen.getByRole('checkbox', { name: 'Nate' })).toBeChecked()
   expect(screen.queryByRole('checkbox', { name: 'Read only' })).toBeNull()
+})
+
+it('edits the opening message and title with history, preserving the reply draft and plan', async () => {
+  const { save, thread, snapshot } = fixture('', true, true)
+  thread.planIds = [item.id]
+  save.mockImplementationOnce((action) => {
+    thread.revisions = [
+      { id: 'edit', title: action.title, text: action.text!, at: 3123 },
+    ]
+    thread.version = 'v2'
+    return Response.json({ ...snapshot, threadId: thread.id })
+  })
+  await click('1 reply in thread')
+  const panel = within(screen.getByLabelText('Project threads'))
+  fireEvent.change(await panel.findByLabelText('Reply in this thread'), {
+    target: { value: 'My draft' },
+  })
+  await click('Edit thread')
+  expect(panel.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+  expect(panel.getByLabelText('Opening message')).toHaveValue(post.text)
+  fireEvent.change(panel.getByLabelText('Opening message'), {
+    target: { value: 'Check Sunday hours.' },
+  })
+  fireEvent.change(panel.getByLabelText('Thread title (optional)'), {
+    target: { value: 'Largo' },
+  })
+  await click('Save changes')
+  expect(await panel.findByText('Largo')).toBeVisible()
+  expect(panel.getByText('Check Sunday hours.')).toBeVisible()
+  expect(screen.getByText('1 reply in thread · Edited')).toBeInTheDocument()
+  expect(panel.getByLabelText('Reply in this thread')).toHaveValue('My draft')
+  expect(panel.getByText(reply.text)).toBeVisible()
+  expect(panel.getByText(item.title)).toBeVisible()
+  fireEvent.click(panel.getByText(/View history/))
+  expect(panel.getByText(post.text)).toBeVisible()
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({
+      action: 'edit',
+      threadId: thread.id,
+      version: 'v1',
+      title: 'Largo',
+      text: 'Check Sunday hours.',
+    }),
+  )
+})
+
+it('hides thread editing for other authors while keeping their discussion open for replies', async () => {
+  fixture()
+  await click('1 reply in thread')
+  expect(await screen.findByLabelText('Reply in this thread')).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Edit thread' })).toBeNull()
+})
+
+it('preserves a stale edit and waits for explicit review before saving against a new version', async () => {
+  const { save, thread } = fixture('', true, true)
+  await click('1 reply in thread')
+  await click('Edit thread')
+  fireEvent.change(screen.getByLabelText('Opening message'), {
+    target: { value: 'My correction' },
+  })
+  thread.version = 'v2'
+  thread.revisions = [{ id: 'new', text: 'Concurrent correction', at: 4000 }]
+  save.mockReturnValueOnce(
+    Response.json({ detail: 'Review the latest changes' }, { status: 409 }),
+  )
+  await click('Save changes')
+  expect(await screen.findByText('Concurrent correction')).toBeVisible()
+  expect(screen.getByLabelText('Opening message')).toHaveValue('My correction')
+  expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+  await click('Keep my draft')
+  await click('Save changes')
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+  expect(save.mock.calls[1][0]).toMatchObject({
+    text: 'My correction',
+    version: 'v2',
+  })
 })

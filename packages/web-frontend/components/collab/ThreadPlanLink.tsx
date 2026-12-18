@@ -9,6 +9,7 @@ import type {
   ThreadPlan,
   ThreadSnapshot,
 } from '@aico/shared/team-threads'
+import { threadSubject } from '@aico/shared/team-threads'
 import { useState } from 'react'
 import { ApiError } from '@/lib/api-fetch'
 import { localDay } from '@/lib/quota-usage'
@@ -16,7 +17,7 @@ import { PlanEditor } from '../projects/PlanEditor'
 import type { usePlanRecords } from '../projects/use-plan'
 import { planTitle } from './TeamConversation'
 import css from './TeamThreads.module.css'
-import { byline, title } from './ThreadList'
+import { byline } from './ThreadList'
 
 export function planInfo(item: ThreadPlan) {
   return [item.done ? 'Completed' : laneNames[item.lane], item.target]
@@ -50,7 +51,7 @@ export function ThreadPlanLink({
   const [id] = useState(() => draftId({ messageId: source }))
   const exact = records.items.find((item) => item.messageId === source)
   const words = new Set(
-    title(thread.root)
+    threadSubject(thread)
       .toLocaleLowerCase()
       .match(/[\p{L}\p{N}]+/gu),
   )
@@ -98,7 +99,7 @@ export function ThreadPlanLink({
       <div className={css.scroll}>
         <div className={css.fields}>
           <small>From this thread</small>
-          <strong>{title(thread.root)}</strong>
+          <strong>{threadSubject(thread)}</strong>
           <div className={css.tabs}>
             <button
               type="button"
@@ -223,7 +224,11 @@ export function ThreadPlanLink({
       </div>
       {editing && (
         <PlanEditor
-          edit={{ id, title: planTitle(title(thread.root)), messageId: source }}
+          edit={{
+            id,
+            title: planTitle(threadSubject(thread)),
+            messageId: source,
+          }}
           items={records.items}
           today={localDay(Date.now())}
           pending={update.isPending}

@@ -3,7 +3,7 @@ import type {
   ThreadPost,
   ThreadSnapshot,
 } from '@aico/shared/team-threads'
-import { threadList } from '@aico/shared/team-threads'
+import { threadList, threadSubject } from '@aico/shared/team-threads'
 import { Bot, Check, ChevronRight, Plus, Search, X } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import styles from './Team.module.css'
@@ -141,7 +141,7 @@ export function ThreadList({
             <strong>{byline(t.root, snapshot.me)}</strong>
             <RequestStatus thread={t} snapshot={snapshot} />
           </span>
-          <strong className={css.title}>{title(t.root)}</strong>
+          <strong className={css.title}>{threadSubject(t)}</strong>
           <small>
             {replyCount(t.replies.length)} · {timestamp(t.updatedAt)}
           </small>

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { PlanItem } from '@aico/shared/project-plan'
-import { driveLink, driveText } from '@aico/shared/team-drive-links'
+import { driveLink, driveText, hasPrivateDriveLink } from '@aico/shared/team-drive-links'
 import type {
   TeamRequest,
   TeamThread,
@@ -12,14 +12,16 @@ import type {
   ThreadReferenceInput,
   ThreadSnapshot,
 } from '@aico/shared/team-threads'
+import { threadSubject } from '@aico/shared/team-threads'
 import type { WebStore } from './db'
 import { objectBody, optionalString, requiredString } from './http'
 import { type Change, decodeChange, plainText, recordData, recordId } from './project-record-format'
+import { agentReplyText } from './team-agents'
 import type { TeamFile } from './team-files'
 import { HttpError } from './tether'
 
-// A signed, parentless comment describes a transition, never a copy of chat or
-// of the Plan item. Existing v1 peers can sync it without a new record schema.
+// Each transition or revision is a signed, parentless comment. Existing v1
+// peers can sync it without rewriting the opening post or linked Plan item.
 export function isThreadRecord(change: Change) {
   return change.kind === 'comment' && change.data?.source === 'team-thread'
 }
@@ -39,6 +41,8 @@ type Event = {
   seq: number
   intent: string
   threadId?: string
+  title?: string
+  text?: string
   post?: string
   mode?: Mode
   planId?: string
@@ -54,12 +58,13 @@ type Event = {
 }
 type Entry = Event & Pick<Change, 'id' | 'author' | 'device' | 'at'> & { version: string }
 type Message = ThreadPost & {
+  agentRequest?: boolean
   remoteIds?: string[]
   attachments: TeamFile[]
   remoteFiles?: { count: number; urls: string[] }
 }
 interface Context {
-  store: WebStore
+  store: Pick<WebStore, 'teamThreadEvents' | 'teamFilePost'>
   team: ThreadRoom
   personal: boolean
   respondents: Set<string>
@@ -70,6 +75,7 @@ interface Context {
 }
 const actions: Action[] = [
   'start',
+  'edit',
   'reply',
   'request',
   'answer',
@@ -120,6 +126,23 @@ function reference(raw: unknown): ThreadReferenceInput {
 function fields(input: Record<string, unknown>) {
   const action = choice(actions, input.action)
   const threadId = optionalString(input, 'threadId', { pattern: version })
+  if (action === 'edit') {
+    if (!threadId) throw bad()
+    const title = optionalString(input, 'title', { max: 240 })?.trim()
+    const text = optionalString(input, 'text', { max: 4000 })?.trim()
+    if (title && /[\r\n]/.test(title)) throw bad('Keep the title on one line.')
+    if (text === '') throw bad('Write a message.')
+    if (title === undefined && text === undefined) throw bad('Change the title or message.')
+    for (const value of [title, text]) {
+      if (!value) continue
+      if (agentReplyText(value).agent || value.startsWith('[#'))
+        throw bad('Enter the thread text without an agent or topic header.')
+      plainText(value)
+      if (hasPrivateDriveLink(value))
+        throw bad('Use a shareable Drive link without a resource key.')
+    }
+    return { action, threadId, title, text }
+  }
   const planId = optionalString(input, 'planId', { pattern: recordId })
   const answerId = optionalString(input, 'answerId', { pattern: version })
   const summary = optionalString(input, 'summary', { max: 500 })?.trim() || undefined
@@ -146,7 +169,7 @@ function fields(input: Record<string, unknown>) {
 
 // Third-party hubs may have been upgraded independently. Only consume the
 // fields we understand, and derive attribution from the signed envelope.
-function events(store: WebStore, scope: string) {
+function events(store: Context['store'], scope: string) {
   const rows: Entry[] = []
   for (const row of store.teamThreadEvents(scope)) {
     const change = decodeChange(row.document)
@@ -288,6 +311,7 @@ export function threadState(ctx: Context) {
     : undefined
   const rows = mine ? all.filter((e) => e.threadId && mine.has(e.threadId)) : all
   const byId = new Map<string, TeamThread>()
+  const locked = new Set<string>()
   const linked = new Map<string, ThreadPlan>()
   const requests = new Map<string, Map<string, Entry>>()
   const messages = new Map<string, Message>()
@@ -314,7 +338,20 @@ export function threadState(ctx: Context) {
   const competing = new Set<string>()
   const seen = new Set<string>()
   for (const e of rows) {
+    if (e.action === 'ask-agent' && e.post) locked.add(e.post)
     if (result(e)) continue
+    if (e.action === 'edit') {
+      const original = e.threadId && read(e.threadId)
+      if (
+        !original ||
+        original.author !== e.author ||
+        original.agent ||
+        original.agentRequest ||
+        !e.base ||
+        !e.text
+      )
+        continue
+    }
     const key = e.threadId + ':' + e.seq
     if (seen.has(key)) competing.add(key)
     seen.add(key)
@@ -335,6 +372,7 @@ export function threadState(ctx: Context) {
       if (e.action !== 'start' && e.action !== 'ask-agent') continue
       const root = read(e.threadId)
       if (!root) continue
+      if (root.agentRequest) locked.add(root.id)
       const references: ThreadReference[] = []
       t = {
         id: e.threadId,
@@ -348,6 +386,29 @@ export function threadState(ctx: Context) {
       }
       byId.set(t.id, t)
       requests.set(t.id, new Map())
+    }
+    if (e.action === 'edit') {
+      // An independently signed edit can arrive from another hub. Derive the
+      // author from the immutable opening post, never the person who linked it.
+      if (
+        t.settled ||
+        e.author !== t.root.author ||
+        t.root.agent ||
+        locked.has(t.id) ||
+        !e.base ||
+        !e.text
+      )
+        continue
+      t.revisions ??= []
+      t.revisions.push({
+        id: e.version,
+        at: e.at,
+        title: e.title ? driveText(e.title, 'href') : undefined,
+        text: driveText(e.text, 'href'),
+      })
+      t.updatedAt = Math.max(t.updatedAt, e.at)
+      t.version = hash([t.version, e.version])
+      continue
     }
     const waiting = requests.get(t.id)!
     if (p && !t.planIds.includes(p.id)) t.planIds.push(p.id)
@@ -398,6 +459,16 @@ export function threadState(ctx: Context) {
     t.updatedAt = Math.max(t.updatedAt, e.at)
     t.requested = [...waiting.keys()]
   }
+  for (const t of byId.values()) {
+    if (
+      team.canSend &&
+      !t.settled &&
+      !t.root.agent &&
+      t.root.author === team.me &&
+      !locked.has(t.id)
+    )
+      t.canEdit = true
+  }
   for (const item of plans) {
     const thread = item.messageId && byId.get(item.messageId)
     if (thread && linked.has(item.id) && !thread.planIds.includes(item.id))
@@ -439,7 +510,7 @@ export function threadState(ctx: Context) {
                 project: team.id,
                 projectName: name,
                 threadId: t.id,
-                title: t.root.text,
+                title: threadSubject(t),
                 from:
                   t.root.agent && e.post === t.id
                     ? t.root.agent + ' · Agent for ' + t.root.name
@@ -480,11 +551,20 @@ interface Writer {
 
 export function writeThread(ctx: Context, body: Record<string, unknown>, writer: Writer) {
   const { team } = ctx
-  const edit = fields(body)
+  const edit = fields(
+    body.action === 'edit'
+      ? {
+          ...body,
+          title: typeof body.title === 'string' ? driveText(body.title, 'wire') : body.title,
+          text: typeof body.text === 'string' ? driveText(body.text, 'wire') : body.text,
+        }
+      : body,
+  )
   const { action, planId, requested, answerId, outcome, references } = edit
   const id = requiredString(body, 'id', { pattern: recordId })
   const messageId = optionalString(body, 'messageId', { pattern: version })
-  const supplied = optionalString(body, 'text', { max: 3600 })?.trim()
+  const supplied =
+    action === 'edit' ? undefined : optionalString(body, 'text', { max: 3600 })?.trim()
   const text = supplied ? driveText(supplied, 'wire') : undefined
   const at = optionalString(body, 'at', { pattern: version })
   const intent = hash([
@@ -500,7 +580,7 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
   if (
     !team.canSend ||
     (body.session &&
-      (['answer', 'ask-agent', 'settle', 'reopen', 'request'].includes(action) ||
+      (['answer', 'ask-agent', 'edit', 'settle', 'reopen', 'request'].includes(action) ||
         requested?.some((m) => m !== team.me) ||
         (requested?.length && messageId)))
   )
@@ -519,6 +599,25 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
   )
     throw new HttpError(403, 'Reply to the addressed discussion.')
   if (edit.threadId && (!thread || thread.version !== body.version)) throw stale()
+  if (action === 'edit') {
+    if (!thread?.canEdit) throw new HttpError(403, 'Only the author can edit an open discussion.')
+    if (
+      Object.keys(body).some(
+        (key) => !['action', 'id', 'threadId', 'roomId', 'version', 'title', 'text'].includes(key),
+      )
+    )
+      throw bad()
+    const latest = thread.revisions?.at(-1)
+    const previous = latest?.text ?? thread.root.text
+    edit.title ??= latest?.title && driveText(latest.title, 'wire')
+    edit.text ??= driveText(previous, 'wire')
+    if (!edit.text) throw bad('Write a message.')
+    if (
+      driveText(edit.text, 'href') === previous &&
+      (edit.title ? driveText(edit.title, 'href') : '') === (latest?.title ?? '')
+    )
+      throw bad('Change the title or message.')
+  }
   if (planId && state.linked.get(planId)?.version !== (body.planVersion ?? '')) throw stale()
   if (requested?.some((m) => !team.names.has(m) || !ctx.respondents.has(m)))
     throw bad('Choose someone on this project.')

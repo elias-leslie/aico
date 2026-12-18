@@ -37,6 +37,9 @@ export interface TeamThread {
   id: string
   version: string
   root: ThreadPost
+  /** The signed chat message stays intact, including when it was an agent request. */
+  revisions?: { id: string; title?: string; text: string; at: number }[]
+  canEdit?: boolean
   replies: ThreadPost[]
   requested: string[]
   planIds: string[]
@@ -45,6 +48,11 @@ export interface TeamThread {
   references: ThreadReference[]
   updatedAt: number
   settled?: { by: string; at: number; outcome: ThreadOutcome; answerId?: string; summary?: string }
+}
+
+export function threadSubject(thread: TeamThread) {
+  const latest = thread.revisions?.at(-1)
+  return latest?.title || latest?.text || thread.root.text || 'Shared files'
 }
 export interface ThreadPlan {
   id: string
@@ -78,6 +86,7 @@ export interface TeamRequest {
 export interface ThreadAction {
   action:
     | 'start'
+    | 'edit'
     | 'reply'
     | 'request'
     | 'answer'
@@ -92,6 +101,7 @@ export interface ThreadAction {
   version?: string
   at?: string
   messageId?: string
+  title?: string
   text?: string
   requested?: string[]
   planId?: string
@@ -100,7 +110,9 @@ export interface ThreadAction {
   answerId?: string
   summary?: string
   references?: ThreadReferenceInput[]
-  target?: { kind: 'session'; id: string; generation: string } | { kind: 'fresh' }
+  target?:
+    | { kind: 'session'; id: string; generation: string; host?: string }
+    | { kind: 'fresh'; host?: string }
   mode?: 'review' | 'work' | 'plan'
   session?: string
 }
@@ -112,6 +124,8 @@ export function threadList(snapshot: ThreadSnapshot, search = '') {
   const matches = snapshot.threads.filter((t) => {
     if (!query) return true
     return [
+      t.revisions?.at(-1)?.title,
+      t.revisions?.at(-1)?.text,
       t.settled?.summary,
       t.settled?.outcome,
       ...[t.root, ...t.replies].flatMap((p) => [p.text, p.name, p.agent]),

@@ -4,6 +4,7 @@ import type {
   ThreadPlan,
   ThreadSnapshot,
 } from '@aico/shared/team-threads'
+import { threadSubject } from '@aico/shared/team-threads'
 import { useState } from 'react'
 import type { Team, TeamAgentTarget, TeamMessage } from '@/lib/api/project-team'
 import { AgentPicker } from './TeamComposer'
@@ -181,7 +182,9 @@ export function ThreadFormView({
               <small>
                 {byline(source, snapshot.me)} · {timestamp(source.at)}
               </small>
-              <MessageText text={title(source)} />
+              <MessageText
+                text={thread ? threadSubject(thread) : title(source)}
+              />
               {message?.attachments.map((file) => (
                 <small key={file.id}>{file.name}</small>
               ))}
@@ -317,7 +320,7 @@ export function SettleThread({
   return (
     <div className={css.scroll}>
       <fieldset className={css.fields} disabled={busy}>
-        <strong>{title(thread.root)}</strong>
+        <strong>{threadSubject(thread)}</strong>
         <p>
           {pending
             ? 'Settling closes outstanding requests for ' + pending + '. '

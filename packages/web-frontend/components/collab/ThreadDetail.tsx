@@ -1,5 +1,12 @@
 import type { TeamThread, ThreadSnapshot } from '@aico/shared/team-threads'
-import { Bot, Check, ClipboardList, Plus, UserRound } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  ClipboardList,
+  Pencil,
+  Plus,
+  UserRound,
+} from 'lucide-react'
 import { useLayoutEffect, useRef } from 'react'
 import { MessageText } from './TeamConversation'
 import { driveText } from './TeamDriveLinks'
@@ -37,7 +44,9 @@ export function ThreadDetail({
   positions: Map<string, number>
   thread: TeamThread
   snapshot: ThreadSnapshot
-  go: (view: 'ask' | 'reference' | 'request' | 'link' | 'settle') => void
+  go: (
+    view: 'edit' | 'ask' | 'reference' | 'request' | 'link' | 'settle',
+  ) => void
   openPlan: (id: string) => void
   save: (action: ThreadChange) => void
   busy: boolean
@@ -45,6 +54,7 @@ export function ThreadDetail({
   setDraft: (text: string) => void
 }) {
   const { root, settled, conflict } = thread
+  const revision = thread.revisions?.at(-1)
   const discussion = useThreadScroll(positions, thread.id)
   const last = thread.replies.at(-1)
   const previous = useRef(last?.id)
@@ -75,10 +85,30 @@ export function ThreadDetail({
             <strong>{byline(root, snapshot.me)}</strong>
             <RequestStatus thread={thread} snapshot={snapshot} />
           </div>
-          <div className={css.subject}>
-            <MessageText text={title(root)} />
+          {revision?.title && <h3 className={css.subject}>{revision.title}</h3>}
+          <div className={revision?.title ? undefined : css.subject}>
+            <MessageText text={revision?.text ?? title(root)} />
           </div>
           <small>{timestamp(root.at)}</small>
+          {revision && (
+            <details>
+              <summary>Edited {timestamp(revision.at)} · View history</summary>
+              {thread.revisions
+                ?.slice(0, -1)
+                .reverse()
+                .map((edit) => (
+                  <div key={edit.id} className={css.fields}>
+                    <small>{timestamp(edit.at)}</small>
+                    {edit.title && <strong>{edit.title}</strong>}
+                    <MessageText text={edit.text} />
+                  </div>
+                ))}
+              <div className={css.fields}>
+                <small>Original chat message · {timestamp(root.at)}</small>
+                <MessageText text={title(root)} />
+              </div>
+            </details>
+          )}
           {conflict && (
             <p role="alert">
               A decision made offline couldn’t be applied.{' '}
@@ -118,6 +148,16 @@ export function ThreadDetail({
           ))}
           {write && (
             <div className={css.tools}>
+              {thread.canEdit && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => go('edit')}
+                >
+                  <Pencil size={15} aria-hidden />
+                  Edit thread
+                </button>
+              )}
               <button
                 type="button"
                 disabled={busy}

@@ -6,6 +6,7 @@ import { ApiError } from '@/lib/api-fetch'
 import type { usePlanRecords } from '../projects/use-plan'
 import css from './TeamThreads.module.css'
 import { ThreadDetail } from './ThreadDetail'
+import { ThreadEditor } from './ThreadEditor'
 import {
   SettleThread,
   type ThreadChange,
@@ -29,7 +30,14 @@ export type ThreadEntry =
   | { action: 'start'; message: TeamMessage }
   | { action: 'list' }
 type Page = {
-  view: ThreadForm | 'list' | 'thread' | 'settle' | 'link' | 'planSettle'
+  view:
+    | ThreadForm
+    | 'list'
+    | 'thread'
+    | 'edit'
+    | 'settle'
+    | 'link'
+    | 'planSettle'
   id?: string
   plan?: string
   message?: TeamMessage
@@ -37,6 +45,7 @@ type Page = {
 const headings = {
   list: 'Threads',
   thread: 'Thread',
+  edit: 'Edit thread',
   start: 'New thread',
   ask: 'Ask agent',
   reference: 'Add reference',
@@ -213,10 +222,19 @@ export function TeamThreads({
                 setDraft={(text) => saveDraft(thread.id, text)}
               />
             ) : view === 'list' ? null : !canSend ||
-              (view === 'ask' && !snapshot.canAskAgent) ? (
+              (view === 'ask' && !snapshot.canAskAgent) ||
+              (view === 'edit' && !thread?.canEdit) ? (
               <p role="status" className={css.empty}>
                 You don’t have access to this action.
               </p>
+            ) : view === 'edit' && thread ? (
+              <ThreadEditor
+                key={thread.id}
+                thread={thread}
+                busy={busy}
+                save={save}
+                cancel={back}
+              />
             ) : view === 'link' && plan ? (
               <ThreadList snapshot={snapshot} link={plan} show={show} />
             ) : thread && (view === 'link' || view === 'planSettle') ? (
