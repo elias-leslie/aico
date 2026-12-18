@@ -99,8 +99,19 @@ export function staticDigest(root: string, branch: string, revision: string) {
       for (const child of readdirSync(full).sort()) walk(join(name, child))
       return
     }
-    requireProof(info.isFile() && info.nlink === 1 && allowed.test(name), 'Unexpected static file.')
+    const photo = /^_next\/static\/media\/[\w.-]+\.jpg$/.test(name)
+    requireProof(
+      info.isFile() && info.nlink === 1 && (allowed.test(name) || photo),
+      'Unexpected static file.',
+    )
     const bytes = readFileSync(full)
+    if (photo)
+      requireProof(
+        bytes.length >= 5 &&
+          bytes.readUIntBE(0, 3) === 0xffd8ff &&
+          bytes.readUInt16BE(bytes.length - 2) === 0xffd9,
+        'Unexpected JPEG content.',
+      )
     if (!/\.(png|woff2)$/.test(name)) {
       const text = bytes.toString('utf8')
       requireProof(
