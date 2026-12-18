@@ -1,6 +1,6 @@
 // Aico owns the schedule, run receipts, coverage and scratch-only restore boundary.
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs'
-import { dirname, join, relative, resolve } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { countBackups } from '@aico/shared/backup-count'
 import { backupTargetName } from '@aico/shared/backup-targets'
 import { aicoDataDir } from '@aico/shared/data-dir'
@@ -19,6 +19,7 @@ import { fleetBackupCoverage, localBackupCoverage } from './backup-coverage'
 import { appendMachine, BackupDeferred, backupJob, driveBackup, stageSqlite } from './backup-drive'
 import { observeExternal } from './backup-external'
 import { nativeBackup } from './backup-native'
+import { checkNativeMount, nativeHistory } from './backup-native-history'
 import {
   type BackupConfig,
   type BackupEntry,
@@ -63,30 +64,31 @@ export interface FileNode {
   type: string
   size?: number
 }
+async function nativeCopies(rt: Runtime, source: string) {
+  const registered = migrated.sources.find((s) => s.id === source)
+  const mount = registered
+    ? coverage(registered, 'native', rt.cfg)
+    : rt.cfg.nativeSources.find(
+        (p) => (p === '/' ? 'root-volume' : p.replaceAll('/', '-').slice(1)) === source,
+      )
+  if (!mount) return []
+  return (await nativeHistory(rt, mount)).map((point) => ({
+    point,
+    snapshot: {
+      id: basename(point.target),
+      time: point.dataAt,
+      paths: [registered?.path ?? mount],
+    },
+  }))
+}
+
 export async function snapshotsFor(
   rt: Runtime,
   target: BackupTarget,
   source: string,
 ): Promise<Snapshot[]> {
+  if (target === 'native') return (await nativeCopies(rt, source)).map((copy) => copy.snapshot)
   const registered = migrated.sources.find((s) => s.id === source)
-  if (target === 'native') {
-    const mount = registered
-      ? coverage(registered, 'native', rt.cfg)
-      : rt.cfg.nativeSources.find(
-          (p) =>
-            p.replaceAll('/', '-').slice(1) === source || (p === '/' && source === 'root-volume'),
-        )
-    const point = readState(rt.cfg).points.find((p) => p.source === mount)
-    return point
-      ? [
-          {
-            id: point.target.split('/').at(-1) as string,
-            time: point.dataAt,
-            paths: [registered?.path ?? point.source],
-          },
-        ]
-      : []
-  }
   const owner = registered ? coverage(registered, target, rt.cfg) : null
   const listing = await resticJson(rt, target, ['snapshots', '--tag', `source:${owner ?? source}`])
   if (!Array.isArray(listing)) throw new Error('The repository returned an invalid snapshot list.')
@@ -106,7 +108,9 @@ export function scratchDestination(root: string, target: string): string {
   if (path === base || !path.startsWith(base + '/'))
     throw new Error(`Choose a new folder below ${base}.`)
   let parent = path
-  while (!existsSync(parent)) parent = dirname(parent)
+  while (!lstatSync(parent, { throwIfNoEntry: false })) parent = dirname(parent)
+  if (lstatSync(parent).isSymbolicLink())
+    throw new Error('Choose a scratch destination without links.')
   if (
     realpathSync(parent) !== parent ||
     (!realpathSync(parent).startsWith(base + '/') && realpathSync(parent) !== base)
@@ -116,6 +120,33 @@ export function scratchDestination(root: string, target: string): string {
     throw new Error('Choose a new scratch folder so existing files are preserved.')
   return path
 }
+async function snapshotPath(
+  rt: Runtime,
+  target: BackupTarget,
+  source: string,
+  snapshot: string,
+  path: string,
+): Promise<{ target: 'native'; from: string } | { target: 'drive' | 'append' }> {
+  const native =
+    target === 'native'
+      ? (await nativeCopies(rt, source)).find((copy) => copy.snapshot.id === snapshot)
+      : undefined
+  const selected =
+    target === 'native'
+      ? native?.snapshot
+      : (await snapshotsFor(rt, target, source)).find((s) => s.id === snapshot)
+  if (!selected) throw new Error('That snapshot does not belong to the selected source.')
+  if (
+    !path.startsWith('/') ||
+    path.split('/').includes('..') ||
+    !selected.paths.some((p) => path === p || path.startsWith(p.replace(/\/$/, '') + '/'))
+  )
+    throw new Error('Choose a path contained in this snapshot.')
+  if (target !== 'native') return { target }
+  if (!native) throw new Error('That native snapshot is no longer available.')
+  return { target, from: await nativePath(rt, native.point, path) }
+}
+
 export async function restoreFiles(
   rt: Runtime,
   target: BackupTarget,
@@ -124,22 +155,15 @@ export async function restoreFiles(
   path: string,
   destination: string,
 ): Promise<{ destination: string }> {
-  const selected = (await snapshotsFor(rt, target, source)).find((s) => s.id === snapshot)
-  if (!selected) throw new Error('That snapshot does not belong to the selected source.')
-  if (
-    !path.startsWith('/') ||
-    path.split('/').some((p) => p === '..') ||
-    !selected.paths.some((p) => path === p || path.startsWith(p.replace(/\/$/, '') + '/'))
-  )
-    throw new Error('Choose a path contained in this snapshot.')
+  const selected = await snapshotPath(rt, target, source, snapshot, path)
   const to = scratchDestination(rt.cfg.restoreRoot, destination)
-  if (target === 'native') {
-    const point = readState(rt.cfg).points.find((p) => p.target.split('/').at(-1) === snapshot)
-    if (!point) throw new Error('The native snapshot is no longer available.')
-    const from = await nativePath(rt, point, path),
-      dest = join(to, path)
+  if (selected.target === 'native') {
+    const { from } = selected
+    const dest = join(to, path)
+    mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
+    mkdirSync(to, { mode: 0o700 })
     await checked(rt.run, ['sudo', '-n', 'mkdir', '-p', dirname(dest)])
-    await checked(rt.run, ['sudo', '-n', 'cp', '-a', '--reflink=auto', '--', from, dest])
+    await checked(rt.run, ['sudo', '-n', 'cp', '-aT', '--reflink=auto', '--', from, dest])
     // Live tmux control sockets in Tether's state copy as sockets, but `diff` reports any two sockets as different.
     await checked(rt.run, [
       'sudo',
@@ -158,12 +182,13 @@ export async function restoreFiles(
       '-n',
       'chown',
       '-R',
+      '--no-dereference',
       `${process.getuid?.()}:${process.getgid?.()}`,
       to,
     ])
     return { destination: to }
   }
-  const result = await restic(rt, target, [
+  const result = await restic(rt, selected.target, [
     'restore',
     snapshot,
     '--target',
@@ -179,13 +204,11 @@ export async function restoreFiles(
 export async function nativePath(rt: Runtime, point: BackupPoint, path: string): Promise<string> {
   const from = join(point.target, relative(point.source, path))
   // T7's receive tree is root-only. Resolve it with the same authority as the read/copy below.
-  const [resolved, base] = await Promise.all(
-    [from, point.target].map(async (p) =>
-      (await checked(rt.run, ['sudo', '-n', 'realpath', '-e', '--', p])).trim(),
-    ),
-  )
-  if (!base || (resolved !== base && !resolved.startsWith(`${base}/`)))
-    throw new Error('Choose a path contained in this snapshot.')
+  const resolved = await checked(rt.run, ['sudo', '-n', 'realpath', '-e', '--', from])
+  // A project link can escape its project even if it stays inside the larger volume.
+  if (resolved !== from + '\n' || (from !== point.target && !from.startsWith(point.target + '/')))
+    throw new Error('Choose a path contained in this snapshot without following links.')
+  await checkNativeMount(rt, from)
   return from
 }
 export async function report(
@@ -669,16 +692,11 @@ export function snapshotLines(
 }
 
 /** `aico backups snapshots|browse|restore SOURCE ...`: read or restore one source's snapshots. */
-async function sourceCommand(
-  rt: Runtime,
-  state: BackupState,
-  verb: string,
-  args: string[],
-): Promise<number> {
+async function sourceCommand(rt: Runtime, verb: string, args: string[]): Promise<number> {
   const at = args.indexOf('--target'),
     target = at >= 0 ? args[at + 1] : 'drive'
   if (target !== 'drive' && target !== 'append' && target !== 'native')
-    throw new Error('Choose Drive or CT 160 for this restore.')
+    throw new Error('Choose T7, Drive or CT 160 for this restore.')
   const [source, snapshot, path] = args
   if (!source) throw new Error(USAGE)
   if (verb === 'snapshots') {
@@ -692,18 +710,9 @@ async function sourceCommand(
   }
   if (!snapshot || !path) throw new Error(USAGE)
   if (verb === 'browse') {
-    const selected = (await snapshotsFor(rt, target, source)).find((s) => s.id === snapshot)
-    if (!selected) throw new Error('No such snapshot for this source.')
-    if (
-      !path.startsWith('/') ||
-      path.split('/').includes('..') ||
-      !selected.paths.some((p) => path === p || path.startsWith(p.replace(/\/$/, '') + '/'))
-    )
-      throw new Error('Choose an absolute path from the snapshot.')
-    if (target === 'native') {
-      const point = state.points.find((p) => p.target.split('/').at(-1) === snapshot)
-      if (!point) throw new Error('That native snapshot is no longer available.')
-      const from = await nativePath(rt, point, path)
+    const selected = await snapshotPath(rt, target, source, snapshot, path)
+    if (selected.target === 'native') {
+      const { from } = selected
       const result = await checked(rt.run, [
         'sudo',
         '-n',
@@ -714,28 +723,24 @@ async function sourceCommand(
         '-maxdepth',
         '1',
         '-printf',
-        '%f\t%y\t%s\n',
+        '%f\\0%y\\0%s\\0',
       ])
-      console.log(
-        JSON.stringify(
-          result
-            .trim()
-            .split('\n')
-            .filter(Boolean)
-            .map((line) => {
-              const [name, type, size] = line.split('\t')
-              return {
-                name,
-                path: join(path, name as string),
-                type: type === 'd' ? 'dir' : 'file',
-                size: Number(size),
-              }
-            }),
-        ),
-      )
+      const fields = result.split('\0')
+      if (fields.pop() !== '' || fields.length % 3) throw new Error('Incomplete folder listing.')
+      const files: FileNode[] = []
+      for (let i = 0; i < fields.length; i += 3) {
+        const name = fields[i]
+        files.push({
+          name,
+          path: join(path, name),
+          type: fields[i + 1] === 'd' ? 'dir' : 'file',
+          size: Number(fields[i + 2]),
+        })
+      }
+      console.log(JSON.stringify(files))
       return 0
     }
-    const result = await restic(rt, target, ['ls', snapshot, path])
+    const result = await restic(rt, selected.target, ['ls', snapshot, path])
     if (result.code) throw new Error('Could not read the snapshot folder.')
     console.log(
       JSON.stringify(
@@ -829,10 +834,10 @@ export async function backups(argv: string[], env = process.env): Promise<number
       await tell()
     }
   }
-  const state = readState(cfg)
-  if (verb === 'list') return listCommand(rt, state, machine, args, env)
-  if (verb === 'run') return runCommand(rt, state, machine, args)
-  return sourceCommand(rt, state, verb as string, args)
+  if (verb === 'list') return listCommand(rt, readState(cfg), machine, args, env)
+  if (verb === 'run') return runCommand(rt, readState(cfg), machine, args)
+  // Read recovery data from the backup even if the workstation's state is damaged.
+  return sourceCommand(rt, verb as string, args)
 }
 
 const since = (iso: string | null | undefined, now: number) =>

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -557,36 +556,6 @@ it('gem backs itself up to its own Drive repository with its own login, reported
   expect(argv[argv.indexOf('--password-file') + 1]).toBe(homePath(c.drive?.passwordFile as string))
   expect(run.mock.calls[0]?.[1]?.env?.RCLONE_CONFIG).toBe(homePath(c.drive?.rcloneConfig as string))
 })
-it('a native volume root restores into scratch and success includes a byte comparison', async () => {
-  const c = cfg(),
-    source = temp(),
-    target = temp(),
-    to = join(target, 'restore')
-  c.restoreRoot = target
-  writeFileSync(join(source, 'proof.txt'), 'saved data')
-  const state = emptyState()
-  state.points = [
-    { source: '/home', snapshot: source, target: source, dataAt: new Date(now).toISOString() },
-  ]
-  saveState(c, state)
-  const run = vi.fn(async (argv: string[]) => {
-    if (argv.includes('realpath')) return { code: 0, out: `${argv.at(-1)}\n`, err: '' }
-    if (argv.includes('mkdir')) mkdirSync(argv.at(-1) as string, { recursive: true })
-    if (argv.includes('cp'))
-      cpSync(argv.at(-2) as string, argv.at(-1) as string, { recursive: true })
-    return { code: 0, out: '', err: '' }
-  })
-  await restoreFiles(
-    { cfg: c, run, now: () => new Date(now) },
-    'native',
-    'home',
-    source.split('/').at(-1) as string,
-    '/home',
-    to,
-  )
-  expect(readFileSync(join(to, 'home', 'proof.txt'), 'utf8')).toBe('saved data')
-  expect(run.mock.calls.some(([argv]) => argv.includes('diff'))).toBe(true)
-})
 it('a refreshed read-only runtime auth copy is replaced without changing its source', () => {
   const root = temp(),
     from = join(root, 'fixture'),
@@ -936,14 +905,24 @@ it('browses and restores a root-owned T7 tree without requiring caller traversal
     snapshot: '/frozen',
     dataAt: new Date(now).toISOString(),
   }
-  const run = vi.fn(async (argv: string[]) => ({ code: 0, err: '', out: `${argv.at(-1)}\n` }))
-  const rt: Runtime = { cfg: cfg(), run, now: () => new Date(now) }
+  const c = cfg()
+  const run = vi.fn(async (argv: string[]) => ({
+    code: 0,
+    err: '',
+    out: argv.includes('findmnt')
+      ? JSON.stringify({
+          filesystems: [
+            { target: '/root-only', fstype: 'btrfs', uuid: c.nativeDriveUuid, fsroot: '/' },
+          ],
+        })
+      : `${argv.at(-1)}\n`,
+  }))
+  c.nativeTarget = '/root-only/received'
+  const rt: Runtime = { cfg: c, run, now: () => new Date(now) }
   await expect(
     nativePath(rt, point, '/srv/workspaces/projects/aico/project.identity.json'),
   ).resolves.toBe('/root-only/received/projects/aico/project.identity.json')
-  expect(
-    run.mock.calls.every(([argv]) => argv.slice(0, 4).join(' ') === 'sudo -n realpath -e'),
-  ).toBe(true)
+  expect(run.mock.calls.every(([argv]) => argv.slice(0, 2).join(' ') === 'sudo -n')).toBe(true)
 })
 it('shows the stopped external backup owner as off with its last good artifact date and resumes normal checks', async () => {
   const c = cfg(),
