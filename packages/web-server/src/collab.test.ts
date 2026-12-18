@@ -185,6 +185,28 @@ describe('Collab invites, permissions & peer onboarding', () => {
       },
     })
 
+  it('prevents overlong Fleet names and keeps browser-only invites out of guest management', async () => {
+    const invite = (deviceSlug: string) =>
+      req('/api/collab/invites', {
+        method: 'POST',
+        body: JSON.stringify({ name: 'Guest', email: 'guest@example.test', deviceSlug }),
+      })
+    expect((await invite('a'.repeat(26))).status).toBe(422)
+    expect(cf.synced).toHaveLength(0)
+    const result = await invite('a'.repeat(25))
+    expect(result.status).toBe(200)
+    const {
+      invite: { id },
+    } = (await result.json()) as { invite: { id: string } }
+    verifiedEmail = 'guest@example.test'
+    const setup = await req(`/api/invites/${id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({ browserOnly: true }),
+    })
+    expect(setup.status).toBe(200)
+    expect(store.getCollabInvite(id)?.enrolled_device).toBeNull()
+  })
+
   it('runs the full invite -> immediate access -> setup -> bundle -> enroll -> approve -> revoke lifecycle', async () => {
     // 1. Owner invites Nate with selected project scope + peer linking.
     const createRes = await req('/api/collab/invites', {
@@ -1885,6 +1907,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         standby: true,
       })
       expect((await call(machinePath, put(machineGrant))).status).toBe(405)
+      signIn('scoped@example.com')
+      expect(await (await call('/api/collab/my-releases')).json()).toEqual({
+        hosts: [],
+        standby: true,
+      })
       expect(store.machineShares()).toEqual([])
     } finally {
       await close()
@@ -2676,10 +2703,8 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     mkdirSync(configDir, { recursive: true })
     writeFileSync(updaterPath, '#!/usr/bin/env python3\n')
     writeFileSync(peerScript, '#!/bin/sh\n', { mode: 0o755 })
-    writeFileSync(
-      join(configDir, 'collab-release.json'),
-      JSON.stringify({ keys: [], directory: '/tmp/ch' }),
-    )
+    const source = JSON.stringify({ keys: [TEST_PUBKEY], directory: '/tmp/ch' })
+    writeFileSync(join(configDir, 'collab-release.json'), source)
     writeFileSync(
       join(stateDir, 'active.json'),
       JSON.stringify({
@@ -2691,6 +2716,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       join(stateDir, 'status.json'),
       JSON.stringify({
         installed: '2-bbbbbbbbbbbb',
+        sourceDigest: createHash('sha256').update(source).digest('hex'),
         state: 'Ready to update',
         available: '3-cccccccccccc',
         availableCommit: 'c'.repeat(40),

@@ -212,6 +212,15 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
   return { run, root, guest, config, pins, env, release, bundle }
 }
 
+it('refuses an overlong Fleet name before starting guest setup', () => {
+  const { run, config, bundle } = fixture()
+  bundle.peerName = 'collab-' + 'a'.repeat(26)
+  const result = run()
+  expect(result.status).not.toBe(0)
+  expect(result.stderr).toContain('up to 25')
+  expect(existsSync(join(config, 'users.json'))).toBe(false)
+})
+
 it('joins from an unmounted Mac directory and produces settings readable by Fleet and Tether', () => {
   const { run, root, guest, config, pins, env, release, bundle } = fixture()
   const result = run()

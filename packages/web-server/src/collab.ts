@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { collabGuest } from '@aico/fleet/trust'
 import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
 import {
@@ -805,6 +806,9 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       throw new HttpError(409, `Device slug "${deviceSlug}" cannot match this hub’s own name`)
     }
     const name = `collab-${normalizeSlug(deviceSlug, 28)}`
+    if (!collabGuest.test(name)) {
+      throw new HttpError(422, 'Choose a device name of up to 25 letters, digits or hyphens.')
+    }
     if (Object.hasOwn(users.dedicatedHosts, name)) {
       throw new HttpError(
         409,
@@ -831,8 +835,14 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
   if (roster && !options.standby) {
     registerGuestReleases(router, {
       invites: () => store.listCollabInvites(),
+      localHostName: hostName,
+      dedicatedHosts: () => users.dedicatedHosts,
       roster: () => roster({ machineFingerprints: true }),
       resolve: users.resolve.bind(users),
+    })
+  } else if (options.standby) {
+    router.on('GET', '/api/collab/my-releases', () => ({ hosts: [], standby: true }), {
+      collaborator: true,
     })
   }
   if (options.standby)
@@ -1678,6 +1688,12 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       const deviceSlug =
         domainMode === 'host' && row.tunnel_id && row.device_slug ? row.device_slug : requestedSlug
       if (deviceSlug !== requestedSlug) requirePeerName(deviceSlug)
+      if (row.status === 'paired' && row.enrolled_device !== deviceSlug) {
+        throw new HttpError(
+          409,
+          'This device is paired. Use a new invitation for a different device.',
+        )
+      }
       const customDomain =
         domainMode === 'custom' ? optionalString(body, 'customDomain', { max: 253 }) || null : null
       if (customDomain && !DOMAIN_PATTERN.test(customDomain.toLowerCase())) {
@@ -1744,7 +1760,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         access_aud: accessAud,
         enrolled_os: os,
         enrolled_vm_mode: vmMode,
-        enrolled_device: deviceSlug,
+        enrolled_device: skipMachine ? row.enrolled_device : deviceSlug,
         status: row.status === 'pending' ? 'setup' : row.status,
       }) as CollabInviteRow
 

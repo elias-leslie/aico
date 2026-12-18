@@ -50,6 +50,8 @@ if (b?.schemaVersion !== 1 || typeof b.peerName !== 'string' || !/^collab-[a-z0-
   throw new Error('Expected a Collab Aico join bundle')
 const hub = b.remoteHub
 const pair = hub?.name?.startsWith('collab-') && hub.publicKey && hub.fleetHostname
+if (pair && b.peerName.length > 32)
+  throw new Error('Choose a device name of up to 25 letters, digits or hyphens for Fleet pairing.')
 const owner = b.users.users.find(u => u.role === 'owner').email.toLowerCase()
 const ownerHash = require('node:crypto').createHash('sha256').update(owner).digest('hex')
 console.log(b.peerName, b.identity.runtime.backend_port, b.cloudflare?.tunnelToken || pair ? 'tunnel' : 'local', pair ? 'peer' : 'standalone', ownerHash)

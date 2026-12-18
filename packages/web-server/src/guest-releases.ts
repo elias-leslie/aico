@@ -1,9 +1,8 @@
 // A collaborator's own VM can be updated from the shared hub. A session Join,
 // a hosted fallback or an invitation alone does not establish VM ownership.
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { promisify } from 'node:util'
-import { execArgv } from '@aico/fleet/exec'
+import { requestExec } from '@aico/fleet/exec'
+import { collabGuest } from '@aico/fleet/trust'
 import { controlSocketPath } from '@aico/tether-client/term'
 import type { AicoReleaseOp, AicoReleaseStatus } from './collab-release'
 import type { CollabInviteRow } from './db'
@@ -15,13 +14,19 @@ import { canAccessHost, canCollaboratorInteractOnHost, type UserDirectory } from
 const base = '/api/collab/my-releases'
 const actions = ['check', 'update', 'install-when-idle', 'cancel-install'] as const
 type Action = (typeof actions)[number]
-type Invite = Pick<CollabInviteRow, 'status' | 'email' | 'enrolled_device'>
+type Invite = Pick<
+  CollabInviteRow,
+  'status' | 'email' | 'enrolled_device' | 'domain_mode' | 'peer_hostname'
+>
 type Guest = { host: string; ownerHash: string; action?: Action; digest?: string }
 type Dependencies = {
   invites: () => Invite[]
   roster: () => Promise<SharingRoster>
   resolve: UserDirectory['resolve']
-  run?: (guest: Guest) => Promise<unknown>
+  localHostName: string
+  dedicatedHosts: () => Readonly<Record<string, string>>
+  run?: (guest: Guest, signal: AbortSignal, timeoutMs: number) => Promise<unknown>
+  timeoutMs?: number
 }
 
 // Use the guest's existing detached updater. Check its *own* owner on every
@@ -29,7 +34,7 @@ type Dependencies = {
 // redirects, arbitrary URL, credentials or user-supplied command arguments.
 const guestRequest = `
 import hashlib,http.client,json,pathlib,socket,sys
-host,owner,action,digest=sys.argv[1:]
+host,owner,action,digest,timeout_ms=sys.argv[1:]
 config=pathlib.Path.home()/".config/aico"
 users=json.loads((config/"users.json").read_text())["users"]
 if socket.gethostname().split(".")[0].lower() not in (host,"lima-"+host) or not any(
@@ -38,7 +43,7 @@ if socket.gethostname().split(".")[0].lower() not in (host,"lima-"+host) or not 
     print('{"status":403}')
     sys.exit()
 port=json.loads((config/"identity.json").read_text())["runtime"]["backend_port"]
-client=http.client.HTTPConnection("127.0.0.1",port)
+client=http.client.HTTPConnection("127.0.0.1",port,timeout=int(timeout_ms)/1000)
 path="/api/collab/release"
 if action:
     client.request("POST",path+"/"+action,json.dumps({"digest":digest} if digest else {}),
@@ -49,20 +54,29 @@ response=client.getresponse()
 print(json.dumps({"status":response.status,"data":json.load(response) if response.status<300 else None}))
 `
 
-async function runGuest({ host, ownerHash, action, digest }: Guest) {
-  const [bin, ...args] = execArgv(controlSocketPath(host), [
-    '/usr/bin/python3',
-    '-I',
-    '-c',
-    guestRequest,
-    host,
-    ownerHash,
-    action ?? '',
-    digest ?? '',
-  ])
-  if (!bin) throw new Error('Missing Fleet client')
-  const { stdout } = await promisify(execFile)(bin, args, { maxBuffer: 1 << 20 })
-  return JSON.parse(stdout) as unknown
+async function runGuest(
+  { host, ownerHash, action, digest }: Guest,
+  signal: AbortSignal,
+  timeoutMs: number,
+) {
+  const result = await requestExec(
+    controlSocketPath(host),
+    [
+      '/usr/bin/python3',
+      '-I',
+      '-c',
+      guestRequest,
+      host,
+      ownerHash,
+      action ?? '',
+      digest ?? '',
+      String(timeoutMs),
+    ],
+    Buffer.alloc(0),
+    signal,
+  )
+  if (!result.ended || result.code !== 0) throw new Error('Guest did not complete the request')
+  return JSON.parse(result.stdout) as unknown
 }
 
 function operation(op: AicoReleaseOp | null) {
@@ -115,6 +129,44 @@ function summary(data: AicoReleaseStatus) {
 }
 
 export function registerGuestReleases(router: Router, d: Dependencies) {
+  // Bound the status/dispatch exchange only. The detached installation keeps running.
+  const timeoutMs = d.timeoutMs ?? 20_000
+  const reads = new Map<
+    string,
+    { controller: AbortController; result: Promise<unknown>; viewers: Set<RequestContext['res']> }
+  >()
+  async function exchange({ res }: RequestContext, guest: Guest, fingerprint: string) {
+    if (res.destroyed) throw new Error('Viewer disconnected')
+    const key = [guest.host, guest.ownerHash, fingerprint].join(':')
+    // A read started before a mutation cannot confirm its result.
+    if (guest.action) reads.delete(key)
+    let pending = reads.get(key)
+    if (!pending) {
+      const controller = new AbortController()
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)])
+      pending = {
+        controller,
+        result: (d.run ?? runGuest)(guest, signal, timeoutMs),
+        viewers: new Set(),
+      }
+      if (!guest.action) reads.set(key, pending)
+    }
+    const read = pending
+    read.viewers.add(res)
+    const leave = () => {
+      if (read.viewers.delete(res) && read.viewers.size === 0) {
+        if (reads.get(key) === read) reads.delete(key)
+        read.controller.abort()
+      }
+    }
+    res.once('close', leave)
+    try {
+      return await read.result
+    } finally {
+      res.off('close', leave)
+      leave()
+    }
+  }
   const owned = ({ user }: RequestContext) => {
     if (!user?.multiUser || user.role !== 'collaborator' || !user.email) return []
     const live = d.resolve({ viaCloudflare: true, email: user.email })
@@ -126,19 +178,37 @@ export function registerGuestReleases(router: Router, d: Dependencies) {
     )
       return []
     const hosts = new Set<string>()
+    const dedicated = d.dedicatedHosts()
+    const grants = live.user.permissions.hosts
+    // A managed VM can use a separate Fleet link without web-sync pairing.
+    // A setup form can change a slug, so it must never choose between hosts
+    // or claim a dedicated fallback. Only the hub owner grants the explicit scope.
+    const personal = !Array.isArray(grants)
+      ? []
+      : grants.filter(
+          (h) => collabGuest.test(h) && h !== d.localHostName && !Object.hasOwn(dedicated, h),
+        )
     for (const invite of d.invites()) {
       if (
-        invite.status === 'revoked' ||
-        invite.status === 'pending' ||
+        (invite.status !== 'paired' && invite.status !== 'setup') ||
         !invite.enrolled_device ||
         invite.email.toLowerCase() !== user.email.toLowerCase()
       )
         continue
       const host = 'collab-' + invite.enrolled_device
       if (
-        /^collab-[a-z0-9][a-z0-9-]{0,24}$/.test(host) &&
-        canAccessHost(live.user, host) &&
-        canCollaboratorInteractOnHost(live.user, host)
+        invite.status === 'setup' &&
+        (personal.length !== 1 ||
+          personal[0] !== host ||
+          invite.domain_mode !== 'host' ||
+          invite.peer_hostname?.toLowerCase().split('.')[0] !== host)
+      )
+        continue
+      if (
+        collabGuest.test(host) &&
+        host !== d.localHostName &&
+        canAccessHost(live.user, host, d.localHostName) &&
+        canCollaboratorInteractOnHost(live.user, host, { localHostName: d.localHostName })
       )
         hosts.add(host)
     }
@@ -161,13 +231,15 @@ export function registerGuestReleases(router: Router, d: Dependencies) {
     const peer = matches[0] as
       | (SharingRoster['items'][number] & { peerHub?: boolean; control?: string })
       | undefined
+    const short = peer?.hostname?.toLowerCase().split('.')[0]
     if (
       matches.length !== 1 ||
       !peer?.peerHub ||
       peer.control !== controlSocketPath(host) ||
       peer.state !== 'connected' ||
-      !(peer.hostname === host || peer.hostname === 'lima-' + host) ||
-      !/^[a-f0-9]{64}$/.test(peer.machineFingerprint ?? '') ||
+      !(short === host || short === 'lima-' + host) ||
+      !peer.machineFingerprint ||
+      !/^[a-f0-9]{64}$/.test(peer.machineFingerprint) ||
       !/^[a-f0-9]{64}$/.test(roster.machineFingerprint ?? '') ||
       peer.machineFingerprint === roster.machineFingerprint
     )
@@ -175,15 +247,20 @@ export function registerGuestReleases(router: Router, d: Dependencies) {
     if (!owned(ctx).includes(host)) throw new HttpError(403, 'Access to this VM changed.')
     const ownerHash = createHash('sha256').update(email).digest('hex')
     try {
-      const result = (await (d.run ?? runGuest)({
-        host,
-        ownerHash,
-        action,
-        digest: typeof digest === 'string' ? digest : undefined,
-      })) as { status: number; data: AicoReleaseStatus & { op: AicoReleaseOp } }
+      const result = (await exchange(
+        ctx,
+        {
+          host,
+          ownerHash,
+          action,
+          digest: typeof digest === 'string' ? digest : undefined,
+        },
+        peer.machineFingerprint,
+      )) as { status: number; data: AicoReleaseStatus & { op: AicoReleaseOp } }
       if (!owned(ctx).includes(host) || result.status === 403)
         throw new HttpError(403, 'Only this VM’s owner can manage its updates.')
-      if (result.status === 409 || result.status === 422)
+      if (result.status === 503) throw new HttpError(503, 'The VM update service is unavailable.')
+      if (result.status === 400 || result.status === 409 || result.status === 422)
         throw new HttpError(
           result.status,
           'Check the current release and active sessions before trying again.',
