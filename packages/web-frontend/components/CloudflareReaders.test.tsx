@@ -80,6 +80,23 @@ it.each([
   },
 )
 
+it('explains how to reach a verified sign-in if office DNS routes the public URL back here', async () => {
+  vi.stubGlobal(
+    'location',
+    new URL('https://owner.example/logins/?from=desktop'),
+  )
+  serve().mockResolvedValueOnce(
+    Response.json({ ownerUrl: 'https://owner.example/logins', readers: [] }),
+  )
+  render(<CloudflareReaders logins={logins} />)
+  expect(await screen.findByText(/connected locally/)).toHaveTextContent(
+    /turn off Wi-Fi on your phone/,
+  )
+  expect(screen.getByText('owner.example/logins')).toBeVisible()
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.queryByRole('switch')).toBeNull()
+})
+
 it('labels separate project switches and sends only the selected reader and fixed target', async () => {
   const fetcher = serve()
   render(<CloudflareReaders logins={logins} />)

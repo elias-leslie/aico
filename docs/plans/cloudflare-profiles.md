@@ -64,7 +64,10 @@ cancels pending D1 consent for that reader. It leaves the provider grant intact.
 If the project target changes, stop old access. Aico refuses to reuse the old
 login for another account or database.
 
-A local or unverified page cannot authorize a reader. The callback must return
+A local or unverified page cannot authorize a reader. If the public host resolves
+to the workstation on the office network, open the same Logins page in the
+phone browser on mobile data with Wi-Fi off. Keep that connection through
+Cloudflare consent and the return to Aico. The callback must return
 to the same signed-in owner and browser. Aico keeps the one-use state and PKCE
 verifier in memory. After a restart or failed consent, start again from Logins.
 The fixed job names and scopes live in `native/cloudflare/profiles.json`.

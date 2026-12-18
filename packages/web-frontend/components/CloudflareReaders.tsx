@@ -149,16 +149,28 @@ export function CloudflareReaders({ logins }: { logins: Data | null }) {
     )
   // The unverified view receives the owner link without any project details.
   if (data.ownerUrl === undefined && !data.readers?.length) return null
-  const owner = data.ownerUrl && httpsUrl(data.ownerUrl)
+  const owner = data.ownerUrl ? httpsUrl(data.ownerUrl) : null
+  // On the office network the public name can resolve to the local hub.
+  // Retrying the same origin never reaches Cloudflare Access.
+  const localRoute = owner && owner.origin === window.location.origin
   return (
     <section className={kit.group} aria-label="Cloudflare backups">
       <h3 className="lantern-sec">Cloudflare backups</h3>
       {data.ownerUrl !== undefined ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <Quiet>
-            Sign in to the owner hub to manage Cloudflare backup access.
-          </Quiet>
-          {owner && (
+          {localRoute ? (
+            <Quiet>
+              This browser connected locally. To verify your owner sign-in, turn
+              off Wi-Fi on your phone and open{' '}
+              <strong className="break-all">{owner.host}/logins</strong> in your
+              phone browser. Choose Cloudflare backups.
+            </Quiet>
+          ) : (
+            <Quiet>
+              Sign in to the owner hub to manage Cloudflare backup access.
+            </Quiet>
+          )}
+          {owner && !localRoute && (
             <a href={owner.href} className="lantern-btn small">
               Open owner hub
             </a>
