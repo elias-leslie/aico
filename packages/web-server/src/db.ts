@@ -2716,10 +2716,11 @@ export class WebStore {
 
   teamSharedPost(scope: string, id: string) {
     return this.db
-      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,p.state,0 AS unread
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,p.state,0 AS unread,
+        EXISTS(SELECT 1 FROM team_agent_requests AS a WHERE a.scope=m.scope AND a.message=m.id) AS agentRequest
       FROM team_messages AS m JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND m.id=?`)
-      .get(scope, id) as (TeamMessageView & { unread: number }) | undefined
+      .get(scope, id) as (TeamMessageView & { unread: number; agentRequest: number }) | undefined
   }
 
   // Record timestamps are the signed change times, not transfer receipts.
