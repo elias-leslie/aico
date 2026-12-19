@@ -565,6 +565,29 @@ describe('Setup assistance', () => {
     expect(screen.queryByText('Download Mac setup kit')).toBeNull()
   })
 
+  it('opens a browser conversation from the project link with no kit or local process', async () => {
+    const { posts } = show({
+      owner: false,
+      viewer,
+      projects: [projectData],
+      threads: [{ ...thread, events: [supportReply] }],
+    })
+    expect(await screen.findByText(supportReply.detail)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Share update' })).toBeVisible()
+    expect(screen.getByLabelText('Status')).toHaveValue('working')
+    expect(screen.queryByText(/In the kit folder/)).toBeNull()
+    expect(posts()).toEqual([])
+    fireEvent.click(
+      screen.getByText('Use a local agent without browser access'),
+    )
+    expect(
+      screen.getByRole('link', { name: 'Download Mac helper' }),
+    ).toHaveAttribute(
+      'href',
+      '/api/setup-assist/kit?project=seeyousunday&download=helper',
+    )
+  })
+
   it('shares progress manually from a setup page without a helper', async () => {
     window.history.replaceState(
       null,
@@ -612,7 +635,10 @@ describe('Setup assistance', () => {
     expect(
       screen.queryByRole('button', { name: 'Connect' }),
     ).not.toBeInTheDocument()
-    fireEvent.click(screen.getByText('Share a setup update manually'))
+    expect(screen.getByRole('button', { name: 'Share update' })).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Status'), {
+      target: { value: 'blocked' },
+    })
     fireEvent.change(screen.getByLabelText('Setup step'), {
       target: { value: 'lima' },
     })
@@ -621,7 +647,7 @@ describe('Setup assistance', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Share update' }))
     expect(await screen.findByText('Update shared.')).toBeVisible()
-    expect(screen.getByText('node setup-assist.mjs status')).toBeVisible()
+    expect(screen.queryByText(/In the kit folder/)).toBeNull()
     expect(await screen.findByText(report.detail)).toBeVisible()
     expect(posts()).toEqual([
       { action: 'start', project, viewer },
@@ -703,7 +729,7 @@ describe('Setup assistance', () => {
     data.threads[0].pageChecking = true
     await refresh({ connected: false })
     expect(
-      await screen.findByText(/Older setup page is checking for replies/),
+      await screen.findByText(/Setup page is checking for replies/),
     ).toBeVisible()
     expect(screen.queryByText('Mac helper connected')).not.toBeInTheDocument()
     expect(screen.getByText(/Mac delivery unconfirmed/)).toBeVisible()

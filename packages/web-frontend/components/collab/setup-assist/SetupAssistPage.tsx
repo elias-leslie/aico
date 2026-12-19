@@ -54,7 +54,7 @@ function StepReport({
   save: (action: SetupAction) => Promise<SetupThread>
 }) {
   const [step, setStep] = useState<Step>('mac')
-  const [state, setState] = useState<StepState>('blocked')
+  const [state, setState] = useState<StepState>('working')
   const [detail, setDetail] = useState('')
   const [feedback, setFeedback] = useState('')
   const [failed, setFailed] = useState(false)
@@ -90,55 +90,52 @@ function StepReport({
   }
 
   return (
-    <details className={styles.manual}>
-      <summary>Share a setup update manually</summary>
-      <form className={styles.form} onSubmit={(event) => void submit(event)}>
-        <div className={styles.fields}>
-          <label>
-            Setup step
-            <select
-              value={step}
-              onChange={(event) => setStep(event.target.value as Step)}
-            >
-              {Object.entries(setupSteps).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Status
-            <select
-              value={state}
-              onChange={(event) => setState(event.target.value as StepState)}
-            >
-              {Object.entries(setupStates).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+    <form className={styles.form} onSubmit={(event) => void submit(event)}>
+      <div className={styles.fields}>
         <label>
-          What happened? (optional)
-          <textarea
-            rows={3}
-            maxLength={REPORT_DETAIL_LIMIT}
-            value={detail}
-            onChange={(event) => setDetail(event.target.value)}
-          />
+          Setup step
+          <select
+            value={step}
+            onChange={(event) => setStep(event.target.value as Step)}
+          >
+            {Object.entries(setupSteps).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
         </label>
-        <p>Keep sign-in codes, passwords and full logs on your Mac.</p>
-        <Actions>
-          <button className="lantern-btn small" type="submit" disabled={busy}>
-            {busy ? 'Sharing…' : 'Share update'}
-          </button>
-        </Actions>
-        {feedback && <Notice failed={failed}>{feedback}</Notice>}
-      </form>
-    </details>
+        <label>
+          Status
+          <select
+            value={state}
+            onChange={(event) => setState(event.target.value as StepState)}
+          >
+            {Object.entries(setupStates).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <label>
+        What happened? (optional)
+        <textarea
+          rows={3}
+          maxLength={REPORT_DETAIL_LIMIT}
+          value={detail}
+          onChange={(event) => setDetail(event.target.value)}
+        />
+      </label>
+      <p>Keep sign-in codes, passwords and full logs on your Mac.</p>
+      <Actions>
+        <button className="lantern-btn small" type="submit" disabled={busy}>
+          {busy ? 'Sharing…' : 'Share update'}
+        </button>
+      </Actions>
+      {feedback && <Notice failed={failed}>{feedback}</Notice>}
+    </form>
   )
 }
 
@@ -151,8 +148,8 @@ function HelperStatus({ thread }: { thread: SetupThread }) {
   if (thread.pageChecking && !helper?.connected)
     return (
       <div className={styles.helper} aria-live="polite">
-        <strong>Older setup page is checking for replies</strong>
-        <span>This page can’t confirm whether the Mac received them.</span>
+        <strong>Setup page is checking for replies</strong>
+        <span>The Mac helper hasn’t confirmed receipt.</span>
       </div>
     )
   return (
@@ -172,9 +169,11 @@ function HelperStatus({ thread }: { thread: SetupThread }) {
         <span>
           {helper?.lastSeenAt
             ? `Last contact ${updatedLabel.format(helper.lastSeenAt)}. `
-            : 'Older setup pages may not show a connection. '}
-          Ask {thread.name} to reopen the helper link, click Connect and keep
-          both windows open.
+            : ''}
+          Share the{' '}
+          <a href={setupAssistHref(thread.project)}>project setup link</a> with{' '}
+          {thread.name}. They can reply in the browser or reopen the helper link
+          and click Connect.
         </span>
       )}
     </div>
@@ -404,12 +403,68 @@ function MacSetup({
   threads: SetupThread[]
 }) {
   const helper = useSetupHelper(project.id, viewer, port, save, threads)
-  const openSession = threads.some(
-    (t) => t.mine && !t.closed && t.project === project.id,
-  )
   return (
     <section className={styles.card} aria-labelledby="mac-setup-title">
-      <h2 id="mac-setup-title">Set up this Mac</h2>
+      <h2 id="mac-setup-title">Share a setup update</h2>
+      {helper.available && (
+        <>
+          <div className={styles.connection}>
+            <p role="status">
+              {helper.problem
+                ? 'The helper needs your attention.'
+                : connectionStatus[helper.phase]}
+            </p>
+            <button
+              type="button"
+              className="lantern-btn primary"
+              onClick={helper.open}
+            >
+              <Laptop size={16} aria-hidden="true" />
+              {helper.phase === 'connected'
+                ? 'Open helper window'
+                : helper.phase === 'idle'
+                  ? 'Connect'
+                  : 'Connect again'}
+            </button>
+          </div>
+          {helper.problem && <Notice failed>{helper.problem}</Notice>}
+        </>
+      )}
+      <p>Send an update here and read replies below. No download needed.</p>
+      <StepReport project={project.id} save={save} />
+      {!helper.available && (
+        <details className={styles.manual}>
+          <summary>Use a local agent without browser access</summary>
+          <p>
+            For a Mac agent with Node 22 or later, download the helper and run
+            this command in its folder. Click Connect on the page it opens. Keep
+            both windows open.
+          </p>
+          <Actions>
+            <a
+              className="lantern-btn small"
+              download
+              href={`/api/setup-assist/kit?project=${encodeURIComponent(project.id)}&download=helper`}
+            >
+              Download Mac helper
+            </a>
+          </Actions>
+          {window.location.protocol === 'https:' &&
+          /^[a-z0-9][a-z0-9._-]*$/.test(project.id) ? (
+            <code>
+              node setup-assist.mjs start --hub {window.location.origin}{' '}
+              --project {project.id}
+            </code>
+          ) : (
+            <p>
+              Open this project on your secure Aico site to see the command.
+            </p>
+          )}
+          <p>
+            The helper exchanges setup messages. You approve changes on the Mac.
+          </p>
+        </details>
+      )}
       {project.connect && (
         <>
           <h3>Connect records and Team on this Mac</h3>
@@ -434,48 +489,9 @@ function MacSetup({
             <summary>Connection checksum (SHA-256)</summary>
             <code>{project.connect.sha256}</code>
           </details>
-          <h3>Setup help</h3>
         </>
       )}
-      {!project.connect && !helper.available && openSession && (
-        <div className={styles.helper}>
-          <strong>This page isn’t linked to your Mac helper.</strong>
-          <span>
-            In the kit folder, run <code>node setup-assist.mjs status</code>.
-            Open the link from the helper and click Connect. If it stopped,
-            start it again. Keep both windows open.
-          </span>
-        </div>
-      )}
-      {helper.available ? (
-        <>
-          <div className={styles.connection}>
-            <p role="status">
-              {helper.problem
-                ? 'The helper needs your attention.'
-                : connectionStatus[helper.phase]}
-            </p>
-            <button
-              type="button"
-              className="lantern-btn primary"
-              onClick={helper.open}
-            >
-              <Laptop size={16} aria-hidden="true" />
-              {helper.phase === 'connected'
-                ? 'Open helper window'
-                : helper.phase === 'idle'
-                  ? 'Connect'
-                  : 'Connect again'}
-            </button>
-          </div>
-          {helper.problem && <Notice failed>{helper.problem}</Notice>}
-        </>
-      ) : project.connect ? (
-        <Quiet>
-          Sharing progress is optional. You can send an update here if you need
-          help.
-        </Quiet>
-      ) : project.kit ? (
+      {!helper.available && !project.connect && project.kit ? (
         <>
           <p>
             Download and unzip the Mac setup kit, then open{' '}
@@ -493,28 +509,17 @@ function MacSetup({
             <code>{project.kit.sha256}</code>
           </details>
         </>
-      ) : (
-        <p>
-          Start the helper using your setup instructions. Its link opens this
-          page with a Connect button.
-          {invite && (
-            <>
-              {' '}
-              <a href={`/invite?${new URLSearchParams({ id: invite })}`}>
-                Return to your invite
-              </a>
-              .
-            </>
-          )}
-        </p>
-      )}
+      ) : !helper.available && invite && !project.connect ? (
+        <a href={`/invite?${new URLSearchParams({ id: invite })}`}>
+          Return to your invite
+        </a>
+      ) : null}
       {!project.assisted && (
         <Quiet>
           For help with a blocked step, share an update with the workspace
           owner.
         </Quiet>
       )}
-      <StepReport project={project.id} save={save} />
     </section>
   )
 }
@@ -578,7 +583,10 @@ export function SetupAssistPage({
   )
 
   const data = isPermanentRefusal(overview.error) ? undefined : overview.data
-  const selected = data?.projects.find((entry) => entry.id === project)
+  const selected =
+    !project && !data?.owner && data?.projects.length === 1
+      ? data.projects[0]
+      : data?.projects.find((entry) => entry.id === project)
   const owner = !!data?.owner
   return (
     <main className={`status-shell ${styles.shell}`}>

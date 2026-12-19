@@ -92,6 +92,7 @@ export function fetchSetupAssist(
   const params = new URLSearchParams()
   if (project) params.set('project', project)
   if (id) params.set('id', id)
+  else if (project) params.set('page', '1')
   const url = params.size ? `${endpoint}?${params}` : endpoint
   return apiFetch<SetupOverview>(
     url,

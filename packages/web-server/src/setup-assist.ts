@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants, lstatSync, readFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { maskSecrets } from '@aico/shared/secrets'
 import { type TetherClient, TetherError } from '@aico/tether-client'
 import type { WebStore } from './db'
@@ -263,15 +264,15 @@ export function registerSetupAssist(router: Router, deps: Deps) {
         .map((s): Thread => JSON.parse(s))
         .filter((t) => permitted.has(t.project))
         .map((t) => {
-          // Older pages check one thread for each pulse. This proves only a page
-          // read, never that the Mac received or saved any reply.
+          // The project page and older single-thread pages check for replies.
+          // A page read never proves that a local agent received a reply.
           if (
             !owner &&
             !t.closed &&
             t.participant === participant &&
             ctx.query.size === 2 &&
             t.project === project &&
-            t.id === id
+            (t.id === id || (!id && ctx.query.get('page') === '1'))
           )
             pageChecks.set(t.id, Date.now())
           return visible(
@@ -337,8 +338,19 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       const project = ctx.query.get('project') ?? ''
       const grant = policy(deps.config, ctx.user?.email).get(project)
       const requested = ctx.query.get('download')
-      const kit =
-        requested === 'connect' ? grant?.connect : requested === null ? grant?.kit : undefined
+      // The message helper ships with the running release. It contains no
+      // account data and is independent of optional, recipient-pinned ZIPs.
+      const helper = requested === 'helper'
+      const kit = helper
+        ? {
+            file: fileURLToPath(new URL('../../../scripts/setup-assist.mjs', import.meta.url)),
+            sha256: undefined,
+          }
+        : requested === 'connect'
+          ? grant?.connect
+          : requested === null
+            ? grant?.kit
+            : undefined
       if (!kit || !allowed(ctx).some((p) => p.id === project)) throw denial()
       let bytes: Buffer
       try {
@@ -352,13 +364,19 @@ export function registerSetupAssist(router: Router, deps: Deps) {
         } finally {
           await file.close()
         }
-        if (createHash('sha256').update(bytes).digest('hex') !== kit.sha256) throw denial()
+        if (!helper && createHash('sha256').update(bytes).digest('hex') !== kit.sha256)
+          throw denial()
       } catch {
+        if (helper)
+          throw new HttpError(
+            503,
+            'The Mac helper is unavailable. You can still share updates in the browser.',
+          )
         throw new HttpError(409, 'The installer has changed. Ask the owner to check the download.')
       }
       ctx.res.statusCode = 200
       ctx.res.setHeader('Cache-Control', 'private, no-store')
-      ctx.res.setHeader('Content-Type', 'application/zip')
+      ctx.res.setHeader('Content-Type', helper ? 'application/octet-stream' : 'application/zip')
       ctx.res.setHeader('Content-Length', bytes.byteLength)
       ctx.res.setHeader('Content-Security-Policy', API_CSP)
       ctx.res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')

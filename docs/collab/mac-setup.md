@@ -30,9 +30,9 @@ Both options let someone act as the Ubuntu user, including using files and signe
 
 ## Setup Assist
 
-Open **Setup Assist** from your invitation on the original hub. Sign in with your invited account. If you have a Mac kit, download the ZIP, extract the whole folder and open `START-HERE.md`. You can report a step in the browser even before installing Node, Lima or Aico.
+Open the project’s **Setup Assist** link on the original hub and sign in with your invited account. You or an agent with access to that tab can share an update and read replies on the same page. This works before installing Node, Lima or Aico. A setup message never authorizes a change on your Mac.
 
-To share progress, run the helper in the kit on your Mac. Replace the example origin and project with yours.
+If your local agent only has shell access, expand **Use a local agent without browser access**. Download the Mac helper from the page and run its command with Node 22 or newer. You can also use the helper in an existing kit. Replace the example site and project with yours.
 
 ```bash
 node setup-assist.mjs start --hub https://aico.example.org --project site

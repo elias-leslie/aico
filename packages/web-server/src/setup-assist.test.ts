@@ -94,7 +94,7 @@ function fixture(connector?: Parameters<typeof registerSetupAssist>[1]['connecto
         ),
       ).toBe(true)
       expect(res.statusCode, out).toBe(status)
-      return out === 'kit' ? out : JSON.parse(out)
+      return out === 'kit' || out.startsWith('#!/usr/bin/env node') ? out : JSON.parse(out)
     }
   }
   const router = new Router()
@@ -221,7 +221,7 @@ it('keeps helper activity separate from reports and records only confirmed reply
   })
 })
 
-it('recognizes only the old participant page’s exact reply check and never infers delivery', async () => {
+it('recognizes current and legacy participant page checks without inferring delivery', async () => {
   const { req, boot, wake } = fixture()
   const now = 1800000000000
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
@@ -241,6 +241,11 @@ it('recognizes only the old participant page’s exact reply check and never inf
   await req(user('alice', 'collaborator', []), undefined, 200, page)
   expect((await status()).pageChecking).toBeUndefined()
 
+  await req(alice, undefined, 200, '?project=app&page=1')
+  expect(await status()).toEqual({ ...thread, pageChecking: true })
+  clock.mockReturnValue(now + 12000)
+  expect(await status()).toEqual(thread)
+  clock.mockReturnValue(now)
   await req(alice, undefined, 200, page)
   expect(await status()).toEqual({ ...thread, pageChecking: true })
   expect((await boot()(owner)).threads[0].pageChecking).toBeUndefined()
@@ -438,6 +443,16 @@ it('recovers the pinned support root when a launch receipt was interrupted by a 
   await boot()(alice, { action: 'report', id, report: failure() })
   expect(wake.mock.calls[2]?.[4].root).toEqual(root)
 })
+it('offers the standalone message helper without a Mac kit, scoped to accessible projects', async () => {
+  const { req } = fixture()
+  const url = '/kit?project=app&download=helper'
+  const script = await req(bob, undefined, 200, url)
+  expect(script).toContain('node setup-assist.mjs start')
+  await req(user('bob', 'collaborator', []), undefined, 403, url)
+  await req(bob, undefined, 403, url.replace('app', 'other'))
+  await req(bob, undefined, 403, url.replace('helper', '../setup-assist.mjs'))
+})
+
 it('serves only the signed-in recipient’s pinned kit, checks changes and revocation on read', async () => {
   const { req, file, config } = fixture()
   const suffix = '/kit?project=app'
