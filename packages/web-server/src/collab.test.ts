@@ -31,7 +31,6 @@ const NATE_PUBKEY = 'MCowBQYDK2VwAyEAxDaYEt1Qk6qh5G/pDsSdCtO0MCW3UOgC0NFkyiJ8PzI
 
 function makeFakeCloudflare() {
   const synced: { email: string; action: 'add' | 'remove' }[] = []
-  const provisioned: { deviceSlug: string; expectedTunnelId?: string | null }[] = []
   const deletedTunnels: { tunnelId: string; hostnames?: string[] }[] = []
   const client: CollabCloudflareClient = {
     configured: true,
@@ -40,26 +39,12 @@ function makeFakeCloudflare() {
       synced.push({ email, action })
       return { ok: true, detail: `${action} ${email}` }
     },
-    async ensurePeerTunnel({ deviceSlug, previewSlug, expectedTunnelId }) {
-      provisioned.push({ deviceSlug, expectedTunnelId })
-      return {
-        tunnelId: `tun-${deviceSlug}`,
-        peerHostname: `collab-${deviceSlug}.summitflow.dev`,
-        fleetHostname: `fleet-${deviceSlug}.summitflow.dev`,
-        previewHostname: `${previewSlug}.summitflow.dev`,
-        accessAppId: `app-${deviceSlug}`,
-        accessAud: 'a'.repeat(64),
-      }
-    },
-    async getTunnelToken(tunnelId) {
-      return `token-for-${tunnelId}`
-    },
     async deletePeerTunnel(tunnelId, hostnames) {
       deletedTunnels.push({ tunnelId, hostnames })
       return { ok: true, detail: `deleted ${tunnelId}` }
     },
   }
-  return { client, synced, provisioned, deletedTunnels }
+  return { client, synced, deletedTunnels }
 }
 
 describe('Collab invites, permissions & peer onboarding', () => {
@@ -233,9 +218,9 @@ describe('Collab invites, permissions & peer onboarding', () => {
       cloudflare: { policySynced: boolean; tunnelProvisioned: boolean }
     }
     expect(created.invite.status).toBe('pending')
-    expect(created.invite.peerHostname).toBe('collab-nate-mbp.summitflow.dev')
+    expect(created.invite.peerHostname).toBeNull()
     expect(created.cloudflare.policySynced).toBe(true)
-    expect(created.cloudflare.tunnelProvisioned).toBe(true)
+    expect(created.cloudflare.tunnelProvisioned).toBe(false)
     expect(cf.synced).toContainEqual({ email: 'nate.freeman.npi@gmail.com', action: 'add' })
 
     // 2. Nate immediately gets scoped browser access without restart (Option 2A).
@@ -276,11 +261,23 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(setup.bundleFilename).toBe('aico-join-nate-mbp.json')
     expect(setup.agentPrompt).toContain('Lima')
     expect(setup.agentPrompt).toContain('on the Mac, outside the VM')
-    expect(setup.agentPrompt).toContain('copies the committed source and bundle')
+    expect(setup.agentPrompt).toContain('Setup Assist')
     expect(setup.agentPrompt).toContain('SeeYouSunday')
-    expect(setup.agentPrompt).toContain(TEST_PUBKEY)
+    expect(setup.agentPrompt).not.toContain('collab-nate-mbp.summitflow.dev')
 
-    // 4. Nate downloads authenticated join bundle (no-store, contains tunnel token).
+    // A historical invite can retain an existing Fleet endpoint, but its
+    // browser route and tunnel credentials never return in a regenerated kit.
+    store.updateCollabInvite(created.invite.id, {
+      tunnel_id: 'tun-nate-mbp',
+      peer_hostname: 'collab-nate-mbp.summitflow.dev',
+      fleet_hostname: 'fleet-nate-mbp.summitflow.dev',
+    })
+    const repeated = await req(`/api/invites/${created.invite.id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({ domainMode: 'host', deviceSlug: 'nate-mbp' }),
+    })
+    expect(repeated.status).toBe(200)
+    expect(await repeated.text()).not.toContain('collab-nate-mbp.summitflow.dev')
     const bundleRes = await req(`/api/invites/${created.invite.id}/bundle`)
     expect(bundleRes.status).toBe(200)
     expect(bundleRes.headers.get('cache-control')).toBe('no-store')
@@ -291,8 +288,9 @@ describe('Collab invites, permissions & peer onboarding', () => {
       users: { users: { email: string; role: string; permissions?: Record<string, unknown> }[] }
     }
     expect(bundle.peerName).toBe('collab-nate-mbp')
-    expect(bundle.cloudflare.tunnelToken).toBe('token-for-tun-nate-mbp')
-    expect(bundle.remoteHub.publicKey).toBe(TEST_PUBKEY)
+    expect(bundle.cloudflare).toEqual({})
+    expect(bundle.remoteHub).toEqual({ url: 'https://collab-kasadis-gem.summitflow.dev' })
+    expect(bundle).toMatchObject({ identity: { hosts: {} } })
     // Peer bundle writes explicit least-privilege collaborator permissions (never omitted/fail-open).
     const remoteOwnerEntry = bundle.users.users.find((u) => u.email === 'eliasleslie@gmail.com')
     expect(remoteOwnerEntry).toMatchObject({
@@ -538,7 +536,6 @@ describe('Collab invites, permissions & peer onboarding', () => {
       })
     expect((await invite('other@example.com', 'other', ['collab-hosted'])).status).toBe(409)
     expect((await invite('assigned@example.com', 'hosted', ['collab-hosted'])).status).toBe(409)
-    expect(cf.provisioned).toHaveLength(0)
     expect((await invite('assigned@example.com', 'mac', ['collab-hosted'])).status).toBe(200)
     const created = await invite('other@example.com', 'other', 'all')
     expect(created.status).toBe(200)
@@ -671,7 +668,6 @@ describe('Collab invites, permissions & peer onboarding', () => {
         }),
       })
     ).json()) as { invite: { id: string } }
-    expect(cf.provisioned).toHaveLength(1)
 
     verifiedEmail = 'nate@example.com'
     // Collaborator attempting hub's own slug is rejected with 409.
@@ -689,12 +685,11 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(setupRes.status).toBe(200)
     const setup = (await setupRes.json()) as { invite: { deviceSlug: string } }
     expect(setup.invite.deviceSlug).toBe('nate-box')
-    expect(cf.provisioned).toHaveLength(1)
 
     // Enroll + approve, then attempting to re-enroll after paired returns 409.
     const enroll1 = await req(`/api/invites/${created.invite.id}/enroll`, {
       method: 'POST',
-      body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'nate-box' }),
+      body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'nate-box', dial: true }),
     })
     expect(enroll1.status).toBe(200)
 
@@ -798,7 +793,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       (
         await req(`/api/invites/${created.invite.id}/enroll`, {
           method: 'POST',
-          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev' }),
+          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev', dial: true }),
         })
       ).status,
     ).toBe(403)
@@ -814,7 +809,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       (
         await req(`/api/invites/${created.invite.id}/enroll`, {
           method: 'POST',
-          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev' }),
+          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev', dial: true }),
         })
       ).status,
     ).toBe(200)
@@ -1030,100 +1025,17 @@ describe('Collab invites, permissions & peer onboarding', () => {
   })
 })
 
-describe('Cloudflare client tunnel hijack prevention and previewsAppId coverage', () => {
-  it('refuses adopting an existing tunnel with a different ID and adds previewHostname to previewsAppId', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'aico-cf-'))
-    const tokenFile = join(dir, 'token')
-    writeFileSync(tokenFile, 'secret-token')
-    try {
-      const calls: { method: string; url: string; body?: unknown }[] = []
-      const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
-        const url = String(input)
-        const method = init?.method ?? 'GET'
-        const body = init?.body ? JSON.parse(String(init.body)) : undefined
-        calls.push({ method, url, body })
-        if (url.includes('/cfd_tunnel?is_deleted=false&name=collab-taken')) {
-          return new Response(
-            JSON.stringify({
-              success: true,
-              result: [{ id: 'existing-tun-99', name: 'collab-taken' }],
-            }),
-          )
-        }
-        if (url.includes('/cfd_tunnel?is_deleted=false&name=collab-fresh')) {
-          return new Response(JSON.stringify({ success: true, result: [] }))
-        }
-        if (method === 'POST' && url.endsWith('/cfd_tunnel')) {
-          return new Response(JSON.stringify({ success: true, result: { id: 'new-tun-1' } }))
-        }
-        if (url.includes('/dns_records?')) {
-          return new Response(JSON.stringify({ success: true, result: [] }))
-        }
-        if (url.includes('/access/apps?per_page=100')) {
-          return new Response(JSON.stringify({ success: true, result: [] }))
-        }
-        if (method === 'POST' && url.endsWith('/access/apps')) {
-          return new Response(
-            JSON.stringify({ success: true, result: { id: 'app-new', aud: 'a'.repeat(64) } }),
-          )
-        }
-        if (method === 'GET' && url.endsWith('/access/apps/previews-app-1')) {
-          return new Response(
-            JSON.stringify({
-              success: true,
-              result: {
-                id: 'previews-app-1',
-                name: 'Previews',
-                domain: 'sys-main.summitflow.dev',
-                type: 'self_hosted',
-                self_hosted_domains: ['sys-main.summitflow.dev'],
-              },
-            }),
-          )
-        }
-        return new Response(JSON.stringify({ success: true, result: {} }))
-      }) as typeof fetch
-
-      const client = createCollabCloudflareClient(
-        {
-          accountId: 'acc-1',
-          zoneId: 'zone-1',
-          domain: 'summitflow.dev',
-          accessPolicyId: 'pol-1',
-          previewsAppId: 'previews-app-1',
-          tokenFile,
-        },
-        fakeFetch,
-      )
-
-      // Refuses adopting existing tunnel when expectedTunnelId does not match!
-      await expect(
-        client.ensurePeerTunnel({
-          deviceSlug: 'taken',
-          previewSlug: 'sys-taken',
-          displayName: 'Taken',
-          expectedTunnelId: null,
-        }),
-      ).rejects.toThrow(/already in use/i)
-
-      // Fresh tunnel creates tunnel and adds previewHostname to previewsAppId's self_hosted_domains!
-      const res = await client.ensurePeerTunnel({
-        deviceSlug: 'fresh',
-        previewSlug: 'sys-fresh',
-        displayName: 'Fresh',
-        expectedTunnelId: null,
-      })
-      expect(res.tunnelId).toBe('new-tun-1')
-      const previewPut = calls.find(
-        (c) => c.method === 'PUT' && c.url.endsWith('/access/apps/previews-app-1'),
-      )
-      expect(previewPut?.body).toMatchObject({
-        self_hosted_domains: ['sys-main.summitflow.dev', 'sys-fresh.summitflow.dev'],
-      })
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+it('keeps Cloudflare invite automation limited to policy sync and legacy cleanup', () => {
+  const client = createCollabCloudflareClient({
+    accountId: 'account',
+    zoneId: 'zone',
+    domain: 'example.org',
+    accessPolicyId: 'policy',
+    tokenFile: 'unused',
   })
+  expect(client).not.toHaveProperty('ensurePeerTunnel')
+  expect(client).not.toHaveProperty('getTunnelToken')
+  expect(client.deletePeerTunnel).toBeTypeOf('function')
 })
 
 describe('ensureOwnerSeeded localhost refusal and workbench/terminal project scope enforcement', () => {

@@ -339,7 +339,7 @@ function toInviteView(
     deviceSlug: row.device_slug,
     domainMode: row.domain_mode,
     customDomain: row.custom_domain,
-    peerHostname: row.peer_hostname,
+    peerHostname: row.domain_mode === 'host' ? null : row.peer_hostname,
     fleetHostname: row.fleet_hostname,
     previewHostname: row.preview_hostname,
     tunnelProvisioned: Boolean(row.tunnel_id),
@@ -394,13 +394,6 @@ function buildAgentSetupPrompt(input: {
             ? `Use my existing Linux VM (verify systemd, Node 22+, tmux, caddy, cloudflared) and set its hostname to "${peerName}".`
             : `Install directly on this Linux host under user-level systemd (verify Node 22+, tmux, caddy, cloudflared).`
 
-  const domainNote =
-    input.domainMode === 'custom'
-      ? `I am bringing my own domain/Cloudflare tunnel (${input.customDomain || 'confirm the domain'}). Use manual setup for my hostname, tunnel and Cloudflare Access audience. Do not print credentials.`
-      : input.bundleAvailable
-        ? `Use the downloaded file without displaying or committing its contents. ${freshMac ? 'Run this in the checkout on the Mac. The script copies the committed source and bundle into the VM.' : 'Transfer the file privately into the Linux environment first and use its path there.'} Run ./scripts/collab-join.sh --bundle ~/Downloads/${input.bundleFilename}`
-        : `My hub hostname will be https://${input.invite.peerHostname || `${peerName}.summitflow.dev`}. Ask me for the Cloudflare Tunnel token from the hub admin if ~/Downloads/${input.bundleFilename} is not present.`
-
   const projectLines =
     input.projects.length > 0
       ? input.projects
@@ -408,6 +401,17 @@ function buildAgentSetupPrompt(input: {
           .join('\n')
       : '- Ask me which project repos to clone into ~/workspaces/projects/'
 
+  if (input.domainMode === 'host') {
+    return [
+      `Prepare "${peerName}" for the shared workspace at ${input.hubUrl}.`,
+      vmPlan,
+      `Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. The bundle installs Aico locally. Keep existing VMs, sessions and credentials separate.`,
+      `Run ./scripts/collab-join.sh --bundle ~/Downloads/${input.bundleFilename} from the checkout only for a fresh install. For a running guest, confirm its name and use the existing VM instructions in Setup Assist.`,
+      'Keep the guest on loopback. Use Setup Assist to verify the guest identity and connect it to the shared site. Do not create a separate site or copy personal logins.',
+      'Check these shared projects after enrollment.',
+      projectLines,
+    ].join('\n')
+  }
   return [
     `Set up my independent Collab Aico peer hub ("${peerName}") to collaborate with ${input.hubName} (${input.hubUrl}).`,
     ``,
@@ -416,7 +420,7 @@ function buildAgentSetupPrompt(input: {
     `Steps to complete:`,
     `1. VM / host prep: ${vmPlan}`,
     `2. Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. ${input.bundleAvailable ? 'Run scripts/collab-join.sh from the repository root with the saved bundle.' : 'Follow the manual setup. Do not run scripts/collab-join.sh without a join bundle.'}`,
-    `3. Domain & tunnel config: ${domainNote}`,
+    `3. Use manual setup for my own domain (${input.customDomain || 'confirm the domain'}), tunnel and Cloudflare Access audience. Do not print credentials.`,
     `4. Register these shared projects in Aico (aico projects register ...):`,
     projectLines,
     `5. Keep my personal AI subscriptions (Claude, Codex, Antigravity, Gemini) strictly local inside this environment (localOnly: true — never replicate them).`,
@@ -741,7 +745,7 @@ export function upsertFleetWanPeer(
       peerHub: true,
       ...(peerDials ? { dial: false } : {}),
       databases: ['web'] as const,
-      tunnelHostname: fleetHostname,
+      ...(fleetHostname && { tunnelHostname: fleetHostname }),
     }
     const idx = peers.findIndex((p) => p.name === peerName)
     if (idx >= 0) peers[idx] = { ...peers[idx], ...entry }
@@ -1329,7 +1333,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         options.onUserChanged?.(email)
       }
 
-      // Option 1A: automatically sync Cloudflare Access email + optional peer tunnel.
+      // The invitation grants browser access on the shared site only.
       let cloudflareResult: {
         policySynced: boolean
         tunnelProvisioned: boolean
@@ -1339,18 +1343,6 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         tunnelProvisioned: false,
         detail: 'Cloudflare automation not configured on this hub',
       }
-      let peerHostname: string | null =
-        domainMode === 'host' ? `collab-${deviceSlug}.${defaultDomain}` : null
-      let fleetHostname: string | null =
-        domainMode === 'host' ? `fleet-${deviceSlug}.${defaultDomain}` : null
-      let previewHostname: string | null =
-        domainMode === 'host'
-          ? `sys-${normalizeSlug(name.split(/\s+/)[0] || deviceSlug, 20)}.${defaultDomain}`
-          : null
-      let tunnelId: string | null = null
-      let accessAppId: string | null = null
-      let accessAud: string | null = null
-
       if (cloudflare.configured) {
         try {
           const policySync = await cloudflare.syncPolicyEmail(email, 'add')
@@ -1358,26 +1350,6 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
             policySynced: policySync.ok,
             tunnelProvisioned: false,
             detail: policySync.detail,
-          }
-          if (permissions.linkPeerHub && domainMode === 'host') {
-            const previewSlug = `sys-${normalizeSlug(name.split(/\s+/)[0] || deviceSlug, 20)}`
-            const provisioned = await cloudflare.ensurePeerTunnel({
-              deviceSlug,
-              previewSlug,
-              displayName: name,
-              expectedTunnelId: null,
-            })
-            tunnelId = provisioned.tunnelId
-            peerHostname = provisioned.peerHostname
-            fleetHostname = provisioned.fleetHostname
-            previewHostname = provisioned.previewHostname
-            accessAppId = provisioned.accessAppId
-            accessAud = provisioned.accessAud
-            cloudflareResult = {
-              policySynced: true,
-              tunnelProvisioned: true,
-              detail: `Cloudflare Access updated and tunnel ${peerHostname} provisioned`,
-            }
           }
         } catch (error) {
           cloudflareResult = {
@@ -1398,12 +1370,12 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         permissionsJson: JSON.stringify(permissions),
         deviceSlug,
         domainMode,
-        peerHostname,
-        fleetHostname,
-        previewHostname,
-        tunnelId,
-        accessAppId,
-        accessAud,
+        peerHostname: null,
+        fleetHostname: null,
+        previewHostname: null,
+        tunnelId: null,
+        accessAppId: null,
+        accessAud: null,
         createdByEmail: ctx.user?.email ?? null,
         expiresAt,
       })
@@ -1561,22 +1533,20 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(409, 'Collaborator has not enrolled a peer hub key yet')
       }
       const peerName = requirePeerName(row.enrolled_device)
+      const peerDials = store.collabPeerDials(row.id)
+      const targetFleetHost =
+        row.domain_mode === 'custom' && row.custom_domain
+          ? `fleet-${normalizeSlug(row.enrolled_device, 28)}.${row.custom_domain}`
+          : row.fleet_hostname
+      if (!targetFleetHost && !peerDials)
+        throw new HttpError(409, 'Connect this guest through Setup Assist before approving it.')
       readWebSyncConfig(fleetConfigPath, peerName)
       const pin = pinFleetPeer(allowlistPath, peerName, row.enrolled_public_key, 'collaborator')
       if (!pin.pinned) {
         throw new HttpError(500, pin.note)
       }
       reconcileCollaboratorPins(allowlistPath, fleetConfigPath, store, hostName)
-      const targetFleetHost =
-        row.domain_mode === 'custom' && row.custom_domain
-          ? `fleet-${normalizeSlug(row.enrolled_device, 28)}.${row.custom_domain}`
-          : row.fleet_hostname || `fleet-${normalizeSlug(row.enrolled_device, 28)}.${defaultDomain}`
-      const fleet = upsertFleetWanPeer(
-        fleetConfigPath,
-        peerName,
-        targetFleetHost,
-        store.collabPeerDials(row.id),
-      )
+      const fleet = upsertFleetWanPeer(fleetConfigPath, peerName, targetFleetHost ?? '', peerDials)
       if (!fleet.updated) throw new HttpError(500, fleet.note)
       const updated = store.updateCollabInvite(row.id, { status: 'paired' }) as CollabInviteRow
       return {
@@ -1689,10 +1659,8 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(422, 'domainMode must be "host" or "custom"')
       }
       const domainMode: 'host' | 'custom' = rawDomainMode
-      // Keep an owner-provisioned managed tunnel slug locked for host domain mode so repeated
-      // /setup calls cannot spam-create or hijack Cloudflare tunnels.
-      const deviceSlug =
-        domainMode === 'host' && row.tunnel_id && row.device_slug ? row.device_slug : requestedSlug
+      // A repeated setup keeps the machine selected by the inviter.
+      const deviceSlug = domainMode === 'host' && row.device_slug ? row.device_slug : requestedSlug
       if (deviceSlug !== requestedSlug) requirePeerName(deviceSlug)
       if (row.status === 'paired' && row.enrolled_device !== deviceSlug) {
         throw new HttpError(
@@ -1719,51 +1687,32 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         }
       }
 
-      let tunnelId = row.tunnel_id
-      let peerHostname = row.peer_hostname
-      let fleetHostname = row.fleet_hostname
-      let previewHostname = row.preview_hostname
-      let accessAppId = row.access_app_id
-      let accessAud = row.access_aud
-
-      if (!skipMachine && permissions.linkPeerHub && domainMode === 'host') {
-        const desiredHost = `collab-${deviceSlug}.${defaultDomain}`
-        if (cloudflare.configured && (!tunnelId || peerHostname !== desiredHost)) {
-          const previewSlug = `sys-${normalizeSlug(nextName.split(/\s+/)[0] || deviceSlug, 20)}`
-          const provisioned = await cloudflare.ensurePeerTunnel({
-            deviceSlug,
-            previewSlug,
-            displayName: nextName,
-            expectedTunnelId: tunnelId,
-          })
-          tunnelId = provisioned.tunnelId
-          peerHostname = provisioned.peerHostname
-          fleetHostname = provisioned.fleetHostname
-          previewHostname = provisioned.previewHostname
-          accessAppId = provisioned.accessAppId
-          accessAud = provisioned.accessAud
-        } else if (!peerHostname || peerHostname !== desiredHost) {
-          peerHostname = desiredHost
-          fleetHostname = `fleet-${deviceSlug}.${defaultDomain}`
-          previewHostname = `sys-${normalizeSlug(nextName.split(/\s+/)[0] || deviceSlug, 20)}.${defaultDomain}`
-        }
-      } else if (domainMode === 'custom' && customDomain) {
-        peerHostname = `collab-${deviceSlug}.${customDomain.toLowerCase()}`
-        fleetHostname = `fleet-${deviceSlug}.${customDomain.toLowerCase()}`
-        previewHostname = `sys-${normalizeSlug(nextName.split(/\s+/)[0] || deviceSlug, 20)}.${customDomain.toLowerCase()}`
-      }
-
+      // Preserve legacy route metadata for revocation. Setup never provisions
+      // a personal site or replaces an existing machine link.
+      const custom = domainMode === 'custom' && customDomain?.toLowerCase()
+      if (domainMode === 'custom' && !custom) throw new HttpError(422, 'Enter your domain.')
+      if (row.tunnel_id && row.domain_mode !== domainMode)
+        throw new HttpError(409, 'Use a separate invite to change domains for a connected machine.')
       const updated = store.updateCollabInvite(row.id, {
         name: nextName,
         device_slug: deviceSlug,
         domain_mode: domainMode,
         custom_domain: customDomain?.toLowerCase() ?? null,
-        peer_hostname: peerHostname,
-        fleet_hostname: fleetHostname,
-        preview_hostname: previewHostname,
-        tunnel_id: tunnelId,
-        access_app_id: accessAppId,
-        access_aud: accessAud,
+        peer_hostname: custom
+          ? `collab-${deviceSlug}.${custom}`
+          : row.tunnel_id
+            ? row.peer_hostname
+            : null,
+        fleet_hostname: custom
+          ? `fleet-${deviceSlug}.${custom}`
+          : row.domain_mode === 'host'
+            ? row.fleet_hostname
+            : null,
+        preview_hostname: custom
+          ? `sys-${normalizeSlug(nextName.split(/\s+/)[0] || deviceSlug, 20)}.${custom}`
+          : row.domain_mode === 'host'
+            ? row.preview_hostname
+            : null,
         enrolled_os: os,
         enrolled_vm_mode: vmMode,
         enrolled_device: skipMachine ? row.enrolled_device : deviceSlug,
@@ -1829,15 +1778,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       const deviceSlug =
         invite.enrolledDevice || invite.deviceSlug || suggestDeviceSlug(invite.name)
       const peerName = requirePeerName(deviceSlug)
-      let tunnelToken: string | null = null
-      if (row.tunnel_id && cloudflare.configured) {
-        try {
-          tunnelToken = await cloudflare.getTunnelToken(row.tunnel_id)
-        } catch {
-          tunnelToken = null
-        }
-      }
-
+      const managed = invite.domainMode === 'host'
       const hubIdentity = options.readHubIdentity ? await options.readHubIdentity() : null
       const allProjects = listAvailableProjects()
       const grantedProjects =
@@ -1883,8 +1824,8 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           schema_version: 1,
           project: { id: 'aico', repo_name: 'aico', display_name: `Aico Collab (${invite.name})` },
           runtime: { backend_port: 3002 },
-          hosts: { browser_frontend: invite.peerHostname || `${peerName}.${defaultDomain}` },
-          ...(options.accessTeamDomain && invite.accessAud && invite.peerHostname
+          hosts: managed ? {} : { browser_frontend: invite.peerHostname },
+          ...(!managed && options.accessTeamDomain && invite.accessAud && invite.peerHostname
             ? {
                 access: {
                   team_domain: options.accessTeamDomain,
@@ -1894,19 +1835,22 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
             : {}),
         },
         users: { users: peerUsers },
-        cloudflare: {
-          peerHostname: invite.peerHostname,
-          fleetHostname: invite.fleetHostname,
-          previewHostname: invite.previewHostname,
-          tunnelToken,
-        },
-        remoteHub: {
-          name: hostName,
-          url: hubBaseUrl(publicHost),
-          fleetHostname: hubFleetHostname(publicHost, hostName),
-          publicKey: hubIdentity?.publicKey ?? null,
-          code: hubIdentity?.code ?? null,
-        },
+        cloudflare: managed
+          ? {}
+          : {
+              peerHostname: invite.peerHostname,
+              fleetHostname: invite.fleetHostname,
+              previewHostname: invite.previewHostname,
+            },
+        remoteHub: managed
+          ? { url: hubBaseUrl(publicHost) }
+          : {
+              name: hostName,
+              url: hubBaseUrl(publicHost),
+              fleetHostname: hubFleetHostname(publicHost, hostName),
+              publicKey: hubIdentity?.publicKey ?? null,
+              code: hubIdentity?.code ?? null,
+            },
         projects: grantedProjects.map((p) => ({ id: p.id, name: p.name })),
       }
 

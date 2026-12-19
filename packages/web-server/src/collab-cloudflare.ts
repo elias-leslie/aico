@@ -8,7 +8,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { HttpError } from './tether'
 
 const CF_API = 'https://api.cloudflare.com/client/v4'
 
@@ -22,27 +21,10 @@ export interface CollabCloudflareConfig {
   tokenFile: string
 }
 
-export interface ProvisionedPeerTunnel {
-  tunnelId: string
-  peerHostname: string
-  fleetHostname: string
-  previewHostname: string
-  accessAppId: string
-  accessAud: string
-}
-
 export interface CollabCloudflareClient {
   readonly configured: boolean
   readonly domain: string | null
   syncPolicyEmail(email: string, action: 'add' | 'remove'): Promise<{ ok: boolean; detail: string }>
-  ensurePeerTunnel(input: {
-    deviceSlug: string
-    previewSlug: string
-    displayName: string
-    /** If set, an existing tunnel with this name may only be reused when its id matches. */
-    expectedTunnelId?: string | null
-  }): Promise<ProvisionedPeerTunnel>
-  getTunnelToken(tunnelId: string): Promise<string>
   deletePeerTunnel(tunnelId: string, hostnames?: string[]): Promise<{ ok: boolean; detail: string }>
 }
 
@@ -106,12 +88,6 @@ export function createCollabCloudflareClient(
           detail: 'Cloudflare automation not configured on this hub (manual update required)',
         }
       },
-      async ensurePeerTunnel() {
-        throw new Error('Cloudflare automation is not configured on this hub')
-      },
-      async getTunnelToken() {
-        throw new Error('Cloudflare automation is not configured on this hub')
-      },
       async deletePeerTunnel() {
         return {
           ok: false,
@@ -148,19 +124,6 @@ export function createCollabCloudflareClient(
       throw new Error(`Cloudflare API ${method} ${path} failed: ${msg}`)
     }
     return data.result
-  }
-
-  async function upsertCname(hostname: string, target: string): Promise<void> {
-    const existing = await cf<{ id: string }[]>(
-      'GET',
-      `/zones/${cfg.zoneId}/dns_records?type=CNAME&name=${encodeURIComponent(hostname)}`,
-    )
-    const body = { type: 'CNAME', name: hostname, content: target, proxied: true, ttl: 1 }
-    if (existing[0]?.id) {
-      await cf('PUT', `/zones/${cfg.zoneId}/dns_records/${existing[0].id}`, body)
-    } else {
-      await cf('POST', `/zones/${cfg.zoneId}/dns_records`, body)
-    }
   }
 
   return {
@@ -205,129 +168,6 @@ export function createCollabCloudflareClient(
             ? `Added ${normalized} to Cloudflare Access policy`
             : `Removed ${normalized} from Cloudflare Access policy`,
       }
-    },
-
-    async ensurePeerTunnel({ deviceSlug, previewSlug, displayName, expectedTunnelId }) {
-      const tunnelName = `collab-${deviceSlug}`
-      const peerHostname = `${tunnelName}.${cfg.domain}`
-      const fleetHostname = `fleet-${deviceSlug}.${cfg.domain}`
-      const previewHostname = `${previewSlug}.${cfg.domain}`
-
-      const tunnels = await cf<{ id: string; name: string }[]>(
-        'GET',
-        `/accounts/${cfg.accountId}/cfd_tunnel?is_deleted=false&name=${encodeURIComponent(tunnelName)}`,
-      )
-      const existingTunnel = tunnels.find((t) => t.name === tunnelName)
-      let tunnelId: string
-      if (existingTunnel) {
-        if (!expectedTunnelId || existingTunnel.id !== expectedTunnelId) {
-          throw new HttpError(409, `Cloudflare tunnel "${tunnelName}" is already in use`)
-        }
-        tunnelId = existingTunnel.id
-      } else {
-        const created = await cf<{ id: string }>('POST', `/accounts/${cfg.accountId}/cfd_tunnel`, {
-          name: tunnelName,
-          config_src: 'cloudflare',
-        })
-        tunnelId = created.id
-      }
-
-      await cf('PUT', `/accounts/${cfg.accountId}/cfd_tunnel/${tunnelId}/configurations`, {
-        config: {
-          ingress: [
-            { hostname: peerHostname, service: 'http://127.0.0.1:3002' },
-            { hostname: fleetHostname, service: 'tcp://127.0.0.1:7449' },
-            { hostname: previewHostname, service: 'http://127.0.0.1:8080' },
-            { service: 'http_status:404' },
-          ],
-          'warp-routing': { enabled: false },
-        },
-      })
-
-      const target = `${tunnelId}.cfargotunnel.com`
-      await upsertCname(peerHostname, target)
-      await upsertCname(fleetHostname, target)
-      await upsertCname(previewHostname, target)
-
-      const apps = await cf<{ id: string; aud: string; domain: string }[]>(
-        'GET',
-        `/accounts/${cfg.accountId}/access/apps?per_page=100`,
-      )
-      const existingApp = apps.find((a) => a.domain?.toLowerCase() === peerHostname)
-      let accessAppId = existingApp?.id
-      let accessAud = existingApp?.aud
-      if (!accessAppId || !accessAud) {
-        const createdApp = await cf<{ id: string; aud: string }>(
-          'POST',
-          `/accounts/${cfg.accountId}/access/apps`,
-          {
-            type: 'self_hosted',
-            name: `SummitFlow Collab - ${displayName}`,
-            domain: peerHostname,
-            self_hosted_domains: [peerHostname],
-            app_launcher_visible: true,
-            allowed_idps: cfg.accessIdpId ? [cfg.accessIdpId] : [],
-            auto_redirect_to_identity: Boolean(cfg.accessIdpId),
-            session_duration: '24h',
-            enable_binding_cookie: false,
-            http_only_cookie_attribute: false,
-            same_site_cookie_attribute: 'none',
-            allow_authenticate_via_warp: false,
-            options_preflight_bypass: false,
-            policies: [{ id: cfg.accessPolicyId, precedence: 1 }],
-          },
-        )
-        accessAppId = createdApp.id
-        accessAud = createdApp.aud
-      }
-
-      if (cfg.previewsAppId) {
-        const previewsApp = await cf<{
-          id: string
-          aud?: string
-          uid?: string
-          created_at?: string
-          updated_at?: string
-          domain?: string
-          self_hosted_domains?: string[]
-          [key: string]: unknown
-        }>('GET', `/accounts/${cfg.accountId}/access/apps/${cfg.previewsAppId}`)
-        const currentDomains = Array.isArray(previewsApp.self_hosted_domains)
-          ? previewsApp.self_hosted_domains
-          : previewsApp.domain
-            ? [previewsApp.domain]
-            : []
-        const alreadyCovered = currentDomains.some(
-          (d) => d.toLowerCase() === previewHostname.toLowerCase(),
-        )
-        if (!alreadyCovered) {
-          const {
-            id: _id,
-            aud: _aud,
-            uid: _uid,
-            created_at: _createdAt,
-            updated_at: _updatedAt,
-            ...rest
-          } = previewsApp
-          await cf('PUT', `/accounts/${cfg.accountId}/access/apps/${cfg.previewsAppId}`, {
-            ...rest,
-            self_hosted_domains: [...currentDomains, previewHostname],
-          })
-        }
-      }
-
-      return {
-        tunnelId,
-        peerHostname,
-        fleetHostname,
-        previewHostname,
-        accessAppId,
-        accessAud,
-      }
-    },
-
-    async getTunnelToken(tunnelId) {
-      return cf<string>('GET', `/accounts/${cfg.accountId}/cfd_tunnel/${tunnelId}/token`)
     },
 
     async deletePeerTunnel(tunnelId, hostnames = []) {

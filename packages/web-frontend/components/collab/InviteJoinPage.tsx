@@ -161,7 +161,10 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
 
   const { invite, hub, projects } = detail
   const canPair =
-    hub.name.startsWith('collab-') && hub.publicKey && hub.fleetHostname
+    invite.domainMode === 'custom' &&
+    hub.name.startsWith('collab-') &&
+    hub.publicKey &&
+    hub.fleetHostname
   const grants = invite.permissions
   const hasHost = grants.hosts === 'all' || Boolean(grants.hosts?.length)
   const sharing = projects.map(
@@ -347,14 +350,14 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                 />
               </label>
               <label>
-                <span>Domain for your hub</span>
+                <span>Where to open Aico</span>
                 <select
                   value={domainMode}
                   onChange={(e) =>
                     setDomainMode(e.target.value as 'host' | 'custom')
                   }
                 >
-                  <option value="host">Use {hub.domain}</option>
+                  <option value="host">Shared workspace ({hub.url})</option>
                   <option value="custom">
                     Bring my own domain / Cloudflare tunnel
                   </option>
@@ -397,10 +400,11 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                   marginTop: '1rem',
                 }}
               >
-                {invite.domainMode === 'host' && !invite.tunnelProvisioned && (
+                {invite.domainMode === 'host' && (
                   <Quiet>
-                    This bundle does not set up remote access. Use the browser
-                    here until the tunnel is configured.
+                    This bundle installs Aico locally. Use Setup Assist to
+                    connect your VM, then choose it under Runs on in the shared
+                    workspace.
                   </Quiet>
                 )}
                 <Actions>
@@ -497,13 +501,13 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                       </Actions>
                     </div>
                   </Form>
-                ) : (
+                ) : invite.domainMode === 'custom' ? (
                   <Quiet>
                     This computer runs Aico locally. Keep using the shared
                     workspace in your browser. Pairing is unavailable on this
                     hub.
                   </Quiet>
-                )}
+                ) : null}
               </div>
             )}
           </details>

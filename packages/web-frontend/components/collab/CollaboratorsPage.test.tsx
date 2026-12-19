@@ -961,7 +961,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(
       screen.queryByRole('link', { name: /Download join bundle/i }),
     ).toBeNull()
-    fireEvent.change(screen.getByLabelText(/Domain for your hub/i), {
+    fireEvent.change(screen.getByLabelText(/Where to open Aico/i), {
       target: { value: 'host' },
     })
     expect(
@@ -975,6 +975,11 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(
       screen.getByRole('link', { name: /Download join bundle/i }),
     ).toBeTruthy()
+
+    expect(
+      screen.getByText(/Use Setup Assist to connect your VM/i),
+    ).toBeVisible()
+    expect(screen.queryByText(/until the tunnel is configured/i)).toBeNull()
 
     // Revoked notice
     cleanup()
