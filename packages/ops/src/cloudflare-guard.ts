@@ -476,6 +476,7 @@ const titles = {
   'policy-link': 'An Access app has an unapproved policy',
   'origin-tls': 'Tunnel origin certificate verification changed',
   'phone-route': 'The Aico phone route changed',
+  'fleet-route': 'The Aico machine connection changed',
   broad: 'A Cloudflare Access rule is broad',
   email: 'Cloudflare Access lists an unapproved email',
   token: 'Cloudflare Access lists an unapproved service token',
@@ -498,6 +499,8 @@ function drift(data: Data, now: number) {
       findings.push({ category, detail, critical })
   }
   const covered = new Set<string>()
+  const fleet = baseline.fleetRoute
+  let fleetProtected = false
   for (const a of data.apps) {
     if (!a.policies.length) add('empty', a.name)
     const approved = baseline.apps.find((app) => app.id === a.id)
@@ -510,6 +513,18 @@ function drift(data: Data, now: number) {
         type: 'public',
         uri,
       }))
+    if (a.id === fleet.appId) {
+      const [p] = a.policies
+      fleetProtected =
+        destinations.length === 1 &&
+        !a.options_preflight_bypass &&
+        a.policies.length === 1 &&
+        p.decision === 'non_identity' &&
+        p.include.length === 1 &&
+        !!p.include[0].service_token &&
+        !p.exclude.length &&
+        !p.require.length
+    }
     for (const { type, uri } of destinations) {
       // An existing app can override another app on a more specific path.
       if (approved && (type !== 'public' || !approved.domains.includes(uri)))
@@ -534,13 +549,32 @@ function drift(data: Data, now: number) {
     for (const i of c.config.ingress)
       if (i.hostname && !/^tcp:\/\//i.test(i.service)) checkHost(host(i.hostname))
 
+  const ingressFor = (hostname: string) =>
+    data.configurations
+      .find((c) => expected[hostname]?.startsWith(c.tunnel_id + '.'))
+      ?.config.ingress.filter(
+        (i) =>
+          !i.hostname ||
+          host(i.hostname) === hostname ||
+          host(i.hostname) === '*.' + baseline.zone.name,
+      ) ?? []
+
+  // Cloudflared uses the first match. Keep the machine endpoint and subpath
+  // denial ahead of the browser fallback on the shared hostname.
+  const routes = ingressFor(fleet.hostname)
+  if (
+    !fleetProtected ||
+    fleet.ingress.some(({ path, service }, index) => {
+      const rule = routes[index]
+      return rule?.hostname !== fleet.hostname || rule.path !== path || rule.service !== service
+    })
+  )
+    add('fleet-route', fleet.hostname)
+
   // Check the actual rule, not just the hostname. An older rule allowed the inbox
   // but sent all approval operations to the tunnel's 404 fallback.
   const phone = baseline.phoneRoute
-  const target = baseline.proxiedCnames[phone.hostname as keyof typeof baseline.proxiedCnames]
-  const route = data.configurations
-    .find((c) => target?.startsWith(c.tunnel_id + '.'))
-    ?.config.ingress.find((i) => !i.hostname || host(i.hostname) === phone.hostname)
+  const [route] = ingressFor(phone.hostname)
   if (route?.path !== phone.path || route.service !== phone.service)
     add('phone-route', 'Check the app and approval paths for ' + phone.hostname, false)
 

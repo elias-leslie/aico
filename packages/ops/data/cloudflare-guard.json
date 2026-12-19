@@ -185,6 +185,12 @@
         "type": "app_launcher",
         "domains": ["summitflow.cloudflareaccess.com"],
         "policies": ["684f0454-c12f-46b4-89fa-719162ac034f"]
+      },
+      {
+        "id": "3b75b900-4c0d-49f6-9867-bfd049e951e3",
+        "type": "self_hosted",
+        "domains": ["aico.summitflow.dev/fleet/v1"],
+        "policies": ["3a3a2bc3-0108-4fb1-ae1d-a4bb827a238e"]
       }
     ],
     "policies": [
@@ -390,6 +396,11 @@
         "id": "e828d8b2-d468-48a5-9153-1d738b3a07b6",
         "decision": "non_identity",
         "memberHashes": ["64022144f7580b99715cd8a3bf660412991d5a9cf7e30f59fd0580212437db32"]
+      },
+      {
+        "id": "3a3a2bc3-0108-4fb1-ae1d-a4bb827a238e",
+        "decision": "non_identity",
+        "memberHashes": ["736a129d57c2201bc11ffe44e4761e41c95b575ffb9ebbf11cee76687988ffda"]
       }
     ],
     "groups": [],
@@ -405,6 +416,23 @@
       "ba77aeda-6130-4b38-b095-53adb4c9fe00",
       "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6"
     ],
+    "fleetRoute": {
+      "hostname": "aico.summitflow.dev",
+      "appId": "3b75b900-4c0d-49f6-9867-bfd049e951e3",
+      "ingress": [
+        {
+          "path": "^/fleet/v1$",
+          "service": "tcp://192.168.86.128:7449"
+        },
+        {
+          "path": "^/fleet/v1/.*$",
+          "service": "http_status:404"
+        },
+        {
+          "service": "http://localhost:3002"
+        }
+      ]
+    },
     "phoneRoute": {
       "hostname": "app.summitflow.dev",
       "service": "http://localhost:3002",

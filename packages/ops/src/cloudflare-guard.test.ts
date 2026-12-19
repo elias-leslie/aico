@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { ConnectionOptions, TLSSocket } from 'node:tls'
 import { jobEnv, majorOf, parseRow } from '@aico/status'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, expect, it, vi } from 'vitest'
 import settings from '../data/cloudflare-guard.json' with { type: 'json' }
 import { backups } from './backups'
 import { cloudflareGuard, isGlobalIp } from './cloudflare-guard'
@@ -47,12 +47,28 @@ afterEach(() => {
   for (const dir of rootDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 type Rule = Record<string, object>
+const fleet = baseline.fleetRoute
+const fleetPolicy = baseline.apps.find((a) => a.id === fleet.appId)?.policies[0]
+const testToken = fakeId(55)
+beforeAll(() => {
+  const entry = baseline.policies.find((p) => p.id === fleetPolicy)
+  if (!entry) throw new Error('Missing Fleet policy')
+  const original = entry.memberHashes
+  entry.memberHashes = [
+    createHash('sha256')
+      .update('service_token:' + testToken)
+      .digest('hex'),
+  ]
+  return () => {
+    entry.memberHashes = original
+  }
+})
 function policy(id: string) {
   return {
     id,
     name: 'Family',
-    decision: 'allow',
-    include: [] as Rule[],
+    decision: id === fleetPolicy ? 'non_identity' : 'allow',
+    include: (id === fleetPolicy ? [{ service_token: { token_id: testToken } }] : []) as Rule[],
     exclude: [] as Rule[],
     require: [] as Rule[],
   }
@@ -105,24 +121,23 @@ function fixture() {
           .filter((n) =>
             baseline.proxiedCnames[n as keyof typeof baseline.proxiedCnames].startsWith(t.id),
           )
-          .map((hostname) => ({
-            hostname,
-            ...(hostname === baseline.phoneRoute.hostname
-              ? { path: baseline.phoneRoute.path }
-              : {}),
-            service:
-              hostname === baseline.phoneRoute.hostname
-                ? baseline.phoneRoute.service
-                : hostname === pve.hostname
-                  ? 'https://localhost:8006'
-                  : settings.fleetTcp.includes(hostname)
-                    ? 'tcp://localhost:123'
-                    : 'http://localhost:80',
-            originRequest: {
+          .flatMap((hostname) => {
+            const originRequest = {
               ...(hostname === pve.hostname ? pve.origin : { noTLSVerify: true }),
               client_secret: stripped,
-            },
-          })),
+            }
+            if (hostname === fleet.hostname)
+              return fleet.ingress.map((route) => ({ hostname, ...route, originRequest }))
+            if (hostname === baseline.phoneRoute.hostname)
+              return [{ ...baseline.phoneRoute, originRequest }]
+            const service =
+              hostname === pve.hostname
+                ? 'https://localhost:8006'
+                : settings.fleetTcp.includes(hostname)
+                  ? 'tcp://localhost:123'
+                  : 'http://localhost:80'
+            return [{ hostname, service, originRequest }]
+          }),
         { hostname: undefined, service: 'http_status:404' },
       ],
     },
@@ -489,7 +504,7 @@ it('keeps a complete private daily backup, ignores powered-off tunnels and strip
   await h.check()
   expect(h.history()).toEqual([`${day}.json`, '2026-12-13.json'])
   const info = JSON.parse((await h.invoke('status', '--json')).output)
-  expect(info.lastGood).toMatchObject({ dns: 28, apps: 14, tunnels: 10 })
+  expect(info.lastGood).toMatchObject({ dns: 28, apps: 15, tunnels: 10 })
   expect(info.checks).toEqual(settings.checks)
   expect(h.notices()).toHaveLength(0)
   expect(h.text()).not.toContain(stripped)
@@ -593,8 +608,8 @@ it('reads the previous TLS inventory from cache and history after retiring a hos
 
 it('accepts the Access apps and policy links with the owner-only launcher and PVE', async () => {
   const h = harness()
-  expect(h.data.apps).toHaveLength(14)
-  expect(h.data.apps.flatMap((a) => a.policies)).toHaveLength(18)
+  expect(h.data.apps).toHaveLength(15)
+  expect(h.data.apps.flatMap((a) => a.policies)).toHaveLength(19)
   const owner = [{ id: '684f0454-c12f-46b4-89fa-719162ac034f' }]
   expect(h.data.apps.find((a) => a.type === 'app_launcher')).toMatchObject({
     id: '30faf930-4a04-4520-bde5-98094c45ca38',
@@ -663,11 +678,13 @@ it.each([launcher, pve.hostname])('flags an extra policy linked to %s', async (d
 it('allows tightening but flags reattaching the detached service policy to any of the seven apps', async () => {
   const h = harness()
   const shared = 'e828d8b2-d468-48a5-9153-1d738b3a07b6'
-  expect(h.data.policies).toHaveLength(26)
+  expect(h.data.policies).toHaveLength(27)
   expect(h.data.policies.some((p) => p.id === shared)).toBe(true)
   expect(h.data.apps.flatMap((a) => a.policies).some((p) => p.id === shared)).toBe(false)
-  const apps = h.data.apps.filter((a) =>
-    ['aico', 'app', 'browser', 'neri', 'bb', 'mf', 'port'].includes(a.domain.split('.')[0]),
+  const apps = h.data.apps.filter(
+    (a) =>
+      !a.domain.includes('/') &&
+      ['aico', 'app', 'browser', 'neri', 'bb', 'mf', 'port'].includes(a.domain.split('.')[0]),
   )
   expect(apps).toHaveLength(7)
   apps[0].policies.pop()
@@ -686,6 +703,31 @@ it('allows tightening but flags reattaching the detached service policy to any o
   for (const app of apps)
     expect(h.notices()[0]).toMatchObject({ body: expect.stringContaining(app.name) })
 })
+
+it.each(['order', 'subpaths', 'origin', 'app', 'policy', 'token'])(
+  'detects shared Fleet drift in %s while the browser app still works',
+  async (change) => {
+    const h = harness()
+    const app = h.data.apps.find((a) => a.id === fleet.appId)
+    const routes = h.data.configurations
+      .flatMap((c) => c.config.ingress)
+      .filter((r) => r.hostname === fleet.hostname)
+    if (!app || routes.length !== 3) throw new Error('Missing Fleet fixture')
+    if (change === 'order')
+      Object.assign(routes[0], { path: undefined, service: routes[2].service })
+    if (change === 'subpaths') routes[1].service = routes[2].service
+    if (change === 'origin') routes[0].service = 'tcp://localhost:9999'
+    if (change === 'app') h.data.apps.splice(h.data.apps.indexOf(app), 1)
+    if (change === 'policy') app.policies[0].decision = 'allow'
+    if (change === 'token') app.policies[0].include = [{ service_token: { token_id: fakeId(56) } }]
+    expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+      expect.objectContaining({
+        category: change === 'token' ? 'token' : 'fleet-route',
+        critical: true,
+      }),
+    ])
+  },
+)
 
 it('checks the signed phone paths and warns quietly if the old inbox-only tunnel rule returns', async () => {
   const h = harness()
