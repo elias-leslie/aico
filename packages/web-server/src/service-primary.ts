@@ -1,8 +1,8 @@
 // The apps on the Proxmox host (Portfolio, Jobinator, the OmniNull hub, the canary) talk to one
 // address that is always up: the standby's LAN listeners. While the workstation's own listener on
 // that port answers, a request is simply passed to it, so nothing about an app's calls changes with
-// the workstation on (its GPU model, its Status, its notices). When the workstation doesn't answer,
-// the same request is handled here. A primary that started answering keeps the request.
+// the workstation on (its GPU model, its Status, its notices). If the connection fails to open, we
+// handle the request here. Once connected, a lost reply cannot rule out a completed write.
 
 import {
   request as httpRequest,
@@ -12,6 +12,7 @@ import {
 } from 'node:http'
 import { connect } from 'node:net'
 import { Readable } from 'node:stream'
+import { sendJson } from './http'
 
 export interface PrimaryOptions {
   /** How long the workstation gets to accept the connection. A machine that is off never does. */
@@ -78,14 +79,17 @@ class ServicePrimary {
   ): Promise<void> {
     if (this.now() < this.downUntil) return local(req)
     const body = await readAll(req, this.options.maxBodyBytes)
-    // Too big for anyone: the local router gives the answer.
-    if (body === null) return local(replay(req, Buffer.alloc(0)))
-    const taken = await this.forward(req, res, body)
-    if (taken === 'here') return local(replay(req, body))
-    if (taken === 'down') {
+    if (body === null) return sendJson(res, 413, { detail: 'Request body too large' })
+    const result = await this.forward(req, res, body)
+    if (result === 'down') {
       this.downUntil = this.now() + (this.options.downMs ?? DOWN_MS)
-      return local(replay(req, body))
     }
+    if (result === 'lost' && req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendJson(res, 502, {
+        detail: 'The primary disconnected before replying. The request may have completed.',
+      })
+    }
+    if (result !== 'taken') return local(replay(req, body))
     if (res.statusCode >= 200 && res.statusCode < 300) this.options.taken?.(req, body)
   }
 
@@ -93,7 +97,7 @@ class ServicePrimary {
     req: IncomingMessage,
     res: ServerResponse,
     body: Buffer,
-  ): Promise<'taken' | 'here' | 'down'> {
+  ): Promise<'taken' | 'here' | 'down' | 'lost'> {
     return new Promise((resolve) => {
       const headers = Object.fromEntries(
         Object.entries(req.headers).filter(([name]) => !HOP.has(name)),
@@ -109,9 +113,14 @@ class ServicePrimary {
         () => out.destroy(new Error('no answer')),
         this.options.connectMs ?? CONNECT_MS,
       )
+      let connected = false
+      const onConnect = () => {
+        connected = true
+        clearTimeout(connecting)
+      }
       out.on('socket', (socket) => {
-        if (socket.connecting) socket.once('connect', () => clearTimeout(connecting))
-        else clearTimeout(connecting)
+        if (socket.connecting) socket.once('connect', onConnect)
+        else onConnect()
       })
       out.on('response', (answer) => {
         clearTimeout(connecting)
@@ -130,8 +139,8 @@ class ServicePrimary {
       })
       out.on('error', () => {
         clearTimeout(connecting)
-        // The workstation went away holding the request and hadn't answered: this machine answers.
-        resolve('down')
+        // A dropped connection, including a reused one, says nothing about the next connection.
+        resolve(connected ? 'lost' : 'down')
       })
       out.end(body)
     })
