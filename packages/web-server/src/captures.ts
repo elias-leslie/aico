@@ -34,6 +34,7 @@ import type { CaptureConfig } from './config'
 import { objectBody, RAW, type RequestContext, type Router, sendJson } from './http'
 import { HttpError } from './tether'
 import { RateLimiter, readUploadForm } from './uploads'
+import type { RequestUser } from './users'
 
 export interface CaptureDeps {
   store: NotesStore
@@ -46,7 +47,7 @@ export interface CaptureDeps {
   limiter?: RateLimiter
   /** Reads an ask from Tether, to check an upload tagged with `ask_id`. Without
    * it the tag is stored as given. */
-  asks?: { get(id: string): Promise<Ask> }
+  asks?: { get(id: string): Promise<Ask>; requirePersonal?(ask: Ask, user?: RequestUser): void }
   /** Wakes the background reader after a new or retried capture. */
   reader?: { kick(): void }
   /** Hands read captures to their owners; without it captures carry no route. */
@@ -229,7 +230,7 @@ export function registerCaptureRoutes(
   const accept = acceptString()
 
   /** A file for an ask: the ask must be open or answered, want files and have room. */
-  async function checkAsk(askId: string): Promise<void> {
+  async function checkAsk(askId: string, user?: RequestUser): Promise<void> {
     if (!deps.asks) return
     let ask: Ask
     try {
@@ -239,6 +240,7 @@ export function registerCaptureRoutes(
         throw new HttpError(409, 'This question was closed')
       throw error
     }
+    deps.asks.requirePersonal?.(ask, user)
     if (ask.state !== 'open' && ask.state !== 'answered')
       throw new HttpError(409, 'This question was closed')
     if (!ask.wantsFiles) throw new HttpError(409, 'This question does not take files')
@@ -352,7 +354,7 @@ export function registerCaptureRoutes(
 
     const earlier = store.findByClientId(clientId)
     if (earlier?.deleted) throw new HttpError(409, 'That file was removed')
-    if (askId && !earlier) await checkAsk(askId)
+    if (askId && !earlier) await checkAsk(askId, ctx.user)
     if (!earlier && groupId && store.countInGroup(groupId) >= limits.maxFiles)
       throw new HttpError(409, `That batch already has ${limits.maxFiles} files`)
 

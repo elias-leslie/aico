@@ -359,7 +359,7 @@ describe('questions and approvals', () => {
     expect(tray.notifications).toEqual([])
     expect(tray.read_marks.pushes).toHaveLength(2)
     expect(tray.approvals[0].body).toBe('Review billing')
-    expect(read({ asks: null, approvals: null }).notifications).toHaveLength(2)
+    expect(read({ asks: null, approvals: null }).notifications).toHaveLength(1)
   })
 
   it('lists the open Tether asks, blocking first, but not the ask a failing row raised', () => {

@@ -44,7 +44,7 @@ export function useNeedsYouCounts(): NeedsYouCounts {
   const count = questions + taps + sessions + requests
   const known =
     count > 0 ||
-    (team.known && (team.teamOnly || (asksKnown && approvalsKnown)))
+    (team.known && asksKnown && (team.isCollaborator || approvalsKnown))
   const summary = !known
     ? 'Needs you: not loaded yet'
     : count === 0

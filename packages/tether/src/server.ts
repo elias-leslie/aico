@@ -7,7 +7,7 @@ import { HostAdmin } from '@aico/fleet/hub/host-admin'
 import { type Hub, machineFingerprint } from '@aico/fleet/hub/hub'
 import { installedRelease } from '@aico/fleet/hub/update'
 import { isPeerRequest } from '@aico/fleet/peer-http'
-import { getWidget } from '@aico/session-engine/catalog'
+import { getSessionScope, getWidget } from '@aico/session-engine/catalog'
 import { launcherAvailable, lifecycleStatus } from '@aico/session-engine/engine'
 import type { EventBus, TetherEvent } from '@aico/session-engine/events'
 import {
@@ -41,6 +41,7 @@ import {
   sendError,
   sendJson,
 } from '@aico/shared/http'
+import type { AskSessionScope } from '@aico/tether-client/asks'
 import { type AskDelivery, type NeedsYouFeed, registerAskRoutes } from './asks'
 import { API_VERSION, resolveShowConfig, type ShowConfig } from './config'
 import { CoordinationDocs, registerCoordinationRoutes } from './coordination/docs'
@@ -91,6 +92,7 @@ export interface ServerContext {
     write(feed: NeedsYouFeed): void
     nameOf(sessionId: string): string | null
     origin?: string | null
+    covers?: (scope: AskSessionScope | null) => boolean
   }
   hub?: Hub
   /** Shared by both routers' root handlers; made here when absent. */
@@ -549,6 +551,16 @@ function buildRouter(context: ServerContext): Router {
     delivery: context.asks,
     hub: context.hub,
     feed: context.asksFeed,
+    scopeOf: (id) => {
+      const session = getWidget(id)
+      if (!session) return null
+      const scope = getSessionScope(id)
+      return {
+        ownerEmail: scope?.ownerEmail ?? null,
+        visibility: scope?.visibility ?? 'owner',
+        projectId: session.projectId,
+      }
+    },
     now: context.now,
   })
   registerCoordinationRoutes(

@@ -15,8 +15,8 @@ import {
   DETACHED_PANES_QUERY_KEY,
   invalidatePanesAndSessions,
   SESSION_REFRESH_MS,
-  SESSIONS_QUERY_KEY,
   type TerminalSession,
+  useSessionsQueryKey,
 } from './use-terminal-sessions'
 
 export interface TerminalPane {
@@ -228,9 +228,10 @@ const removeSessions = (
 const syncSessionCache = (
   qc: ReturnType<typeof useQueryClient>,
   pane: TerminalPane,
+  key: ReturnType<typeof useSessionsQueryKey>,
 ) => {
   const sessions = paneSessionsAsSessions(pane)
-  qc.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (current) =>
+  qc.setQueryData<TerminalSession[]>(key, (current) =>
     upsertSessions(current, sessions),
   )
 }
@@ -238,6 +239,7 @@ const syncSessionCache = (
 const removePaneSessionsFromCache = (
   qc: ReturnType<typeof useQueryClient>,
   paneId: string,
+  key: ReturnType<typeof useSessionsQueryKey>,
 ) => {
   const collectIds = (data: PaneListResponse | undefined) =>
     data?.items
@@ -248,7 +250,7 @@ const removePaneSessionsFromCache = (
     ...collectIds(qc.getQueryData<PaneListResponse>(DETACHED_PANES_QUERY_KEY)),
   ])
   if (sessionIds.size === 0) return
-  qc.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (current) =>
+  qc.setQueryData<TerminalSession[]>(key, (current) =>
     removeSessions(current, sessionIds),
   )
 }
@@ -275,6 +277,7 @@ export function usePaneListError() {
 
 export function useTerminalPanes() {
   const queryClient = useQueryClient()
+  const sessionsKey = useSessionsQueryKey()
 
   // Pane sessions carry Tether's session names, which Aico can change at any
   // time: refresh at the session list's pace.
@@ -303,7 +306,7 @@ export function useTerminalPanes() {
     mutationFn: api.createPane,
     onSuccess: (pane) => {
       syncPaneCaches(queryClient, pane)
-      syncSessionCache(queryClient, pane)
+      syncSessionCache(queryClient, pane, sessionsKey)
       invalidatePanesAndSessions(queryClient)
     },
   })
@@ -313,7 +316,7 @@ export function useTerminalPanes() {
       api.updatePane(paneId, req),
     onSuccess: (pane) => {
       syncPaneCaches(queryClient, pane)
-      syncSessionCache(queryClient, pane)
+      syncSessionCache(queryClient, pane, sessionsKey)
       invalidatePanesAndSessions(queryClient)
     },
   })
@@ -321,7 +324,7 @@ export function useTerminalPanes() {
   const deleteMutation = useMutation({
     mutationFn: api.deletePane,
     onSuccess: (_result, paneId) => {
-      removePaneSessionsFromCache(queryClient, paneId)
+      removePaneSessionsFromCache(queryClient, paneId, sessionsKey)
       removePaneFromCaches(queryClient, paneId)
       invalidatePanesAndSessions(queryClient)
     },

@@ -10,7 +10,7 @@ import { askTitle, Meta, OpenSession, useAsker } from './ask-shared'
 /** How the answer travels, in the owner's words. */
 function deliveryText(ask: OwnerAsk, replied: boolean): string {
   if (ask.state === 'done')
-    return replied ? 'Closed.' : 'Closed without an answer from you.'
+    return replied ? 'Closed.' : 'Closed without an answer.'
   if (ask.state === 'withdrawn') return 'The agent withdrew it.'
   if (ask.delivery === 'wake')
     return 'Sent to the session. The agent gets it once it is idle.'
@@ -25,7 +25,14 @@ export function AnsweredCard({ ask, now }: { ask: OwnerAsk; now: number }) {
     <li data-testid="answered-card" className="lantern-ask">
       <Meta>
         <span className="min-w-0 truncate" style={{ color: 'var(--bone)' }}>
-          {asker.name}
+          {[
+            asker.name,
+            ask.attribution?.recipient,
+            ask.attribution?.host,
+            ask.attribution?.project,
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </span>
         <span aria-hidden="true">·</span>
         <span
@@ -42,12 +49,15 @@ export function AnsweredCard({ ask, now }: { ask: OwnerAsk; now: number }) {
         <p className="text-[13.5px]" style={{ overflowWrap: 'anywhere' }}>
           {ask.answer ? (
             <>
-              You answered <b>{ask.answer}</b>
+              {ask.answeredBy ? `${ask.answeredBy} answered` : 'Answer'}{' '}
+              <b>{ask.answer}</b>
             </>
           ) : ask.files?.length ? (
-            `You sent ${plural(ask.files.length, 'file')}`
+            `${ask.answeredBy ? `${ask.answeredBy} sent` : 'Sent'} ${plural(ask.files.length, 'file')}`
+          ) : ask.answeredBy ? (
+            `${ask.answeredBy} replied`
           ) : (
-            'You replied'
+            'Reply'
           )}
           {ask.note ? `: “${ask.note}”` : ''}
           {ask.answer && ask.files?.length

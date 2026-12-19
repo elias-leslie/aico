@@ -3,7 +3,7 @@
 // copies rows byte for byte. The only widening is the tmux_servers unit CHECK,
 // which additionally admits non-default instance unit names.
 
-export const SCHEMA_VERSION = 40
+export const SCHEMA_VERSION = 41
 
 /** v40: genuine auth/visibility scope attached to a Tether session at creation time so launch,
  * respawn, loadTui, switchProject, and daemon restart all preserve collaborator isolation. */
@@ -841,6 +841,16 @@ export const ASK_ORIGIN_COLUMNS: readonly { table: string; column: string; sql: 
     column: 'origin',
     sql: "ALTER TABLE asks ADD COLUMN origin TEXT CHECK(origin IS NULL OR origin IN ('notice', 'status'))",
   },
+]
+
+export const ASK_ROUTING_COLUMNS = [
+  {
+    table: 'asks',
+    column: 'owner_only',
+    sql: 'ALTER TABLE asks ADD COLUMN owner_only INTEGER NOT NULL DEFAULT 0',
+  },
+  { table: 'asks', column: 'session_scope', sql: 'ALTER TABLE asks ADD COLUMN session_scope TEXT' },
+  { table: 'asks', column: 'answered_by', sql: 'ALTER TABLE asks ADD COLUMN answered_by TEXT' },
 ]
 
 /**

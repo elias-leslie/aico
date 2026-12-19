@@ -153,7 +153,7 @@ export function sendDueReminders(
       console.error(`[aico-web] reminder for note ${claimed.id} not queued:`, error)
     }
   }
-  if (deps.snoozes) {
+  if (deps.snoozes && (!deps.asks || asksById)) {
     for (const due of deps.snoozes.dueSnoozes(now)) {
       const ask = asksById?.get(due.ask_id)
       // When Tether was read and the ask is already answered/done/withdrawn/gone, prune quietly.
@@ -209,7 +209,7 @@ export function registerReminderRoutes(router: Router, deps: ReminderDeps): void
       try {
         asksById = new Map((await deps.asks.list()).map((ask) => [ask.id, ask]))
       } catch {
-        // Tether temporarily unavailable: wake due snoozes anyway so nothing is silently dropped.
+        // Keep due snoozes until their recipient can be checked.
       }
     }
     const { sent, failed } = sendDueReminders(deps, asksById)

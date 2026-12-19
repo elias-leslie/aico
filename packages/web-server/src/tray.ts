@@ -204,7 +204,11 @@ function askCard(ask: Ask, host: string | null): Record<string, unknown> {
     delivery: '',
     now: null,
     current: [],
-    who: '',
+    who: ask.attribution
+      ? [ask.attribution.recipient, ask.attribution.host, ask.attribution.project]
+          .filter(Boolean)
+          .join(' · ')
+      : '',
     snapshot: '',
     details: [],
     commands: [],
@@ -334,7 +338,12 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
   const ended = new Map<string, number | null>()
   for (const stored of recent) {
     const { notice } = stored
-    if (notice.source === 'aico' && notice.key && cards.has(notice.key)) continue
+    if (
+      notice.source === 'aico' &&
+      notice.key &&
+      (cards.has(notice.key) || notice.key.startsWith('ask:'))
+    )
+      continue
     ended.set(stored.id, expired(stored, now) ? now : endedAt(stored, recent))
     // The log is what the corner cards and the unread count read, so it holds only what pops up
     // (popsUp in packages/notify phone.ts). An info or ok notice, such as "nothing left to do",
@@ -554,7 +563,8 @@ export function registerTrayRoutes(router: Router, deps: TrayDeps): void {
     const id = ctx.params.id as string
     if (!HEX12.test(id)) throw new HttpError(404, 'No such notice')
     const stored = deps.notify.get(id)
-    if (stored) return noticeCard(stored)
+    if (stored && !(stored.notice.source === 'aico' && stored.notice.key?.startsWith('ask:')))
+      return noticeCard(stored)
     const ask = (await deps.asks.list().catch(() => [])).find((item) => item.id === id)
     if (ask) return askCard(ask, deps.publicHost)
     throw new HttpError(404, 'No such notice')

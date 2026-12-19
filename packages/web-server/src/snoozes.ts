@@ -7,6 +7,7 @@ import type { Approval, Ask } from './asks'
 import type { SnoozeRow, WebStore } from './db'
 import { objectBody, type Router } from './http'
 import { HttpError } from './tether'
+import type { RequestUser } from './users'
 
 /** Maximum snooze horizon: one year ahead, matching Check in later. */
 export const MAX_SNOOZE_MS = 365 * 86_400_000
@@ -34,7 +35,9 @@ interface SnoozeItem {
 export interface SnoozeDeps {
   store: Pick<WebStore, 'listActiveSnoozes' | 'upsertSnooze' | 'deleteSnooze'>
   asks: {
+    list?(options: { user?: RequestUser }): Promise<Ask[]>
     get(id: string): Promise<Ask>
+    requirePersonal?(ask: Ask, user?: RequestUser): void
     approvals?(): Promise<Approval[] | null>
   }
   /** Optional local notice lookup so a 12-hex notice id gets a clear notice refusal. */
@@ -105,9 +108,16 @@ export function registerSnoozeRoutes(router: Router, deps: SnoozeDeps): void {
   router.on(
     'GET',
     '/api/snoozes',
-    () => ({
-      snoozes: deps.store.listActiveSnoozes(now()).map(toSnoozeItem),
-    }),
+    async ({ user }) => {
+      const items = deps.store.listActiveSnoozes(now())
+      const allowed =
+        items.length && deps.asks.list
+          ? new Set((await deps.asks.list({ user })).map((ask) => ask.id))
+          : null
+      return {
+        snoozes: items.filter((item) => !allowed || allowed.has(item.ask_id)).map(toSnoozeItem),
+      }
+    },
     { ownerOnly: true },
   )
 
@@ -123,8 +133,13 @@ export function registerSnoozeRoutes(router: Router, deps: SnoozeDeps): void {
       let ask: Ask
       try {
         ask = await deps.asks.get(askId)
+        deps.asks.requirePersonal?.(ask, ctx.user)
       } catch (error) {
-        if (error instanceof HttpError && error.status === 404) {
+        if (
+          ctx.user?.role !== 'collaborator' &&
+          error instanceof HttpError &&
+          error.status === 404
+        ) {
           if (deps.notify?.get(askId)) {
             throw new HttpError(400, 'Notices cannot be snoozed')
           }
@@ -147,18 +162,19 @@ export function registerSnoozeRoutes(router: Router, deps: SnoozeDeps): void {
       const saved = deps.store.upsertSnooze(askId, until, nowMs)
       return { snooze: toSnoozeItem(saved) }
     },
-    { ownerOnly: true },
+    { collaborator: true },
   )
 
   router.on(
     'DELETE',
     '/api/snoozes/:askId',
-    (ctx) => {
+    async (ctx) => {
       const askId = ctx.params.askId
       if (!ASK_ID.test(askId)) throw new HttpError(404, 'Snooze not found')
+      if (deps.asks.requirePersonal) deps.asks.requirePersonal(await deps.asks.get(askId), ctx.user)
       const deleted = deps.store.deleteSnooze(askId)
       return { deleted, askId }
     },
-    { ownerOnly: true },
+    { collaborator: true },
   )
 }

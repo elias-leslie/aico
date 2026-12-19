@@ -9,6 +9,7 @@ import {
   readWaitingState,
   type WaitingNotice,
   WaitingNotices,
+  type WaitingSession,
   type WaitingState,
 } from './waiting'
 
@@ -21,7 +22,7 @@ const TOOLS = [
 
 function harness(
   initial: WaitingState = { seen: {}, sent: {} },
-  covers?: (host: string | undefined) => boolean,
+  covers?: (session: WaitingSession) => boolean,
 ) {
   let clock = 1_000_000
   const timers = new Map<number, { at: number; fn: () => void }>()
@@ -179,7 +180,7 @@ describe('waiting notices', () => {
 
   it('leaves a session on a host with its own Aico to that host, so one session sends one notice', () => {
     // The hub and the standby both see the workstation's session; the standby is the workstation's peer.
-    const hub = harness(undefined, (host) => host !== 'aico')
+    const hub = harness(undefined, ({ host }) => host !== 'aico')
     hub.waiting.session(blocked(hub.now(), { host: 'aico' }))
     hub.waiting.session(blocked(hub.now(), { id: 'bbbb2222', host: 'agent-work' }))
     hub.waiting.session(blocked(hub.now(), { id: 'cccc3333' }))
@@ -261,4 +262,14 @@ describe('postAicoNotice', () => {
       postAicoNotice({ AICO_WEB_URL: 'http://127.0.0.1:9' }, '/api/notices', {}, 'x'),
     ).resolves.toBeUndefined()
   })
+})
+
+it('rechecks personal routing as a blocked wait is about to alert', () => {
+  let covered = true
+  const h = harness(undefined, () => covered)
+  h.waiting.session(blocked(h.now()))
+  covered = false
+  h.advance(WAIT_NOTICE_MS)
+  expect(h.sent).toEqual([])
+  expect(h.waiting.pending()).toEqual([])
 })

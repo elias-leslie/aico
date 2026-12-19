@@ -9,7 +9,10 @@ import { describe, expect, it } from 'vitest'
 import { type Ask, Asks, askNotice, registerAskRoutes, validateAsk } from './asks'
 import { WebStore } from './db'
 import { Router } from './http'
+import { NeedsYouRouting } from './needs-you-routing'
+import { registerSnoozeRoutes } from './snoozes'
 import { QUIET, recorder } from './testing-notices'
+import { type RequestUser, UserDirectory } from './users'
 
 const ASK: Ask = {
   id: 'abcdefabcdef',
@@ -54,7 +57,9 @@ describe('validateAsk', () => {
     expect(validateAsk({ ...ASK, open: 'https://x.example/a' })).toMatchObject({
       open: 'https://x.example/a',
     })
-    expect(validateAsk({ ...ASK, origin: 'status' })).toMatchObject({ origin: 'status' })
+    expect(validateAsk({ ...ASK, origin: 'status' as const })).toMatchObject({
+      origin: 'status' as const,
+    })
     expect(validateAsk({ ...ASK, origin: 'agent' })).toBeNull()
     for (const open of ['http://x.example/a', 'javascript:alert(1)', 'https://x.example/a b', 5])
       expect(validateAsk({ ...ASK, open }), String(open)).toBeNull()
@@ -601,4 +606,197 @@ describe('local snooze annotation and cleanup', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+})
+
+it('keeps answers, dismissals, snoozes and phone alerts within the verified personal inbox', async () => {
+  const email = 'casey@example.test'
+  const directory = new UserDirectory({
+    users: [
+      { email: 'owner@example.test', role: 'owner', name: 'Owner Name' },
+      {
+        email,
+        role: 'collaborator',
+        name: 'Casey',
+        permissions: {
+          projects: ['shared'],
+          hosts: ['guest', 'davion-sidarli'],
+          interactiveTerminals: false,
+          managePreviews: false,
+          linkPeerHub: false,
+        },
+      },
+      { email: 'other@example.test', role: 'collaborator', name: 'Other' },
+      { email: 'alternate@example.test', role: 'owner', name: 'Alternate Owner' },
+    ],
+    dedicatedHosts: { guest: email },
+  })
+  const viewer = (email: string | null) => {
+    const resolved = directory.resolve({ email, viaCloudflare: !!email })
+    if (!resolved.ok) throw new Error('Fixture user not found')
+    return resolved.user
+  }
+  const store = new WebStore(':memory:')
+  let work = [{ host: 'guest', project: 'shared', expiresAt: null }]
+  const routing = new NeedsYouRouting('davion-sidarli', directory, store, { work: () => work })
+  const routine: Ask = {
+    ...ASK,
+    host: 'guest',
+    answeredBy: null,
+    sessionScope: { ownerEmail: email, projectId: 'shared', visibility: 'collaborator' },
+  }
+  const protectedAsk = { ...routine, id: '111111111111', host: undefined, owner_only: true }
+  const unassigned = { ...routine, id: '222222222222', sessionScope: null, session: 'fedcba98' }
+  const privateProject = {
+    ...routine,
+    id: '333333333333',
+    session: 'fedcba97',
+    sessionScope: { ownerEmail: email, projectId: 'private', visibility: 'collaborator' as const },
+  }
+  const personalHost = { ...routine, id: '444444444444', host: undefined }
+  const appOrigin = { ...routine, id: '555555555555', host: undefined, origin: 'status' as const }
+  const escalated = { ...routine, id: '666666666666', owner_only: true }
+  const alternateAsk = {
+    ...routine,
+    id: '777777777777',
+    session: 'fedcba96',
+    host: undefined,
+    sessionScope: {
+      ownerEmail: 'alternate@example.test',
+      projectId: 'shared',
+      visibility: 'owner' as const,
+    },
+  }
+  const items = [
+    routine,
+    protectedAsk,
+    unassigned,
+    privateProject,
+    personalHost,
+    appOrigin,
+    escalated,
+    alternateAsk,
+  ]
+  const tether = fakeTether({
+    'GET /v1/asks?hosts=all': { items },
+    ...Object.fromEntries(items.map((ask) => [`GET /v1/asks/${ask.id}`, ask])),
+    [`POST /v1/asks/${routine.id}/answer?routineOnly=1`]: {
+      ...routine,
+      state: 'answered',
+      answeredBy: 'Casey',
+    },
+    [`POST /v1/asks/${routine.id}/withdraw?routineOnly=1`]: { ...routine, state: 'withdrawn' },
+    [`POST /v1/asks/${unassigned.id}/answer?routineOnly=1&openOnly=1`]: {
+      ...unassigned,
+      state: 'answered',
+      answeredBy: 'Owner Name',
+    },
+  })
+  const { sink, received } = recorder()
+  const asks = new Asks({
+    tether: tether.client as never,
+    publicHost: 'aico.example',
+    notices: sink,
+    routing,
+    snoozes: store,
+  })
+  const router = new Router()
+  registerAskRoutes(router, asks)
+  registerSnoozeRoutes(router, { store, asks })
+  let user: RequestUser = viewer(null)
+  const server = createServer(
+    (req, res) => void router.handle(req, res, new URL(req.url ?? '/', 'http://localhost'), user),
+  )
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const get = (path: string) => fetch(base + path)
+  const post = (path: string, body: object = {}) =>
+    fetch(base + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  const answer = (ask: Ask) => post(`/api/asks/${ask.id}/answer`, { option: 0 })
+  try {
+    expect(
+      ((await (await get('/api/asks')).json()) as { asks: Ask[] }).asks.map((ask: Ask) => ask.id),
+    ).toEqual([protectedAsk.id, appOrigin.id, escalated.id])
+    const team = ((await (await get('/api/asks?view=team')).json()) as { asks: Ask[] }).asks
+    expect(team).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: routine.id,
+          attribution: { recipient: 'Casey', host: 'guest', project: 'shared' },
+        }),
+        expect.objectContaining({
+          id: unassigned.id,
+          unassigned: true,
+          canTakeResponsibility: true,
+        }),
+      ]),
+    )
+    expect((await answer(routine)).status).toBe(404)
+    expect((await answer(unassigned)).status).toBe(404)
+    const take = (ask: Ask) =>
+      post(`/api/asks/${ask.id}/answer`, { option: 0, takeResponsibility: true })
+    expect((await take(unassigned)).status).toBe(200)
+    expect((await take(routine)).status).toBe(404)
+    expect((await take(escalated)).status).toBe(404)
+    user = viewer('alternate@example.test')
+    expect(
+      ((await (await get('/api/asks')).json()) as { asks: Ask[] }).asks.map((ask) => ask.id),
+    ).toEqual([alternateAsk.id])
+    expect((await answer(escalated)).status).toBe(404)
+    user = viewer(email)
+    expect((await take(unassigned)).status).toBe(404)
+    expect((await get('/api/asks?view=team')).status).toBe(403)
+    expect((await get('/api/approvals')).status).toBe(403)
+    expect(
+      ((await (await get('/api/asks')).json()) as { asks: Ask[] }).asks.map((ask: Ask) => ask.id),
+    ).toEqual([routine.id])
+    for (const denied of [
+      protectedAsk,
+      unassigned,
+      privateProject,
+      personalHost,
+      appOrigin,
+      escalated,
+      alternateAsk,
+    ]) {
+      expect((await answer(denied)).status).toBe(404)
+      expect((await post(`/api/asks/${denied.id}/dismiss`)).status).toBe(404)
+      expect(
+        (await post('/api/snoozes', { askId: denied.id, until: Date.now() + 60_000 })).status,
+      ).toBe(404)
+    }
+    expect(
+      (await post('/api/snoozes', { askId: routine.id, until: Date.now() + 60_000 })).status,
+    ).toBe(200)
+    expect((await fetch(base + `/api/snoozes/${routine.id}`, { method: 'DELETE' })).status).toBe(
+      200,
+    )
+    expect((await answer(routine)).status).toBe(200)
+    expect(tether.calls).toContainEqual({
+      method: 'POST',
+      path: `/v1/asks/${routine.id}/answer?routineOnly=1`,
+      body: { option: 0, answeredBy: 'Casey' },
+    })
+    expect((await post(`/api/asks/${routine.id}/dismiss`)).status).toBe(200)
+
+    store.setSessionOwner(ASK.session!, email, 'Casey', true)
+    expect((await answer(routine)).status).toBe(200)
+    work = []
+    expect((await answer(routine)).status).toBe(404)
+    user = viewer('other@example.test')
+    expect((await answer(routine)).status).toBe(404)
+    expect(((await (await get('/api/asks')).json()) as { asks: Ask[] }).asks).toEqual([])
+
+    await asks.receive({ ask: routine, created: true })
+    await asks.receive({ ask: unassigned, created: true })
+    expect(received).toEqual([])
+    await asks.receive({ ask: protectedAsk, created: true })
+    expect(received).toHaveLength(1)
+  } finally {
+    server.close()
+    store.close()
+  }
 })

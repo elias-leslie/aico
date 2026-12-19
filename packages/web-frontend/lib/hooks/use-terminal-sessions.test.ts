@@ -8,6 +8,10 @@ import {
   useTerminalSessions,
 } from './use-terminal-sessions'
 
+vi.mock('./use-auth-session', () => ({
+  useAuthSession: () => ({ status: 'ready', role: 'owner', email: null }),
+}))
+
 // Mock global fetch
 const mockFetch = vi.fn()
 global.fetch = mockFetch

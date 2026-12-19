@@ -14,7 +14,14 @@ import type { Hub } from '@aico/fleet/hub/hub'
 import type { EventBus } from '@aico/session-engine/events'
 import { type Db, prepareCached } from '@aico/session-engine/store'
 import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
-import { ASK_LIMITS, ASK_OPEN_LINK, ASK_ORIGINS, type AskOrigin } from '@aico/tether-client/asks'
+import {
+  ASK_LIMITS,
+  ASK_OPEN_LINK,
+  ASK_ORIGINS,
+  type AskOrigin,
+  type AskSessionScope,
+  isOwnerOnlyAsk,
+} from '@aico/tether-client/asks'
 import type { ShowConfig } from './config'
 import { realPaths, ShareStore } from './shares'
 
@@ -104,6 +111,9 @@ export interface Ask {
   createdAt: number
   updatedAt: number
   answeredAt: number | null
+  answeredBy?: string | null
+  owner_only?: boolean
+  sessionScope?: AskSessionScope | null
 }
 
 export interface AskRequest {
@@ -119,6 +129,8 @@ export interface AskRequest {
   share: string | null
   /** Absolute paths to attach (`--file`): the route links them as a share. */
   attach: string[] | null
+  owner_only?: boolean
+  sessionScope?: AskSessionScope | null
   wantsFiles: WantsFiles | null
   blocking: boolean
 }
@@ -152,6 +164,9 @@ interface AskRow {
   created_at: number
   updated_at: number
   answered_at: number | null
+  answered_by?: string | null
+  owner_only?: number
+  session_scope?: string | null
 }
 
 function fromRow(row: AskRow): Ask {
@@ -198,6 +213,9 @@ function fromRow(row: AskRow): Ask {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     answeredAt: row.answered_at,
+    answeredBy: row.answered_by ?? null,
+    owner_only: row.owner_only === 1,
+    sessionScope: row.session_scope ? (JSON.parse(row.session_scope) as AskSessionScope) : null,
   }
 }
 
@@ -262,6 +280,8 @@ function parseAsk(body: Record<string, unknown>): AskRequest {
     'attach',
     'files',
     'blocking',
+    'owner_only',
+    'audience',
   ])
   const session = body.session ?? null
   if (session !== null && (typeof session !== 'string' || !SESSION.test(session)))
@@ -306,7 +326,12 @@ function parseAsk(body: Record<string, unknown>): AskRequest {
     })
   if (body.blocking !== undefined && typeof body.blocking !== 'boolean')
     throw new HttpError(400, 'invalid_body', { field: 'blocking' })
+  if (body.owner_only !== undefined && typeof body.owner_only !== 'boolean')
+    throw new HttpError(400, 'invalid_body', { field: 'owner_only' })
+  if (body.audience !== undefined && body.audience !== 'owner')
+    throw new HttpError(400, 'invalid_body', { field: 'audience' })
   return {
+    owner_only: body.owner_only === true || body.audience === 'owner',
     session: session as string | null,
     requester,
     question,
@@ -516,6 +541,7 @@ export class AskStore {
       request.share,
       request.blocking ? 1 : 0,
     ]
+    const ownerOnly = isOwnerOnlyAsk(request) || (existing && isOwnerOnlyAsk(fromRow(existing)))
     const wants = [
       request.wantsFiles?.min ?? null,
       request.wantsFiles?.max ?? null,
@@ -526,8 +552,8 @@ export class AskStore {
         this.db,
         `UPDATE asks SET requester = ?, question = ?, options = ?, recommended = ?, body = ?,
            command = ?, open_url = ?, origin = ?, share_id = ?, blocking = ?, files_min = ?, files_max = ?, files_hint = ?,
-           updated_at = ? WHERE id = ?`,
-      ).run(...values, ...wants, now, existing.id)
+           owner_only = ?, updated_at = ? WHERE id = ?`,
+      ).run(...values, ...wants, ownerOnly ? 1 : 0, now, existing.id)
       return { ask: this.get(existing.id) as Ask, created: false }
     }
     const id = this.random()
@@ -535,27 +561,43 @@ export class AskStore {
       this.db,
       `INSERT INTO asks (id, session_id, requester, question, options, recommended, body,
          command, open_url, origin, share_id, blocking, files_min, files_max, files_hint, question_hash,
-         created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(id, request.session, ...values, ...wants, hash, now, now)
+         created_at, updated_at, owner_only, session_scope)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      request.session,
+      ...values,
+      ...wants,
+      hash,
+      now,
+      now,
+      ownerOnly ? 1 : 0,
+      request.sessionScope ? JSON.stringify(request.sessionScope) : null,
+    )
     return { ask: this.get(id) as Ask, created: true }
   }
 
   answer(
     id: string,
-    answer: { answer: string | null; note: string | null; files?: AnswerFile[] },
+    answer: {
+      answer: string | null
+      note: string | null
+      files?: AnswerFile[]
+      answeredBy?: string | null
+    },
     now: number,
   ): Ask | undefined {
     prepareCached(
       this.db,
       `UPDATE asks SET state = 'answered', answer = ?, note = ?, files = ?, answered_at = ?,
-         updated_at = ?, wake_id = NULL, delivery = NULL WHERE id = ?`,
+         updated_at = ?, answered_by = ?, wake_id = NULL, delivery = NULL WHERE id = ?`,
     ).run(
       answer.answer,
       answer.note,
       answer.files?.length ? JSON.stringify(answer.files) : null,
       now,
       now,
+      answer.answeredBy ?? null,
       id,
     )
     return this.get(id)
@@ -660,19 +702,20 @@ export class AskStore {
   }
 
   /** How many asks are open and how many block, with the newest open one. */
-  openSummary(): { open: number; blocking: number; newest: Ask | null } {
-    const counts = prepareCached(
+  openSummary(covers: (ask: Ask) => boolean): {
+    open: number
+    blocking: number
+    newest: Ask | null
+  } {
+    const rows = prepareCached(
       this.db,
-      "SELECT COUNT(*) AS open, COALESCE(SUM(blocking), 0) AS blocking FROM asks WHERE state = 'open'",
-    ).get() as { open: number; blocking: number }
-    const newest = prepareCached(
-      this.db,
-      "SELECT * FROM asks WHERE state = 'open' ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    ).get() as unknown as AskRow | undefined
+      "SELECT * FROM asks WHERE state = 'open' ORDER BY created_at DESC, rowid DESC",
+    ).all() as unknown as AskRow[]
+    const open = rows.map(fromRow).filter(covers)
     return {
-      open: Number(counts.open),
-      blocking: Number(counts.blocking),
-      newest: newest ? fromRow(newest) : null,
+      open: open.length,
+      blocking: open.filter((ask) => ask.blocking).length,
+      newest: open[0] ?? null,
     }
   }
 
@@ -699,6 +742,7 @@ export function sessionAsks(sessionId: string): Record<string, unknown>[] {
     id: ask.id,
     question: ask.question,
     blocking: ask.blocking,
+    ...(isOwnerOnlyAsk(ask) && { owner_only: true }),
     createdAt: ask.createdAt,
   }))
 }
@@ -917,11 +961,13 @@ export function registerAskRoutes(
     delivery?: AskDelivery
     /** `GET /v1/asks?hosts=all` adds the linked hosts' asks. */
     hub?: Pick<Hub, 'mergeAsks'> | null
+    scopeOf?: (id: string) => AskSessionScope | null
     /** Keep the tray feed: write it with this on every change and each heartbeat. */
     feed?: {
       write(feed: NeedsYouFeed): void
       nameOf(sessionId: string): string | null
       origin?: string | null
+      covers?: (scope: AskSessionScope | null) => boolean
     }
     now?: () => number
   },
@@ -934,11 +980,23 @@ export function registerAskRoutes(
   const writeFeed = () => {
     if (!feed) return
     try {
-      feed.write(needsYouFeed(asks.openSummary(), feed.nameOf, now(), feed.origin ?? null))
+      feed.write(
+        needsYouFeed(
+          asks.openSummary(
+            (ask) =>
+              isOwnerOnlyAsk(ask) ||
+              (feed.covers?.(scopeOf(ask.session) ?? ask.sessionScope ?? null) ?? true),
+          ),
+          feed.nameOf,
+          now(),
+          feed.origin ?? null,
+        ),
+      )
     } catch (error) {
       console.warn(`[tether] needs-you feed not written: ${(error as Error).message}`)
     }
   }
+  const scopeOf = (id: string | null) => (id ? (options.scopeOf?.(id) ?? null) : null)
   if (feed) {
     writeFeed()
     setInterval(writeFeed, FEED_HEARTBEAT_MS).unref()
@@ -954,6 +1012,7 @@ export function registerAskRoutes(
    * now; each says how its attached files are. */
   const present = (ask: Ask): Ask => ({
     ...ask,
+    sessionScope: scopeOf(ask.session) ?? ask.sessionScope ?? null,
     ...(ask.state === 'open' ? { answerTo: answerTarget(ask, delivery) } : {}),
     attached: attachedOf(ask),
   })
@@ -967,6 +1026,9 @@ export function registerAskRoutes(
     if (!ask) throw new HttpError(404, 'not_found')
     return ask
   }
+  const requireRoutine = (ask: Ask, routineOnly: string | null) => {
+    if (routineOnly === '1' && isOwnerOnlyAsk(ask)) throw new HttpError(404, 'not_found')
+  }
   const cancelWake = (id: string, why: string) => {
     const wakeId = asks.wakeOf(id)
     if (wakeId) delivery?.cancel(wakeId, `ask ${id} ${why}`)
@@ -979,6 +1041,7 @@ export function registerAskRoutes(
   router
     .add('POST', '/v1/asks', async (req, res) => {
       const request = parseAsk(await readJsonObject(req))
+      request.sessionScope = scopeOf(request.session)
       if (request.attach) {
         // Linked where they are, as `tether share` does: nothing is copied.
         const paths = await realPaths(request.attach)
@@ -1047,11 +1110,13 @@ export function registerAskRoutes(
     .add('GET', '/v1/asks/:id', (_req, res, params) => {
       sendJson(res, 200, present(requireAsk(params.id)))
     })
-    .add('POST', '/v1/asks/:id/answer', async (req, res, params) => {
+    .add('POST', '/v1/asks/:id/answer', async (req, res, params, query) => {
       const body = await readJsonObject(req)
-      onlyFields(body, ['option', 'text', 'note', 'files'])
+      onlyFields(body, ['option', 'text', 'note', 'files', 'answeredBy'])
+      const answeredBy = oneLine(body.answeredBy, 'answeredBy', 254, false)
       const ask = requireAsk(params.id)
-      if (ask.state !== 'open' && ask.state !== 'answered')
+      requireRoutine(ask, query.get('routineOnly'))
+      if (ask.state !== 'open' && (ask.state !== 'answered' || query.get('openOnly') === '1'))
         throw new HttpError(409, 'ask_closed', { state: ask.state })
       let answer: string | null = null
       if (body.option !== undefined) {
@@ -1080,7 +1145,7 @@ export function registerAskRoutes(
       if (answer === null && note === null && files.length === 0)
         throw new HttpError(400, 'invalid_body', { detail: 'give an answer, a note or files' })
       cancelWake(ask.id, 'answered again')
-      let answered = asks.answer(ask.id, { answer, note, files }, now()) as Ask
+      let answered = asks.answer(ask.id, { answer, note, files, answeredBy }, now()) as Ask
       // The asker, or its launcher once the asker has ended (worked out now).
       const to = answerTarget(answered, delivery)
       const handedFrom =
@@ -1100,8 +1165,9 @@ export function registerAskRoutes(
       changed(answered)
       sendJson(res, 200, present(answered))
     })
-    .add('POST', '/v1/asks/:id/done', (_req, res, params) => {
+    .add('POST', '/v1/asks/:id/done', (_req, res, params, query) => {
       const ask = requireAsk(params.id)
+      requireRoutine(ask, query.get('routineOnly'))
       if (ask.state === 'done') return sendJson(res, 200, present(ask))
       if (ask.state === 'withdrawn') throw new HttpError(409, 'ask_closed', { state: ask.state })
       cancelWake(ask.id, 'closed as done')
@@ -1109,8 +1175,9 @@ export function registerAskRoutes(
       changed(closed)
       sendJson(res, 200, present(closed))
     })
-    .add('POST', '/v1/asks/:id/withdraw', (_req, res, params) => {
+    .add('POST', '/v1/asks/:id/withdraw', (_req, res, params, query) => {
       const ask = requireAsk(params.id)
+      requireRoutine(ask, query.get('routineOnly'))
       if (ask.state === 'withdrawn') return sendJson(res, 200, present(ask))
       if (ask.state === 'done') throw new HttpError(409, 'ask_closed', { state: ask.state })
       cancelWake(ask.id, 'withdrawn')

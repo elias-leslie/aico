@@ -67,6 +67,7 @@ import { milestoneReminders, reviewMilestone } from './milestone-review'
 import { registerMockupRoutes } from './mockups'
 import { MODEL_REPAIR_PREFIX } from './model-health'
 import { Monitors, registerMonitorRoutes } from './monitors'
+import { NeedsYouRouting } from './needs-you-routing'
 import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
@@ -200,7 +201,9 @@ function serve(): void {
   })
   const shows = new Shows({ tether })
   const blobsDir = join(config.dataDir, 'blobs')
+  const needsYou = new NeedsYouRouting(config.hostName, users, store, sessionControl)
   const asks = new Asks({
+    routing: needsYou,
     tether,
     publicHost: config.publicHost,
     notices: notify.notifier,
@@ -316,7 +319,7 @@ function serve(): void {
     },
     askChanged: async (data) => {
       const ask = validateAsk((data as { ask?: unknown })?.ask)
-      if (!ask || !asks.routed(ask)) await notify.askChanged(data)
+      if (ask && asks.isPersonal(ask) && !asks.routed(ask)) await notify.askChanged(data)
       if (ask?.session && !asks.routed(ask)) await chats.question(ask.session, ask.state === 'open')
       chats.changed()
     },
@@ -352,6 +355,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
+    needsYou,
     sessionViewers: (user, sessions) => team.sessionViewers(user, sessions),
     users: () => users,
     sessionControl,

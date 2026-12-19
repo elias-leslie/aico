@@ -301,7 +301,9 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
   const server = row.tmuxServerId ? getTmuxServer(row.tmuxServerId) : undefined
   const display = sessionDisplay(row, request ?? null)
   const checkIns = sessionCheckIns(row.id)
+  const scope = getSessionScope(row.id)
   return {
+    ...(scope && { visibility: scope.visibility }),
     id: row.id,
     ownershipId: row.sessionId,
     generation: generationOf(row),

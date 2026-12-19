@@ -57,6 +57,8 @@ export interface ContextHook {
 }
 
 export interface SessionDescriptor {
+  visibility?: 'owner' | 'shared' | 'collaborator'
+
   /** Random agent name, stable for this widget. Absent on shells and older peers. */
   agentName?: string
   id: string
@@ -204,6 +206,7 @@ export interface SessionAsk {
   id: string
   question: string
   blocking: boolean
+  owner_only?: boolean
   createdAt: number
 }
 

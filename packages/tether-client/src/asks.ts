@@ -32,3 +32,18 @@ export const ASK_OPEN_LINK = /^https:\/\/\S+$/
 /** Who filed an ask when an app did. */
 export const ASK_ORIGINS = ['notice', 'status'] as const
 export type AskOrigin = (typeof ASK_ORIGINS)[number]
+
+/** Server-recorded ownership of the session that filed an ask. */
+export interface AskSessionScope {
+  ownerEmail: string | null
+  projectId: string | null
+  visibility: 'owner' | 'shared' | 'collaborator'
+}
+
+export function isOwnerOnlyAsk(ask: {
+  origin?: AskOrigin | null
+  requester: string | null
+  owner_only?: boolean
+}): boolean {
+  return Boolean(ask.owner_only || ask.origin || ask.requester === 'fleet-enrollment')
+}

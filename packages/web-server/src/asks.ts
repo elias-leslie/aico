@@ -10,11 +10,18 @@ import { resolve } from 'node:path'
 import { blobPath } from '@aico/notes/blobs'
 import type { NotesStore } from '@aico/notes/db'
 import type { TetherClient } from '@aico/tether-client'
-import { ASK_LIMITS, ASK_OPEN_LINK, ASK_ORIGINS, type AskOrigin } from '@aico/tether-client/asks'
+import {
+  ASK_LIMITS,
+  ASK_OPEN_LINK,
+  ASK_ORIGINS,
+  type AskOrigin,
+  type AskSessionScope,
+} from '@aico/tether-client/asks'
 import type { SnoozeRow } from './db'
 import { pendingGrants } from './grants'
 import { objectBody, type Router } from './http'
 import { tetherCall } from './lifecycle'
+import type { NeedsYouRouting } from './needs-you-routing'
 import { type Notice, type NoticeSink, resolveNotice, sendNotice } from './notice'
 import { HttpError } from './tether'
 import type { RequestUser } from './users'
@@ -90,6 +97,17 @@ export interface Ask {
   createdAt: number
   updatedAt: number
   answeredAt: number | null
+  answeredBy?: string | null
+  owner_only?: boolean
+  sessionScope?: AskSessionScope | null
+  attribution?: {
+    recipient: string | null
+    host: string
+    project: string | null
+    requestedBy?: string
+  }
+  unassigned?: boolean
+  canTakeResponsibility?: boolean
   /** The linked host whose Tether holds this ask; absent: this door's own. */
   host?: string
   /** Why a linked host's ask is not live (its link is down): this is the last copy seen. */
@@ -245,6 +263,16 @@ export function validateAsk(data: unknown): Ask | null {
     return null
   if (a.host !== undefined && !line(a.host, ASK_LIMITS.host)) return null
   if (a.peer !== undefined && !validPeer(a.peer)) return null
+  const scope = a.sessionScope as AskSessionScope | null | undefined
+  if (
+    scope != null &&
+    (typeof scope !== 'object' ||
+      (scope.ownerEmail !== null && !line(scope.ownerEmail, 254)) ||
+      (scope.projectId !== null && !line(scope.projectId, 80)) ||
+      !['owner', 'shared', 'collaborator'].includes(scope.visibility))
+  )
+    return null
+  if (a.answeredBy != null && !line(a.answeredBy, 254)) return null
   return {
     id: a.id,
     session: a.session as string | null,
@@ -270,6 +298,11 @@ export function validateAsk(data: unknown): Ask | null {
     createdAt: a.createdAt as number,
     updatedAt: a.updatedAt as number,
     answeredAt: a.answeredAt as number | null,
+    ...(a.answeredBy !== undefined && { answeredBy: a.answeredBy as string | null }),
+    ...(a.owner_only === true || a.audience === 'owner' ? { owner_only: true } : {}),
+    ...(scope && {
+      sessionScope: { ...scope, ownerEmail: scope.ownerEmail?.toLowerCase() ?? null },
+    }),
     ...(a.host !== undefined ? { host: a.host as string } : {}),
     ...(a.peer !== undefined ? { peer: a.peer as PeerMark } : {}),
   }
@@ -370,11 +403,11 @@ export class Asks {
   }
 
   /** Event-fed projection for a chat stream; reading it never waits on Tether. */
-  snapshot() {
+  snapshot(user?: RequestUser) {
     const snoozes = this.activeSnoozes()
     return {
       asks: [...this.known.values()]
-        .filter((ask) => !this.routed(ask))
+        .filter((ask) => !this.routed(ask) && this.isPersonal(ask, user))
         .map((ask) => this.withSnooze(ask, snoozes)),
       state: this.loaded
         ? this.listFailed
@@ -396,6 +429,7 @@ export class Asks {
   constructor(
     private readonly options: {
       tether: AskSource
+      routing?: NeedsYouRouting
       publicHost: string | null
       pendingGrants?: () => Promise<Approval[] | null>
       /** This server's Notifier: the phone push for a new blocking ask. */
@@ -415,9 +449,33 @@ export class Asks {
     },
   ) {}
 
+  private route(ask: Ask, user?: RequestUser) {
+    return this.options.routing?.ask(user, ask)
+  }
+
+  isPersonal(ask: Ask, user?: RequestUser): boolean {
+    return (
+      (this.route(ask, user)?.inbox ?? (user?.role === 'collaborator' ? 'hidden' : 'personal')) ===
+      'personal'
+    )
+  }
+
+  requirePersonal(ask: Ask, user?: RequestUser): void {
+    if (!this.isPersonal(ask, user)) throw new HttpError(404, 'That question is gone')
+  }
+
   /** Notify optional activity observer when an ask is answered via HTTP. */
   notifyAnswered(ask: Ask, user?: RequestUser): void {
     this.options.onAnswered?.(ask, user)
+  }
+
+  private canTakeResponsibility(ask: Ask, user?: RequestUser): boolean {
+    return (
+      ask.state === 'open' &&
+      !ask.peer &&
+      ask.answeredBy !== undefined &&
+      this.route(ask, user)?.canTakeResponsibility === true
+    )
   }
 
   /** Asks the starting session was told about (or not yet failed to be): the owner never sees them. */
@@ -446,7 +504,8 @@ export class Asks {
       console.log('[aico-web] ask rejected')
       return
     }
-    if (!ask.blocking || ask.state !== 'open' || this.pushed.has(ask.id)) return
+    if (!ask.blocking || ask.state !== 'open' || this.pushed.has(ask.id) || !this.isPersonal(ask))
+      return
     this.pushed.add(ask.id)
     if (this.pushed.size > PUSHED_KEPT) this.pushed.delete(this.pushed.values().next().value ?? '')
     let who: string | null = null
@@ -489,13 +548,34 @@ export class Asks {
 
   /** Open and answered asks plus recently closed ones; any failing the checks are left out.
    * Active local snoozes are annotated as `snoozedUntil` without ever mutating `ask.state`. */
-  async list(options?: { excludeSnoozed?: boolean }): Promise<Ask[]> {
+  async list(options?: {
+    excludeSnoozed?: boolean
+    user?: RequestUser
+    team?: boolean
+  }): Promise<Ask[]> {
     if (!this.listing) {
       this.listing = this.readList().finally(() => {
         this.listing = null
       })
     }
-    const items = await this.listing
+    const items = (await this.listing).flatMap((ask) => {
+      const routing = this.route(ask, options?.user)
+      if (options?.team) {
+        return routing && (routing.inbox === 'team' || routing.inbox === 'unassigned')
+          ? [
+              {
+                ...ask,
+                attribution: routing.attribution,
+                unassigned: routing.inbox === 'unassigned',
+                canTakeResponsibility: this.canTakeResponsibility(ask, options?.user),
+              },
+            ]
+          : []
+      }
+      return this.isPersonal(ask, options?.user)
+        ? [routing ? { ...ask, attribution: routing.attribution } : ask]
+        : []
+    })
     const snoozes = this.activeSnoozes()
     if (snoozes.size === 0) return items
     const annotated = items.map((ask) => this.withSnooze(ask, snoozes))
@@ -528,10 +608,29 @@ export class Asks {
     id: string,
     action: 'answer' | 'done' | 'withdraw',
     body?: Record<string, unknown>,
+    user?: RequestUser,
+  ): Promise<Ask> {
+    if (this.options.routing || user?.role === 'collaborator') {
+      const ask = await this.get(id)
+      this.requirePersonal(ask, user)
+    }
+    return this.send(id, action, body, user?.role === 'collaborator')
+  }
+
+  private async send(
+    id: string,
+    action: 'answer' | 'done' | 'withdraw',
+    body?: Record<string, unknown>,
+    routineOnly = false,
+    openOnly = false,
   ): Promise<Ask> {
     if (!ID.test(id)) throw new HttpError(404, 'That question is gone')
+    const query = new URLSearchParams()
+    if (routineOnly) query.set('routineOnly', '1')
+    if (openOnly) query.set('openOnly', '1')
+    const path = `/v1/asks/${id}/${action}${query.size ? `?${query}` : ''}`
     const { body: result } = await tetherCall(
-      () => this.options.tether.request<unknown>('POST', `/v1/asks/${id}/${action}`, body),
+      () => this.options.tether.request<unknown>('POST', path, body),
       'That question is gone',
     )
     const ask = validateAsk(result)
@@ -595,22 +694,42 @@ export class Asks {
   /** The owner's answer to an ask that may want files. Files are checked here,
    * then Tether gets the answer with their paths. An ask with a minimum is not
    * answered until that many files are saved. */
-  async answer(id: string, reply: AnswerReply): Promise<Ask> {
+  async answer(
+    id: string,
+    reply: AnswerReply,
+    user?: RequestUser,
+    takeResponsibility = false,
+  ): Promise<Ask> {
     const { files, skippedFiles, ...rest } = reply
     const body: Record<string, unknown> = { ...rest }
+    const ask = await this.get(id)
+    if (takeResponsibility) {
+      if (!this.canTakeResponsibility(ask, user) || files?.length)
+        throw new HttpError(404, 'That question is gone')
+    } else this.requirePersonal(ask, user)
+    // Older peers reject the new attribution field.
+    if (ask.answeredBy !== undefined) {
+      const responder = user ?? this.options.routing?.owner
+      if (responder?.name && responder.name !== 'local')
+        body.answeredBy = responder.name.slice(0, 254)
+    }
     if (!files?.length) {
-      const ask = await this.get(id)
       if (ask.state === 'open' || ask.state === 'answered') {
         const refused = this.tooFewFiles(ask, 0, reply)
         if (refused) throw new HttpError(409, refused)
       }
-      if (skippedFiles && !Object.keys(body).length) body.text = NO_FILES_TEXT
-      return this.act(id, 'answer', body)
+      if (skippedFiles && !Object.keys(rest).length) body.text = NO_FILES_TEXT
+      return this.send(
+        id,
+        'answer',
+        body,
+        takeResponsibility || user?.role === 'collaborator',
+        takeResponsibility,
+      )
     }
     if (this.answering.has(id)) throw new HttpError(409, 'Your answer is already being sent')
     this.answering.add(id)
     try {
-      const ask = await this.get(id)
       if (ask.state !== 'open' && ask.state !== 'answered')
         throw new HttpError(409, 'This question was closed. Your files are kept in Captures.')
       body.files = this.answerFiles(ask, files)
@@ -618,7 +737,7 @@ export class Asks {
       if (refused) throw new HttpError(409, refused)
       // The same answer again (a second tap after the first landed) changes nothing.
       if (ask.state === 'answered' && sameAnswer(ask, body)) return ask
-      return await this.act(id, 'answer', body)
+      return await this.send(id, 'answer', body, user?.role === 'collaborator')
     } finally {
       this.answering.delete(id)
     }
@@ -635,54 +754,91 @@ export function registerAskRoutes(
   asks: Asks,
   answered?: (ask: Ask, user?: RequestUser) => void,
 ): void {
-  router.on('GET', '/api/asks', async (ctx) => {
-    const excludeSnoozed =
-      ctx.query.get('excludeSnoozed') === '1' || ctx.query.get('excludeSnoozed') === 'true'
-    return { asks: await asks.list({ excludeSnoozed }) }
-  })
+  router.on(
+    'GET',
+    '/api/asks',
+    async (ctx) => {
+      const excludeSnoozed =
+        ctx.query.get('excludeSnoozed') === '1' || ctx.query.get('excludeSnoozed') === 'true'
+      const team = ctx.query.get('view') === 'team'
+      if (team && ctx.user?.role === 'collaborator')
+        throw new HttpError(403, 'Only the hub owner may review Team questions')
+      return { asks: await asks.list({ excludeSnoozed, user: ctx.user, team }) }
+    },
+    { collaborator: true },
+  )
 
-  router.on('POST', '/api/asks/:askId/answer', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const reply: AnswerReply = {}
-    if (body.option !== undefined) {
-      if (!Number.isSafeInteger(body.option)) throw new HttpError(400, 'Pick one of the choices')
-      reply.option = body.option as number
-    }
-    for (const key of ['text', 'note'] as const) {
-      const value = body[key]
-      if (value === undefined || value === null || value === '') continue
-      if (typeof value !== 'string') throw new HttpError(400, `Invalid ${key}`)
-      reply[key] = value
-    }
-    const files = body.files
-    if (files !== undefined && files !== null) {
-      if (!Array.isArray(files) || !files.every((id) => typeof id === 'string'))
-        throw new HttpError(400, 'Invalid files')
-      if (new Set(files).size !== files.length) throw new HttpError(400, 'A file is listed twice')
-      if (files.length) reply.files = files as string[]
-    }
-    if (body.skippedFiles !== undefined && typeof body.skippedFiles !== 'boolean')
-      throw new HttpError(400, 'Invalid skippedFiles')
-    if (body.skippedFiles === true) reply.skippedFiles = true
-    if (!Object.keys(reply).length)
-      throw new HttpError(400, 'Pick a choice, write a note or add files')
-    const ask = await asks.answer(ctx.params.askId, reply)
-    asks.notifyAnswered?.(ask, ctx.user)
-    answered?.(ask, ctx.user)
-    return { ask }
-  })
+  router.on(
+    'POST',
+    '/api/asks/:askId/answer',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const reply: AnswerReply = {}
+      if (body.option !== undefined) {
+        if (!Number.isSafeInteger(body.option)) throw new HttpError(400, 'Pick one of the choices')
+        reply.option = body.option as number
+      }
+      for (const key of ['text', 'note'] as const) {
+        const value = body[key]
+        if (value === undefined || value === null || value === '') continue
+        if (typeof value !== 'string') throw new HttpError(400, `Invalid ${key}`)
+        reply[key] = value
+      }
+      const files = body.files
+      if (files !== undefined && files !== null) {
+        if (!Array.isArray(files) || !files.every((id) => typeof id === 'string'))
+          throw new HttpError(400, 'Invalid files')
+        if (new Set(files).size !== files.length) throw new HttpError(400, 'A file is listed twice')
+        if (files.length) reply.files = files as string[]
+      }
+      if (body.skippedFiles !== undefined && typeof body.skippedFiles !== 'boolean')
+        throw new HttpError(400, 'Invalid skippedFiles')
+      if (body.skippedFiles === true) reply.skippedFiles = true
+      if (!Object.keys(reply).length)
+        throw new HttpError(400, 'Pick a choice, write a note or add files')
+      if (files && ctx.user?.role === 'collaborator')
+        throw new HttpError(403, 'Reply using text or a choice')
+      if (body.takeResponsibility !== undefined && typeof body.takeResponsibility !== 'boolean')
+        throw new HttpError(400, 'Invalid takeResponsibility')
+      const ask = await asks.answer(
+        ctx.params.askId,
+        reply,
+        ctx.user,
+        body.takeResponsibility === true,
+      )
+      asks.notifyAnswered?.(ask, ctx.user)
+      answered?.(ask, ctx.user)
+      return { ask }
+    },
+    { collaborator: true },
+  )
 
-  router.on('POST', '/api/asks/:askId/done', async (ctx) => ({
-    ask: await asks.act(ctx.params.askId, 'done'),
-  }))
+  router.on(
+    'POST',
+    '/api/asks/:askId/done',
+    async (ctx) => ({
+      ask: await asks.act(ctx.params.askId, 'done', undefined, ctx.user),
+    }),
+    { collaborator: true },
+  )
 
-  router.on('POST', '/api/asks/:askId/dismiss', async (ctx) => ({
-    ask: await asks.act(ctx.params.askId, 'withdraw'),
-  }))
+  router.on(
+    'POST',
+    '/api/asks/:askId/dismiss',
+    async (ctx) => ({
+      ask: await asks.act(ctx.params.askId, 'withdraw', undefined, ctx.user),
+    }),
+    { collaborator: true },
+  )
 
   // Live requests only. Decisions use the signed grant routes.
-  router.on('GET', '/api/approvals', async () => {
-    const taps = await asks.approvals()
-    return taps === null ? { state: 'unavailable', taps: [] } : { state: 'ok', taps }
-  })
+  router.on(
+    'GET',
+    '/api/approvals',
+    async () => {
+      const taps = await asks.approvals()
+      return taps === null ? { state: 'unavailable', taps: [] } : { state: 'ok', taps }
+    },
+    { ownerOnly: true },
+  )
 }

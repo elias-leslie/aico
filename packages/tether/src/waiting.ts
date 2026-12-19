@@ -35,6 +35,8 @@ export interface WaitingSession {
   tool?: string
   label?: string
   displayTitle?: string
+  ownerEmail?: string | null
+  visibility?: string
   state?: string
   stateAt?: number
   stateDetail?: string | null
@@ -106,7 +108,7 @@ export interface WaitingDeps {
   /** Blocked and unseen this long: one notice (config.ts `confirmMs`). */
   confirmMs: number
   /** Whether this Tether tells the owner about sessions on `host` (absent: its own). */
-  covers?(host: string | undefined): boolean
+  covers?(session: WaitingSession): boolean
   /** Aico's `POST /api/notices`. */
   send(notice: WaitingNotice): void
   /** Aico's `POST /api/notices/resolve` for this key. */
@@ -147,7 +149,7 @@ export class WaitingNotices {
 
   /** A session's latest descriptor. */
   session(session: WaitingSession): void {
-    if (!(this.deps.covers?.(session.host) ?? true)) this.over(session.id)
+    if (!(this.deps.covers?.(session) ?? true)) this.over(session.id)
     else if (session.state === 'blocked' && session.stateDetail !== AGY_TURN_FAILED)
       this.wait(session.id, session.stateAt ?? null, { session })
     else this.over(session.id)
@@ -205,6 +207,10 @@ export class WaitingNotices {
     entry.timer = null
     if (this.waiting.get(id) !== entry) return
     if ((this.state.seen[id] ?? 0) >= entry.since) return
+    if (this.deps.covers?.(entry.item.session) === false) {
+      this.over(id)
+      return
+    }
     const notice = noticeFor(entry.item, this.deps.tools(), this.deps.origin)
     this.state.sent[id] = { key: notice.key, since: entry.since }
     this.save()

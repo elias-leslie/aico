@@ -10,6 +10,8 @@ vi.mock('@/lib/hooks/use-team-requests', () => ({
 
 const state = vi.hoisted(() => ({
   asks: [] as OwnerAsk[],
+  teamAsks: [] as OwnerAsk[],
+  canReview: false,
   isLoading: false,
   isError: false,
   approvalError: false,
@@ -28,6 +30,13 @@ vi.mock('@/lib/hooks/use-asks', async (importOriginal) => ({
     known: !state.isLoading && !state.isError,
     isLoading: state.isLoading,
     isError: state.isError,
+    refetch: vi.fn(),
+  }),
+  useTeamAsks: (active: boolean) => ({
+    available: state.canReview,
+    asks: active ? state.teamAsks : [],
+    isLoading: false,
+    isError: false,
     refetch: vi.fn(),
   }),
   useApprovals: () => ({
@@ -107,6 +116,8 @@ const makeAsk = (patch: Partial<OwnerAsk> = {}): OwnerAsk => ({
 
 beforeEach(() => {
   state.asks = []
+  state.teamAsks = []
+  state.canReview = false
   state.approvalError = false
   state.isLoading = false
   state.isError = false
@@ -276,4 +287,62 @@ describe('NeedsYouSection unified top group', () => {
     expect(state.setSheetOpen).toHaveBeenCalledWith(false)
     expect(state.close).not.toHaveBeenCalled()
   })
+})
+
+it('switches between Personal and read-only Team without promoting Unassigned questions', () => {
+  state.canReview = true
+  state.asks = [makeAsk()]
+  state.teamAsks = [
+    makeAsk({
+      id: '111111111111',
+      question: 'Teammate review?',
+      attribution: { recipient: 'Casey', host: 'guest-mac', project: 'shared' },
+    }),
+    makeAsk({
+      id: '222222222222',
+      question: 'Unattributed remote question',
+      unassigned: true,
+      canTakeResponsibility: true,
+      attribution: { recipient: null, host: 'guest-mac', project: null },
+    }),
+  ]
+  const { rerender } = render(<NeedsYouPage />)
+  expect(screen.getByRole('button', { name: 'Personal' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+  expect(screen.getByText('Drop the unused roles?')).toBeVisible()
+  expect(screen.getByText('1 agent question')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Team' }))
+  expect(screen.getByText('Casey · guest-mac · shared')).toBeVisible()
+  expect(screen.getByText('Teammate review?')).toBeVisible()
+  expect(screen.getByText('Drop the unused roles?')).not.toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  expect(screen.getByText('Unassigned').closest('details')).not.toHaveAttribute(
+    'open',
+  )
+  fireEvent.click(screen.getByText('Unassigned'))
+  expect(screen.getByText('Unattributed remote question')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Review and answer' }))
+  const reviewed = within(
+    screen.getByRole('list', { name: 'Unassigned questions' }),
+  )
+  fireEvent.click(reviewed.getByRole('radio', { name: /Drop them/ }))
+  fireEvent.click(reviewed.getByRole('button', { name: 'Send' }))
+  expect(state.sent).toEqual([
+    {
+      id: '222222222222',
+      reply: { kind: 'answer', option: 0, takeResponsibility: true },
+    },
+  ])
+  fireEvent.click(screen.getByRole('button', { name: 'Personal' }))
+  expect(screen.queryByText('Teammate review?')).toBeNull()
+  expect(screen.getByText('1 agent question')).toBeVisible()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Team' }))
+  state.canReview = false
+  rerender(<NeedsYouPage />)
+  expect(screen.queryByRole('button', { name: 'Team' })).toBeNull()
+  expect(screen.queryByText('Teammate review?')).toBeNull()
+  expect(screen.getByText('Drop the unused roles?')).toBeVisible()
 })

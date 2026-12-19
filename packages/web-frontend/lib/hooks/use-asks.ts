@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { snoozeAsk, wakeSnoozedAsk } from '../api/snoozes'
 import { apiFetch } from '../api-fetch'
 import { isAskSnoozed, partitionOpenAsks } from '../snooze'
-import { useOwnerQueries } from './use-auth-session'
+import { useAuthSession } from './use-auth-session'
 import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
 /** What an ask wants back: `min` to `max` files, `hint` saying what. */
@@ -70,6 +70,15 @@ export interface OwnerAsk {
   createdAt: number
   updatedAt: number
   answeredAt: number | null
+  answeredBy?: string | null
+  attribution?: {
+    recipient: string | null
+    requestedBy?: string
+    host: string
+    project: string | null
+  }
+  unassigned?: boolean
+  canTakeResponsibility?: boolean
   /** The linked host whose Tether holds the ask; absent: this computer's. */
   host?: string
   /** Set while that host's link is down: this is the last copy seen, not live. */
@@ -98,7 +107,12 @@ export interface Approvals {
   taps: Approval[]
 }
 
-const ASKS_KEY = ['owner-asks'] as const
+const ASKS_KEY = ['asks'] as const
+
+function usePersonalAsksKey() {
+  const auth = useAuthSession()
+  return [...ASKS_KEY, 'personal', auth.role, auth.email] as const
+}
 const APPROVALS_KEY = ['owner-approvals'] as const
 /** As often as the session list, so a new ask and its session's mark arrive together. */
 const POLL_MS = SESSION_REFRESH_MS
@@ -190,33 +204,45 @@ export function answeredAsks(
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export function useOwnerAsks() {
-  const enabled = useOwnerQueries()
+function useAskInbox(view: 'personal' | 'team', active: boolean) {
+  const auth = useAuthSession()
+  const available =
+    view === 'personal' || (auth.multiUser && auth.role === 'owner')
+  const enabled = auth.status === 'ready' && available && active
   const query = useQuery({
-    queryKey: ASKS_KEY,
+    queryKey: [...ASKS_KEY, view, auth.role, auth.email],
     enabled,
     queryFn: ({ signal }) =>
-      apiFetch<unknown>('/api/asks', { signal, cache: 'no-store' }).then(
-        parseAsks,
-      ),
+      apiFetch<unknown>(view === 'team' ? '/api/asks?view=team' : '/api/asks', {
+        signal,
+        cache: 'no-store',
+      }).then(parseAsks),
     refetchInterval: POLL_MS,
     refetchOnWindowFocus: true,
   })
   return {
-    // A disabled observer can still read a previous viewer's cached data.
-    asks: enabled ? (query.data ?? []) : [],
-    /** The list has been read at least once (an empty list is a known zero). */
-    known: enabled && query.data !== undefined,
+    available: auth.status === 'ready' && available,
+    asks: enabled && !query.isError ? (query.data ?? []) : [],
+    known: enabled && query.data !== undefined && !query.isError,
     isLoading: query.isLoading,
-    isError: enabled && query.isError && !query.data,
+    isError: enabled && query.isError,
     refetch: query.refetch,
   }
 }
 
+export function useOwnerAsks() {
+  return useAskInbox('personal', true)
+}
+
+export function useTeamAsks(active: boolean) {
+  return useAskInbox('team', active)
+}
+
 export function useApprovals() {
-  const enabled = useOwnerQueries()
+  const auth = useAuthSession()
+  const enabled = auth.status === 'ready' && auth.role === 'owner'
   const query = useQuery({
-    queryKey: APPROVALS_KEY,
+    queryKey: [...APPROVALS_KEY, auth.email],
     enabled,
     queryFn: ({ signal }) =>
       apiFetch<Approvals>('/api/approvals', { signal, cache: 'no-store' }),
@@ -235,6 +261,7 @@ export function useApprovals() {
 export type AskReply =
   | {
       kind: 'answer'
+      takeResponsibility?: boolean
       option?: number
       text?: string
       note?: string
@@ -249,6 +276,7 @@ export type AskReply =
 /** Answer or close an ask; the lists and the sessions (their needs-you mark) refresh. */
 export function useAskReply() {
   const client = useQueryClient()
+  const personal = usePersonalAsksKey()
   return useMutation({
     mutationFn: ({ id, reply }: { id: string; reply: AskReply }) => {
       const { kind, ...body } = reply
@@ -263,8 +291,8 @@ export function useAskReply() {
       )
     },
     onSuccess: ({ ask }) => {
-      client.setQueryData<OwnerAsk[]>(ASKS_KEY, (asks) =>
-        asks?.map((item) => (item.id === ask.id ? ask : item)),
+      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
+        asks?.map((item) => (item.id === ask.id ? { ...item, ...ask } : item)),
       )
       void client.invalidateQueries({ queryKey: ASKS_KEY })
       void client.invalidateQueries({ queryKey: ['terminal-sessions'] })
@@ -275,11 +303,12 @@ export function useAskReply() {
 /** Snooze one open ask locally until `until` (epoch ms); never mutates Tether state. */
 export function useSnoozeAsk() {
   const client = useQueryClient()
+  const personal = usePersonalAsksKey()
   return useMutation({
     mutationFn: ({ askId, until }: { askId: string; until: number }) =>
       snoozeAsk(askId, until),
     onSuccess: (snooze) => {
-      client.setQueryData<OwnerAsk[]>(ASKS_KEY, (asks) =>
+      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
         asks?.map((item) =>
           item.id === snooze.askId
             ? { ...item, snoozedUntil: snooze.until }
@@ -294,10 +323,11 @@ export function useSnoozeAsk() {
 /** Bring a snoozed ask back into active Needs you immediately. */
 export function useWakeAsk() {
   const client = useQueryClient()
+  const personal = usePersonalAsksKey()
   return useMutation({
     mutationFn: (askId: string) => wakeSnoozedAsk(askId),
     onSuccess: ({ askId }) => {
-      client.setQueryData<OwnerAsk[]>(ASKS_KEY, (asks) =>
+      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
         asks?.map((item) => {
           if (item.id !== askId) return item
           const { snoozedUntil: _dropped, ...rest } = item

@@ -29,6 +29,7 @@
     "./logins-client": "./src/logins-client.ts",
     "./logins": "./src/logins.ts",
     "./login-probe": "./src/login-probe.ts",
+    "./logins-scope": "./src/logins-scope.ts",
     "./logins-cli": "./src/logins-cli.ts",
     "./logins-delivery": "./src/logins-delivery.ts",
     "./secrets": "./src/secrets.ts",

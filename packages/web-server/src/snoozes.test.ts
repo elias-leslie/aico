@@ -261,7 +261,7 @@ describe('snooze routes (asks only, local only)', () => {
     expect(store.listActiveSnoozes(T0)).toEqual([])
   })
 
-  it('refuses collaborators on multi-user hubs (owner-only)', async () => {
+  it('refuses a collaborator without a verified recipient', async () => {
     activeUser = {
       multiUser: true,
       mode: 'cloudflare-access',
@@ -283,7 +283,7 @@ describe('snooze routes (asks only, local only)', () => {
     expect((await call('GET', '/api/snoozes')).status).toBe(403)
     expect(
       (await call('POST', '/api/snoozes', { askId: OPEN_ASK.id, until: T0 + HOUR })).status,
-    ).toBe(403)
-    expect((await call('DELETE', `/api/snoozes/${OPEN_ASK.id}`)).status).toBe(403)
+    ).toBe(404)
+    expect((await call('DELETE', `/api/snoozes/${OPEN_ASK.id}`)).status).toBe(404)
   })
 })

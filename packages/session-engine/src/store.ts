@@ -7,6 +7,7 @@ import {
   ASK_FILES_COLUMNS,
   ASK_HANDOFF_COLUMNS,
   ASK_ORIGIN_COLUMNS,
+  ASK_ROUTING_COLUMNS,
   ASKS_SQL,
   COORDINATOR_SQL,
   DELIVERIES_SQL,
@@ -503,6 +504,10 @@ export class Store {
       if (current < 40) {
         this.db.exec(SESSION_SCOPES_SQL)
         this.recordVersion(40, now)
+      }
+      if (current < 41) {
+        this.addMissingColumns(ASK_ROUTING_COLUMNS)
+        this.recordVersion(41, now)
       }
     })
   }

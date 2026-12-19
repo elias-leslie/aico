@@ -51,7 +51,13 @@ export interface WebSession {
   /** It has armed waits (on another session, a job...): End can keep them with its check-ins. */
   has_waits: boolean
   /** Open owner asks from this session; a blocking one means it needs the owner. */
-  asks: { id: string; question: string; blocking: boolean; created_at: number }[]
+  asks: {
+    id: string
+    question: string
+    blocking: boolean
+    created_at: number
+    owner_only?: boolean
+  }[]
   is_legacy: false
   source: 'tether'
   origin: string | null
@@ -85,6 +91,8 @@ export interface WebSession {
    * when there is nothing to show. */
   model_switch: ModelSwitch | null
   /** Multi-user hub attribution: who started this session, when recorded. */
+  visibility?: SessionDescriptor['visibility']
+  needs_you_inbox?: 'personal' | 'team' | 'unassigned' | 'hidden'
   owner_email?: string | null
   owner_name?: string | null
 }
@@ -241,6 +249,7 @@ export function fromTether(
       id: ask.id,
       question: ask.question,
       blocking: ask.blocking === true,
+      ...(ask.owner_only && { owner_only: true }),
       created_at: ask.createdAt,
     })),
     is_legacy: false,
@@ -265,6 +274,7 @@ export function fromTether(
         ? { state: descriptor.peer.state, since: descriptor.peer.since }
         : null,
     model_switch: modelSwitchOf((descriptor as { modelSwitch?: unknown }).modelSwitch),
+    ...(descriptor.visibility && { visibility: descriptor.visibility }),
     ...(owner ? { owner_email: owner.email, owner_name: owner.name } : {}),
     ...(owner?.machineScoped && { machine_scoped: true }),
   }

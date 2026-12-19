@@ -203,8 +203,10 @@ export function subscribeSeen(listener: () => void): () => void {
 export function seenAtOf(
   session: { id: string; seen_at?: number | null },
   local: Readonly<Record<string, number>>,
+  account?: string | null,
 ): number {
-  return Math.max(local[session.id] ?? 0, session.seen_at ?? 0)
+  const key = account ? `${account}:${session.id}` : session.id
+  return Math.max(local[key] ?? 0, session.seen_at ?? 0)
 }
 
 /** Tell the server too, so the owner's other devices count them as opened.
@@ -219,10 +221,14 @@ export function shareSeen(ids: readonly string[]): void {
 }
 
 /** Record that the owner has these sessions open now. */
-export function markSeen(ids: readonly string[], now = Date.now()): void {
+export function markSeen(
+  ids: readonly string[],
+  now = Date.now(),
+  account?: string | null,
+): void {
   if (!ids.length) return
   const next: SeenMap = { ...readSeen() }
-  for (const id of ids) next[id] = now
+  for (const id of ids) next[account ? `${account}:${id}` : id] = now
   const entries = Object.entries(next)
   if (entries.length > SEEN_MAX) {
     entries.sort((a, b) => b[1] - a[1])

@@ -41,7 +41,7 @@ function show(role: 'owner' | 'collaborator') {
       taps: [{ id: 'secret', title: 'Private grant' }],
     })
     client.setQueryData(
-      ['owner-asks'],
+      ['asks', 'personal', 'owner', null],
       [{ id: 'secret', question: 'Private question', state: 'open' }],
     )
   }
@@ -51,6 +51,8 @@ function show(role: 'owner' | 'collaborator') {
     if (url === '/api/auth/session')
       return Response.json({ enabled: true, role })
     if (url === '/api/team/requests') return Response.json({ requests })
+    if (url === '/api/asks' && role === 'collaborator')
+      return Response.json({ asks: [] })
     if (url === '/api/approvals')
       return Response.json({ state: 'ok', taps: [] })
     return Response.json({}, { status: 503 })
@@ -92,7 +94,7 @@ it('lists each personal request in a room once and never reads owner-only questi
   }
   expect(screen.queryByText(/Private|Answered/)).toBeNull()
   expect(new Set(urls)).toEqual(
-    new Set(['/api/auth/session', '/api/team/requests']),
+    new Set(['/api/auth/session', '/api/team/requests', '/api/asks']),
   )
   client.setQueryData(
     ['team-requests', null, 'collaborator'],
@@ -111,8 +113,14 @@ it('keeps personal Team requests visible when private questions fail', async () 
 
 it('removes stale requests and their count after access is denied', async () => {
   const { client } = show('collaborator')
+  await waitFor(() =>
+    expect(
+      within(screen.getByTestId('needs-you-panel')).getByRole('link', {
+        name: /Check the map/,
+      }),
+    ).toBeVisible(),
+  )
   const page = within(screen.getByTestId('needs-you-panel'))
-  await page.findByRole('link', { name: /Check the map/ })
   vi.mocked(fetch).mockResolvedValueOnce(Response.json({}, { status: 403 }))
   await client.invalidateQueries({ queryKey: ['team-requests'] })
   await page.findByText(/Couldn’t refresh Team requests/)

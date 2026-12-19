@@ -25,6 +25,7 @@ import {
   sendJson,
 } from './http'
 import { createLifecycle, type PaneView, tetherCall } from './lifecycle'
+import type { NeedsYouRouting } from './needs-you-routing'
 import { registerNoteRoutes } from './notes'
 import { registerOwnerBilling } from './owner-billing'
 import { registerPaneFileRoutes } from './pane-files'
@@ -72,6 +73,7 @@ function sessionAuthScope(
 }
 
 export interface ApiDeps {
+  needsYou?: NeedsYouRouting
   sessionViewers?: (user: RequestUser | undefined, sessions: WebSession[]) => Map<string, string[]>
   users?: () => UserDirectory | undefined
   sessionControl?: SessionControl
@@ -209,24 +211,49 @@ export function buildApi(deps: ApiDeps): Router {
   // actions or include the owner's pending decisions in the recipient's sidebar.
   const sessionForViewer = (user: RequestUser | undefined, session: WebSession): WebSession => {
     const temporary = deps.sessionControl?.allows(user, session) === true
-    const input_access = terminalInputAccess(
+    let input_access = terminalInputAccess(
       user,
       session,
       canCollaboratorInteractOnHost(user, session.host, interactiveBoundary),
       temporary,
     )
+    const inbox = deps.needsYou?.session(user, session)
+    const asks =
+      inbox && inbox !== 'personal'
+        ? []
+        : session.asks.filter((ask) => !isCollaborator(user) || !ask.owner_only)
+    const needs_you_inbox =
+      (temporary && inbox !== 'personal') ||
+      (inbox === 'personal' && session.asks.length > 0 && asks.length === 0)
+        ? ('hidden' as const)
+        : inbox
+    if (input_access === 'type' && inbox === 'unassigned') input_access = 'join'
+    const recipient =
+      user?.role === 'owner' && session.owner_email
+        ? deps
+            .users?.()
+            ?.list()
+            .find((person) => person.email === session.owner_email)?.name
+        : null
     return temporary
       ? {
           ...session,
           input_access,
           temporary_join: true,
-          asks: [],
+          asks: needs_you_inbox === 'personal' ? asks : [],
+          needs_you_inbox,
           check_ins: [],
           can_rename: false,
           can_respawn: false,
           can_end: false,
         }
-      : { ...session, input_access }
+      : {
+          ...session,
+          input_access,
+          asks,
+          needs_you_inbox,
+          ...(recipient && { owner_name: recipient }),
+        }
   }
 
   // The sidebar requests panes and sessions together. Share only the pending
@@ -728,13 +755,17 @@ export function buildApi(deps: ApiDeps): Router {
         if (allowed)
           for (const chat of deps.chats.listOpen()) {
             const share = allowed(chat)
-            if (share) items.push(chatSession(chat, [], seen.get(chat.id), share.project_id))
+            if (share)
+              items.push({
+                ...chatSession(chat, [], seen.get(chat.id), share.project_id),
+                needs_you_inbox: 'hidden',
+              })
           }
       } else if (deps.chats) {
         // Only open chats are listed; each summary is built once, with the asks read once.
         const open = deps.chats.listOpen()
         if (open.length > 0) {
-          const asks = await deps.asks.list()
+          const asks = await deps.asks.list({ user: ctx.user })
           for (const chat of open) items.push(chatSession(chat, asks, seen.get(chat.id) ?? 0))
         }
       }
@@ -757,11 +788,14 @@ export function buildApi(deps: ApiDeps): Router {
           const chat = deps.chats.summary(id)
           const share = allowed(chat)
           if (!share) throw new HttpError(403, 'This chat is not shared with you.')
-          return chatSession(chat, [], seen.get(chat.id), share.project_id)
+          return {
+            ...chatSession(chat, [], seen.get(chat.id), share.project_id),
+            needs_you_inbox: 'hidden',
+          }
         }
         return chatSession(
           deps.chats.summary(ctx.params.sessionId),
-          await deps.asks.list(),
+          await deps.asks.list({ user: ctx.user }),
           seen.get(ctx.params.sessionId) ?? 0,
         )
       }
@@ -788,11 +822,24 @@ export function buildApi(deps: ApiDeps): Router {
         throw new HttpError(400, 'ids must be up to 50 session ids')
       const at = Date.now()
       const email = seenEmail(ctx.user)
-      if (email) store.markUserSeen(email, ids as string[], at)
+      let personal = ids as string[]
+      if (deps.needsYou) {
+        const wanted = new Set(personal)
+        const sessions = await displaySessions(ctx.user)
+        personal = sessions
+          .filter(
+            (session) =>
+              wanted.has(session.id) && deps.needsYou?.session(ctx.user, session) === 'personal',
+          )
+          .map((session) => session.id)
+        if (!isCollaborator(ctx.user))
+          personal.push(...(ids as string[]).filter((id) => deps.chats?.has(id)))
+      }
+      if (email) store.markUserSeen(email, personal, at)
       if (!ctx.user?.multiUser || ctx.user.role === 'owner') {
-        store.markSeen(ids as string[], at)
+        store.markSeen(personal, at)
         // Tether's waiting notice: an opened session no longer waits unseen. Best effort.
-        void tether.markSeen(ids as string[]).catch((error) => {
+        void tether.markSeen(personal).catch((error) => {
           console.warn(`[aico-web] seen not passed to Tether: ${(error as Error).message}`)
         })
       }
@@ -816,7 +863,7 @@ export function buildApi(deps: ApiDeps): Router {
         if (name !== undefined) deps.chats.rename(id, name)
         return chatSession(
           deps.chats.summary(id),
-          await deps.asks.list(),
+          await deps.asks.list({ user: ctx.user }),
           store.seenAt().get(id) ?? 0,
         )
       }
@@ -1074,7 +1121,7 @@ export function buildApi(deps: ApiDeps): Router {
   registerFileLocationRoutes(router, { shortcuts: deps.fileShortcuts ?? [], localHostName })
   registerShowRoutes(router, deps.shows)
   registerAskRoutes(router, deps.asks, (ask) => {
-    if (ask.session && deps.chats?.has(ask.session))
+    if (!ask.host && ask.session && deps.chats?.has(ask.session))
       deps.chats.answer(
         ask.session,
         ask.id,

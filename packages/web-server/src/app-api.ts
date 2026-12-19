@@ -29,6 +29,7 @@ import type { MonitorList } from '@aico/shared/monitors'
 import { maskSecrets } from '@aico/shared/secrets'
 import { ago, shortAgo } from '@aico/shared/time'
 import { counted, type ShownRow, type StatusStore } from '@aico/status'
+import { isOwnerOnlyAsk } from '@aico/tether-client/asks'
 import { Pairing, type PairingConfig } from './app-pairing'
 import { AppError, cantBuzz, type Phone, type PhoneRegistry } from './app-phones'
 import { apkPath, currentRelease, releaseDir } from './app-release'
@@ -198,14 +199,28 @@ function askRow(ask: Ask, host: string | null, nowMs: number): Row {
     label: labels[index] + (ask.recommended === index ? ' (recommended)' : ''),
     tier: 'plain',
   }))
-  const direct = choices.length > 0 && !files?.min && !ask.peer && !hidden
-  const notes = [context.join(' · '), preview]
+  const webReview = ask.host && isOwnerOnlyAsk(ask)
+  const direct = choices.length > 0 && !files?.min && !ask.peer && !hidden && !webReview
+  const attribution = ask.attribution
+  const notes = [
+    attribution &&
+      [
+        attribution.recipient,
+        attribution.requestedBy && `From ${attribution.requestedBy}`,
+        attribution.host,
+        attribution.project,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    context.join(' · '),
+    preview,
+  ]
   if (!direct && choices.length) notes.push(choices.map(({ label }) => `• ${label}`).join('\n'))
   let open = 'Open in Aico'
   if (ask.peer) notes.unshift('The other computer is offline. You can answer when it reconnects.')
   else if (files) open = files.min ? 'Add files in Aico' : 'Add files or a note in Aico'
   else if (!ask.origin && !choices.length) open = 'Write a reply in Aico'
-  else if (context.length || ask.origin) open = 'Review details in Aico'
+  else if (context.length || ask.origin || webReview) open = 'Review details in Aico'
   else open = 'Open in Aico to add a note'
   return {
     id: `q:${ask.id}`,
@@ -480,6 +495,7 @@ export class AppApi {
       (stored) =>
         stored.receivedAt >= nowMs - RECENT_MS &&
         stored.notice.push === 'phone' &&
+        !(stored.notice.source === 'aico' && stored.notice.key?.startsWith('ask:')) &&
         !(stored.askId && asked.has(stored.askId)),
     )
       .slice(0, RECENT_MAX)
@@ -549,6 +565,7 @@ export class AppApi {
       if (!asks) throw new AppError(503, "Aico can't read its questions now; nothing was done")
       const ask = asks.find((item) => item.id === id)
       if (!ask) throw new AppError(404, NOT_FOUND)
+      if (ask.host && isOwnerOnlyAsk(ask)) throw new AppError(409, 'Review this question in Aico.')
       const option = ask.options[Number(choice[1])]
       if (
         ask.state !== 'open' ||

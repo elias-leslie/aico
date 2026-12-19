@@ -20,7 +20,9 @@ import {
   snoozedAsks,
   useApprovals,
   useOwnerAsks,
+  useTeamAsks,
 } from '@/lib/hooks/use-asks'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useNeedsYouCounts } from '@/lib/hooks/use-needs-you'
 import {
@@ -28,6 +30,7 @@ import {
   useSessionAttention,
 } from '@/lib/hooks/use-session-attention'
 import { useTeamRequests } from '@/lib/hooks/use-team-requests'
+import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { at, plural } from '@/lib/status'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
@@ -185,10 +188,138 @@ function PriorityRows({
   )
 }
 
+function TeamInbox({ inbox }: { inbox: ReturnType<typeof useTeamAsks> }) {
+  const { sessions } = useTerminalSessions({ includeDetached: true })
+  const [review, setReview] = useState<string | null>(null)
+  const [sent, setSent] = useSentNote()
+  const now = useClock(30_000)
+  const active = inbox.asks.filter((ask) => ask.state === 'open')
+  const team = active.filter((ask) => !ask.unassigned)
+  const unassigned = active.filter((ask) => ask.unassigned)
+  const waiting = sessions.filter(
+    (session) =>
+      session.needs_you_inbox === 'team' &&
+      session.activity === 'blocked' &&
+      !team.some(
+        (ask) =>
+          ask.session === session.id && (ask.host ?? null) === session.host,
+      ),
+  )
+  const cards = (asks: OwnerAsk[]) =>
+    asks.map((ask) => {
+      const key = `${ask.host ?? ''}:${ask.id}`
+      const reviewing = ask.canTakeResponsibility && review === key
+      return (
+        <li key={key} className="lantern-ask">
+          <p className="status-muted break-words">
+            {[
+              ask.attribution?.recipient,
+              ask.attribution?.requestedBy &&
+                `From ${ask.attribution.requestedBy}`,
+              ask.attribution?.host,
+              ask.attribution?.project,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </p>
+          {reviewing ? (
+            <>
+              <Note>Send an answer on your own behalf.</Note>
+              <AskCard
+                ask={ask}
+                now={now}
+                inSession
+                takeResponsibility
+                onSent={setSent}
+              />
+            </>
+          ) : (
+            <>
+              <p className="font-semibold break-words">{askTitle(ask)}</p>
+              {ask.body && (
+                <p className="whitespace-pre-wrap break-words">{ask.body}</p>
+              )}
+            </>
+          )}
+          {ask.canTakeResponsibility && (
+            <button
+              type="button"
+              aria-expanded={!!reviewing}
+              className="lantern-btn small ghost mt-2"
+              onClick={() => setReview(reviewing ? null : key)}
+            >
+              {reviewing ? 'Cancel review' : 'Review and answer'}
+            </button>
+          )}
+        </li>
+      )
+    })
+  return (
+    <AsksState
+      unreachable={false}
+      isLoading={inbox.isLoading}
+      isError={inbox.isError}
+      refetch={inbox.refetch}
+    >
+      <Note>
+        Read-only view of questions and sessions waiting on teammates.
+      </Note>
+      {sent && (
+        <p role="status" className={styles.sent}>
+          {sent}
+        </p>
+      )}
+      {!team.length && !waiting.length ? (
+        <Note>No teammates are waiting.</Note>
+      ) : (
+        <ul className={styles.list} aria-label="Waiting on teammates">
+          {cards(team)}
+          {waiting.map((session) => (
+            <li key={session.id} className="lantern-ask">
+              <p className="status-muted break-words">
+                {[
+                  session.owner_name,
+                  session.host,
+                  session.project_name ?? session.project_id,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+              <p className="font-semibold break-words">
+                {session.name} is waiting
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+      {unassigned.length > 0 && (
+        <details className="mt-3">
+          <summary className="cursor-pointer px-1 py-2">Unassigned</summary>
+          <Note>Questions without a verified recipient.</Note>
+          <ul className={styles.list} aria-label="Unassigned questions">
+            {cards(unassigned)}
+          </ul>
+        </details>
+      )}
+    </AsksState>
+  )
+}
+
 /** Needs you as a standalone page (`/needs-you`): FIDO key taps first, then open asks inline.
  * Answered asks now live in History (`/history?tab=answered`). */
 export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
+  const auth = useAuthSession()
+  return (
+    <NeedsYouInbox key={`${auth.role}:${auth.email ?? ''}`} focus={focus} />
+  )
+}
+
+function NeedsYouInbox({ focus }: { focus: string | null }) {
   const frame = useFrame()
+  const [view, setView] = useState<'personal' | 'team'>('personal')
+  const teamInbox = useTeamAsks(view === 'team')
+  const reviewing = view === 'team' && teamInbox.available
+  const { waitingSessions = [] } = useSessionAttention()
   const team = useTeamRequests()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const grants = useApprovals()
@@ -217,11 +348,10 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
         ?.focus(),
     )
   }
-  const blockedSessions = new Set(
-    waiting.filter((ask) => ask.blocking && ask.session).map((a) => a.session),
-  ).size
+  const blockedSessions = waitingSessions.length
   const priority = <PriorityRows taps={taps} team={team} />
-  const waitingCount = taps.length + team.requests.length + waiting.length
+  const waitingCount =
+    taps.length + team.requests.length + waiting.length + blockedSessions
   const summary =
     waitingCount ||
     ((known || team.teamOnly) &&
@@ -254,11 +384,13 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           >
             Needs you
           </h1>
-          <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
-            {summary}
-          </span>
+          {!reviewing && (
+            <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
+              {summary}
+            </span>
+          )}
         </div>
-        {!team.teamOnly && (
+        {!reviewing && !team.teamOnly && !team.isCollaborator && (
           <Link
             href="/history?tab=answered"
             className="lantern-btn ghost small"
@@ -272,7 +404,39 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           </Link>
         )}
       </div>
-      {viewing && !team.teamOnly && (
+      {teamInbox.available && (
+        <div
+          className="flex gap-2 px-4 pb-2"
+          role="group"
+          aria-label="Inbox view"
+        >
+          <button
+            type="button"
+            aria-pressed={!reviewing}
+            className={`lantern-btn small ${reviewing ? 'ghost' : ''}`}
+            onClick={() => setView('personal')}
+          >
+            Personal
+          </button>
+          <button
+            type="button"
+            aria-pressed={reviewing}
+            className={`lantern-btn small ${reviewing ? '' : 'ghost'}`}
+            onClick={() => {
+              setViewing(null)
+              setView('team')
+            }}
+          >
+            Team
+          </button>
+        </div>
+      )}
+      {reviewing && (
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+          <TeamInbox inbox={teamInbox} />
+        </div>
+      )}
+      {!reviewing && viewing && !team.teamOnly && (
         <AttachedFileView
           file={viewing.file}
           question={viewing.question}
@@ -280,7 +444,7 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
         />
       )}
       <div
-        hidden={viewing !== null && !team.teamOnly}
+        hidden={reviewing || (viewing !== null && !team.teamOnly)}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-2 pb-4"
       >
         <div className="mb-2.5 empty:hidden">
@@ -291,17 +455,19 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
         {sent && !team.teamOnly && (
           <p role="status" className={`mb-2.5 ${styles.sent}`}>
             {sent}{' '}
-            <Link
-              href="/history?tab=answered"
-              className="lantern-btn ghost small"
-              onClick={(event) => {
-                if (!frame) return
-                event.preventDefault()
-                frame.open('/history?tab=answered')
-              }}
-            >
-              See in History
-            </Link>
+            {!team.isCollaborator && (
+              <Link
+                href="/history?tab=answered"
+                className="lantern-btn ghost small"
+                onClick={(event) => {
+                  if (!frame) return
+                  event.preventDefault()
+                  frame.open('/history?tab=answered')
+                }}
+              >
+                See in History
+              </Link>
+            )}
           </p>
         )}
         <AsksState
@@ -320,7 +486,7 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
             !grants.failed &&
             !grants.isLoading && (
               <Note>
-                {team.teamOnly
+                {team.isCollaborator || team.teamOnly
                   ? 'Nothing waiting for you.'
                   : sent
                     ? 'Nothing else waiting.'
@@ -330,6 +496,13 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           ) : (
             <ul className="flex flex-col gap-2.5" aria-label="Needs you items">
               {priority}
+              {waitingSessions.map((session) => (
+                <li key={session.id} className="lantern-ask">
+                  <Link href={`/?session=${encodeURIComponent(session.id)}`}>
+                    {session.name} is waiting
+                  </Link>
+                </li>
+              ))}
               {waiting.map((ask) => (
                 <AskCard
                   key={ask.id}
@@ -398,6 +571,7 @@ export function NeedsYouSection({
   onListVisibleChange?: (visible: boolean) => void
 } & Partial<WaitingSessions>) {
   const team = useTeamRequests()
+  const auth = useAuthSession()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const attention = useSessionAttention()
   const waitingSessions = useMemo(
@@ -526,6 +700,20 @@ export function NeedsYouSection({
           />
         )}
       </AsksState>
+      {auth.status === 'ready' && !auth.isCollaborator && (
+        <Link
+          href="/needs-you"
+          className="lantern-btn ghost small"
+          onClick={(event) => {
+            closePopover?.()
+            if (!frame) return
+            event.preventDefault()
+            frame.open('/needs-you')
+          }}
+        >
+          Open inbox
+        </Link>
+      )}
     </>
   )
 

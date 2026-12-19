@@ -2,8 +2,9 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback } from 'react'
-import { apiFetch } from '../api-fetch'
+import { apiFetch, isPermanentRefusal } from '../api-fetch'
 import type { CoordinatorFields } from '../utils/coordinator-badge'
+import { useAuthSession } from './use-auth-session'
 
 /**
  * A session as the web app lists it (the server's session response, used by
@@ -90,6 +91,8 @@ export interface TerminalSession extends CoordinatorFields {
   /** The web app pane this session belongs to, if any. */
   pane_id?: string | null
   /** Tether's agent state (tether docs/agent-state.md). */
+  needs_you_inbox?: 'personal' | 'team' | 'unassigned' | 'hidden'
+  owner_name?: string | null
   activity?: 'working' | 'idle' | 'blocked' | 'unknown'
   activity_previous?: 'working' | 'idle' | 'blocked' | 'unknown'
   /** When the activity began (ms since the epoch). */
@@ -183,7 +186,12 @@ const resetAllSessions = () =>
 /** Query keys shared across session and pane hooks. */
 export const ACTIVE_PANES_QUERY_KEY = ['terminal-panes'] as const
 export const DETACHED_PANES_QUERY_KEY = ['terminal-detached-panes'] as const
-export const SESSIONS_QUERY_KEY = ['terminal-sessions'] as const
+const SESSIONS_QUERY_KEY = ['terminal-sessions'] as const
+
+export function useSessionsQueryKey() {
+  const { email, role } = useAuthSession()
+  return [...SESSIONS_QUERY_KEY, role, email] as const
+}
 
 export const invalidatePanesAndSessions = (
   queryClient: ReturnType<typeof useQueryClient>,
@@ -199,13 +207,16 @@ export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
 
+  const auth = useAuthSession()
+  const sessionsKey = useSessionsQueryKey()
   const {
     data: sessions = [],
     isLoading,
     isError,
     error,
   } = useQuery({
-    queryKey: SESSIONS_QUERY_KEY,
+    queryKey: sessionsKey,
+    enabled: auth.status === 'ready',
     queryFn: fetchSessions,
     // Agent state (needs you, working, ...) changes without any web app
     // action, so keep the list fresh while the app is open.
@@ -227,7 +238,7 @@ export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
     onSuccess: (_result, { sessionId }) => {
       // Unlisted at once: until the refetch lands, the ended session would
       // still be found as the one this browser had open and shown again.
-      queryClient.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (old) =>
+      queryClient.setQueryData<TerminalSession[]>(sessionsKey, (old) =>
         old?.filter((session) => session.id !== sessionId),
       )
       invalidatePanesAndSessions(queryClient)
@@ -238,9 +249,9 @@ export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
 
   const resetMutation = useMutation({
     mutationFn: resetSession,
-    onMutate: () => queryClient.cancelQueries({ queryKey: SESSIONS_QUERY_KEY }),
+    onMutate: () => queryClient.cancelQueries({ queryKey: sessionsKey }),
     onSuccess: (newSession, oldSessionId) => {
-      queryClient.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (old) =>
+      queryClient.setQueryData<TerminalSession[]>(sessionsKey, (old) =>
         old
           ? [...old.filter((s) => s.id !== oldSessionId), newSession]
           : [newSession],
@@ -277,7 +288,8 @@ export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
   )
 
   return {
-    sessions,
+    sessions:
+      auth.status === 'ready' && !isPermanentRefusal(error) ? sessions : [],
     update,
     remove,
     reset,

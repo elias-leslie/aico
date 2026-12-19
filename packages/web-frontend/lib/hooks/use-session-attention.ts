@@ -14,6 +14,7 @@ import {
 import { type AskCounts, NO_ASKS } from '../frame/triage'
 import type { PaneSlot, TerminalSlot } from '../utils/slot'
 import { getSlotSessionId, isPaneSlot } from '../utils/slot'
+import { useAuthSession } from './use-auth-session'
 import { useClock } from './use-clock'
 import {
   type TerminalSession,
@@ -50,6 +51,7 @@ export interface SessionAttention {
   /** Sessions waiting on the owner with no open question of their own: the
    * ones Needs you lists as sessions (a question is listed as itself). */
   waitingNoAsk: number
+  waitingSessions?: TerminalSession[]
 }
 
 const NO_SESSIONS: TerminalSession[] = []
@@ -62,25 +64,33 @@ export function useSessionAttention(): SessionAttention {
     seenSnapshot,
     () => EMPTY_SEEN,
   )
+  const { email, multiUser } = useAuthSession()
+  const account = multiUser ? email : null
   const now = useClock(AGE_TICK_MS)
   return useMemo(() => {
     const byId = new Map<string, Attention>()
     const bySessionId = new Map<string, TerminalSession>()
     const byPane = new Map<string, TerminalSession[]>()
     let needsYouCount = 0
-    let waitingNoAsk = 0
+    const waitingSessions: TerminalSession[] = []
     for (const s of sessions) {
-      const item = attentionOf(s, seenAtOf(s, seen), now)
-      byId.set(s.id, item)
+      const item = attentionOf(s, seenAtOf(s, seen, account), now)
+      const personal = !s.needs_you_inbox || s.needs_you_inbox === 'personal'
+      byId.set(
+        s.id,
+        !personal && item.group === 'needs-you'
+          ? { ...item, group: 'idle' }
+          : item,
+      )
       bySessionId.set(s.id, s)
       if (s.pane_id) {
         const list = byPane.get(s.pane_id)
         if (list) list.push(s)
         else byPane.set(s.pane_id, [s])
       }
-      if (item.group === 'needs-you') {
+      if (personal && item.group === 'needs-you') {
         needsYouCount++
-        if (!s.asks?.length) waitingNoAsk++
+        if (!s.asks?.length) waitingSessions.push(s)
       }
     }
     return {
@@ -100,9 +110,10 @@ export function useSessionAttention(): SessionAttention {
         return counts
       },
       needsYouCount,
-      waitingNoAsk,
+      waitingNoAsk: waitingSessions.length,
+      waitingSessions,
     }
-  }, [sessions, seen, now])
+  }, [sessions, seen, now, account])
 }
 
 /**
@@ -112,14 +123,17 @@ export function useSessionAttention(): SessionAttention {
 export function useMarkActiveSeen(activeSessionId: string | null): void {
   const sessions =
     useTerminalSessions({ includeDetached: true }).sessions ?? NO_SESSIONS
+  const { email, multiUser } = useAuthSession()
+  const account = multiUser ? email : null
   const active = sessions.find((s) => s.id === activeSessionId)
   const paneSessions = useMemo(
     () =>
       active
         ? sessions.filter(
             (s) =>
-              s.id === active.id ||
-              (active.pane_id && s.pane_id === active.pane_id),
+              (!s.needs_you_inbox || s.needs_you_inbox === 'personal') &&
+              (s.id === active.id ||
+                (active.pane_id && s.pane_id === active.pane_id)),
           )
         : [],
     [sessions, active],
@@ -131,7 +145,7 @@ export function useMarkActiveSeen(activeSessionId: string | null): void {
     if (!ids) return
     const mark = () => {
       if (document.visibilityState !== 'visible') return
-      markSeen(ids.split(','))
+      markSeen(ids.split(','), Date.now(), account)
       // An agent's browser looking at a session is not the owner seeing it:
       // other devices and Tether's waiting notice only hear a real view.
       if (!isAutomatedBrowser(navigator)) shareSeen(ids.split(','))
@@ -139,7 +153,7 @@ export function useMarkActiveSeen(activeSessionId: string | null): void {
     mark()
     document.addEventListener('visibilitychange', mark)
     return () => document.removeEventListener('visibilitychange', mark)
-  }, [ids, stamps])
+  }, [ids, stamps, account])
 }
 
 /** The tab/app title says when anything waits on the owner: `Aico · 1 needs

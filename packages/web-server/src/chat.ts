@@ -117,9 +117,9 @@ export function registerChatRoutes(
     if (!allowed) throw new HttpError(403, 'This chat is not shared with you.')
     return allowed
   }
-  const withQuestions = (chat: ReturnType<ChatSessions['get']>) => {
+  const withQuestions = (chat: ReturnType<ChatSessions['get']>, user?: RequestContext['user']) => {
     const { id } = chat
-    const snapshot = asks.snapshot()
+    const snapshot = asks.snapshot(user)
     const questions = chatQuestions(snapshot.asks, id)
     return {
       ...chat,
@@ -191,7 +191,7 @@ export function registerChatRoutes(
           return sharedChatView(chat)
         }
         void asks.list().catch(() => {})
-        return withQuestions(chats.get(ctx.params.id))
+        return withQuestions(chats.get(ctx.params.id), ctx.user)
       }),
     { collaborator: true },
   )
@@ -288,7 +288,7 @@ export function registerChatRoutes(
   router.on('POST', '/api/chat/:id/answer', async (ctx) =>
     handle(async () => {
       const body = objectBody(await ctx.body())
-      const question = withQuestions(chats.get(ctx.params.id)).questions.find(
+      const question = withQuestions(chats.get(ctx.params.id), ctx.user).questions.find(
         (ask) => ask.id === body.ask,
       )
       if (!question) throw new HttpError(409, 'That question is no longer waiting for an answer.')
@@ -306,10 +306,14 @@ export function registerChatRoutes(
       }
       const attachments = chatAttachmentIds(body.attachments, captures)
       // A question that wants files takes the captures as its answer's files too.
-      await asks.answer(question.id, {
-        ...reply,
-        ...(question.wantsFiles && attachments.length && { files: attachments }),
-      })
+      await asks.answer(
+        question.id,
+        {
+          ...reply,
+          ...(question.wantsFiles && attachments.length && { files: attachments }),
+        },
+        ctx.user,
+      )
       chats.answer(
         ctx.params.id,
         question.id,
@@ -318,9 +322,9 @@ export function registerChatRoutes(
         attachments,
         typeof body.option !== 'number',
       )
-      await asks.act(question.id, 'done')
+      await asks.act(question.id, 'done', undefined, ctx.user)
       chats.changed(ctx.params.id)
-      return withQuestions(chats.get(ctx.params.id))
+      return withQuestions(chats.get(ctx.params.id), ctx.user)
     }),
   )
   router.on(
@@ -358,7 +362,7 @@ export function registerChatRoutes(
           try {
             const chat = chats.get(ctx.params.id)
             if (allowed && !allowed(chat)) return revoke()
-            const data = allowed ? sharedChatView(chat) : withQuestions(chat)
+            const data = allowed ? sharedChatView(chat) : withQuestions(chat, ctx.user)
             res.write(`data: ${JSON.stringify(data)}\n\n`)
           } catch {
             if (!res.destroyed) res.end()

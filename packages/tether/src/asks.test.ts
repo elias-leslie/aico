@@ -103,7 +103,12 @@ beforeEach(async () => {
       write: (feed) => feeds.push(feed),
       nameOf: (id) => (id === '0123abcd' ? 'Disk merge' : null),
       origin: 'https://aico.example',
+      covers: (scope) => scope?.visibility !== 'collaborator',
     },
+    scopeOf: (id) =>
+      id === 'abc00001'
+        ? { ownerEmail: 'teammate@example.test', projectId: 'shared', visibility: 'collaborator' }
+        : null,
     now: () => clock,
   })
   server = createServer((req, res) => {
@@ -881,5 +886,43 @@ describe('asks from ended lanes', () => {
         note: `Owner answered ask ${id} (asked by ended session "Disk merge" (${LANE})) "Go?": "Yes" (full: tether ask get ${id}; when handled: tether ask done ${id})`,
       },
     ])
+  })
+})
+
+it('stamps the asking session and preserves the owner-only marker and answer attribution', async () => {
+  const post = (suffix: string, body: object) =>
+    fetch(base + '/v1/asks' + suffix, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  const draft = { session: 'abc00001', question: 'Review this?', blocking: true }
+  expect(
+    (await post('', { ...draft, sessionScope: { ownerEmail: 'made-up@example.test' } })).status,
+  ).toBe(400)
+  const created = (await (await post('', draft)).json()) as Ask
+  expect(created.sessionScope).toEqual({
+    ownerEmail: 'teammate@example.test',
+    projectId: 'shared',
+    visibility: 'collaborator',
+  })
+  expect(feeds.at(-1)?.open).toBe(0)
+  await post('', { ...draft, audience: 'owner' })
+  await post('', draft)
+  const updated = (await (await fetch(base + '/v1/asks/' + created.id)).json()) as Ask
+  expect(updated.owner_only).toBe(true)
+  for (const action of ['answer', 'done', 'withdraw'])
+    expect(
+      (await post('/' + created.id + '/' + action + '?routineOnly=1', { text: 'Refused' })).status,
+    ).toBe(404)
+  const answered = await (
+    await post('/' + created.id + '/answer', { text: 'Approved', answeredBy: 'Owner Name' })
+  ).json()
+  expect(answered).toMatchObject({ answeredBy: 'Owner Name' })
+  expect(
+    (await post('/' + created.id + '/answer?openOnly=1', { text: 'Already answered' })).status,
+  ).toBe(409)
+  expect(await (await fetch(base + '/v1/asks/' + created.id)).json()).toMatchObject({
+    answeredBy: 'Owner Name',
   })
 })

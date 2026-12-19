@@ -8,6 +8,7 @@ import { Hub } from '@aico/fleet/hub/hub'
 import { IdleOff, releaseStatusWriter, statusWriter } from '@aico/fleet/hub/idle-off'
 import { LOCAL_HOST, localRootFate, Placement } from '@aico/fleet/hub/placement'
 import { installedRelease, NOTHING_TO_SEND } from '@aico/fleet/hub/update'
+import { readUsersConfigSummary } from '@aico/fleet/logins-scope'
 import { FleetService } from '@aico/fleet/service'
 import {
   AgentStatePoller,
@@ -19,6 +20,7 @@ import {
   claimLauncher,
   getRootRequest,
   getSessionEntry,
+  getSessionScope,
   getWidget,
   isRetiredSessionId,
   listSessions,
@@ -224,6 +226,8 @@ function createContext(
         return row ? displayTitle(row) : null
       },
       origin: aicoOrigin(env.TETHER_AICO_URL),
+      covers: (scope: import('@aico/tether-client/asks').AskSessionScope | null) =>
+        ownerWaiting(env, scope),
     },
     waiting: undefined as WaitingNotices | undefined,
     hub: undefined as Hub | undefined,
@@ -454,6 +458,24 @@ function createPlacement(
   })
 }
 
+function ownerWaiting(
+  env: NodeJS.ProcessEnv,
+  scope: { host?: string; ownerEmail?: string | null; visibility?: string } | null,
+): boolean {
+  if (scope?.visibility === 'collaborator') return false
+  const directory = readUsersConfigSummary(env)
+  if (directory?.malformed) return false
+  if (
+    scope?.host &&
+    directory?.dedicatedHosts &&
+    Object.hasOwn(directory.dedicatedHosts, scope.host)
+  )
+    return false
+  if (!scope?.ownerEmail) return !scope?.host
+  const owner = directory?.users.find((user) => user.role === 'owner')
+  return owner?.email === scope.ownerEmail
+}
+
 /** The owner's waiting notice: only the Tether that knows where Aico is. */
 function startWaitingNotices(
   context: DaemonContext,
@@ -468,7 +490,19 @@ function startWaitingNotices(
           origin: aicoUrl,
           confirmMs: resolveWaitingConfig(env).confirmMs,
           // A host with its own Aico (a standby hub) tells its own owner about its sessions.
-          covers: (host) => !host || !hosts?.peerView(host)?.entry.sync,
+          covers: (session) => {
+            const entry = session.host ? hosts?.peerView(session.host)?.entry : null
+            const scope = session.host ? null : getSessionScope(session.id)
+            return (
+              !entry?.sync &&
+              !entry?.peerHub &&
+              ownerWaiting(env, {
+                host: session.host,
+                visibility: session.visibility,
+                ownerEmail: scope?.ownerEmail,
+              })
+            )
+          },
           tools: () => store.listTools(),
           send: (notice) =>
             postAicoNotice(env, '/api/notices', notice, `waiting_notice key=${notice.key}`),

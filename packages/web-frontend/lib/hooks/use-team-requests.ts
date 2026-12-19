@@ -21,7 +21,8 @@ export function useTeamRequests() {
     enabled && !isPermanentRefusal(query.error) ? query.data : undefined
   return {
     requests: data ?? [],
-    teamOnly: !enabled || auth.isCollaborator,
+    teamOnly: !enabled,
+    isCollaborator: auth.isCollaborator,
     known: data !== undefined && !query.isError,
     failed: query.isError || auth.status === 'failed',
     refetch: enabled ? query.refetch : retryAuthSession,

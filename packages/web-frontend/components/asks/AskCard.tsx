@@ -10,6 +10,7 @@ import {
   type OwnerAsk,
   useAskReply,
 } from '@/lib/hooks/use-asks'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { canSnoozeAsk, formatSnoozeRemaining } from '@/lib/snooze'
@@ -43,6 +44,7 @@ export function AskCard({
   onOpenFile,
   inSession = false,
   compact = false,
+  takeResponsibility = false,
 }: {
   ask: OwnerAsk
   now: number
@@ -55,7 +57,9 @@ export function AskCard({
   inSession?: boolean
   /** In the side's list: the question's text folds to a few lines. */
   compact?: boolean
+  takeResponsibility?: boolean
 }) {
+  const { isCollaborator } = useAuthSession()
   const asker = useAsker(ask)
   const nameOf = useSessionName()
   const { sessions } = useTerminalSessions({ includeDetached: true })
@@ -72,15 +76,23 @@ export function AskCard({
   const [note, setNote] = useState('')
   const hasOptions = ask.options.length > 0
   const files = useAskFiles(ask)
+  const savedFiles = takeResponsibility ? [] : files.saved
+  const enough = takeResponsibility ? !files.wants?.min : files.enough
   const wantsFiles = files.wants !== null
   // The card leaves the list once the answer is saved, so the drawer says it.
   const send = useCallback(
     (answer: AskReply, said: string) =>
       reply
-        .mutateAsync({ id: ask.id, reply: answer })
+        .mutateAsync({
+          id: ask.id,
+          reply:
+            takeResponsibility && answer.kind === 'answer'
+              ? { ...answer, takeResponsibility }
+              : answer,
+        })
         .then(({ ask: saved }) => {
           // Sent: the files are the agent's now, not a draft.
-          dropAskCaptureQueue(ask.id)
+          if (!takeResponsibility) dropAskCaptureQueue(ask.id)
           if (answer.kind === 'dismiss') {
             onSent?.(`Dismissed “${asker.name}”.`)
             return
@@ -92,7 +104,7 @@ export function AskCard({
         .catch(() => {
           // reply.error shows under the card; saved files stay saved.
         }),
-    [ask.id, asker.name, nameOf, onSent, reply],
+    [ask.id, asker.name, nameOf, onSent, reply, takeResponsibility],
   )
   const noteText = note.trim()
   const said = choice !== null || noteText.length > 0
@@ -107,19 +119,19 @@ export function AskCard({
   const canSend =
     !away &&
     !reply.isPending &&
-    files.waiting === 0 &&
-    (wantsFiles ? files.enough && (said || files.saved.length > 0) : said)
+    (takeResponsibility || files.waiting === 0) &&
+    (wantsFiles ? enough && (said || savedFiles.length > 0) : said)
   const sendLabel =
-    files.waiting > 0
+    !takeResponsibility && files.waiting > 0
       ? `Waiting for ${files.waiting} upload${files.waiting === 1 ? '' : 's'}`
-      : files.wants && !files.enough
-        ? addMoreText(files.wants, files.saved.length)
+      : files.wants && !enough
+        ? addMoreText(files.wants, savedFiles.length)
         : 'Send'
 
   const submit = () => {
     if (!canSend) return
     const picked = choice !== null ? ask.options[choice] : undefined
-    const ids = files.saved.map((item) => item.capture?.id as string)
+    const ids = savedFiles.map((item) => item.capture?.id as string)
     send(
       {
         kind: 'answer',
@@ -213,7 +225,15 @@ export function AskCard({
       {hasOptions && (
         <AskChoices ask={ask} choice={choice} onChoose={setChoice} />
       )}
-      {wantsFiles && <AskFilesBlock files={files} disabled={reply.isPending} />}
+      {wantsFiles &&
+        (isCollaborator || takeResponsibility ? (
+          <p className="status-muted">
+            This question requests files. You can reply without optional files
+            or choose Not now.
+          </p>
+        ) : (
+          <AskFilesBlock files={files} disabled={reply.isPending} />
+        ))}
       {route && (
         <p
           data-testid="answer-route"
@@ -247,7 +267,7 @@ export function AskCard({
         waitTitle={waitTitle}
         onOpenSession={onOpenSession}
         onSend={send}
-        showDismiss={inSession}
+        showDismiss={inSession && !takeResponsibility}
       />
       {reply.isError && (
         <p

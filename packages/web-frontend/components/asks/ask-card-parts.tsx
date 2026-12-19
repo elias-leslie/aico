@@ -190,7 +190,11 @@ export function AskHead({
             <span style={{ color: 'var(--bone)' }}>{asker.name}</span>
             {' · asked '}
             {ago(ask.createdAt, now)}
-            {ask.host ? ` · on ${sessionHostLabel(ask.host)}` : ''}
+            {ask.attribution
+              ? ` · ${[ask.attribution.recipient, ask.attribution.requestedBy && `From ${ask.attribution.requestedBy}`, sessionHostLabel(ask.attribution.host), ask.attribution.project].filter(Boolean).join(' · ')}`
+              : ask.host
+                ? ` · on ${sessionHostLabel(ask.host)}`
+                : ''}
           </span>
           {metaAction}
         </Meta>

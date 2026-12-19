@@ -1,5 +1,5 @@
 import { agentName } from '@aico/shared/agent-name'
-import type { TetherClient } from '@aico/tether-client'
+import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerAgentCoordination } from './agent-coordination'
 import { registerGrantRoutes } from './grants'
@@ -22,7 +22,7 @@ afterEach(async () => {
 })
 
 async function fixture(guest?: GuestTeamClient) {
-  const sessions = {
+  const sessions: Record<typeof owner | typeof agent | typeof otherAgent, SessionDescriptor> = {
     [owner]: {
       ...descriptor({
         id: owner,

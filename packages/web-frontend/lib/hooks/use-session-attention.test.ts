@@ -1,5 +1,6 @@
-import { renderHook } from '@testing-library/react'
+import { act, renderHook } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
+import { markSeen } from '../attention'
 import type { PaneSlot } from '../utils/slot'
 import { useSessionAttention } from './use-session-attention'
 import type { TerminalSession } from './use-terminal-sessions'
@@ -21,6 +22,12 @@ const openedElsewhere = {
   activity_at: Date.now() - 60_000,
   seen_at: Date.now() - 30_000,
 } as unknown as TerminalSession
+
+const viewer = vi.hoisted(() => ({
+  email: null as string | null,
+  multiUser: false,
+}))
+vi.mock('./use-auth-session', () => ({ useAuthSession: () => viewer }))
 
 vi.mock('./use-terminal-sessions', () => ({
   useTerminalSessions: (options?: { includeDetached?: boolean }) => ({
@@ -51,4 +58,27 @@ describe('useSessionAttention', () => {
     } as unknown as PaneSlot
     expect(result.current.forSlot(slot)?.group).toBe('idle')
   })
+})
+
+it('counts only personal waits and keeps seen marks scoped to the viewer', () => {
+  viewer.multiUser = true
+  viewer.email = 'first@example.test'
+  detachedSession.needs_you_inbox = 'team'
+  const { result, rerender, unmount } = renderHook(() => useSessionAttention())
+  try {
+    expect(result.current.waitingNoAsk).toBe(0)
+    detachedSession.needs_you_inbox = 'personal'
+    rerender()
+    expect(result.current.waitingNoAsk).toBe(1)
+    act(() => markSeen([detachedSession.id], Date.now(), viewer.email))
+    expect(result.current.waitingNoAsk).toBe(0)
+    viewer.email = 'second@example.test'
+    rerender()
+    expect(result.current.waitingNoAsk).toBe(1)
+  } finally {
+    unmount()
+    viewer.multiUser = false
+    viewer.email = null
+    delete detachedSession.needs_you_inbox
+  }
 })

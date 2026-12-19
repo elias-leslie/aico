@@ -13,6 +13,9 @@ import {
 } from './use-terminal-panes'
 import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
+vi.mock('./use-auth-session', () => ({
+  useAuthSession: () => ({ status: 'ready', role: 'owner', email: null }),
+}))
 vi.mock('../api-fetch', () => ({ apiFetch: vi.fn() }))
 
 /** The server, by request: `GET /api/panes`, `POST /api/panes`, ... */
@@ -108,7 +111,7 @@ describe('useTerminalPanes', () => {
     })
     queryClient.setQueryData(['terminal-panes'], paneList([]))
     queryClient.setQueryData(['terminal-detached-panes'], paneList([]))
-    queryClient.setQueryData(['terminal-sessions'], [])
+    queryClient.setQueryData(['terminal-sessions', 'owner', null], [])
     serve('POST /api/panes', async () => detachedPane)
 
     const { result } = renderHook(() => useTerminalPanes(), {
@@ -142,7 +145,11 @@ describe('useTerminalPanes', () => {
       ).toEqual([detachedPane])
       expect(
         queryClient
-          .getQueryData<Array<{ id: string }>>(['terminal-sessions'])
+          .getQueryData<Array<{ id: string }>>([
+            'terminal-sessions',
+            'owner',
+            null,
+          ])
           ?.map((session) => session.id),
       ).toEqual(['session-a'])
     })
