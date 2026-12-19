@@ -10,8 +10,15 @@ unit=cloudflared-aico.service
 count_file="${AICO_DATA_DIR:-$HOME/.local/state/aico}/standby-address.count"
 # In a row before the standby steps back, so a workstation still starting isn't handed the phone.
 checks_up="${AICO_STANDBY_ADDRESS_CHECKS:-2}"
+# Re-probe /health once after /ready passes to ride out a brief web restart inside timeout 15 (3+3+3+2+3=14s).
+retry_delay="${AICO_STANDBY_ADDRESS_RETRY_DELAY:-2}"
+if [[ ! "$retry_delay" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  retry_delay=2
+fi
 # The app shell can still serve HTML when Tether cannot run sessions.
-probe='curl -fsS -m3 127.0.0.1:20299/ready | grep -q "\"readyConnections\":[1-9]" && curl -fsS -m3 -o /dev/null 127.0.0.1:3002/health'
+ready_check='curl -fsS -m3 127.0.0.1:20299/ready | grep -q "\"readyConnections\":[1-9]"'
+health_check='curl -fsS -m3 -o /dev/null 127.0.0.1:3002/health'
+probe="$ready_check && { $health_check || { sleep $retry_delay && $health_check; }; }"
 
 active() { systemctl is-active --quiet "$unit"; }
 change() { sudo -n systemctl --no-ask-password "$1" "$unit"; }
