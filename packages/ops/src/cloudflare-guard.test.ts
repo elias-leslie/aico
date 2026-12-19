@@ -573,6 +573,24 @@ it('keeps the shared site and machine transport without a personal guest browser
   expect(settings.tls.hosts).toContain('aico.summitflow.dev')
 })
 
+it('reads the previous TLS inventory from cache and history after retiring a hostname', async () => {
+  const h = harness()
+  const retired = 'collab-nate-mbp.summitflow.dev'
+  const index = tls.hosts.indexOf('dadbot.summitflow.dev')
+  tls.hosts.splice(index, 0, retired)
+  try {
+    await h.check()
+  } finally {
+    tls.hosts.splice(index, 1)
+  }
+  expect(JSON.parse((await h.invoke('status', '--json')).output).lastGood).toBeTruthy()
+  h.connect.mockClear()
+  expect(JSON.parse((await h.check()).output).complete).toBe(true)
+  expect(h.connect.mock.calls.map(([options]) => options.servername)).toEqual(tls.hosts)
+  const path = join(h.directory, 'history', `${day}.json`)
+  expect((await h.invoke('verify-rollback', '--snapshot', path, '--json')).code).toBe(0)
+})
+
 it('accepts the Access apps and policy links with the owner-only launcher and PVE', async () => {
   const h = harness()
   expect(h.data.apps).toHaveLength(14)

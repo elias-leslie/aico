@@ -10,6 +10,7 @@
     "port": 443,
     "warnDays": 21,
     "criticalDays": 14,
+    "previousHostListDigests": ["93a1e43fedcb8bff71437b2d48eda10c07739afe47f8c6ba11849d79c8fe9f8a"],
     "hosts": [
       "93d7829b261395b2.summitflow.dev",
       "aico.summitflow.dev",

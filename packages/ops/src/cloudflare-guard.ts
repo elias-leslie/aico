@@ -269,11 +269,14 @@ const sections = {
   ),
   tls: matching(
     list(fields({ host: required, validFrom: date, validTo: date, fingerprint: required })),
-    (certificates) =>
-      isDeepStrictEqual(
-        certificates.map((c) => c.host),
-        tls.hosts,
-      ),
+    (certificates) => {
+      // Historical snapshots cover the exact list monitored at capture time.
+      // Only collect() probes live hosts, always using the current list.
+      const hosts = certificates.map((c) => c.host)
+      return (
+        isDeepStrictEqual(hosts, tls.hosts) || tls.previousHostListDigests.includes(digest(hosts))
+      )
+    },
   ),
   rdap: matching(
     fields({ name: required, status: list(required), expires: date }),
