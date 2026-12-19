@@ -836,6 +836,7 @@ describe('routes and command', () => {
     // Only a local open chat, never a CLI run or a prefix match, has an inbox.
     const chatId = id.slice(0, 8)
     const path = `/v1/history/aico-agent/${chatId}`
+    const open = '/v1/history/aico-agent/open'
     const lookup = () => callSocket(socket, 'GET', path)
     expect((await lookup()).status).toBe(404)
     await put(pushed(null, []), chatId)
@@ -843,8 +844,11 @@ describe('routes and command', () => {
     const chat = { title: 'Private', state: 'idle', updatedAt: now }
     await put({ ...pushed(now, []), chat }, chatId)
     expect((await lookup()).body).toEqual({ id: chatId })
+    expect((await callSocket(socket, 'GET', open)).body).toEqual({ ids: [chatId] })
+    expect((await peerRequest(socket, 'GET', open, undefined, 1000)).status).toBe(404)
     expect((await peerRequest(socket, 'GET', path, undefined, 1000)).status).toBe(404)
     await put({ ...pushed(now, []), chat: { ...chat, state: 'ended' } }, chatId)
+    expect((await callSocket(socket, 'GET', open)).body).toEqual({ ids: [] })
     expect((await lookup()).status).toBe(404)
   })
 

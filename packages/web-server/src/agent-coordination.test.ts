@@ -1,3 +1,4 @@
+import { agentName } from '@aico/shared/agent-name'
 import type { TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerAgentCoordination } from './agent-coordination'
@@ -97,6 +98,7 @@ async function fixture(guest?: GuestTeamClient) {
         },
       },
       tether: {
+        listSessions: async () => Object.values(sessions),
         getSession: async (key: string) => sessions[key as keyof typeof sessions],
         request: requests as unknown as TetherClient['request'],
       },
@@ -157,6 +159,20 @@ describe('live agent message links', () => {
       stopped: true,
     })
     await expect(hub.other({ action: 'read' })).rejects.toMatchObject({ status: 403 })
+  })
+
+  it('resolves exact names on the hub and still checks host, owner and approval', async () => {
+    const { incoming, otherOwner, grant } = await fixture()
+    const name = agentName(otherAgent) ?? ''
+    const proposal = { action: 'request', target: name.toLowerCase(), targetHost: otherHost }
+    await expect(incoming({ ...proposal, targetHost: host })).rejects.toMatchObject({ status: 422 })
+    const email = otherOwner.email
+    otherOwner.email = 'another@example.test'
+    await expect(incoming(proposal)).rejects.toMatchObject({ status: 403 })
+    expect(grant).not.toHaveBeenCalled()
+    otherOwner.email = email
+    expect(await incoming(proposal)).toMatchObject({ state: 'pending' })
+    expect(grant.mock.calls[0][0].reason).toContain(name)
   })
 
   it('uses one owner decision for a same-person guest handoff in either direction', async () => {

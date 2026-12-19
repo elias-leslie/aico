@@ -57,6 +57,8 @@ export interface ContextHook {
 }
 
 export interface SessionDescriptor {
+  /** Random agent name, stable for this widget. Absent on shells and older peers. */
+  agentName?: string
   id: string
   ownershipId: string
   generation: string

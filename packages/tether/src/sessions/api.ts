@@ -159,6 +159,11 @@ export function registerHistoryRoutes(router: Router, history: History): void {
       const run = parsePushedRun(params.run ?? '', await readJsonObject(req))
       sendJson(res, 200, { kept: history.record(run) })
     })
+    .add('GET', '/v1/history/aico-agent/open', (req, res) => {
+      if (isPeerRequest(req) || req.headers[FLEET_PEER_HEADER] !== undefined)
+        throw new HttpError(404, 'unknown_session')
+      sendJson(res, 200, { ids: history.openChatIds() })
+    })
     .add('GET', '/v1/history/aico-agent/:run', (req, res, params) => {
       // Owner-only chats are local. Never advertise them as fleet windows.
       const id = params.run ?? ''
@@ -166,7 +171,7 @@ export function registerHistoryRoutes(router: Router, history: History): void {
         isPeerRequest(req) ||
         req.headers[FLEET_PEER_HEADER] !== undefined ||
         !/^[a-f0-9]{8}$/.test(id) ||
-        !history.openChat(id)
+        !history.openChatIds(id).includes(id)
       )
         throw new HttpError(404, 'unknown_session')
       sendJson(res, 200, { id })

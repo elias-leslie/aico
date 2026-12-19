@@ -302,6 +302,41 @@ describe('CLI cutover', () => {
       expect(h.calls).toEqual([])
     }
   })
+  it('discovers active names and passes only their canonical targets to send', async () => {
+    const calls: string[][] = [],
+      output: string[] = []
+    const go = (...args: string[]) =>
+      main(['sessions', ...args], {
+        root,
+        env: {},
+        cwd: temp(),
+        out: (line) => output.push(line),
+        err: (line) => output.push(line),
+        agents: async () => [
+          {
+            id: 'f0000000',
+            tool: 'codex',
+            projectId: 'demo',
+            rootRequestId: 'audit',
+            taskName: 'Approval checks',
+            status: 'running',
+            available: true,
+          },
+        ],
+        execute: async (argv) => {
+          calls.push(argv)
+          return 0
+        },
+      })
+    expect(await go('agents', 'Nova')).toBe(0)
+    expect(output[0]).toContain('Nova f0000000')
+    expect(await go('send', 'nova', 'hi', '--fyi')).toBe(0)
+    expect(calls).toEqual([['aico-hook', 'sessions', 'send', 'f0000000', 'hi', '--fyi']])
+    expect(await go('send', 'Rook', 'hi')).not.toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(await go('send', 'cc:abcdef', 'hi')).toBe(0)
+    expect(calls[1]).toEqual(['aico-hook', 'sessions', 'send', 'cc:abcdef', 'hi'])
+  })
   it('sessions send and wait answer --help themselves', async () => {
     const h = harness()
     await h.go(['sessions', 'send', 'x', '--help'])

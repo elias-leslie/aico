@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { promisify } from 'node:util'
+import { agentGuide } from '@aico/shared/agent-name'
 import type { Database } from '@aico/store'
 import {
   Agent,
@@ -135,6 +136,7 @@ function preludeParts(
   cwd: string,
   contextFiles: { path: string; content: string }[],
   chat = false,
+  id?: string,
 ): PreludePart[] {
   const parts: PreludePart[] = [
     {
@@ -149,7 +151,7 @@ function preludeParts(
       id: 'rule:aico-chat',
       title: 'Chat instructions',
       type: 'rule',
-      text: harness.chat.prompt.join('\n'),
+      text: [...harness.chat.prompt, ...(id ? [agentGuide(id)] : [])].join('\n'),
     })
   for (const { path, content } of contextFiles)
     parts.push({
@@ -339,7 +341,13 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 
     const contextFiles =
       options.contextFiles ?? loadProjectContextFiles({ cwd, agentDir: getAgentDir() })
-    const parts = preludeParts(harness, cwd, contextFiles, Boolean(options.sessionId))
+    const parts = preludeParts(
+      harness,
+      cwd,
+      contextFiles,
+      Boolean(options.sessionId),
+      options.sessionId,
+    )
     const run = {
       id: runId,
       role: rules.role,

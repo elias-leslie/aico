@@ -69,6 +69,12 @@ def test_inventory_refuses_unqualified_or_duplicate_identity(monkeypatch, capsys
     assert json.loads(capsys.readouterr().out)["reason"] == "sessions_receipt_unqualified"
 
 
+def test_inventory_keeps_agent_names_separate_from_titles():
+    item = admin.session_inventory_item(session(agentName="Nova"))
+    assert item["agentName"] == "Nova" and item["title"] == "Personal workspace"
+    assert "agentName" not in admin.session_inventory_item(session(agentName="bad\nvalue"))
+
+
 def test_inventory_redacts_secret_shaped_titles():
     assert admin.session_inventory_item(session(displayTitle="secret=fixture-value"))["title"] == "[redacted]"
 

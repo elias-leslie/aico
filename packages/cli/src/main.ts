@@ -11,6 +11,7 @@ import { registryProjects } from '@aico/tasks'
 import { withOwnWidget } from '@aico/tether-client/own-session'
 import config from '../data/cli.json' with { type: 'json' }
 import usage from '../data/usage.json' with { type: 'json' }
+import { agentTarget, directory, listAgents, namedTarget } from './agents'
 import { coordinate } from './coordinate'
 import {
   catalog,
@@ -151,6 +152,7 @@ export interface Options {
   out?: (line: string) => void
   err?: (line: string) => void
   fetcher?: typeof fetch
+  agents?: typeof directory
   ownEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv
 }
 const json = (value: unknown) =>
@@ -825,8 +827,10 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     const beforeDashes = scanned.includes('--') ? scanned.slice(0, scanned.indexOf('--')) : scanned
     if (beforeDashes.slice(1).some((word) => ['--help', '-h'].includes(word))) {
       // wait has help per kind and send explains TO; the rest are one line of the sessions help.
-      if (verb === 'sessions' && rest[0] === 'send')
+      if (verb === 'sessions' && rest[0] === 'send') {
+        out('Use a name from st sessions agents, or NAME@HOST to distinguish machines.')
         return execute(['aico-hook', 'sessions', 'send', '--help'], env)
+      }
       if (verb === 'sessions' && rest[0] !== 'wait') return main(['sessions', '--help'], options)
       if (!OWN_SUBCOMMAND_HELP.has(verb) && (NATIVE.has(verb) || ALIASES[verb] || aicoOnly))
         return delegate([ALIASES[verb]?.[0] ?? verb, '--help'])
@@ -858,6 +862,19 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
         ST_EXTENSION_CONTEXT: json(commandContext(cli)),
       })
     if (verb === 'sessions') {
+      if (rest[0] === 'agents') {
+        if (rest.length > 2) throw new Error('Use st sessions agents [NAME@HOST].')
+        const rows = listAgents(
+          await (options.agents ?? directory)(env),
+          rest[1],
+          explicitProject ? projectId : undefined,
+        )
+        out(rows.join('\n') || 'No open agents.')
+        return 0
+      }
+      if (rest[0] === 'send' && rest[1] && namedTarget(rest[1])) {
+        rest[1] = agentTarget(await (options.agents ?? directory)(env), rest[1])
+      }
       if (['send', 'ack', 'confirm', 'inbox', 'may-disrupt'].includes(rest[0]))
         return execute(['aico-hook', 'sessions', ...rest], env)
       if (rest[0] === 'wait')

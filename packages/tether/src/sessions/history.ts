@@ -949,15 +949,14 @@ export class History {
   }
 
   /** A built-in chat has no terminal widget. Only an open chat can receive local mail. */
-  openChat(id: string): boolean {
-    return Boolean(
-      prepareCached(
-        this.db,
-        `SELECT 1 FROM transcripts WHERE id = ? AND ignored = 0
+  openChatIds(id?: string): string[] {
+    const rows = prepareCached(
+      this.db,
+      `SELECT native_id FROM transcripts WHERE id ${id ? '= ?' : "GLOB 'aico-agent:????????'"} AND ignored = 0
          AND json_extract(reader_state, '$.chat.state') != 'ended'
-         AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
-      ).get(`${PUSHED_TOOL}:${id}`, id),
-    )
+         AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = transcripts.native_id)`,
+    ).all(...(id ? [`${PUSHED_TOOL}:${id}`] : [])) as { native_id: string }[]
+    return rows.map((row) => row.native_id).filter((key) => /^[0-9a-f]{8}$/.test(key))
   }
 
   /** A pushed run's start and end, by the agent's own run id (its live state). */

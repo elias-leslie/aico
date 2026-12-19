@@ -503,6 +503,16 @@ describe('INV-15 generations are byte-compatible with Aico', () => {
 })
 
 describe('INV-16 session and root identities are never reused', () => {
+  it('prefers a fresh random agent name over an active or just retired one', () => {
+    insertWidget('ffa00001', 'codex')
+    insertWidget('ffa00002', 'agy')
+    store.db.prepare('DELETE FROM sessions WHERE id = ?').run('ffa00002')
+    const candidates = ['ffd00001', 'ffd00002', 'ffd000ee']
+    expect(allocateWidgetId(() => candidates.shift() as string)).toBe('ffd000ee')
+    // Even at pool exhaustion, never reject an unused ID over its name.
+    expect(allocateWidgetId(() => 'ffd00001')).toBe('ffd00001')
+  })
+
   it('skips live, root-tombstoned and retired IDs', () => {
     insertWidget('e0000016', 'shell', 1)
     store.db.prepare('DELETE FROM sessions WHERE id = ?').run('e0000016')

@@ -2,6 +2,7 @@
 // session response, kept field for field), and what the UI may do to each.
 // Every session is a Tether session; Tether words the title and badge.
 
+import { agentName } from '@aico/shared/agent-name'
 import { type SessionDescriptor, wakeClock } from '@aico/tether-client'
 import type { Link, SessionOwner } from './db'
 import { HttpError } from './tether'
@@ -14,6 +15,7 @@ const ACTIVITY = new Set(['working', 'idle', 'blocked', 'unknown'])
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
 
 export interface WebSession {
+  agent_name?: string
   id: string
   name: string
   task: string | null
@@ -202,6 +204,7 @@ export function fromTether(
   const tmux = descriptor.tmux ?? ({} as Partial<SessionDescriptor['tmux']>)
   return {
     id: descriptor.id,
+    agent_name: agentName(descriptor.id, mode),
     name: name || descriptor.label || descriptor.id,
     project_name: project,
     task,

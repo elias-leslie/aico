@@ -34,7 +34,7 @@ def test_exact_create_is_one_content_free_request_with_no_fleet_ledger(monkeypat
 
     def receipt(_, path, route, payload, **kwargs):
         calls.append((path, route, payload))
-        return 200, {**descriptor(payload), "text": "private-owner-content"}
+        return 200, {**descriptor(payload), "text": "private-owner-content", "agentName": "Kiki"}
 
     monkeypatch.setattr(admin.Collector, "receipt", receipt)
     monkeypatch.setattr(admin, "emit_json", lambda _, record: output.append(record))
@@ -43,6 +43,7 @@ def test_exact_create_is_one_content_free_request_with_no_fleet_ledger(monkeypat
     assert calls[0][0:2] == ("/fixture/gui.sock", "/v1/roots")
     assert calls[0][2]["resumeSessionId"] == THREAD
     assert output[0]["requestId"] == "recovery-1"
+    assert output[0]["agentName"] == "Kiki"
     assert "Reconcile after crash" not in json.dumps(output)
     assert "private-owner-content" not in json.dumps(output)
 

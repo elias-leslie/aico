@@ -32,6 +32,7 @@ import {
   recordDelivery,
   type Source,
 } from '@aico/context'
+import { agentGuide } from '@aico/shared/agent-name'
 import { shellQuote } from './launch'
 import type { TuiSpec } from './spec'
 
@@ -288,6 +289,10 @@ async function deliverInto<T extends TuiSpec | undefined>(
         !probe.sections.some((s) => s.id === 'probe:blank') &&
         !probe.cut.some((s) => s.id === 'probe:blank')
     }
+    const guide = agentGuide(widgetId)
+    const manifest = blankRole
+      ? undefined
+      : await deps.toolUsage(projectRoot ?? undefined, projectId)
     const delivery = deliver(db, {
       tool: spec.slug,
       project: projectId,
@@ -300,7 +305,10 @@ async function deliverInto<T extends TuiSpec | undefined>(
       ...(blankRole
         ? {}
         : {
-            toolUsage: await deps.toolUsage(projectRoot ?? undefined, projectId),
+            toolUsage:
+              guide && typeof manifest === 'string' && manifest.trim()
+                ? `${guide}\n${manifest}`
+                : manifest,
             activity: projectActivity(deps.catalog, widgetId, projectId, visibility, ownerEmail),
           }),
       ...(deps.registered ? { registered: deps.registered } : {}),

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
+import { agentName, agentNameCount } from '@aico/shared/agent-name'
 import { MAX_UNIX_SOCKET_PATH_BYTES } from '../paths'
 import { clearPreparedCache, prepareCached } from '../store'
 import { durableTmuxServerUnit, MANAGED_LIFECYCLE_VERSION } from './ownership'
@@ -587,10 +588,33 @@ export function allocateWidgetId(
      UNION ALL SELECT 1 FROM root_requests WHERE widget_id = ?1
      UNION ALL SELECT 1 FROM retired_session_ids WHERE id = ?1`,
   )
+  // Prefer unused names within the existing random-ID draw. Keep half the
+  // pool in rotation after a burst of short jobs. Name pressure never blocks
+  // a launch or frees a retired ID. Ambiguous names require an explicit ID.
+  const active = new Set(
+    prepareCached(db, "SELECT id FROM sessions WHERE tool != 'shell'")
+      .all()
+      .map((row) => agentName(String(row.id))),
+  )
+  const recent = new Set(
+    prepareCached(db, 'SELECT id FROM retired_session_ids ORDER BY rowid DESC LIMIT ?')
+      .all(agentNameCount / 2)
+      .map((row) => agentName(String(row.id))),
+  )
+  let unused: string | undefined
+  let fallback: string | undefined
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const id = random()
-    if (taken.get(id) === undefined) return id
+    if (taken.get(id) !== undefined) continue
+    const name = agentName(id)
+    if (!active.has(name)) {
+      if (!recent.has(name)) return id
+      unused ??= id
+    }
+    fallback ??= id
   }
+  if (unused) return unused
+  if (fallback) return fallback
   throw new Error('could not allocate an unused widget ID')
 }
 

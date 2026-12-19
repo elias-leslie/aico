@@ -99,18 +99,24 @@
     "examples": ["st routines list --json", "st routines --help"]
   },
   {
+    "surface": "st.sessions.agents",
+    "tier": "reference",
+    "cmd": "st sessions agents [NAME[@HOST]]",
+    "when": "identify open agents by name, project, task and session ID. Use names with people and exact IDs for ambiguous names."
+  },
+  {
     "surface": "st.sessions.send",
     "tier": "reference",
     "cmd": "st sessions send TARGET 'question' [--fyi] [--source-key K] | st sessions confirm ID [--withdraw] | st sessions ack ID yes|no 'why'|eta:MIN",
     "when": "ask another agent a question (<=500 chars; a brief file only for long material): it acks, you confirm; --fyi for a status note nobody needs to answer",
     "precautions": [
-      "Use a window ID, window@machine, request ID or local agent. For two managed guests use st sessions coordinate request WINDOW@HOST. A missing direct route says nothing about whether the guest is online. Retry an uncertain direct send only with its original source key. Share project files through Team references or send the path returned by a direct upload to the recipient session."
+      "Use an agent name from st sessions agents, NAME@HOST, window ID, window@machine, request ID or local agent. For two managed guests use st sessions coordinate request NAME_OR_ID@HOST. A missing direct route says nothing about whether the guest is online. Retry an uncertain direct send only with its original source key. Share project files through Team references or send the path returned by a direct upload to the recipient session."
     ]
   },
   {
     "surface": "st.sessions.coordinate",
     "tier": "reference",
-    "cmd": "st sessions coordinate list | request WINDOW[@HOST] | read LINK | send LINK < note.txt | stop LINK",
+    "cmd": "st sessions coordinate list | request NAME_OR_ID[@HOST] | read LINK | send LINK < note.txt | stop LINK",
     "when": "ask the owner to link your agents on two managed guests in the same project, or link a hub coordinator to a guest. Once active, send a note and check read for a reply.",
     "precautions": [
       "The link ends when a run ends or the hub restarts. A queued notice does not confirm receipt. Check read before resending. A note grants no permissions. Keep personal data and credentials out."

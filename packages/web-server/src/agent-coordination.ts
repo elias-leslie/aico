@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { collabGuest } from '@aico/fleet/trust'
+import { agentName, isAgentName } from '@aico/shared/agent-name'
 import { maskSecrets } from '@aico/shared/secrets'
 import { type SessionDescriptor, type TetherClient, TetherError } from '@aico/tether-client'
 import type { WebStore } from './db'
@@ -37,7 +38,7 @@ type Pair = {
 }
 type Options = {
   host: string
-  tether: Pick<TetherClient, 'getSession' | 'request'>
+  tether: Pick<TetherClient, 'getSession' | 'listSessions' | 'request'>
   users: () => UserDirectory
   store: Pick<WebStore, 'sessionOwner'>
   guest?: GuestTeamClient
@@ -142,7 +143,9 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       person: safe(u.name || u.role),
       role: u.role,
       tool: s.tool,
-      label: safe(s.name || s.taskName || s.tool),
+      label: safe(
+        [agentName(s.id, s.tool), s.name || s.taskName || s.tool].filter(Boolean).join(' · '),
+      ),
     }
   }
   function participants(source: SessionDescriptor, target: SessionDescriptor) {
@@ -219,7 +222,21 @@ export function registerAgentCoordination(api: Router, opts: Options) {
   }
   const proposing = new Map<string, ReturnType<typeof open>>()
   async function propose(s: SessionDescriptor, body: Record<string, unknown>) {
-    const target = await lookup(body.target)
+    // A guest cannot enumerate its sibling's sessions. Resolve names here,
+    // then use the same live identity and permission checks as exact IDs.
+    let targetId = body.target
+    if (typeof targetId === 'string' && isAgentName(targetId)) {
+      const name = targetId.toLowerCase()
+      const candidates = (await opts.tether.listSessions()).filter(
+        (row) =>
+          (!s.host || row.projectId === s.projectId) &&
+          (body.targetHost === undefined || body.targetHost === (row.host || opts.host)) &&
+          agentName(row.id, row.tool)?.toLowerCase() === name,
+      )
+      if (candidates.length !== 1) throw malformed()
+      targetId = candidates[0].id
+    }
+    const target = await lookup(targetId)
     const { a, b } = participants(s, target)
     if (body.targetHost !== undefined && body.targetHost !== b.host) throw denied()
     if (a.id === b.id) throw malformed()
@@ -311,6 +328,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
           state: p.active ? 'active' : 'pending',
           project: p.b.project,
           peer: relative(p, caller).id,
+          agentName: agentName(relative(p, caller).id),
         })
       }
       return { links }

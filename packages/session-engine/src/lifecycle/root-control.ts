@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, normalize } from 'node:path'
+import { agentName } from '@aico/shared/agent-name'
 import {
   allocateWidgetId,
   getRootRequest,
@@ -724,6 +725,7 @@ export function createRootHandler(
       requestId: root.requestId,
       digest: root.digest,
       hostIdentity: root.widgetId,
+      agentName: row ? agentName(row.id, row.tool) : undefined,
       logicalSessionId: root.logicalSessionId,
       generation: row ? sessionGeneration(row) : null,
       surfaceLocator: `aico://widget/${root.widgetId}`,

@@ -138,6 +138,7 @@ import {
   supportsInstructions,
 } from '@aico/session-engine/tui/registry'
 import { extractSignInLink, signInToolOf } from '@aico/session-engine/tui/sign-in-link'
+import { agentName } from '@aico/shared/agent-name'
 import {
   type Handler,
   HttpError,
@@ -308,6 +309,7 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
     available: status === 'running',
     tool: row.tool,
     name: row.name,
+    agentName: agentName(row.id, row.tool),
     // What the tool running in it calls the conversation (or its first prompt): used when no name was typed.
     autoName: display.autoName,
     // The task part of `displayTitle` (typed name, else autoName...), without the project.

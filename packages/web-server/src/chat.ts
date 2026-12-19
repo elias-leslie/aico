@@ -1,5 +1,7 @@
 // Same-origin transport for Aico's own harness. No gateway or free model catalog.
+
 import { ChatError, type ChatSessions, HARNESS } from '@aico/agent'
+import { agentName } from '@aico/shared/agent-name'
 import type { TetherClient } from '@aico/tether-client'
 import type { Ask, Asks } from './asks'
 import type { CaptureDeps } from './captures'
@@ -50,6 +52,7 @@ export function chatSession(
   const ended = chat.state === 'ended'
   return {
     id: chat.id,
+    agent_name: agentName(chat.id),
     generation: chatGeneration(chat),
     ...(ended ? {} : { input_access: shared ? 'join' : 'type' }),
     ...(shared && { temporary_join: true }),

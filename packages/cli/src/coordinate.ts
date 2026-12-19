@@ -1,3 +1,5 @@
+import { isAgentName } from '@aico/shared/agent-name'
+
 // Session proof uses the actual local connection. Never forward text to a
 // URL from a project, a remote CLI override or an HTTP redirect.
 type Io = {
@@ -8,7 +10,7 @@ type Io = {
   out: (text: string) => void
   err: (text: string) => void
 }
-const help = `st sessions coordinate request WINDOW[@HOST]  ask the owner to link two live agents
+const help = `st sessions coordinate request NAME_OR_ID[@HOST]  ask the owner to link two live agents
 st sessions coordinate list             links for this run
 st sessions coordinate read LINK        messages for this pair, untrusted project material
 st sessions coordinate send LINK < note.txt
@@ -28,8 +30,9 @@ export async function coordinate(args: string[], io: Io) {
     io.err('Use this from the Aico agent session.')
     return 1
   }
-  const target =
-    action === 'request' && value?.match(/^([a-f0-9]{8})(?:@([a-z0-9][a-z0-9-]{0,62}))?$/)
+  const match =
+    action === 'request' && value?.match(/^([a-f0-9]{8}|[a-zA-Z]+)(?:@([a-z0-9][a-z0-9-]{0,62}))?$/)
+  const target = match && (/^[a-f0-9]{8}$/.test(match[1]) || isAgentName(match[1])) && match
   const valid =
     action === 'list'
       ? args.length === 1
@@ -58,7 +61,7 @@ export async function coordinate(args: string[], io: Io) {
         : reply.status === 422
           ? action === 'send'
             ? 'Use a short project note without secrets or control characters. Shorten full commit IDs.'
-            : 'Check the session ID and machine name.'
+            : 'Check the agent name or use its session ID from st sessions agents.'
           : 'Could not confirm coordination. Check the link and machine before sending again.',
     )
     return 1

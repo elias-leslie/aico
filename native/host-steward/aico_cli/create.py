@@ -410,6 +410,8 @@ def create_output(collector: Collector, args: argparse.Namespace, payload: dict,
     # Either name reaches a local one with `st sessions send`; the agent id exists once its agent has started.
     if output.get("host", "local") == "local":
         output["sendTo"] = args.request_id
+    if isinstance(name := data.get("agentName"), str) and re.fullmatch("[A-Za-z]+", name):
+        output["agentName"] = name
     output["agentId"] = started_agent_id(collector, output)
     if args.model or args.reasoning_effort:
         output["requested"] = {"model": args.model, "effort": args.reasoning_effort}

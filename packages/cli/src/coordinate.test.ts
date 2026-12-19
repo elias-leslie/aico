@@ -15,12 +15,17 @@ it('binds a guest handoff to its chosen host without routing the request to that
   expect(io.fetcher).not.toHaveBeenCalled()
   expect(await coordinate(['request', '22222222@collab-mac'], io)).toBe(0)
   expect(await coordinate(['request', '22222222'], io)).toBe(0)
+  expect(await coordinate(['request', 'Nova@collab-mac'], io)).toBe(0)
   const request = { action: 'request', session: io.widget, target: '22222222' }
   expect(
     io.fetcher.mock.calls.map(([url, options]) => [url, JSON.parse(String(options?.body))]),
   ).toEqual([
     ['http://127.0.0.1:9876/api/agent-coordination', { ...request, targetHost: 'collab-mac' }],
     ['http://127.0.0.1:9876/api/agent-coordination', request],
+    [
+      'http://127.0.0.1:9876/api/agent-coordination',
+      { ...request, target: 'Nova', targetHost: 'collab-mac' },
+    ],
   ])
   expect(io.readStdin).not.toHaveBeenCalled()
 })

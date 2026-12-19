@@ -126,6 +126,8 @@ def roots_table(args: argparse.Namespace) -> int:
             session = sessions.get(root.get("hostIdentity"))
             title = (session or {}).get("displayTitle")
             title = title if isinstance(title, str) else "-"
+            if isinstance(name := (session or {}).get("agentName"), str) and re.fullmatch("[A-Za-z]+", name):
+                title = f"{name} · {title}"
             if len(title) > ROOTS_TITLE_WIDTH:
                 title = title[:ROOTS_TITLE_WIDTH - 1] + "…"
             where = f" @{root['host']}" if isinstance(root.get("host"), str) else ""
@@ -221,7 +223,9 @@ def session_inventory_item(item: object) -> dict:
     if not isinstance(title, str):
         raise Unavailable("sessions_receipt_unqualified")
     project = data.get("projectId")
+    name = data.get("agentName")
     return {"widgetId": data["id"], "ownershipId": data["ownershipId"],
+            **({"agentName": name} if isinstance(name, str) and re.fullmatch("[A-Za-z]+", name) else {}),
             "coordinator": data["coordinator"], "coordinatorId": data.get("coordinatorId"),
             "rootRequestId": data.get("rootRequestId"), "tool": data["tool"],
             "projectId": CONTROL.sub("", SECRET.sub("[redacted]", project)) if isinstance(project, str) else None,

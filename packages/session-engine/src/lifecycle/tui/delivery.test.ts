@@ -280,6 +280,7 @@ describe('withContextDelivery', () => {
     const started = start(spec)
     const [text] = read(spec.contextDelivery as NonNullable<TuiSpec['contextDelivery']>, started)
     expect(text).toContain('## Alpha Policy')
+    expect(text).toContain('You’re Rook. Refer to agents by name')
     expect(text).toContain('- [2026-11-03] pi: Alpha review')
     expect(started.env.AICO_CONTEXT_DELIVERED).toBe(delivered?.hash)
     expect(lastDelivery('e0000001', env)).toMatchObject({ tool: 'codex', hash: delivered?.hash })

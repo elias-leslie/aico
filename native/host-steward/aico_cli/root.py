@@ -176,6 +176,8 @@ def lane_view(collector: Collector, socket_name: str, widget: str) -> dict:
         return {}
     view = {key: session.get(key) for key in ("displayTitle", "state", "stateDetail", "waitingOn", "doing")}
     view["lastActivityAt"] = last_activity(session) or None
+    if isinstance(name := session.get("agentName"), str) and re.fullmatch("[A-Za-z]+", name):
+        view["agentName"] = name
     view["agentId"] = agent_id_of(collector, socket_name, session)
     report = session_report(collector, socket_name, widget)
     view["context"] = context_label(report)
@@ -198,6 +200,8 @@ def root_report(collector: Collector, socket_name: str, pinned: dict) -> str:
     report = session_report(collector, socket_name, widget)
     now_ms = int(time.time() * 1000)
     title = session.get("displayTitle")
+    if isinstance(name := session.get("agentName"), str) and re.fullmatch("[A-Za-z]+", name):
+        title = f"{name} · {title or pinned['requestId']}"
     head: list[str] = [title if isinstance(title, str) else str(pinned["requestId"]),
                        state_label(session or None, pinned["status"])]
     if context_label(report) != "-":
