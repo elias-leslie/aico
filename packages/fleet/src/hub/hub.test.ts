@@ -7,7 +7,7 @@ import { type IncomingMessage, request, type Server, type ServerResponse } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { peerRequest } from '../peer-http'
+import * as transport from '../peer-http'
 import { type Hub, type HubDeps, machineFingerprint } from './hub'
 import { FakePeer, frontServer, type Item, makeTestHub, session, TEST_PORTS } from './testing'
 import { NOTHING_TO_SEND, UPDATE_INSTALLING, type UpdateTarget } from './update'
@@ -68,7 +68,7 @@ describe('hub', () => {
   })
 
   async function call(method: string, path: string, payload?: unknown) {
-    return peerRequest(frontSocket, method, path, payload, 5_000)
+    return transport.peerRequest(frontSocket, method, path, payload, 5_000)
   }
 
   const state = () => hub.hosts()[0]?.state
@@ -612,6 +612,69 @@ describe('hub', () => {
     await vi.waitFor(() => expect(state()).toBe('offline'))
   })
 
+  it.each(['/v1/sessions', '/v1/asks', '/v1/shares'])(
+    'ignores late %s replies and queued events from a dropped stream',
+    async (path) => {
+      hub.close()
+      await vi.waitFor(() => expect(peer.streams.size).toBe(0))
+      events = []
+      const request = transport.peerRequest
+      let release = () => {}
+      const delayed = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const reads = vi.spyOn(transport, 'peerRequest').mockImplementation(async (...args) => {
+        if (args[2] !== path) return request(...args)
+        await delayed
+        return { status: 200, body: { items: [session('dead0001')] } }
+      })
+      try {
+        hub = makeHub()
+        hub.start()
+        await vi.waitFor(() => expect(reads.mock.calls.some((args) => args[2] === path)).toBe(true))
+        peer.emit('session.created', { session: session('dead0002') })
+        peer.hangHealth = true
+        for (const stream of peer.streams) stream.end()
+        await vi.waitFor(() => expect(state()).toBe('offline'))
+        release()
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(state()).toBe('offline')
+        expect(events.map((event) => event.type)).toEqual(['peer.state'])
+        expect(hub.mergeAsks([], { states: [] })).toEqual([])
+        expect(hub.mergeShares([])).toEqual([])
+        expect((await hub.sessions()).map((item) => item.id)).toEqual(['aaaa0001', 'bbbb0002'])
+      } finally {
+        release()
+        reads.mockRestore()
+      }
+    },
+  )
+
+  it('discards an old list response after a new stream has synced', async () => {
+    let release = () => {}
+    const reads = vi.spyOn(transport, 'peerRequest').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ status: 200, body: { items: [session('dead0001')] } })
+        }),
+    )
+    try {
+      const pending = hub.sessions()
+      expect(reads).toHaveBeenCalledTimes(1)
+      events = []
+      peer.sessions = [session('cccc0003')]
+      for (const stream of peer.streams) stream.end()
+      await vi.waitFor(() => expect(events.map((event) => event.type)).toContain('peer.resync'), {
+        timeout: 5000,
+      })
+      release()
+      expect((await pending).map((item) => item.id)).toEqual(['cccc0003'])
+    } finally {
+      release()
+      reads.mockRestore()
+    }
+  })
+
   it('ends sessions that vanished while the host was away (a rollback), then resyncs', async () => {
     await peer.stop()
     await vi.waitFor(() => expect(state()).toBe('offline'))
@@ -857,7 +920,7 @@ describe('hub', () => {
     expect((await hub.sessions()).map((item) => item.id)).toEqual(['aaaa0001', 'bbbb0002'])
   })
 
-  it('logs a failing list once per circuit window, not once per concurrent caller', async () => {
+  it('logs a failing list once across concurrent callers', async () => {
     hub.close()
     const lines: string[] = []
     hub = makeHub({ log: (line) => lines.push(line) })
@@ -866,6 +929,31 @@ describe('hub', () => {
     peer.failSessions = true
     await Promise.all(Array.from({ length: 71 }, () => hub.sessions()))
     expect(lines.filter((line) => line.includes('session list failed'))).toHaveLength(1)
+  })
+
+  it('logs one cache interval through repeated failures and closes it on a fresh list', async () => {
+    hub.close()
+    const lines: string[] = []
+    let now = 1000
+    hub = makeHub({ log: (line) => lines.push(line), now: () => now })
+    hub.start()
+    await vi.waitFor(() => expect(state()).toBe('connected'))
+    peer.failSessions = true
+    now += 500
+    for (let i = 0; i < 2; i++) {
+      for (let j = 0; j < 3; j++) await hub.sessions()
+      now += 30_000
+    }
+    peer.failSessions = false
+    await hub.sessions()
+    await hub.sessions()
+    expect(lines.filter((line) => line.includes('session list'))).toEqual([
+      'vm: session list failed 3 times (sessions answered 500); using its last list for 30s; ageMs=500',
+      'vm: session list recovered; staleMs=60000',
+    ])
+    await peer.stop()
+    await vi.waitFor(() => expect(state()).toBe('offline'))
+    expect(lines.at(-1)).toMatch(/^vm: offline .*; liveMs=60500$/)
   })
 
   it('stops merging a host that answers as another machine until trusted', async () => {

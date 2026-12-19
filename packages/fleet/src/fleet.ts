@@ -110,6 +110,26 @@ function lastPower(
   return power === 'stopped' ? POWER_UNREAD_OFF : undefined
 }
 
+// A paused VM or clock correction can move wall time independently of the
+// process clock. A late callback alone is weaker evidence. Report only gaps
+// of a whole status interval, without affecting link or retry decisions.
+function watchClock(tickMs: number, log: (message: string) => void) {
+  let wall = Date.now()
+  let mono = performance.now()
+  return () => {
+    const now = Date.now()
+    const elapsed = performance.now()
+    const wallMs = now - wall
+    const monoMs = Math.round(elapsed - mono)
+    wall = now
+    mono = elapsed
+    const jump = Math.abs(wallMs - monoMs) >= tickMs
+    if (!jump && monoMs < 2 * tickMs) return
+    const kind = jump ? 'clock_jump' : 'loop_delay'
+    log(`clock-gap kind=${kind} wallMs=${wallMs} monoMs=${monoMs} tickMs=${tickMs}`)
+  }
+}
+
 export class Fleet {
   private pve?: PveRequest
   private readonly connections = new Map<string, Connection>()
@@ -117,6 +137,7 @@ export class Fleet {
   private readonly accepted = new Set<TLSSocket>()
   private readonly retry = new Map<string, NodeJS.Timeout>()
   private readonly attempts = new Map<string, number>()
+  private readonly dialFailures = new Map<string, string>()
   private readonly seen = new Map<string, number>()
   private readonly unix: UnixServer[] = []
   private readonly local = new Set<Socket>()
@@ -204,7 +225,9 @@ export class Fleet {
     // Both sides can open channels on one authenticated connection. For a one-way
     // tunnel the joining hub dials, irrespective of which machine sorts first.
     for (const peer of s.peers) if (peer.dial ?? s.machine < peer.name) this.dial(peer.name)
+    const checkClock = watchClock(s.statusMs, this.log)
     this.timer = setInterval(() => {
+      checkClock()
       try {
         this.pinCache?.refresh()
       } catch (error) {
@@ -236,6 +259,7 @@ export class Fleet {
             return
           }
           const current = this.connections.get(connection.peer)
+          this.dialFailures.delete(connection.peer)
           this.connections.set(connection.peer, connection)
           if (current && current !== connection) current.socket.destroy()
           clearTimeout(this.stable.get(connection.peer))
@@ -322,12 +346,27 @@ export class Fleet {
     )
     silence.unref()
     socket.once('close', () => clearInterval(silence))
+    // Connection owns errors after TLS. Before that, record changes in the
+    // failure, never endpoint details or an identical line on each retry.
+    const failed = (error: NodeJS.ErrnoException) => {
+      if (this.stopping || this.connections.has(name)) return
+      const reason =
+        error.message === 'Fleet connection is silent'
+          ? 'silent'
+          : (error.code?.match(
+              /^(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND)$/,
+            )?.[1] ?? 'handshake')
+      if (this.dialFailures.get(name) === reason) return
+      this.dialFailures.set(name, reason)
+      this.log(`${name}: dial failed: ${reason}`)
+    }
+    socket.on('error', failed)
     socket.once('secureConnect', () => {
       clearInterval(silence)
       socket.off('data', received)
+      socket.off('error', failed)
       this.accept(socket, name)
     })
-    socket.on('error', () => {})
     socket.once('close', () => {
       this.connecting.delete(socket)
       this.schedule(name)

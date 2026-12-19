@@ -1,7 +1,9 @@
 import { beforeEach, expect, it, vi } from 'vitest'
 import { remoteCommand } from './remote'
+import { linkHistory } from './remote-diagnostics'
 import { fleetExec, fleetList, fleetReboot, fleetShell } from './remote-fleet'
 
+vi.mock('./remote-diagnostics', () => ({ linkHistory: vi.fn(async () => []) }))
 vi.mock('./remote-fleet', () => ({
   fleetList: vi.fn(),
   fleetExec: vi.fn(),
@@ -31,6 +33,24 @@ it('shows machine state and checks an explicit target without starting a session
   expect(options.out).toHaveBeenCalledWith(JSON.stringify(row))
   await expect(remoteCommand(['status', 'missing'], options)).rejects.toThrow('Unknown machine')
   expect(fleetExec).not.toHaveBeenCalled()
+})
+it('can diagnose an outage locally even when Tether is down', async () => {
+  vi.mocked(fleetList).mockRejectedValueOnce(new Error('no socket'))
+  expect(await remoteCommand(['diagnose', host], options)).toBe(0)
+  expect(JSON.parse(options.out.mock.calls[0][0])).toEqual({
+    host,
+    rosterState: 'unavailable',
+    source: 'local_journal',
+    since: 'today',
+    events: [],
+  })
+  await remoteCommand(['diagnose', host, '--since', '2 hours ago'], options)
+  expect(linkHistory).toHaveBeenLastCalledWith(host, '2 hours ago')
+  for (const args of [['missing'], ['--unit=other'], [host, '--since'], [host, '--', 'ls']])
+    await expect(remoteCommand(['diagnose', ...args], options)).rejects.toThrow()
+  expect(linkHistory).toHaveBeenCalledTimes(2)
+  expect(fleetExec).not.toHaveBeenCalled()
+  expect(fleetReboot).not.toHaveBeenCalled()
 })
 it('passes exactly the literal command tail and exit status', async () => {
   vi.mocked(fleetExec).mockResolvedValue(17)

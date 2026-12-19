@@ -30,6 +30,7 @@ async function pair(
   reporting?: {
     postRows: NonNullable<import('./fleet').FleetOptions['postRows']>
     peerPower: NonNullable<import('./fleet').FleetOptions['peerPower']>
+    log?: (message: string) => void
   },
   forwards?: (peer: string) => number[],
   workerName = 'peer-a',
@@ -134,6 +135,45 @@ function exchange(path: string, input: string): Promise<string> {
     })
   })
 }
+it('distinguishes local clock jumps from delayed status ticks without repeated logging', async () => {
+  const { sb, b } = await pair()
+  const log = vi.fn()
+  const fleet = new Fleet({
+    settings: { ...sb, peers: [], statusMs: 5000 },
+    identity: b,
+    pins: () => [],
+    log,
+  })
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const wall = vi.spyOn(Date, 'now').mockReturnValue(0)
+  const mono = vi.spyOn(performance, 'now').mockReturnValue(0)
+  function tick(wallMs: number, monoMs: number) {
+    wall.mockReturnValue(Date.now() + wallMs)
+    mono.mockReturnValue(performance.now() + monoMs)
+    vi.advanceTimersByTime(5000)
+  }
+  try {
+    await fleet.start()
+    tick(5000, 5000)
+    tick(9999, 9999)
+    tick(644000, 3000)
+    tick(5000, 5000)
+    tick(-1000, 5000)
+    tick(10000, 10000)
+    tick(5000, 5000)
+    expect(log.mock.calls).toEqual([
+      ['clock-gap kind=clock_jump wallMs=644000 monoMs=3000 tickMs=5000'],
+      ['clock-gap kind=clock_jump wallMs=-1000 monoMs=5000 tickMs=5000'],
+      ['clock-gap kind=loop_delay wallMs=10000 monoMs=10000 tickMs=5000'],
+    ])
+  } finally {
+    await fleet.close()
+    mono.mockRestore()
+    wall.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
 describe('pinned TLS fleet peers', () => {
   it.each(['peer-a', 'peer-b'])(
     'connects and recovers through the joining hub’s outbound-only tunnel when %s joins',
@@ -193,6 +233,25 @@ describe('pinned TLS fleet peers', () => {
       expect(reverseDials).toBe(0)
     },
   )
+
+  it('records a refused dial once per outage, without the endpoint', async () => {
+    const lines: string[] = []
+    const p = await pair({
+      postRows: async () => {},
+      peerPower: async () => new Map(),
+      log: (line) => lines.push(line),
+    })
+    const failures = () => lines.filter((line) => line.includes('dial failed'))
+    const refused = 'peer-b: dial failed: ECONNREFUSED'
+    await p.fb.start()
+    await p.fb.close()
+    await p.fa.start()
+    await vi.waitFor(() => expect(failures()).toEqual([refused]))
+    await p.replaceB().start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    await p.fb.close()
+    await vi.waitFor(() => expect(failures()).toEqual([refused, refused]))
+  })
 
   it('lets a wake request use the pending redial once without starting another link', async () => {
     const p = await pair()

@@ -158,7 +158,9 @@ export class Peer {
   private asksListedAt: number | null = null
   private failures = 0
   private openUntil = 0
+  private staleSince: number | null = null
   private controller: AbortController | null = null
+  private link: AbortSignal | null = null
   private wakeRetry: (() => void) | null = null
   private readonly duplicates = new Set<string>()
   /** When a power off from the Hosts panel was asked: the next drop is powered off. */
@@ -347,12 +349,13 @@ export class Peer {
   /** The peer's `GET /v1/roots` items for this query, tagged; its last answer
    * (marked) while the link is down or the read failed. */
   async listRoots(search: string, timeoutMs: number): Promise<Record<string, unknown>[]> {
-    if (this.live) {
+    const link = this.link
+    if (this.live && link && !link.aborted) {
       try {
         const path = `/v1/roots${search ? `?${search}` : ''}`
         const answer = await peerRequest(this.socket, 'GET', path, undefined, timeoutMs)
         const roots = record(answer.body)?.roots
-        if (answer.status === 200 && Array.isArray(roots)) {
+        if (!link.aborted && answer.status === 200 && Array.isArray(roots)) {
           const items = roots.filter((item): item is Record<string, unknown> => !!record(item))
           for (const item of items)
             if (typeof item.requestId === 'string') this.roots.add(item.requestId)
@@ -373,31 +376,42 @@ export class Peer {
   /** A fresh list, through the circuit breaker; the cache when the peer is
    * down, the circuit is open, or this read failed. */
   async list(timeoutMs: number): Promise<Descriptor[]> {
-    if (!this.live || this.deps.now() < this.openUntil) return this.descriptors()
+    const link = this.link
+    if (!this.live || !link || link.aborted || this.deps.now() < this.openUntil)
+      return this.descriptors()
     try {
-      const answer = await peerRequest(this.socket, 'GET', '/v1/sessions', undefined, timeoutMs)
-      if (answer.status !== 200) throw new PeerUnavailable(`sessions answered ${answer.status}`)
-      this.replace(answer.body)
-      this.failures = 0
+      const items = await this.readSessions(timeoutMs)
+      if (!link.aborted) this.replace(items)
     } catch (error) {
       // Callers that were already in flight when the circuit opened fail too;
       // the window is open and logged, so they neither count nor log again.
-      if (this.deps.now() < this.openUntil) return this.descriptors()
+      const now = this.deps.now()
+      if (link.aborted || now < this.openUntil) return this.descriptors()
       this.failures += 1
       if (this.failures >= BREAKER_FAILURES) {
         this.failures = 0
-        this.openUntil = this.deps.now() + BREAKER_OPEN_MS
-        this.deps.log(
-          `${this.name}: session list failed ${BREAKER_FAILURES} times (${(error as Error).message}); using its last list for ${BREAKER_OPEN_MS / 1000}s`,
-        )
+        this.openUntil = now + BREAKER_OPEN_MS
+        if (this.staleSince === null) {
+          this.staleSince = now
+          const age = this.listedAt === null ? 'unknown' : Math.max(0, now - this.listedAt)
+          this.deps.log(
+            `${this.name}: session list failed ${BREAKER_FAILURES} times (${(error as Error).message}); using its last list for ${BREAKER_OPEN_MS / 1000}s; ageMs=${age}`,
+          )
+        }
       }
     }
     return this.descriptors()
   }
 
-  private replace(body: unknown): void {
-    const items = record(body)?.items
+  private async readSessions(timeoutMs: number): Promise<unknown[]> {
+    const answer = await peerRequest(this.socket, 'GET', '/v1/sessions', undefined, timeoutMs)
+    if (answer.status !== 200) throw new PeerUnavailable(`sessions answered ${answer.status}`)
+    const items = record(answer.body)?.items
     if (!Array.isArray(items)) throw new PeerUnavailable('sessions answer has no items')
+    return items
+  }
+
+  private replace(items: unknown[]): void {
     this.sessions.clear()
     for (const item of items) {
       if (!isDescriptor(item)) continue
@@ -412,6 +426,13 @@ export class Peer {
       this.sessions.set(item.id, item)
     }
     this.listedAt = this.deps.now()
+    this.failures = 0
+    this.openUntil = 0
+    if (this.staleSince !== null) {
+      const staleMs = Math.max(0, this.listedAt - this.staleSince)
+      this.deps.log(`${this.name}: session list recovered; staleMs=${staleMs}`)
+      this.staleSince = null
+    }
     this.persist()
   }
 
@@ -428,9 +449,11 @@ export class Peer {
     this.error = error
     if (state === this.state) return
     const wasLive = this.live
+    const previous = this.since
     this.state = state
     this.since = this.deps.now()
-    this.deps.log(`${this.name}: ${state}${error ? ` (${error})` : ''}`)
+    const duration = wasLive ? `; liveMs=${Math.max(0, this.since - previous)}` : ''
+    this.deps.log(`${this.name}: ${state}${error ? ` (${error})` : ''}${duration}`)
     if (state === 'connected') {
       this.expectOff = null
       this.power = null
@@ -501,8 +524,9 @@ export class Peer {
     })
   }
 
-  private async checkIdentity(): Promise<void> {
+  private async checkIdentity(signal: AbortSignal): Promise<void> {
     const health = await peerRequest(this.socket, 'GET', '/v1/health', undefined, HEALTH_TIMEOUT_MS)
+    if (signal.aborted) return
     if (health.status !== 200) throw new PeerUnavailable(`health answered ${health.status}`)
     const api = record(health.body)?.apiVersion
     this.apiVersion = typeof api === 'number' ? api : null
@@ -555,9 +579,11 @@ export class Peer {
 
   /** One link-up: identity, then the event stream; resolves when it drops. */
   private async connect(signal: AbortSignal, onUp: () => void): Promise<void> {
-    await this.checkIdentity()
+    await this.checkIdentity(signal)
+    if (signal.aborted) return
     this.deps.checked?.(this)
     const connection = new AbortController()
+    this.link = connection.signal
     const stop = () => connection.abort()
     signal.addEventListener('abort', stop, { once: true })
     let synced = false
@@ -568,16 +594,18 @@ export class Peer {
         '/v1/events',
         (line) => {
           const event = record(line)
-          if (!event || typeof event.type !== 'string') return
+          if (connection.signal.aborted || !event || typeof event.type !== 'string') return
           if (event.type === 'hello') {
             void this.sync(connection.signal)
               .then(() => {
+                if (connection.signal.aborted) return
                 synced = true
                 onUp()
                 this.deps.synced?.(this)
                 for (const queued of early.splice(0)) this.relay(queued)
               })
               .catch((error) => {
+                if (connection.signal.aborted) return
                 this.deps.log(`${this.name}: sync failed: ${(error as Error).message}`)
                 connection.abort()
               })
@@ -597,14 +625,14 @@ export class Peer {
 
   /** The whole list and the runs, then connected and a resync for clients. */
   private async sync(signal: AbortSignal): Promise<void> {
-    const answer = await peerRequest(this.socket, 'GET', '/v1/sessions', undefined, SYNC_TIMEOUT_MS)
-    if (answer.status !== 200) throw new PeerUnavailable(`sessions answered ${answer.status}`)
+    const items = await this.readSessions(SYNC_TIMEOUT_MS)
+    if (signal.aborted) return
+    await this.refreshAsks(signal)
+    // The stream can close while its independent HTTP reads are still in
+    // flight. Only its own completed sync may replace sessions or announce it.
     if (signal.aborted) return
     const before = [...this.sessions.keys()]
-    this.replace(answer.body)
-    this.failures = 0
-    this.openUntil = 0
-    await this.refreshAsks()
+    this.replace(items)
     this.setState('connected')
     // Ended while the link was down (or the host was rolled back): the host's
     // own session.ended never reached us, so say it from its fresh list.
@@ -615,10 +643,11 @@ export class Peer {
   }
 
   /** The peer's asks and shares, whole: a link-up fixes what the stream missed. */
-  private async refreshAsks(): Promise<void> {
+  private async refreshAsks(signal: AbortSignal): Promise<void> {
     const read = async (path: string, into: Map<string, Descriptor>, kept: number) => {
       try {
         const answer = await peerRequest(this.socket, 'GET', path, undefined, SYNC_TIMEOUT_MS)
+        if (signal.aborted) return false
         const items = record(answer.body)?.items
         if (answer.status !== 200 || !Array.isArray(items)) {
           // An older Tether has neither route: nothing to relay from it.
@@ -636,8 +665,7 @@ export class Peer {
       read('/v1/asks', this.askItems, KEPT_ASKS),
       read('/v1/shares', this.shareItems, KEPT_SHARES),
     ])
-    if (asks || shares) this.asksListedAt = this.deps.now()
-    this.persist()
+    if (!signal.aborted && (asks || shares)) this.asksListedAt = this.deps.now()
   }
 
   /** Keep the newest `kept` entries of a cache (insertion order is arrival order). */
