@@ -605,8 +605,8 @@ export function allocateWidgetId(
   let fallback: string | undefined
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const id = random()
-    if (taken.get(id) !== undefined) continue
     const name = agentName(id)
+    if (!name || taken.get(id) !== undefined) continue
     if (!active.has(name)) {
       if (!recent.has(name)) return id
       unused ??= id

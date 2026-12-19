@@ -1708,8 +1708,11 @@ describe('private root workload control', () => {
 
   it('never hands out a widget ID that a root request already holds', () => {
     const root = present(getRootRequest('target-1'))
-    const ids = [root.widgetId, 'deadbeef']
-    expect(allocateWidgetId(() => ids.shift() ?? 'unused00')).toBe('deadbeef')
+    // Name selection can request additional draws if another session has the same name.
+    const unused = allocateWidgetId()
+    expect(unused).not.toBe(root.widgetId)
+    const ids = [root.widgetId, 'unused00']
+    expect(allocateWidgetId(() => ids.shift() ?? unused)).toBe(unused)
   })
 
   it('retries a launch host admission deferred and shows why until it starts', async () => {
