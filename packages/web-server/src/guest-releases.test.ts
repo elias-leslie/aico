@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { controlSocketPath } from '@aico/tether-client/term'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { registerGuestReleases } from './guest-releases'
+import { guestReleaseReader, registerGuestReleases } from './guest-releases'
 import { Router } from './http'
 import type { RequestUser } from './users'
 
@@ -31,6 +31,40 @@ const account = (): RequestUser => ({
     linkPeerHub: true,
     managePreviews: false,
   },
+})
+
+it('reads a fresh dispatch snapshot even during an older list read and preserves source time', async () => {
+  const pending = pendingRead()
+  const current = {
+    mode: 'manual',
+    state: 'Current',
+    checkedAt: '2026-01-01T00:00:00.000000+00:00',
+  }
+  const read = vi
+    .fn()
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce({ ...current, state: 'Deferred' })
+  const list = guestReleaseReader(read)
+  const roster = {
+    machineFingerprint: 'b'.repeat(64),
+    items: [
+      {
+        name: host,
+        hostname: host,
+        control: controlSocketPath(host),
+        machineFingerprint: 'a'.repeat(64),
+        state: 'connected',
+      },
+    ],
+  }
+  const now = () => Date.parse('2026-02-01')
+  const earlier = list(roster, now)
+  expect((await list(roster, now, host))[0]?.release?.state).toBe('Deferred')
+  pending.resolve(current)
+  expect((await earlier)[0]).toMatchObject({
+    releaseObservedAt: now(),
+    release: { checkedAt: '2026-01-01T00:00:00.000Z', state: 'Current' },
+  })
 })
 
 describe('Own guest release controls', () => {

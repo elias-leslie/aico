@@ -161,7 +161,7 @@ if d.get("installKind")!="collab-guest":
     sys.exit(1)
 print(json.dumps(dict(commit=d.get("installedCommit"),sequence=d.get("installedSequence"),
     teamVersion=(d.get("team") or {}).get("version"),mode=d["mode"],state=d["state"],
-    localChannel=d.get("source")=="directory",available=d.get("available"))))
+    localChannel=d.get("source")=="directory",available=d.get("available"),checkedAt=d.get("checkedAt"))))
 `,
       host,
       String(guestTimeoutMs),
@@ -174,7 +174,11 @@ print(json.dumps(dict(commit=d.get("installedCommit"),sequence=d.get("installedS
 
 export function guestReleaseReader(read = readGuestSnapshot) {
   const pending = new Map<string, Promise<unknown>>()
-  return async (roster: SharingRoster, now: () => number): Promise<TetherHostLike[]> => {
+  return async (
+    roster: SharingRoster,
+    now: () => number,
+    target?: string,
+  ): Promise<TetherHostLike[]> => {
     const items: (TetherHostLike & { control?: string; machineFingerprint?: string })[] =
       roster.items
     return Promise.all(
@@ -182,6 +186,7 @@ export function guestReleaseReader(read = readGuestSnapshot) {
         const { name, machineFingerprint } = peer
         const short = peer.hostname?.toLowerCase().split('.')[0]
         if (
+          (target !== undefined && target !== name) ||
           !collabGuest.test(name) ||
           peer.state !== 'connected' ||
           !(short === name || short === 'lima-' + name) ||
@@ -195,7 +200,8 @@ export function guestReleaseReader(read = readGuestSnapshot) {
           return peer
         const key = name + ':' + machineFingerprint
         try {
-          let reading = pending.get(key)
+          // Dispatch must not reuse a status read started before the owner clicked.
+          let reading = target === undefined ? pending.get(key) : read(name)
           if (!reading) {
             reading = read(name).finally(() => pending.delete(key))
             pending.set(key, reading)

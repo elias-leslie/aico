@@ -9,6 +9,7 @@ import {
   offHostsOf,
   type ProviderUpdateRun,
   type ProviderUpdatesSnapshot,
+  retryableToolsOf,
   type UpdateTargetOutcome,
   type UpdateTargetSelection,
 } from '@/lib/api/provider-updates'
@@ -142,12 +143,16 @@ export function UpdateConfirmSheet({
   const selectedTools = behindTools.filter((item) =>
     selectedKeys.has(targetKey(item.host, item.tool)),
   )
-  const inPlaceNpmWarnings = selectedTools.filter((item) => item.warnInPlaceNpm)
+  const retryTools = retryableToolsOf(status, lastRun)
   const hasAttention =
     needsAttention &&
     !isRunning &&
+    retryTools.length > 0 &&
     lastRun?.status === 'done' &&
     (lastRun.outcome === 'failed' || lastRun.outcome === 'unchanged')
+  const inPlaceNpmWarnings = (hasAttention ? retryTools : selectedTools).filter(
+    (item) => item.warnInPlaceNpm,
+  )
 
   const toggleKey = (key: string) => {
     const next = new Set(selectedKeys)
@@ -234,7 +239,9 @@ export function UpdateConfirmSheet({
                                 {target.beforeVersion}
                                 {target.afterVersion
                                   ? ` → ${target.afterVersion}`
-                                  : target.latestVersion
+                                  : target.latestVersion &&
+                                      (target.outcome === 'pending' ||
+                                        target.outcome === 'running')
                                     ? ` → ${target.latestVersion}`
                                     : ''}
                               </span>
@@ -329,9 +336,12 @@ export function UpdateConfirmSheet({
                     {behindTools.map((item) => {
                       const key = targetKey(item.host, item.tool)
                       const checked = selectedKeys.has(key)
-                      const sessionsText = formatLiveSessionsLabel(
-                        item.liveSessions,
-                      )
+                      const sessionsText =
+                        status?.sessionsUnavailable ||
+                        status?.hosts.find((host) => host.host === item.host)
+                          ?.sessionsUnavailable
+                          ? 'Session count unavailable'
+                          : formatLiveSessionsLabel(item.liveSessions)
                       return (
                         <li
                           key={key}
@@ -374,7 +384,7 @@ export function UpdateConfirmSheet({
                 )
               )}
 
-              {inPlaceNpmWarnings.length > 0 && !isRunning && !hasAttention && (
+              {inPlaceNpmWarnings.length > 0 && !isRunning && (
                 <div
                   className={styles.warnBanner}
                   role="note"
@@ -443,11 +453,15 @@ export function UpdateConfirmSheet({
                     <button
                       type="button"
                       className="lantern-btn small primary"
-                      disabled={isRunning || starting || isChecking}
+                      disabled={
+                        isRunning || starting || isChecking || Boolean(error)
+                      }
                       data-testid="update-retry"
                       onClick={() => void onRetryFailed()}
                     >
-                      Retry
+                      {retryTools.length === 1
+                        ? `Retry ${retryTools[0]?.name}`
+                        : `Retry ${retryTools.length} tools`}
                     </button>
                   </>
                 ) : (
@@ -457,7 +471,10 @@ export function UpdateConfirmSheet({
                       type="button"
                       className="lantern-btn small primary"
                       disabled={
-                        isChecking || starting || selectedTools.length === 0
+                        isChecking ||
+                        starting ||
+                        Boolean(error) ||
+                        selectedTools.length === 0
                       }
                       data-testid="update-confirm-run"
                       onClick={() =>

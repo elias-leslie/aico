@@ -10,6 +10,7 @@ import {
   offHostsOf,
   type ProviderUpdateRun,
   type ProviderUpdatesSnapshot,
+  retryableToolsOf,
 } from './provider-updates'
 
 const SNAPSHOT: ProviderUpdatesSnapshot = {
@@ -156,6 +157,17 @@ describe('provider-updates pure state machine', () => {
       ...runningRun,
       status: 'done',
       outcome: 'failed',
+      targets: [
+        {
+          ...SNAPSHOT.hosts[0]!.tools[0]!,
+          beforeVersion: '2.1.345',
+          afterVersion: null,
+          startedAt: 10,
+          finishedAt: 20,
+          outcome: 'failed',
+          error: 'exit 1',
+        },
+      ],
       completed: 2,
       finishedAt: 20,
     }
@@ -167,6 +179,22 @@ describe('provider-updates pure state machine', () => {
       dismissedFingerprint: null,
     })
     expect(attention.kind).toBe('attention')
+    const resolved = structuredClone(SNAPSHOT)
+    resolved.hosts[0]!.tools[0]!.behind = false
+    expect(retryableToolsOf(resolved, failedRun)).toEqual([])
+    expect(
+      deriveIndicatorState({
+        status: resolved,
+        activeRun: null,
+        lastRun: failedRun,
+        successVisible: false,
+        dismissedFingerprint: null,
+      }),
+    ).toMatchObject({
+      kind: 'available',
+      behindCount: 1,
+      label: 'Updates ready · Codex',
+    })
     const fp = computeVersionFingerprint(SNAPSHOT)
     expect(
       deriveIndicatorState({
@@ -202,6 +230,23 @@ describe('provider-updates pure state machine', () => {
         dismissedFingerprint: fp,
       }).kind,
     ).toBe('attention')
+  })
+
+  it('distinguishes a failed registry check from a current version', () => {
+    const status = structuredClone(SNAPSHOT)
+    for (const tool of status.hosts[0]!.tools) {
+      tool.latestVersion = null
+      tool.behind = false
+    }
+    expect(
+      deriveIndicatorState({
+        status,
+        activeRun: null,
+        lastRun: null,
+        successVisible: false,
+        dismissedFingerprint: null,
+      }).kind,
+    ).toBe('unavailable')
   })
 
   it('separates off hosts from behind online tools and formats live session counts', () => {

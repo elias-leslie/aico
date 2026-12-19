@@ -342,10 +342,11 @@ export function AicoReleaseView({
               Installed build {shortCommit(release.installedCommit)}
             </span>
           )}
+          {release.toolsCommit && (
+            <span>CLI tools · {shortCommit(release.toolsCommit)}</span>
+          )}
           {release.syncCommit && (
-            <span>
-              Tools and sync target · {shortCommit(release.syncCommit)}
-            </span>
+            <span>Hub sync target · {shortCommit(release.syncCommit)}</span>
           )}
           {showAvailable && release.availableCommit && (
             <span>Available build {shortCommit(release.availableCommit)}</span>
@@ -954,6 +955,9 @@ function LinkedMachine({
             <span data-testid={`linked-peer-note-details-${peer.name}`}>
               Managed on that machine
             </span>
+          )}
+          {peer.checkedAt && Number.isFinite(Date.parse(peer.checkedAt)) && (
+            <span>Last release check · {localTime(peer.checkedAt)}</span>
           )}
           {peer.detail && <span>{peer.detail}</span>}
           {op?.status === 'done' && op.detail && (

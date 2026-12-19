@@ -63,7 +63,8 @@ export interface AicoReleaseStatus {
   installed: string | null
   /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
   installedCommit: string | null
-  syncCommit?: string
+  toolsCommit?: string
+  syncCommit?: string | null
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
@@ -87,6 +88,7 @@ export interface AicoReleaseStatus {
  * PRIVACY: NEVER includes pinReason, project lists, local paths, credentials, or private memories.
  */
 export interface PeerReleaseSnapshot {
+  checkedAt?: string
   localChannel?: true
   commit: string | null
   sequence: number | null
@@ -127,6 +129,7 @@ export interface LinkedPeerRelease {
   pinReason: string | null
   available: string | null
   observedAt: string | null
+  checkedAt?: string
   detail: string
   activeOp: {
     id: string
@@ -195,8 +198,12 @@ export function normalizeAicoReleaseStatus(
     installed: typeof raw?.installed === 'string' ? raw.installed : null,
     installedCommit:
       typeof raw?.installedCommit === 'string' ? raw.installedCommit : null,
+    toolsCommit:
+      typeof raw?.toolsCommit === 'string' ? raw.toolsCommit : undefined,
     syncCommit:
-      typeof raw?.syncCommit === 'string' ? raw.syncCommit : undefined,
+      typeof raw?.syncCommit === 'string' || raw?.syncCommit === null
+        ? raw.syncCommit
+        : undefined,
     installedSequence:
       typeof raw?.installedSequence === 'number' ? raw.installedSequence : null,
     available: typeof raw?.available === 'string' ? raw.available : null,

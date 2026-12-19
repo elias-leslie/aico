@@ -2706,11 +2706,14 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     let busyCount = 0
     let actor = 'eliasleslie@gmail.com'
     const relRouter = new Router()
+    let hostedState = 'Disabled'
+    let checkedAt = new Date().toISOString()
     const guestSnapshot = vi.fn(async (host: string) => ({
       commit: host === 'collab-kasadis-gem' ? 'b'.repeat(40) : 'd'.repeat(40),
       mode: host === 'collab-kasadis-gem' ? 'disabled' : 'manual',
       sequence: host === 'collab-kasadis-gem' ? null : 14,
-      state: host === 'collab-kasadis-gem' ? 'Disabled' : 'Current',
+      state: host === 'collab-kasadis-gem' ? hostedState : 'Current',
+      checkedAt,
       pinReason: 'private',
     }))
     const guests = ['collab-kasadis-gem', 'collab-nate-mbp'].map((name, i) => ({
@@ -2761,6 +2764,20 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       syncLoop: {
         status: () => [
           { name: 'collab-nate-mbp', host: 'collab-nate-mbp', state: 'ok', lastSyncAt: Date.now() },
+          {
+            name: 'collab-kasadis-gem',
+            host: 'collab-kasadis-gem',
+            state: 'ok',
+            lastSyncAt: Date.now(),
+            releaseObservedAt: Date.now(),
+            release: {
+              state: 'Disabled',
+              mode: 'disabled',
+              commit: 'b'.repeat(40),
+              sequence: null,
+              teamVersion: null,
+            },
+          },
         ],
       },
       runSystemd: async (cmd, argv) => {
@@ -2914,6 +2931,13 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(JSON.stringify(changed)).not.toContain('d'.repeat(40))
       guests[0]!.state = 'connected'
       guests[1]!.machineFingerprint = '1'.repeat(64)
+      checkedAt = '2025-01-01T00:00:00Z'
+      const old = (await (await call('/api/collab/releases/peers')).json()) as typeof peersBody
+      expect(old.peers.find((p) => p.name === 'collab-nate-mbp')).toMatchObject({
+        drift: 'stale',
+        checkedAt: '2025-01-01T00:00:00.000Z',
+        installedSequence: 14,
+      })
       expect(
         (await call('/api/collab/releases/peers/collab-nate-mbp/update', { method: 'POST' }))
           .status,
@@ -2921,7 +2945,17 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(
         (await call('/api/collab/releases/peers/aico/update', { method: 'POST' })).status,
       ).toBe(409)
-      const guestUpd = await call('/api/collab/releases/peers/collab-kasadis-gem/update', {
+      guestSnapshot.mockClear()
+      const launches = systemdCalls.length
+      hostedState = 'Deferred'
+      const updateHost = '/api/collab/releases/peers/collab-kasadis-gem/update'
+      expect((await call(updateHost, { method: 'POST' })).status).toBe(409)
+      expect(guestSnapshot.mock.calls).toEqual([['collab-kasadis-gem']])
+      guestSnapshot.mockRejectedValueOnce(new Error('unavailable'))
+      expect((await call(updateHost, { method: 'POST' })).status).toBe(409)
+      expect(systemdCalls).toHaveLength(launches)
+      hostedState = 'Disabled'
+      const guestUpd = await call(updateHost, {
         method: 'POST',
       })
       expect(guestUpd.status).toBe(202)

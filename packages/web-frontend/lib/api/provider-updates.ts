@@ -37,6 +37,7 @@ export interface ProviderHostStatus {
   state: NormalizedHostState
   rawState: string
   versionsUnavailable?: boolean
+  sessionsUnavailable?: boolean
   liveSessions: number
   tools: ProviderToolUpdateStatus[]
 }
@@ -82,6 +83,7 @@ export interface ProviderUpdateRun {
 }
 
 export interface ProviderUpdatesSnapshot {
+  sessionsUnavailable?: boolean
   checkedAt: number | null
   checking: boolean
   behindCount: number
@@ -165,14 +167,10 @@ export function computeVersionFingerprint(
 ): string {
   if (!status) return ''
   const parts: string[] = []
-  for (const host of status.hosts) {
-    if (!host.owned) continue
-    for (const tool of host.tools) {
-      if (!tool.behind) continue
-      parts.push(
-        `${host.host}:${tool.tool}:${tool.installedVersion ?? ''}->${tool.latestVersion ?? ''}`,
-      )
-    }
+  for (const tool of behindToolsOf(status)) {
+    parts.push(
+      `${tool.host}:${tool.tool}:${tool.installedVersion ?? ''}->${tool.latestVersion ?? ''}`,
+    )
   }
   return parts.sort().join('|')
 }
@@ -183,12 +181,27 @@ export function behindToolsOf(
   if (!status) return []
   const items: ProviderToolUpdateStatus[] = []
   for (const host of status.hosts) {
-    if (!host.owned || !host.online) continue
+    if (!host.owned || !host.online || host.versionsUnavailable) continue
     for (const tool of host.tools) {
       if (tool.behind && tool.canUpdate) items.push(tool)
     }
   }
   return items
+}
+
+export function retryableToolsOf(
+  status: ProviderUpdatesSnapshot | null,
+  run: ProviderUpdateRun | null,
+): ProviderToolUpdateStatus[] {
+  if (run?.status !== 'done') return []
+  return behindToolsOf(status).filter((tool) =>
+    run.targets.some(
+      (target) =>
+        target.host === tool.host &&
+        target.tool === tool.tool &&
+        (target.outcome === 'failed' || target.outcome === 'unchanged'),
+    ),
+  )
 }
 
 export function offHostsOf(
@@ -233,7 +246,8 @@ export function deriveIndicatorState(input: {
   if (
     lastRun &&
     lastRun.status === 'done' &&
-    (lastRun.outcome === 'failed' || lastRun.outcome === 'unchanged')
+    (lastRun.outcome === 'failed' || lastRun.outcome === 'unchanged') &&
+    retryableToolsOf(status, lastRun).length > 0
   ) {
     const attentionKey = `${lastRun.runId}:${fingerprint}`
     const dismissed =
@@ -267,7 +281,11 @@ export function deriveIndicatorState(input: {
   }
   if (
     status?.hosts.some(
-      (host) => host.owned && host.online && host.versionsUnavailable,
+      (host) =>
+        host.owned &&
+        host.online &&
+        (host.versionsUnavailable ||
+          host.tools.some((tool) => tool.latestPackage && !tool.latestVersion)),
     )
   ) {
     return { kind: 'unavailable', label: 'Some tool versions are unavailable' }
@@ -372,6 +390,7 @@ export function streamProviderUpdateLog(
       source.close()
     }
     source.addEventListener('log', (event) => {
+      if (closed) return
       try {
         const parsed = JSON.parse((event as MessageEvent).data) as {
           line?: string
@@ -382,6 +401,7 @@ export function streamProviderUpdateLog(
       }
     })
     source.addEventListener('progress', (event) => {
+      if (closed) return
       try {
         const parsed = JSON.parse((event as MessageEvent).data) as {
           run?: ProviderUpdateRun
@@ -392,6 +412,7 @@ export function streamProviderUpdateLog(
       }
     })
     source.addEventListener('done', (event) => {
+      if (closed) return
       try {
         const parsed = JSON.parse((event as MessageEvent).data) as {
           run?: ProviderUpdateRun
@@ -404,6 +425,7 @@ export function streamProviderUpdateLog(
       }
     })
     source.onerror = () => {
+      if (closed) return
       close()
       handlers.onError?.()
     }
@@ -427,7 +449,7 @@ export function streamProviderUpdateLog(
       }
       handlers.onProgress(data.run)
     } catch {
-      handlers.onError?.()
+      if (!stopped) handlers.onError?.()
       stopped = true
       return
     }

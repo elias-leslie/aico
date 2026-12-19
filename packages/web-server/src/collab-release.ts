@@ -81,8 +81,9 @@ export interface AicoReleaseStatus {
   installed: string | null
   /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
   installedCommit: string | null
-  /** Accepted release sent by peer-release.sh when the CLI was upgraded separately. */
-  syncCommit?: string
+  /** Separate CLI build and peer-release.sh target when they differ from the web build. */
+  toolsCommit?: string
+  syncCommit?: string | null
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
@@ -107,6 +108,8 @@ export interface AicoReleaseStatus {
  */
 export interface PeerReleaseSnapshot {
   localChannel?: true
+  /** When the guest checked its release source, independent of the link. */
+  checkedAt?: string
   commit: string | null
   sequence: number | null
   teamVersion: number | null
@@ -143,6 +146,7 @@ export interface LinkedPeerRelease {
   pinReason: string | null
   available: string | null
   observedAt: string | null
+  checkedAt?: string
   detail: string
   activeOp: LinkedPeerOp | null
 }
@@ -318,10 +322,17 @@ function parseSequence(releaseId: string | null): number | null {
   return match ? Number(match[1]) : null
 }
 
+function releaseCheckTime(value: unknown): string | undefined {
+  if (typeof value !== 'string') return
+  const time = Date.parse(value)
+  return Number.isFinite(time) ? new Date(time).toISOString() : undefined
+}
+
 /** Validate and bound a `PeerReleaseSnapshot` so pinReason, paths, projects, and secrets can NEVER cross `/sync/hello`. */
 export function sanitizePeerReleaseSnapshot(raw: unknown): PeerReleaseSnapshot | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const rec = raw as Record<string, unknown>
+  const checkedAt = releaseCheckTime(rec.checkedAt)
   if (typeof rec.mode !== 'string' || !VALID_MODES.has(rec.mode as AicoUpdateMode)) return undefined
   if (typeof rec.state !== 'string' || !VALID_STATES.has(rec.state as AicoReleaseState)) {
     return undefined
@@ -349,6 +360,7 @@ export function sanitizePeerReleaseSnapshot(raw: unknown): PeerReleaseSnapshot |
     teamVersion,
     mode: rec.mode as AicoUpdateMode,
     state: rec.state as AicoReleaseState,
+    ...(checkedAt && { checkedAt }),
     ...(rec.localChannel === true && { localChannel: true }),
     ...(available !== undefined ? { available } : {}),
   }
@@ -356,6 +368,7 @@ export function sanitizePeerReleaseSnapshot(raw: unknown): PeerReleaseSnapshot |
 
 /** Build a strictly sanitized `/sync/hello` snapshot from a full local `AicoReleaseStatus`. */
 export function toPeerReleaseSnapshot(status: AicoReleaseStatus): PeerReleaseSnapshot {
+  const checkedAt = releaseCheckTime(status.checkedAt)
   return {
     commit:
       status.installedCommit && COMMIT_RE.test(status.installedCommit)
@@ -365,6 +378,7 @@ export function toPeerReleaseSnapshot(status: AicoReleaseStatus): PeerReleaseSna
     teamVersion: status.team?.version ?? null,
     mode: status.mode,
     state: status.state,
+    ...(checkedAt && { checkedAt }),
     ...(status.source === 'directory' && { localChannel: true }),
     ...(status.available && AVAILABLE_RE.test(status.available)
       ? { available: status.available }
@@ -547,14 +561,26 @@ function resolveInstalledCommit(
     // Unresolved ops link.
   }
 
+  return null
+}
+
+// A frontend-only deploy can advance .accepted without touching ops. With
+// no marker peer-release.sh uses aico-web's WorkingDirectory.
+function peerReleaseCommit(home: string): string | null {
+  const releases = join(home, '.local/lib/aico/releases')
   try {
-    const acceptedFile = join(home, '.local/lib/aico/releases/.accepted')
-    if (existsSync(acceptedFile)) {
-      const accepted = readFileSync(acceptedFile, 'utf8').trim()
-      if (COMMIT_RE.test(accepted)) return accepted
-    }
+    const marker = join(releases, '.accepted')
+    const accepted = existsSync(marker) ? readFileSync(marker, 'utf8').replace(/\s/g, '') : ''
+    if (accepted) return COMMIT_RE.test(accepted) ? accepted : null
+    const cwd = process.cwd()
+    const commit = basename(dirname(dirname(cwd)))
+    if (
+      COMMIT_RE.test(commit) &&
+      cwd === join(realpathSync(releases), commit, 'packages/web-server')
+    )
+      return commit
   } catch {
-    // No accepted release pointer.
+    // No verifiable deployment target on this installation.
   }
   return null
 }
@@ -873,6 +899,10 @@ export function collabReleaseStatus(
   const opsCommit = resolveInstalledCommit(home, currentObj, options.installedCommit)
   const installedCommit =
     !currentObj && !options.installedCommit ? (installedWebCommit(home) ?? opsCommit) : opsCommit
+  const syncCommit =
+    installKind === 'workstation' && !currentObj && !options.installedCommit
+      ? peerReleaseCommit(home)
+      : installedCommit
   const rawSeq = currentObj?.sequence
   const installedSequence =
     typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0
@@ -893,7 +923,8 @@ export function collabReleaseStatus(
     mode: pin.mode,
     installed,
     installedCommit,
-    ...(opsCommit && opsCommit !== installedCommit && { syncCommit: opsCommit }),
+    ...(opsCommit && opsCommit !== installedCommit && { toolsCommit: opsCommit }),
+    ...(syncCommit !== installedCommit && { syncCommit }),
     installedSequence,
     pinReason: pin.pinReason,
     pinnedVersion: pin.pinnedVersion,
@@ -1514,7 +1545,7 @@ function resolveLinkedPeers(
   const home = options.home ?? homedir()
   const nowMs = (options.now ?? Date.now)()
   const localLower = options.hostName.trim().toLowerCase()
-  const syncCommit = localStatus.syncCommit ?? localStatus.installedCommit
+  const { syncCommit = localStatus.installedCommit } = localStatus
   const localIsCollab = localLower.startsWith('collab-')
   const localIsStandby = options.standby === true
 
@@ -1636,12 +1667,23 @@ function resolveLinkedPeers(
     } else if (release?.state === 'Deferred') {
       drift = 'deferred'
       detail = 'Waiting for active sessions to finish.'
+    } else if (isHostedGuest && managedByOwner && !tetherHost?.release) {
+      // A cached sync hello cannot clear a deferral when the live read fails.
+      drift = 'stale'
+      detail = 'Couldn’t confirm this guest’s update status. Check again.'
     } else if (!release) {
       drift = 'unknown'
       detail = 'Version not yet reported by this peer.'
     } else if (observedMs !== null && nowMs - observedMs > STALE_RELEASE_MS) {
       drift = 'stale'
       detail = 'Release status is stale.'
+    } else if (
+      isIndependentCollab &&
+      (release.state === 'Current' || release.state === 'Ready to update') &&
+      (!release.checkedAt || nowMs - Date.parse(release.checkedAt) > STALE_RELEASE_MS)
+    ) {
+      drift = 'stale'
+      detail = 'Check for updates on that machine to confirm its latest release.'
     } else if (!localIsCollab && !isIndependentCollab && syncCommit && release.commit) {
       if (release.commit === syncCommit) {
         drift = 'current'
@@ -1710,6 +1752,7 @@ function resolveLinkedPeers(
         pinReason: null,
         available: release?.available ?? null,
         observedAt,
+        ...(release?.checkedAt && { checkedAt: release.checkedAt }),
         detail,
         activeOp,
       },
@@ -1728,7 +1771,8 @@ export function listLinkedPeerReleases(
   return {
     local: {
       name: options.hostName,
-      commit: localStatus.syncCommit ?? localStatus.installedCommit,
+      commit:
+        localStatus.syncCommit === undefined ? localStatus.installedCommit : localStatus.syncCommit,
       sequence: localStatus.installedSequence,
       teamVersion: localStatus.team?.version ?? null,
       mode: localStatus.mode,
@@ -1745,6 +1789,7 @@ function canUpdatePeer(
     (peer.kind === 'standby' || peer.kind === 'hosted-guest') &&
     peer.managedByOwner &&
     peer.online &&
+    peer.drift !== 'stale' &&
     peer.drift !== 'ahead' &&
     peer.drift !== 'deferred' &&
     peer.drift !== 'pinned' &&

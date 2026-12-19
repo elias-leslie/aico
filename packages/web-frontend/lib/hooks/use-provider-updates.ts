@@ -11,12 +11,14 @@ import {
   fetchProviderUpdates,
   type ProviderUpdateRun,
   type ProviderUpdatesSnapshot,
+  retryableToolsOf,
   runProviderUpdates,
   streamProviderUpdateLog,
   UPDATE_SUCCESS_CLEAR_MS,
   type UpdateIndicatorState,
   type UpdateTargetSelection,
 } from '@/lib/api/provider-updates'
+import { ApiError } from '@/lib/api-fetch'
 
 interface ProviderUpdatesStoreState {
   status: ProviderUpdatesSnapshot | null
@@ -49,6 +51,8 @@ const RETRY_COOLDOWN_MS = 30_000
 
 let storeState: ProviderUpdatesStoreState = EMPTY_STATE
 let snapshotVersion = 0
+let manualCheck: Promise<ProviderUpdatesSnapshot | null> | null = null
+let recoveryTimer: ReturnType<typeof setTimeout> | null = null
 let loadedFetch: typeof fetch | null = null
 let inFlightFetch: typeof fetch | null = null
 let failedFetch: typeof fetch | null = null
@@ -113,6 +117,8 @@ function attachStream(runId: string): void {
   if (activeStreamRunId === runId && stopActiveStream) return
   stopActiveStream?.()
   activeStreamRunId = runId
+  // Both SSE and polling replay this run from line one on every attachment.
+  setState({ logLines: [] })
   stopActiveStream = streamProviderUpdateLog(runId, {
     onLog: (line) => {
       setState({ logLines: [...storeState.logLines, line] })
@@ -147,22 +153,29 @@ function attachStream(runId: string): void {
   })
 }
 
-async function refreshSnapshot(): Promise<ProviderUpdatesSnapshot | null> {
+function refreshSnapshot(): Promise<ProviderUpdatesSnapshot | null> {
+  return manualCheck ?? loadSnapshot(fetchProviderUpdates)
+}
+
+async function loadSnapshot(
+  request: typeof fetchProviderUpdates,
+): Promise<ProviderUpdatesSnapshot | null> {
   if (typeof globalThis.fetch !== 'function') return null
   const version = ++snapshotVersion
   try {
-    const snap = await fetchProviderUpdates()
+    const snap = await request()
     if (version !== snapshotVersion) return null
     loadedFetch = globalThis.fetch
     failedFetch = null
+    if (recoveryTimer) clearTimeout(recoveryTimer)
+    recoveryTimer = null
     const dismissed = storeState.dismissedFingerprint ?? readStoredDismissed()
     setState({
       status: snap,
       isLoading: false,
-      isChecking: snap.checking,
       error: null,
       activeRun: snap.activeRun,
-      lastRun: snap.lastRun ?? storeState.lastRun,
+      lastRun: snap.lastRun,
       dismissedFingerprint: dismissed,
     })
     if (snap.activeRun && snap.activeRun.status === 'running') {
@@ -173,6 +186,14 @@ async function refreshSnapshot(): Promise<ProviderUpdatesSnapshot | null> {
     if (version !== snapshotVersion) return null
     failedFetch = globalThis.fetch
     failedAt = Date.now()
+    // If both the stream and its recovery read failed, keep looking for the
+    // running operation without waiting for the normal background poll.
+    if (storeState.activeRun && !stopActiveStream && !recoveryTimer) {
+      recoveryTimer = setTimeout(() => {
+        recoveryTimer = null
+        if (storeState.activeRun && !stopActiveStream) void refreshSnapshot()
+      }, RETRY_COOLDOWN_MS)
+    }
     setState({
       isLoading: false,
       error:
@@ -202,6 +223,9 @@ function ensureLoaded(): void {
 
 export function resetProviderUpdatesForTest(): void {
   snapshotVersion++
+  manualCheck = null
+  if (recoveryTimer) clearTimeout(recoveryTimer)
+  recoveryTimer = null
   stopActiveStream?.()
   stopActiveStream = null
   activeStreamRunId = null
@@ -256,33 +280,25 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
   const checkNow = useCallback(async () => {
     if (storeState.isChecking || storeState.starting || storeState.activeRun)
       return
-    const version = ++snapshotVersion
+    const check = loadSnapshot(checkProviderUpdates)
+    manualCheck = check
     setState({ isChecking: true, error: null })
     try {
-      const next = await checkProviderUpdates()
-      if (version !== snapshotVersion) return
-      loadedFetch = globalThis.fetch
-      setState({
-        status: next,
-        isChecking: false,
-        error: null,
-        activeRun: next.activeRun,
-        lastRun: next.lastRun ?? storeState.lastRun,
-      })
-      if (next.activeRun?.status === 'running')
-        attachStream(next.activeRun.runId)
-    } catch (failure) {
-      if (version !== snapshotVersion) return
-      setState({
-        isChecking: false,
-        error:
-          failure instanceof Error ? failure.message : 'Couldn’t check updates',
-      })
+      await check
+    } finally {
+      if (manualCheck === check) {
+        manualCheck = null
+        setState({ isChecking: false })
+      }
     }
   }, [])
 
   const startUpdate = useCallback(async (targets?: UpdateTargetSelection[]) => {
-    if (storeState.starting || storeState.activeRun?.status === 'running')
+    if (
+      storeState.isChecking ||
+      storeState.starting ||
+      storeState.activeRun?.status === 'running'
+    )
       return
     snapshotVersion++
     clearSuccessTimer()
@@ -300,6 +316,8 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
       setState({ activeRun: run, lastRun: run, dismissedFingerprint: null })
       attachStream(runId)
     } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 400)
+        await refreshSnapshot()
       setState({
         error:
           failure instanceof Error
@@ -312,10 +330,11 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
   }, [])
 
   const retryFailed = useCallback(async () => {
-    const failed = storeState.lastRun?.targets
-      .filter((t) => t.outcome === 'failed' || t.outcome === 'unchanged')
-      .map((t) => ({ host: t.host, tool: t.tool }))
-    if (failed?.length) await startUpdate(failed)
+    if (storeState.error) return
+    const failed = retryableToolsOf(storeState.status, storeState.lastRun).map(
+      (t) => ({ host: t.host, tool: t.tool }),
+    )
+    if (failed.length) await startUpdate(failed)
   }, [startUpdate])
 
   const dismissAttention = useCallback(() => {

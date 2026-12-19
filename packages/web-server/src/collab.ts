@@ -1091,11 +1091,11 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     },
   })
   const guestReleases = guestReleaseReader(options.readGuestSnapshot)
-  const readTetherHosts = async (versions = false): Promise<TetherHostLike[]> => {
+  const readTetherHosts = async (target?: string): Promise<TetherHostLike[]> => {
     if (!options.tether) return []
     try {
-      if (versions && roster && !collabGuest.test(hostName))
-        return await guestReleases(await roster({ machineFingerprints: true }), now)
+      if (roster && !collabGuest.test(hostName))
+        return await guestReleases(await roster({ machineFingerprints: true }), now, target)
       return await options.tether.hosts()
     } catch {
       return []
@@ -1177,7 +1177,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     async () => {
       const [localStatus, tetherHosts] = await Promise.all([
         readReleaseStatus(false),
-        readTetherHosts(true),
+        readTetherHosts(),
       ])
       const linked = listLinkedPeerReleases(localStatus, {
         home,
@@ -1203,7 +1203,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     async (ctx) => {
       const [localStatus, tetherHosts] = await Promise.all([
         readReleaseStatus(false),
-        readTetherHosts(),
+        readTetherHosts(ctx.params.host.trim().toLowerCase()),
       ])
       const result = await dispatchPeerReleaseUpdate(ctx.params.host, localStatus, {
         home,

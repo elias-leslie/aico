@@ -99,11 +99,21 @@ it('reports only the signed source type and requires evidence before claiming Cu
   writeFileSync(join(dir, 'status.json'), '{"installed":"one","state":"Current"}')
   expect(status()).toMatchObject({ state: 'Fault', source: 'directory' })
   expect(setAicoReleaseMode({ mode: 'manual' }, options)).toMatchObject({ state: 'Fault' })
-  const current = { installed: 'one', state: 'Current', available: 'one', sourceDigest }
+  const current = {
+    installed: 'one',
+    state: 'Current',
+    available: 'one',
+    sourceDigest,
+    checkedAt: '2026-12-14T05:00:00.123456+00:00',
+  }
   writeFileSync(join(dir, 'status.json'), JSON.stringify(current))
   expect(status()).toMatchObject({ state: 'Current', source: 'directory' })
   expect(setAicoReleaseMode({ mode: 'manual' }, options).state).toBe('Current')
   const peer = toPeerReleaseSnapshot(status())
+  expect(peer.checkedAt).toBe('2026-12-14T05:00:00.123Z')
+  expect(
+    sanitizePeerReleaseSnapshot({ ...peer, checkedAt: 'untrusted' })?.checkedAt,
+  ).toBeUndefined()
   expect(sanitizePeerReleaseSnapshot(peer)?.localChannel).toBe(true)
   expect(peer).not.toHaveProperty('sourceDigest')
   expect(peer).not.toHaveProperty('source')
@@ -511,7 +521,7 @@ it('does not judge the workstation by a guest build or mistake an unknown link f
   ).toMatchObject({ online: false, canRemoteUpdate: false, drift: 'unknown' })
 })
 
-it('reports the web build separately from the CLI release used for peer sync', () => {
+it('compares peers with the accepted build even when web and CLI releases differ', () => {
   const home = tempHome()
   const root = join(home, '.local/lib/aico')
   const web = 'a'.repeat(40)
@@ -521,16 +531,40 @@ it('reports the web build separately from the CLI release used for peer sync', (
   for (const dir of [out, ops, join(root, 'web')]) mkdirSync(dir, { recursive: true })
   symlinkSync(out, join(root, 'web/current'))
   symlinkSync(ops, join(root, 'ops'))
+  const accepted = 'c'.repeat(40)
+  writeFileSync(join(root, 'releases/.accepted'), accepted + '\n')
   const status = collabReleaseStatus(home, { hostName: 'davion-sidarli' })
-  expect(status).toMatchObject({ installedCommit: web, syncCommit: cli })
-  expect(
-    listLinkedPeerReleases(status, {
-      home,
-      hostName: 'davion-sidarli',
-      fleetConfigPath: join(home, 'fleet.json'),
-      fleetAllowlistPath: join(home, 'pins.json'),
-    }).local.commit,
-  ).toBe(cli)
+  expect(status).toMatchObject({ installedCommit: web, toolsCommit: cli, syncCommit: accepted })
+  const linked = listLinkedPeerReleases(status, {
+    home,
+    hostName: 'davion-sidarli',
+    fleetConfigPath: join(home, 'fleet.json'),
+    fleetAllowlistPath: join(home, 'pins.json'),
+    tetherHosts: [
+      {
+        name: 'aico',
+        state: 'connected',
+        ssh: 'aico',
+        release: {
+          ...toPeerReleaseSnapshot(status),
+          commit: cli,
+        },
+      },
+    ],
+  })
+  expect(linked.local.commit).toBe(accepted)
+  expect(linked.peers[0]?.drift).toBe('different')
+  writeFileSync(join(root, 'releases/.accepted'), 'invalid')
+  expect(collabReleaseStatus(home).syncCommit).toBeNull()
+  writeFileSync(join(root, 'releases/.accepted'), '')
+  const cwd = vi
+    .spyOn(process, 'cwd')
+    .mockReturnValue(join(root, 'releases', accepted, 'packages/web-server'))
+  try {
+    expect(collabReleaseStatus(home).syncCommit).toBe(accepted)
+  } finally {
+    cwd.mockRestore()
+  }
 })
 
 it('enforces owner-managed allowlist for peer release listing and detached remote updates', async () => {
@@ -659,6 +693,7 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
           mode: 'manual',
           state: 'Current',
           localChannel: true,
+          checkedAt: new Date().toISOString(),
           commit: null,
           teamVersion: null,
           sequence: null,
@@ -688,6 +723,13 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     canRemoteUpdate: false,
   })
   const launch = vi.fn()
+  const stale = { ...opts, syncPeers: [{ ...opts.syncPeers[0]!, releaseObservedAt: 1 }] }
+  expect(
+    listLinkedPeerReleases(localStatus, stale).peers.find((p) => p.name === 'aico'),
+  ).toMatchObject({ drift: 'stale', canRemoteUpdate: false })
+  await expect(
+    dispatchPeerReleaseUpdate('aico', localStatus, { ...stale, runSystemd: launch }),
+  ).rejects.toMatchObject({ status: 409 })
   await expect(
     dispatchPeerReleaseUpdate('agent-work', localStatus, { ...opts, runSystemd: launch }),
   ).rejects.toMatchObject({ status: 409 })

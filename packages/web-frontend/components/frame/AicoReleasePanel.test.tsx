@@ -361,6 +361,8 @@ describe('AicoReleasePanel', () => {
     const modePosts: Array<{ mode: string; reason?: string }> = []
     let current = makeGuestRelease({
       installKind: 'workstation',
+      toolsCommit: 'b'.repeat(40),
+      syncCommit: 'c'.repeat(40),
       enabled: false,
       mode: 'disabled',
       state: 'Disabled',
@@ -397,6 +399,9 @@ describe('AicoReleasePanel', () => {
     expect(await screen.findByTestId('aico-mode-badge')).toHaveTextContent(
       'Primary workstation',
     )
+    fireEvent.click(screen.getByText('Version details'))
+    expect(screen.getByText('CLI tools · bbbbbbbb')).toBeVisible()
+    expect(screen.getByText('Hub sync target · cccccccc')).toBeVisible()
     expect(screen.queryByTestId('aico-mode-selector')).toBeNull()
 
     fireEvent.click(screen.getByTestId('aico-pin-btn'))
@@ -840,6 +845,7 @@ describe('AicoReleasePanel', () => {
     const guest = linked.peers.find((p) => p.name === 'collab-nate-mbp')!
     guest.localChannel = true
     guest.drift = 'current'
+    guest.checkedAt = '2026-12-16T10:00:00Z'
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) =>
@@ -853,6 +859,8 @@ describe('AicoReleasePanel', () => {
     render(<AicoReleasePanel open />)
     const row = await screen.findByTestId('linked-peer-collab-nate-mbp')
     expect(within(row).getByText('Local release')).toBeVisible()
+    fireEvent.click(within(row).getByText('Details'))
+    expect(within(row).getByText(/Last release check/)).toBeVisible()
     expect(row).not.toHaveTextContent('Current')
   })
 
