@@ -107,10 +107,12 @@ export function TeamButton({
 export function TeamPresence({
   children,
   sessionProject,
+  viewing,
   onSession,
 }: {
   children: ReactNode
   sessionProject: string | null
+  viewing?: string
   onSession: (id: string) => void
 }) {
   const auth = useAuthSession()
@@ -142,7 +144,12 @@ export function TeamPresence({
   const opened = projects.find((p) => p.id === selected)
   if (opened && openedForActor !== actor) setOpenedForActor(actor)
   const project = opened ?? current
-  const { query, act } = useProjectPresence(project?.id ?? '', actor, visible)
+  const { query, act } = useProjectPresence(
+    project?.id ?? '',
+    actor,
+    visible,
+    !opened && project?.id === sessionProject ? viewing : undefined,
+  )
   const team =
     query.isError || query.isPaused || !query.data?.enabled ? null : query.data
   const online = useMemo(
@@ -156,8 +163,7 @@ export function TeamPresence({
     () =>
       team?.members.flatMap((member) => {
         if (member.id === team.me || member.state !== 'online') return []
-        const work =
-          member.focus || member.sessions.map((s) => s.name).join(', ')
+        const work = member.focus
         return [work ? `${member.name} · ${work}` : `${member.name} online`]
       }) ?? EMPTY_STRINGS,
     [team],

@@ -3,6 +3,7 @@
 import {
   ChevronDown,
   ChevronRight,
+  Eye,
   FolderOpen,
   Plus,
   Settings,
@@ -161,6 +162,9 @@ function ProjectBlock({
   const { menuItems, menuAnchor, openMenu, closeMenu, trigger, hasProject } =
     useProjectMenu(group.id)
 
+  const following = group.teams
+    .flatMap((team) => teamMembers(team))
+    .filter(({ entry }) => entry.slot.viewers?.length)
   const working = countIn(group.teams, 'working')
   // When Needs you is shown above Projects, waiting counts are surfaced there instead of duplicated here.
   const waiting = ctx.dedupeNeedsYou ? 0 : countIn(group.teams, 'needs-you')
@@ -200,9 +204,29 @@ function ProjectBlock({
           />
         )}
       </div>
+      {following.map(({ entry }) => {
+        const { slot, label } = entry
+        const people = slot.viewers!.join(', ')
+        const title = slot.agentName ? slot.agentName + ' · ' + label : label
+        return (
+          <button
+            key={entry.id}
+            type="button"
+            className={styles.viewing}
+            title={title}
+            aria-label={`Open ${title}, viewed by ${people}`}
+            onClick={() => ctx.onSelect(slot)}
+          >
+            <Eye size={14} aria-hidden="true" />
+            <span className={styles.name}>
+              {people} · {slot.agentName || label}
+            </span>
+          </button>
+        )
+      })}
       {open && (
         <div className={styles.rows}>
-          <TeamActivity project={group.id} />
+          {!following.length && <TeamActivity project={group.id} />}
           {group.teams.map((team) => (
             <SessionRow key={team.item.id} row={team} ctx={ctx} />
           ))}

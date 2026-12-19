@@ -123,6 +123,8 @@ interface Pulse {
   at: number
   focus: string | null
   author: string
+  // Only on this hub. Never relay session addresses or save them in Team records.
+  viewing?: { project: string; address: string }
   viaRelay?: boolean
   peer?: string
 }
@@ -1938,7 +1940,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           if (typeof body.active !== 'boolean')
             throw new HttpError(422, 'Choose your availability.')
           const focus = optionalString(body, 'focus', { max: 160 })
+          const address = optionalString(body, 'viewing', {
+            max: 256,
+            pattern: /^[a-zA-Z0-9_-]+(?:@[A-Za-z0-9_.-]+)?$/,
+          })
           views.set(view, {
+            ...(address && body.active ? { viewing: { project: team.id, address } } : {}),
             audienceId: team.audienceId,
             at: now(),
             author: team.me,
@@ -2002,6 +2009,44 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     sessionUser,
     guestTeam,
     presence,
+    // Match against the caller's filtered list. Never reveal a hidden session,
+    // even to another member of the same project. Reads don't contact Fleet.
+    sessionViewers(
+      user: RequestUser | undefined,
+      sessions: readonly {
+        id: string
+        host: string | null
+        project_id: string | null
+        is_alive: boolean
+      }[],
+    ) {
+      const viewers = new Map<string, string[]>()
+      for (const [scope, views] of live) {
+        const project = [...views.values()].find((v) => v.viewing)?.viewing?.project
+        if (!project || !sessions.some((s) => s.project_id === project && s.is_alive)) continue
+        let audience: Room
+        try {
+          audience = room(project, user)
+        } catch {
+          continue
+        }
+        if (audience.scope !== scope) continue
+        for (const [member, pulse] of latest(audience, true)) {
+          const target = pulse.viewing
+          if (!pulse.active || member === audience.me || target?.project !== project) continue
+          const session = sessions.find(
+            (s) =>
+              s.is_alive &&
+              s.project_id === project &&
+              (s.host ? s.id + '@' + s.host : s.id) === target.address,
+          )
+          const name = audience.names.get(member)
+          if (session && name)
+            viewers.set(target.address, [...(viewers.get(target.address) ?? []), name])
+        }
+      }
+      return viewers
+    },
     addReports(linked: LinkedPeersResponse) {
       if (!deps.reports) return
       try {

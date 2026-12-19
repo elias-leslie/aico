@@ -352,6 +352,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
+    sessionViewers: (user, sessions) => team.sessionViewers(user, sessions),
     users: () => users,
     sessionControl,
     machine,

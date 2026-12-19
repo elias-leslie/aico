@@ -743,6 +743,22 @@ describe('ProjectsSection', () => {
     expect(screen.queryByRole('menuitem', { name: 'Allow Join' })).toBeNull()
   })
 
+  it('opens the exact session a teammate is viewing even under a folded project', () => {
+    const onSelect = vi.fn()
+    const target = slot('deadbeef', 'Research', 'aico', {
+      agentName: 'Jet',
+      viewers: ['Nate'],
+    })
+    render(<ProjectsSection slots={[target]} onSelect={onSelect} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Aico/i }))
+    const jump = screen.getByRole('button', {
+      name: /Open Jet · Research, viewed by Nate/,
+    })
+    expect(jump).toBeVisible()
+    fireEvent.click(jump)
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(target)
+  })
+
   it.each([undefined, 'Ripley'])(
     'copies the session reference with agent name %s without an open draft or sharing access',
     async (agentName) => {

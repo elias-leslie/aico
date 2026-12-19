@@ -293,6 +293,27 @@ function fixture(alphaMachine = 'alpha') {
   return { hub, devices, keys, fetchFn }
 }
 
+it('shares a live viewing hint only for visible sessions in the same project on the same hub', async () => {
+  const alpha = await fixture().hub('alpha')
+  const row = { id: 'abcd1234', host: 'mac', project_id: 'app', is_alive: true }
+  const address = 'abcd1234@mac'
+  const visit = () => alpha.request({ action: 'heartbeat', active: true, viewing: address }, editor)
+  const response = await visit()
+  expect(JSON.stringify(response)).not.toContain(address)
+  const viewers = () => alpha.team.sessionViewers(owner, [row])
+  expect(viewers().get(address)).toHaveLength(1)
+  expect(alpha.team.sessionViewers(editor, [row]).size).toBe(0)
+  expect(alpha.team.sessionViewers(owner, []).size).toBe(0)
+  for (const changed of [{ host: null }, { project_id: 'other' }, { is_alive: false }]) {
+    expect(alpha.team.sessionViewers(owner, [{ ...row, ...changed }]).size).toBe(0)
+  }
+  await alpha.request({ action: 'leave' }, editor)
+  expect(viewers().size).toBe(0)
+  await visit()
+  alpha.advance(response.heartbeatMs * 3)
+  expect(viewers().size).toBe(0)
+})
+
 it('delivers an opted-in machine report on records sync without an open Team window and checks pin and project again offline', async () => {
   const { hub, devices } = fixture()
   const guest = await hub('beta', { reports: true })

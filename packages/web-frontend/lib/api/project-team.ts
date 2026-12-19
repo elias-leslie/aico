@@ -70,6 +70,7 @@ export interface Team {
 export type TeamAction =
   | {
       action: 'heartbeat'
+      viewing?: string
       viewId: string
       active: boolean
       focus?: string

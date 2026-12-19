@@ -33,7 +33,7 @@ function viewport(narrow: boolean) {
   }))
 }
 
-function fixture(sessionProject = 'app') {
+function fixture(sessionProject = 'app', viewing?: string) {
   viewport(false)
   const openWindow = vi.fn(() => null)
   vi.stubGlobal('open', openWindow)
@@ -167,7 +167,11 @@ function fixture(sessionProject = 'app') {
   const client = new QueryClient()
   const result = render(
     <QueryClientProvider client={client}>
-      <TeamPresence sessionProject={sessionProject} onSession={onSession}>
+      <TeamPresence
+        viewing={viewing}
+        sessionProject={sessionProject}
+        onSession={onSession}
+      >
         <TeamActivity project="app" />
         <TeamButton />
         <TeamButton project="app" />
@@ -203,14 +207,27 @@ function fixture(sessionProject = 'app') {
   }
 }
 
+it('sends only the shared session address and clears it on opening Team', async () => {
+  const { actions, open } = fixture('app', 'abcd1234@guest')
+  await waitFor(() =>
+    expect(actions[0]).toMatchObject({ viewing: 'abcd1234@guest' }),
+  )
+  await open()
+  await waitFor(() => expect(actions.at(-1)).not.toHaveProperty('viewing'))
+})
+
 it('limits presence and notifications to shared projects and opens only the sessions supplied by the server', async () => {
-  const { open, fetch, actions, onSession } = fixture('private')
+  const { open, fetch, actions, onSession } = fixture(
+    'private',
+    '12345678@private',
+  )
   await screen.findByRole('button', { name: 'Team chat' })
   expect(fetch).toHaveBeenCalledTimes(1)
   expect(screen.queryByRole('button', { name: /private/i })).toBeNull()
   await open()
   expect(actions[0]).toMatchObject({ action: 'heartbeat', active: true })
   expect(actions[0]).not.toHaveProperty('focus')
+  expect(actions[0]).not.toHaveProperty('viewing')
   expect(screen.getByText('Checking the layout')).toBeVisible()
   expect(screen.getByText('Open the original hub for 2 files.')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: /Registration form/ }))

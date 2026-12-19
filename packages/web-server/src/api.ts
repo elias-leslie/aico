@@ -72,6 +72,7 @@ function sessionAuthScope(
 }
 
 export interface ApiDeps {
+  sessionViewers?: (user: RequestUser | undefined, sessions: WebSession[]) => Map<string, string[]>
   users?: () => UserDirectory | undefined
   sessionControl?: SessionControl
   tether: TetherClient
@@ -240,7 +241,13 @@ export function buildApi(deps: ApiDeps): Router {
       displayReads.set(viewer, read)
       return read
     })
-    return sessions.filter((session) => canSeeSession(user, session))
+    const visible = sessions.filter((session) => canSeeSession(user, session))
+    const viewers = deps.sessionViewers?.(user, visible)
+    if (!viewers?.size) return visible
+    return visible.map((session) => {
+      const names = viewers.get(session.host ? session.id + '@' + session.host : session.id)
+      return names ? { ...session, viewers: names } : session
+    })
   }
 
   const requireSessionView = (

@@ -51,7 +51,14 @@ export function TerminalContent(props: TerminalContentProps) {
   const shown = getShownSession(props.activeSessions, props.activeSessionId)
   return (
     <TeamPresence
-      sessionProject={shown?.projectId ?? null}
+      sessionProject={shown?.projectKey ?? shown?.projectId ?? null}
+      viewing={
+        shown?.sessionId && !frame.page
+          ? shown.host
+            ? shown.sessionId + '@' + shown.host
+            : shown.sessionId
+          : undefined
+      }
       onSession={(id) => {
         const target = props.activeSessions.find(
           (item) => item.sessionId === id,

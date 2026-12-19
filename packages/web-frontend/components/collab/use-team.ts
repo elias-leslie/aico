@@ -195,6 +195,7 @@ export function useProjectPresence(
   project: string,
   actor: string,
   visible: boolean,
+  viewing?: string,
 ) {
   const client = useQueryClient()
   const lastInput = useRef(Date.now())
@@ -215,6 +216,7 @@ export function useProjectPresence(
           action: 'heartbeat',
           viewId,
           knownRevision: previous?.revision,
+          viewing,
           active: Date.now() - lastInput.current < 60_000,
         },
         signal,
@@ -227,6 +229,12 @@ export function useProjectPresence(
         : (q.state.data?.heartbeatMs ?? 5000) * (listening ? 2 : 1),
     gcTime: 0,
   })
+  const previousView = useRef(viewing)
+  useEffect(() => {
+    if (previousView.current === viewing) return
+    previousView.current = viewing
+    if (visible && project) void client.invalidateQueries({ queryKey: key })
+  }, [client, key, project, viewing, visible])
   const room = isPermanentRefusal(query.error) ? undefined : query.data?.roomId
   const revision = query.data?.revision
   const previous = useRef<string>(undefined)

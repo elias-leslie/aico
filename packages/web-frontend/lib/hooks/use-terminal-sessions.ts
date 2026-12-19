@@ -51,6 +51,7 @@ export interface SessionModelSwitch {
 
 export interface TerminalSession extends CoordinatorFields {
   agent_name?: string | null
+  viewers?: string[]
   id: string
   /** The name its owner typed, used as is (no project in front). */
   name: string
