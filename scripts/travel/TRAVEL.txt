@@ -1,0 +1,31 @@
+Aico Travel USB
+===============
+
+Use a trusted x86-64 PC and select the USB from its one-time UEFI boot menu.
+Choose Try or Install Ubuntu, then Try Ubuntu for a temporary session.
+In the applications menu, open Aico Local for an offline workbench or Aico
+Online for the private browser connection to https://aico.summitflow.dev.
+
+The live session starts with empty Aico and browser state. Its writable
+filesystem is in RAM. Copy work you want to keep to an explicitly selected,
+trusted encrypted disk before shutting down. Do not enter credentials, attach
+private workspaces, or approve access on a computer you cannot trust.
+
+To keep Aico on a trusted PC, select Install Ubuntu. Check the destination
+carefully. For persistent private work choose the installer’s passphrase-based
+disk encryption and use your own passphrase and account. Keep the installer USB
+separate from your data. Sign in individually to any online provider you need.
+
+To use an existing trusted workspace, unlock and mount it explicitly in Files.
+Start Aico Local, then register the checkout from a terminal.
+
+    ~/.local/bin/aico projects register travel-work --root "/path/to/project"
+
+Select that project when you open a new session in Aico.
+
+Aico Local starts a fresh, private workbench. Aico Emergency Takeover is for
+the authorized owner after confirming that the primary hub is fenced.
+Use a separately issued Cloudflare API token with Tunnel Edit and DNS Edit
+only when performing the emergency takeover. Enter it at the hidden prompt.
+After an interrupted takeover, open a terminal
+and use /opt/aico-travel/takeover --restore to return the route.

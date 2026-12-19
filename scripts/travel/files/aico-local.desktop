@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aico Local
+Comment=Start the Aico workbench on this computer
+Exec=/usr/local/bin/aico-live-home
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;Development;

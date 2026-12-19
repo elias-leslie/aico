@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Aico Travel Guide
+Exec=xdg-open /usr/share/doc/aico-travel/TRAVEL.txt
+Icon=help-browser
+Terminal=false
+Categories=Utility;

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+if ! /opt/aico-travel/start; then
+    printf '\nAico could not start. Press Enter to close this window. '
+    read -r _ || true
+    exit 1
+fi
+exec firefox --private-window http://127.0.0.1:3002

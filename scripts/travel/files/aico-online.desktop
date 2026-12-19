@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aico Online
+Comment=Open a private browser window for the SummitFlow hub
+Exec=/usr/local/bin/aico-online
+Icon=web-browser
+Terminal=false
+Categories=Network;

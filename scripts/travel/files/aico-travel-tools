@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+umask 077
+mark=/var/lib/aico-travel/tools-installed
+test ! -f "$mark" || exit 0
+export DEBIAN_FRONTEND=noninteractive
+/usr/bin/dpkg --force-confold --refuse-downgrade -i /usr/share/aico-travel/debs/*.deb
+for tool in git curl tmux python3 rsync jq zstd cryptsetup restic rclone gh; do
+    command -v "$tool" >/dev/null
+done
+install -d -m 0755 /var/lib/aico-travel
+touch "$mark"

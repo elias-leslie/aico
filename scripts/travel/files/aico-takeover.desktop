@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aico Emergency Takeover
+Comment=Run the owner-authorized recovery on a trusted machine
+Exec=/opt/aico-travel/takeover
+Icon=dialog-warning
+Terminal=true
+Categories=Utility;

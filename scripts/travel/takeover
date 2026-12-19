@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Temporarily move the existing Access-protected browser name to a travel hub."""
+import argparse
+import contextlib
+import fcntl
+import getpass
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+KIT = Path(__file__).resolve().parent
+API = "api.cloudflare.com"
+SUFFIX = ".cfargotunnel.com"
+PREFIX = "aico-travel-"
+
+
+class Stop(Exception):
+    pass
+
+
+def require(ok, why):
+    if not ok:
+        raise Stop(why)
+
+
+def call(host, path, method="GET", body=None, token=None, headers=None):
+    conn = (http.client.HTTPConnection("127.0.0.1", 3002, timeout=8)
+            if not host else http.client.HTTPSConnection(host, timeout=20))
+    try:
+        h = dict(headers or {})
+        if token:
+            require(host == API, "Invalid provider address")
+            h["Authorization"] = "Bearer " + token
+        if body is not None:
+            h["Content-Type"] = "application/json"
+        conn.request(method, path, None if body is None else json.dumps(body), h)
+        response = conn.getresponse()
+        return response.status, response.getheader("Location", ""), response.read()
+    finally:
+        conn.close()
+
+
+def api(token, path, method="GET", body=None):
+    status, _, raw = call(API, "/client/v4/" + path, method, body, token)
+    require(200 <= status < 300, f"Cloudflare declined {method} ({status}). Verify account and permissions.")
+    reply = json.loads(raw)
+    require(reply.get("success") is True, "Cloudflare could not complete the operation.")
+    return reply["result"]
+
+
+def read_plan():
+    plan = json.loads((KIT / "recovery.json").read_text())
+    host = plan["hosts"]["browser_frontend"]
+    require(host == "aico.summitflow.dev"
+            and re.fullmatch("[a-z0-9-]+[.]cloudflareaccess[.]com", plan["access"]["team_domain"])
+            and re.fullmatch("[0-9a-f]{64}", plan["access"]["audiences"][host]),
+            "Missing browser Access configuration.")
+    require(plan["owners"] and all(re.fullmatch("[0-9a-f]{64}", x) for x in plan["owners"])
+            and all(re.fullmatch("[0-9a-f]{32}", plan[key]) for key in ("account", "zone")),
+            "Missing travel route information.")
+    require(str(uuid.UUID(plan["office"])) == plan["office"], "Invalid home route.")
+    return plan
+
+
+def local_auth():
+    status, _, data = call(None, "/api/auth/session")
+    require(status == 200, "Local Aico is unavailable.")
+    return json.loads(data)
+
+
+def restart_web():
+    for command in (["daemon-reload"], ["restart", "aico-web.service"]):
+        subprocess.run(["systemctl", "--user", *command], check=True)
+    subprocess.run([str(KIT / "check")], check=True)
+
+
+@contextlib.contextmanager
+def protect_hub(plan, email, runtime):
+    """Only this authenticated owner may use the travel hub. No collaborators or job runner."""
+    host = plan["hosts"]["browser_frontend"]
+    require(hashlib.sha256(email.encode()).hexdigest() in plan["owners"], "Use your Aico owner sign-in.")
+    directory = runtime / "systemd/user/aico-web.service.d"
+    directory.mkdir(parents=True, exist_ok=True)
+    drop = directory / "zz-travel-owner.conf"
+    with tempfile.TemporaryDirectory(dir=runtime) as private:
+        users = Path(private) / "users.json"
+        users.write_text(json.dumps({"users": [{"role": "owner", "name": "Travel owner", "email": email}]}))
+        with drop.open("x") as config:
+            config.write(f"[Service]\nEnvironment=AICO_USERS_CONFIG={users}\n"
+                         f"Environment=AICO_IDENTITY_FILE={KIT}/recovery.json\n")
+        try:
+            restart_web()
+            info = local_auth()
+            require(info.get("enabled") and info.get("publicHost") == host and info.get("email") == email,
+                    "Aico did not load the travel owner directory.")
+            status, _, _ = call(None, "/api/sessions", headers={"Host": host, "Cf-Connecting-IP": "192.0.2.1"})
+            require(status in (401, 403), "Aico did not refuse an unsigned request.")
+            yield
+        finally:
+            drop.unlink()
+            restart_web()
+
+
+def office_offline(info):
+    return info.get("status") in ("down", "inactive") and info.get("connections") == []
+
+
+class Route:
+    def __init__(self, plan, request):
+        self.request = request
+        self.host = plan["hosts"]["browser_frontend"]
+        self.dns = f'zones/{plan["zone"]}/dns_records'
+        self.tunnels = f'accounts/{plan["account"]}/cfd_tunnel/'
+        self.office = plan["office"]
+
+    def current(self):
+        rows = self.request(self.dns + "?name=" + self.host)
+        require(len(rows) == 1, "The browser DNS record is missing or ambiguous.")
+        row = rows[0]
+        require(row["name"] == self.host and row["type"] == "CNAME" and row["proxied"] is True
+                and row["content"].endswith(SUFFIX), "Unexpected DNS configuration. No change made.")
+        return row["id"], str(uuid.UUID(row["content"].removesuffix(SUFFIX)))
+
+    def move(self, expected, target):
+        record, active = self.current()
+        require(active == expected, "The route changed. Leaving it untouched.")
+        self.request(self.dns + "/" + record, "PATCH", {"content": target + SUFFIX})
+        require(self.current() == (record, target), "DNS did not confirm the new route.")
+
+    def home_down(self):
+        path = self.tunnels + self.office
+        info = self.request(path)
+        if info.get("connections") is None:
+            info["connections"] = self.request(path + "/connections")
+        require(office_offline(info),
+                "The home tunnel is still connected or its state is unknown. Use local Aico.")
+
+    def hand_back(self, travel):
+        require(travel != self.office, "Already pointing home.")
+        info = self.request(self.tunnels + travel)
+        require(re.fullmatch(PREFIX + "[a-f0-9]{32}", info.get("name", "")),
+                "The current tunnel is not a travel hub.")
+        self.move(travel, self.office)
+        print("Browser address returned to the home route. Save any local work before shutting down.")
+
+
+def connect(route, plan):
+    name = PREFIX + uuid.uuid4().hex
+    new = route.request(route.tunnels.rstrip("/"), "POST", {"name": name, "config_src": "cloudflare"})
+    tunnel = str(uuid.UUID(new["id"]))
+    path = route.tunnels + tunnel
+    child = None
+    try:
+        access = plan["access"]
+        routes = [{"hostname": route.host, "service": "http://127.0.0.1:3002",
+                   "originRequest": {"access": {"required": True, "teamName": access["team_domain"].split(".")[0],
+                                               "audTag": [access["audiences"][route.host]]}}},
+                  {"service": "http_status:404"}]
+        route.request(path + "/configurations", "PUT", {"config": {"ingress": routes}})
+        with os.fdopen(os.memfd_create("travel"), "w+b") as auth:
+            auth.write(new.pop("token").encode())
+            auth.seek(0)
+            child = subprocess.Popen([str(KIT / "node/bin/cloudflared"), "tunnel", "--no-autoupdate",
+                                      "run", "--token-file", f"/proc/self/fd/{auth.fileno()}"],
+                                     pass_fds=(auth.fileno(),), stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        print("Connecting the temporary tunnel. Ctrl+C cancels and returns the address home.")
+        while child.poll() is None:
+            if route.request(path)["status"] == "healthy":
+                break
+            time.sleep(2)
+        require(child.poll() is None, "The travel connector did not start.")
+        route.home_down()
+        route.move(route.office, tunnel)
+        print(f"Travel hub active at https://{route.host}. Sign in with your owner account.")
+        print("Leave this window open. Press Enter to return the address home.", flush=True)
+        with os.fdopen(os.pidfd_open(child.pid), "rb") as process:
+            ready, _, _ = select.select([sys.stdin, process], [], [])
+            if process in ready:
+                print("Connector stopped. Returning the address home.")
+            else:
+                input()
+    finally:
+        try:
+            _, current = route.current()
+            if current == tunnel:
+                route.hand_back(tunnel)
+        finally:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                child.wait()
+        if route.current()[1] != tunnel:
+            try:
+                route.request(path, "DELETE")
+            except (Stop, OSError):
+                print("Temporary connector stopped. Remove the unused tunnel in Cloudflare if still listed.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Verify local setup without contacting Cloudflare")
+    parser.add_argument("--restore", action="store_true", help="Return the browser address home after interruption")
+    args = parser.parse_args()
+    plan = read_plan()
+    require((Path.home() / ".local/state/aico-travel/host").is_file(), "Open local Aico first.")
+    subprocess.run([str(KIT / "check")], check=True)
+    if args.check:
+        print("Travel configuration checked offline. No DNS or provider changes.")
+        return
+    require(sys.stdin.isatty(), "Use the travel desktop terminal.")
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    with (runtime / "aico-travel.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("Sign in to Cloudflare. Use a short-lived token with Tunnel Edit on the Aico account")
+        print("and DNS Edit on the Aico zone. Never paste credentials into a chat.")
+        token = getpass.getpass("Cloudflare API token (hidden): ").strip()
+        require(re.fullmatch(r"[A-Za-z0-9_-]+", token), "Invalid token format.")
+        route = Route(plan, lambda *a: api(token, *a))
+        _, current = route.current()
+        if args.restore:
+            if input("Return the travel address to the home tunnel? [y/N] ").lower() == "y":
+                route.hand_back(current)
+            return
+        require(current == route.office, "Unexpected route. Use --restore after a previous travel interruption.")
+        route.home_down()
+        email = input("Aico owner email: ").strip().lower()
+        print("Only proceed on a trusted machine after both home hubs are offline or isolated.")
+        print("Only the browser address moves. Projects and credentials are not copied.")
+        if input("Activate this temporary hub? [y/N] ").lower() != "y":
+            return
+        with protect_hub(plan, email, runtime):
+            connect(route, plan)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGHUP, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    try:
+        main()
+    except (Stop, KeyboardInterrupt, EOFError, OSError, ValueError, KeyError, http.client.HTTPException,
+            subprocess.CalledProcessError) as exc:
+        print(str(exc) if isinstance(exc, Stop) else "Travel session interrupted or unavailable.", file=sys.stderr)
+        sys.exit("Check the route after any interruption. Run takeover --restore to return it home.")

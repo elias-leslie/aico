@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Run on the live desktop or its installed copy, as the desktop user.
+set -euo pipefail
+umask 077
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+revision=$(cat "$kit/build-id")
+[[ $revision =~ ^[a-f0-9]{40}$ && $EUID != 0 ]]
+repo=$kit/$revision
+export PATH="$kit/node/bin:$HOME/.local/bin:$PATH"
+export TETHER_NODE="$kit/node/bin/node" AICO_NODE="$kit/node/bin/node"
+export AICO_INSTALL_SOURCE_SHA=$revision
+units="$HOME/.config/systemd/user"
+state="$HOME/.local/state/aico-travel"
+mkdir -p "$state"
+exec 9>"$state/start.lock"
+flock 9
+if [[ ! -f "$state/host" ]]; then
+  if [[ -e "$HOME/.local/lib/aico/ops" || -e "$HOME/.local/lib/tether" ||
+        -e "$units/aico-web.service" || -e "$HOME/.config/aico/users.json" ]]; then
+    echo 'This account already runs Aico. Use a fresh desktop account for travel.' >&2
+    exit 1
+  fi
+  printf 'travel-%s\n' "$(cut -c1-12 /proc/sys/kernel/random/uuid)" >"$state/host"
+fi
+host=$(cat "$state/host")
+[[ "$host" =~ ^travel-[0-9a-f-]+$ ]]
+work="$HOME/workspaces/projects"
+mkdir -p "$work" "$HOME/.local/bin"
+for name in node npm npx codex cloudflared; do
+  dest="$HOME/.local/bin/$name"
+  if [[ ! -e "$dest" && ! -L "$dest" ]]; then ln -s "$kit/node/bin/$name" "$dest"; fi
+done
+if [[ ! -f "$state/installed" || $(cat "$state/installed") != "$revision" ]]; then
+  "$repo/scripts/install.sh" --prebuilt
+  for unit in tether@default aico-web; do
+    mkdir -p "$units/$unit.service.d"
+    cat >"$units/$unit.service.d/travel.conf" <<CONF
+[Service]
+Environment=PATH=$kit/node/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=TETHER_NODE=$TETHER_NODE
+Environment=AICO_NODE=$AICO_NODE
+Environment=AICO_HOST_NAME=$host
+Environment=AICO_PROJECTS_ROOT=%h/workspaces/projects
+Environment=AICO_WEB_HOST=127.0.0.1
+Environment=AICO_WEB_PORT=3002
+Environment=AICO_WEB_STATIC_DIR=$repo/packages/web-frontend/out
+Environment=TETHER_AICO_URL=http://127.0.0.1:3002
+CONF
+  done
+  if [[ ! -d "$work/travel" ]]; then
+    git init -q -b main "$work/travel"
+  fi
+  if ! "$HOME/.local/bin/aico" projects show travel >/dev/null 2>&1; then
+    "$HOME/.local/bin/aico" projects register travel --name Travel --root "$work/travel"
+  fi
+  systemctl --user daemon-reload
+  systemctl --user enable tether@default.service aico-web.service
+  printf '%s\n' "$revision" >"$state/installed"
+fi
+systemctl --user start tether@default.service aico-web.service
+"$kit/check"

@@ -1,0 +1,12 @@
+[Unit]
+Description=Install bundled Aico travel tools offline
+After=local-fs.target
+Before=display-manager.service apt-daily.service apt-daily-upgrade.service
+ConditionPathExists=!/var/lib/aico-travel/tools-installed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/aico-travel-tools
+
+[Install]
+WantedBy=multi-user.target

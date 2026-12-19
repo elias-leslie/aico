@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Build an ISO in a new directory. Never opens a physical drive.
+set -euo pipefail
+umask 077
+[[ $# == 4 ]] || { echo 'Usage: build-iso UPSTREAM.iso UBUNTU-KEYRING.gpg DEB-DIRECTORY NEW-DIRECTORY' >&2; exit 2; }
+here=$(dirname -- "$(realpath -- "$0")")
+upstream=$(realpath -e -- "$1")
+keys=$(realpath -e -- "$2")
+debs=$(realpath -e -- "$3")
+name=$(basename -- "$upstream")
+[[ "$name" =~ ^ubuntu-24[.]04([.][0-9]+)*-desktop-amd64[.]iso$ ]]
+(
+    cd "$(dirname -- "$upstream")"
+    gpgv --keyring "$keys" SHA256SUMS.gpg SHA256SUMS
+    awk -v name="$name" '$2 == "*" name || $2 == name' SHA256SUMS | sha256sum --check -
+)
+mkdir -- "$4"
+cd -- "$4"
+stage="$PWD/layer"
+root="$stage/root"
+mkdir -p inputs "$root"
+xorriso -osirrox on -indev "$upstream" \
+    -extract /boot/grub/grub.cfg inputs/grub.cfg \
+    -extract /casper/install-sources.yaml inputs/install-sources.yaml \
+    -extract /md5sum.txt inputs/md5sum.txt
+mkdir "$root/opt"
+python3 -B "$here/pack.py" "$root/opt/aico-travel"
+chmod 755 "$root" "$root/opt"
+umask 022
+install -Dm755 "$here"/files/aico-travel-tools "$root/usr/local/libexec/aico-travel-tools"
+install -Dm755 "$here"/files/aico-live-home "$root/usr/local/bin/aico-live-home"
+install -Dm755 "$here"/files/aico-online "$root/usr/local/bin/aico-online"
+for launcher in aico-local aico-online aico-travel-guide aico-takeover; do
+    install -Dm644 "$here/files/$launcher.desktop" "$root/usr/share/applications/$launcher.desktop"
+done
+install -Dm644 "$here"/TRAVEL.txt "$root/usr/share/doc/aico-travel/TRAVEL.txt"
+install -d "$root/usr/share/aico-travel/debs"
+install -m644 "$debs"/*.deb "$root/usr/share/aico-travel/debs/"
+for unit in aico-travel-tools aico-travel-live-noswap; do
+    install -Dm644 "$here/files/$unit.service" "$root/etc/systemd/system/$unit.service"
+done
+mkdir -p "$root/etc/systemd/system/"{multi-user.target.wants,sysinit.target.wants}
+ln -s ../aico-travel-tools.service "$root/etc/systemd/system/multi-user.target.wants/"
+ln -s ../aico-travel-live-noswap.service "$root/etc/systemd/system/sysinit.target.wants/"
+mkdir -p "$root/etc/dconf/profile" "$root/etc/dconf/db/aico-travel.d"
+printf '%s\n' 'user-db:user' 'system-db:aico-travel' > "$root/etc/dconf/profile/user"
+cat > "$root/etc/dconf/db/aico-travel.d/10-media" <<'SETTINGS'
+[org/gnome/desktop/media-handling]
+automount=false
+automount-open=false
+autorun-never=true
+SETTINGS
+dconf compile "$root/etc/dconf/db/aico-travel" "$root/etc/dconf/db/aico-travel.d"
+chmod -R a+rX,go-w "$root"
+bundle="$stage/travel.squashfs"
+mksquashfs "$root" "$bundle" -noappend -all-root -no-xattrs -comp zstd -no-progress
+volume="$PWD/aico-travel-${name}"
+base_size=$(du -sb "$root" | cut -f1)
+python3 - "$stage" "$base_size" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+stage = Path(sys.argv[1])
+added = int(sys.argv[2])
+grub = Path("inputs/grub.cfg").read_text()
+grub = grub.replace('set timeout=30', 'set timeout=12')
+grub = grub.replace('"Try or Install Ubuntu"', '"Try or Install Ubuntu with Aico"')
+grub = grub.replace('--- quiet splash', 'layerfs-path=minimal.standard.live.aico.squashfs '
+                    'nopersistent aico.travel-live=1 systemd.mask=swap.target --- quiet splash')
+if "layerfs-path=minimal.standard.live.aico.squashfs" not in grub:
+    raise ValueError("Unexpected Ubuntu boot menu")
+(stage / "grub.cfg").write_text(grub)
+sources = Path("inputs/install-sources.yaml").read_text()
+sources = re.sub(r"(?m)  path: (minimal(?:\.standard)?)\.squashfs$", r"  path: \1.aico.squashfs", sources)
+sources = re.sub(r"(?m)  preinstalled_langs:\n(?:  - .*\n)+", "  preinstalled_langs: []\n", sources)
+sizes = iter(map(int, re.findall(r"(?m)^  size: (\d+)$", sources)))
+for path, size in zip(("minimal.aico", "minimal.standard.aico"), sizes, strict=True):
+    if f"  path: {path}.squashfs" not in sources:
+        raise ValueError("Unexpected Ubuntu installer sources")
+    sources = sources.replace(f"  size: {size}", f"  size: {size + added}", 1)
+    (stage / f"{path}.size").write_text(str(size + added) + "\n")
+(stage / "install-sources.yaml").write_text(sources)
+new = {
+    "./boot/grub/grub.cfg": stage / "grub.cfg",
+    "./casper/install-sources.yaml": stage / "install-sources.yaml",
+    "./casper/minimal.aico.squashfs": stage / "travel.squashfs",
+    "./casper/minimal.standard.aico.squashfs": stage / "travel.squashfs",
+    "./casper/minimal.standard.live.aico.squashfs": stage / "travel.squashfs",
+    "./casper/minimal.aico.size": stage / "minimal.aico.size",
+    "./casper/minimal.standard.aico.size": stage / "minimal.standard.aico.size",
+}
+lines = [line for line in Path("inputs/md5sum.txt").read_text().splitlines()
+         if line.split(maxsplit=1)[-1] not in new]
+digests = {}
+for target, source in new.items():
+    if source not in digests:
+        with source.open("rb") as stream:
+            digests[source] = hashlib.file_digest(stream, "md5").hexdigest()
+    lines.append(f"{digests[source]}  {target}")
+(stage / "md5sum.txt").write_text("\n".join(lines) + "\n")
+PYTHON
+test ! -e "$volume.part"
+xorriso -indev "$upstream" -outdev "$volume.part" \
+    -boot_image any replay -hardlinks on -overwrite on \
+    -map "$stage/grub.cfg" /boot/grub/grub.cfg \
+    -map "$stage/install-sources.yaml" /casper/install-sources.yaml \
+    -map "$stage/md5sum.txt" /md5sum.txt \
+    -map "$bundle" /casper/minimal.aico.squashfs \
+    -map "$bundle" /casper/minimal.standard.aico.squashfs \
+    -map "$bundle" /casper/minimal.standard.live.aico.squashfs \
+    -map "$stage/minimal.aico.size" /casper/minimal.aico.size \
+    -map "$stage/minimal.standard.aico.size" /casper/minimal.standard.aico.size \
+    -commit -end
+mv "$volume.part" "$volume"
+sha256sum "$(basename "$volume")" > "$volume.sha256"
+xorriso -indev "$volume" -report_el_torito plain -report_system_area plain \
+    > "boot-layout.txt"

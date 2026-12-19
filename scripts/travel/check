@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+export PATH="$kit/node/bin:$HOME/.local/bin:$PATH"
+base=http://127.0.0.1:3002
+systemctl --user is-active --quiet tether@default.service
+systemctl --user is-active --quiet aico-web.service
+if systemctl --user is-active --quiet aico-jobs.service; then
+  echo 'Unexpected automatic jobs on travel hub.' >&2
+  exit 1
+fi
+curl --noproxy '*' -fsS --retry-connrefused --retry 6 --retry-delay 1 "$base/health" |
+  jq -e '.service=="aico-web" and .status=="healthy" and .tether.status=="healthy"' >/dev/null
+curl --noproxy '*' -fsS "$base/api/projects" | jq -e 'any(.[]; .id=="travel")' >/dev/null
+curl --noproxy '*' -fsS "$base/" | grep -i '<html' >/dev/null
+ss -H -ltn 'sport = :3002' | awk '$4 != "127.0.0.1:3002" {exit 1} END {if (NR != 1) exit 1}'
+"$HOME/.local/bin/aico" projects show travel >/dev/null
+codex --version
+printf 'Aico travel hub healthy on %s. Release %.12s.\n' "$base" "$(cat "$kit/build-id")"
