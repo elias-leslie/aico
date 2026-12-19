@@ -1,8 +1,9 @@
 //! The approval window: exactly what root froze for one ask (the approve page's own text, from the approve uid's
 //! local socket), time left, and Approve / Deny with the security key. Approve from the notification starts the key
 //! at once (PIN first when the key needs one for user verification, then "Touch your key"); Review waits for a click.
-//! Enter in the PIN field and the Approve button both submit the PIN. The answer goes back over the local socket and
-//! root verifies it. Then the next open ask, closing after the last. "View in Aico" opens the grants history. Every step goes to the unit journal (never the PIN), and every failure shows in the window.
+//! Enter in the PIN field submits the last decision selected, even if the field was empty at the click.
+//! Root verifies the answer over the local socket. The window shows the next open ask and closes after the last.
+//! "View in Aico" opens the grants history. Every step goes to the unit journal (never the PIN), and every failure shows in the window.
 //! The signing handover also asks the key for its unlock secret (hmac-secret, sealed to root: seal.rs); it is never
 //! logged or written anywhere.
 
@@ -512,31 +513,41 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     fail("No confirmation yet. Check the request in Aico before trying again.");
 }
 
+impl State {
+    /// An empty PIN changes what Enter will do, without starting another key operation.
+    fn begin_decision(&mut self, decision: &'static str, pin: Option<&str>) -> bool {
+        self.pin_for = Some(decision);
+        self.busy = pin != Some("");
+        self.busy
+    }
+}
+
 /// Approve or Deny pressed, or Enter in the PIN field: with the PIN field showing, its text is the PIN.
 fn act(app: &Shared, decision: &'static str) {
-    let mut pin = None;
+    let pin;
     {
         let mut st = app.1.borrow_mut();
         if st.busy || !signable(&st.ask) {
             log(format!("{decision} ignored: {}", if st.busy { "already working" } else { "this ask can't be signed here" }));
             return;
         }
-        if st.pin_shown {
+        pin = st.pin_shown.then(|| {
             let text = app.0.pin.text().to_string();
             app.0.pin.set_text("");
-            if text.is_empty() {
-                drop(st);
-                log(format!("{decision} pressed with an empty PIN field"));
-                app.0.ksub.set_text("Enter your security key PIN first.");
-                app.0.ksub.set_visible(true);
-                app.0.pin.grab_focus();
-                return;
-            }
-            pin = Some(text);
+            text
+        });
+        if !st.begin_decision(decision, pin.as_deref()) {
+            let instruction = pin_instruction(st.pin_for);
+            drop(st);
+            log(format!("{decision} pressed with an empty PIN field"));
+            buttons(app);
+            app.0.ksub.set_text(instruction);
+            app.0.pin.grab_focus();
+            return;
+        }
+        if pin.is_some() {
             log(format!("PIN submitted for {decision}"));
         }
-        st.busy = true;
-        st.pin_for = Some(decision);
     }
     buttons(app);
     panel(app, Panel::Working("Looking for your security key..."));
@@ -816,8 +827,10 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
         let a2 = app.clone();
         app.0.pin.connect_activate(move |_| {
             log("Enter in the PIN field");
-            let d = a2.1.borrow().pin_for.unwrap_or("approve");
-            act(&a2, d);
+            let decision = a2.1.borrow().pin_for;
+            if let Some(d) = decision {
+                act(&a2, d);
+            }
         });
         win.connect_close_request(|_| {
             quit("window closed");
@@ -894,6 +907,21 @@ mod tests {
     fn the_pin_prompt_names_the_selected_decision() {
         assert_eq!(super::pin_instruction(Some("deny")), "Press Enter to deny this request.");
         assert_eq!(super::pin_instruction(Some("approve")), "Press Enter to approve this request.");
+    }
+
+    #[test]
+    fn enter_after_switching_with_an_empty_pin_uses_the_latest_decision() {
+        for (first, latest) in [("approve", "deny"), ("deny", "approve")] {
+            let mut st = State::default();
+            assert!(st.begin_decision(first, None));
+            st.busy = false; // NeedPin
+            assert!(!st.begin_decision(latest, Some("")));
+            assert!(!st.busy);
+            let enter = st.pin_for.expect("Enter needs an explicit decision");
+            assert_eq!(enter, latest);
+            assert!(st.begin_decision(enter, Some("entered")));
+            assert!(st.busy);
+        }
     }
 
     #[test]
