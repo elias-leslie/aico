@@ -11,6 +11,7 @@ const usage = `Usage: st aico remote list
 Copy files over Fleet with rsync installed on both machines
   rsync -srt --partial-dir=.rsync-partial -e 'st aico remote rsync' ./src/ HOST:/dest/
 Swap the paths to pull. Use --dry-run to preview. Repeat to resume an interrupted copy.
+If other commands lag, set --bwlimit=KiB_PER_SECOND below the measured transfer rate.
 
 Use a registered machine name. Commands stay on that machine. Shell sessions stay
 available after Ctrl+]. Agent uses st aico create on the selected host. Use the
