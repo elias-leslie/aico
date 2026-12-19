@@ -218,6 +218,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
         role: 'collaborator',
         deviceSlug: 'nate-mbp',
         permissions: {
+          hosts: ['collab-kasadis-gem'],
           projects: ['seeyousunday'],
           interactiveTerminals: true,
           managePreviews: true,

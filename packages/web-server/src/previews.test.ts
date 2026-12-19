@@ -118,7 +118,13 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
       },
     })
 
-    const invoke = async (method: string, path: string, body?: unknown) => {
+    const invoke = async (
+      method: string,
+      path: string,
+      body?: unknown,
+      role: RequestUser['role'] = 'collaborator',
+      hosts = ['kasadis-gem'],
+    ) => {
       const payload = body === undefined ? '' : JSON.stringify(body)
       let status = 200
       let responseText = ''
@@ -142,11 +148,12 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
       await router.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
         email: 'nate.freeman.npi@gmail.com',
         name: 'Nate Freeman',
-        role: 'collaborator',
+        role,
         mode: 'cloudflare-access',
         multiUser: true,
         permissions: {
           projects: 'all',
+          hosts,
           interactiveTerminals: true,
           managePreviews: true,
           linkPeerHub: true,
@@ -155,13 +162,18 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
       return { status, json: responseText ? JSON.parse(responseText) : {} }
     }
 
-    const created = await invoke('POST', '/api/previews', {
-      project_id: 'seeyousunday',
-      prefix: 'sys',
-      slug: 'nate-map',
-      branch: 'nate/map-clusters',
-      title: 'Map clustering test',
-    })
+    const created = await invoke(
+      'POST',
+      '/api/previews',
+      {
+        project_id: 'seeyousunday',
+        prefix: 'sys',
+        slug: 'nate-map',
+        branch: 'nate/map-clusters',
+        title: 'Map clustering test',
+      },
+      'owner',
+    )
     expect(created.status).toBe(200)
     expect(created.json).toMatchObject({
       project_id: 'seeyousunday',
@@ -172,6 +184,23 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
     })
     expect(reloads).toBe(1)
     expect(readFileSync(caddyFile, 'utf8')).toContain('sys-nate-map.summitflow.dev')
+
+    const route = '/api/previews'
+    const valid = { project_id: 'site', slug: 'docs' }
+    const remote = ['other-host']
+    const row = route + '/' + encodeURIComponent(created.json.id)
+    expect((await invoke('GET', route, undefined, 'collaborator', remote)).json.total).toBe(0)
+    expect((await invoke('POST', route, valid, 'collaborator', remote)).status).toBe(403)
+    expect((await invoke('DELETE', row, undefined, 'collaborator', remote)).status).toBe(403)
+    expect((await invoke('POST', route, { ...valid, port: 3100 })).status).toBe(409)
+    for (const fields of [
+      { domain: 'example.org' },
+      { template: 'static.{{domain}}' },
+      { prefix: 'other' },
+    ]) {
+      expect((await invoke('POST', route, { ...valid, ...fields })).status).toBe(403)
+    }
+    expect(reloads).toBe(1)
 
     const listed = await invoke(
       'GET',
@@ -185,7 +214,12 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
     expect(readFileSync(caddyFile, 'utf8')).toContain('no active local previews')
 
     const create = (template?: string) =>
-      invoke('POST', '/api/previews', { project_id: 'seeyousunday', slug: 'menu', template })
+      invoke(
+        'POST',
+        '/api/previews',
+        { project_id: 'seeyousunday', slug: 'menu', template },
+        template ? 'owner' : 'collaborator',
+      )
     saved = '{{slug}}.{{domain}}'
     expect((await create()).json.url).toBe('https://menu.summitflow.dev')
     expect((await create()).json.url).toBe('https://menu-2.summitflow.dev')
@@ -198,7 +232,7 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
     expect(store.listPreviews().map((p) => p.url)).toContain('https://menu.summitflow.dev')
     router = new Router()
     registerPreviewRoutes(router, { store, host: 'local', projectTemplate: () => saved })
-    expect((await create()).json.url).toBe('http://127.0.0.1:3100')
+    expect((await invoke('POST', route, valid, 'owner')).json.url).toBe('http://127.0.0.1:3100')
   })
 
   it('exposes configured personal agentBrowserUrl only to owners, never collaborators', async () => {
