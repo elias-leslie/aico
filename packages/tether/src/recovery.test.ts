@@ -19,8 +19,11 @@ import { rootLaunchEnvironment } from '@aico/session-engine/root-launch'
 import { initStore, registerBuiltinTuis } from '@aico/session-engine/testing'
 import type { AgentExitMarker } from '@aico/session-engine/tui/launch'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
+import { laneView } from './lane-reports'
 import type { LifecycleApiContext } from './lifecycle-api'
 import { type AgentSeen, Recovery, type RecoveryEngine } from './recovery'
+import { sessionVerdict } from './waits'
+import { DEFAULT_WAKE_POLICY } from './wakes'
 
 const RESUME = '3e0161b0-9591-4f68-a80a-656951537274'
 const INVOCATION = 'a'.repeat(32)
@@ -60,6 +63,7 @@ interface Harness {
   release: 'released' | 'busy' | 'refused'
   running: { id: string; resumeId: string | null }[]
   paneExitedAt: number | null
+  awaitingRestore: boolean
   systemState: string
   journal: string
   kernel: string
@@ -95,6 +99,7 @@ function harness(): Harness {
     release: 'released',
     running: [],
     paneExitedAt: null,
+    awaitingRestore: false,
     duringScan: null,
     systemState: 'running',
     journal: '',
@@ -135,6 +140,7 @@ function harness(): Harness {
     paths: { stateDir, runtimeDir: join(dir, 'run') },
   } as unknown as LifecycleApiContext
   h.recovery = new Recovery(context, {
+    awaitingRestore: () => h.awaitingRestore,
     now: () => h.clock.now,
     sleep: (ms) => h.sleep(ms),
     log: () => {},
@@ -269,6 +275,40 @@ describe('crash recovery', () => {
     expect(h.reconcile.mock.calls).toEqual([[h.id]])
   })
 
+  it.each([0, 1, 75, 129, 130, 143])('settles waits after a non-crash exit %i', async (status) => {
+    h.exit = status
+    await h.recovery.inspect(row(h), 'running', PANE_PID, null)
+    expect(sessions(h)).toEqual([])
+    const view = laneView({ id: h.id, generation: INVOCATION, state: 'unknown' }, null)
+    expect(view).not.toBeNull()
+    const gone = h.recovery.agentGone(h.id, { state: 'exit', status })
+    const verdict = (until: string) =>
+      sessionVerdict({ until, since: T0 }, view, gone, DEFAULT_WAKE_POLICY, T0).outcome
+    expect(verdict('ended')).toBe('until')
+    expect(verdict('finished')).toBe('gone')
+  })
+
+  it('keeps waits open without an exit, before crash detection, and during restore', () => {
+    expect(h.recovery.agentGone(h.id, null)).toBe(false)
+    expect(h.recovery.agentGone(h.id, { state: 'started' })).toBe(false)
+    for (const status of [132, 134, 135, 136, 137, 139])
+      expect(h.recovery.agentGone(h.id, { state: 'exit', status })).toBe(false)
+    h.awaitingRestore = true
+    expect(h.recovery.agentGone(h.id, { state: 'exit', status: 1 })).toBe(false)
+  })
+
+  it('keeps waits open while a session entry needs a prerequisite', async () => {
+    catalog.db
+      .prepare('INSERT INTO session_entries (session_id,name,arg) VALUES (?,?,?)')
+      .run(h.id, 'synthetic', 'test-hunt')
+    h.exit = 75
+    const marker = { state: 'exit', status: h.exit } as const
+    expect(h.recovery.agentGone(h.id, marker)).toBe(false)
+    await h.recovery.inspect(row(h), 'running', PANE_PID, null)
+    expect(sessions(h)).toMatchObject([{ state: 'waiting' }])
+    expect(h.recovery.agentGone(h.id, marker)).toBe(false)
+  })
+
   it('holds a terminal entry exit with the supported same-session resume action', async () => {
     catalog.db
       .prepare('INSERT INTO session_entries (session_id,name,arg) VALUES (?,?,?)')
@@ -282,6 +322,7 @@ describe('crash recovery', () => {
         resume_command: `tether recovery resume ${h.id}`,
       },
     ])
+    expect(h.recovery.agentGone(h.id, { state: 'exit', status: 78 })).toBe(true)
     expect(h.recovery.resumeHeld(h.id)).not.toBeNull()
     h.respawn.mockImplementation(async () => {
       h.agent = { pid: 7, resumeId: RESUME }
@@ -518,10 +559,12 @@ describe('crash recovery', () => {
       })
     const classifying = h.recovery.onAbandoned(abandoned(h))
     await vi.waitFor(() => expect(h.recovery.resumeOwner(RESUME)).toBe(h.id))
+    expect(h.recovery.agentGone(h.id, { state: 'exit', status: 1 })).toBe(false)
     h.journal = unitResult(`tmux-spawn-${h.id}.scope`, 'signal', h.clock.now)
     release()
     await classifying
     expect(h.recovery.resumeOwner(RESUME)).toBe(h.id)
+    expect(h.recovery.agentGone(h.id, { state: 'exit', status: 1 })).toBe(false)
   })
 
   it('ignores a unit result logged well after the pane went, and a stop timeout', async () => {

@@ -147,6 +147,14 @@ const KILL_VICTIM_NEAR_MS = 5_000
  * SIGTERM are how people and services stop an agent on purpose. */
 const CRASH_EXIT_STATUSES: ReadonlySet<number> = new Set([132, 134, 135, 136, 137, 139])
 
+/** Waits and lane reports can see the exit before recovery inspects the pane. */
+function recoveryCauseForExit(id: string, status: number): 'signal' | 'entry-unavailable' | null {
+  if (CRASH_EXIT_STATUSES.has(status)) return 'signal'
+  if ((status === ENTRY_RETRY_EXIT || status === ENTRY_MISSING_EXIT) && getSessionEntry(id))
+    return 'entry-unavailable'
+  return null
+}
+
 export type RecoveryState = 'waiting' | 'recovering' | 'recovered' | 'held'
 
 export interface CrashRecord {
@@ -654,6 +662,13 @@ export class Recovery {
     return this.records.get(id)?.state === 'held'
   }
 
+  /** An agent that left its pane for good counts as ended for waits and lane reports. */
+  agentGone(id: string, marker: AgentExitMarker | null): boolean {
+    if (this.isHeld(id)) return true
+    if (marker?.state !== 'exit' || this.retains(id) || this.awaitingRestore(id)) return false
+    return recoveryCauseForExit(id, marker.status) === null
+  }
+
   /** A fresh start of this session must wait for crash recovery's resume. */
   holdsLaunch(id: string): boolean {
     return this.retains(id)
@@ -969,11 +984,9 @@ export class Recovery {
     if (panePid === null || this.retains(row.id) || this.awaitingRestore(row.id)) return
     if (row.scopeInvocationId && this.dismissed[row.id] === row.scopeInvocationId) return
     const exit = this.engine.agentExit(panePid)
-    const entryFailure =
-      getSessionEntry(row.id) && (exit === ENTRY_RETRY_EXIT || exit === ENTRY_MISSING_EXIT)
-        ? exit
-        : null
-    if (exit === null || (!CRASH_EXIT_STATUSES.has(exit) && entryFailure === null)) return
+    if (exit === null) return
+    const cause = recoveryCauseForExit(row.id, exit)
+    if (!cause) return
     const existing = this.records.get(row.id)
     if (existing?.kind === 'agent-exited' && existing.scopeInvocationId === row.scopeInvocationId)
       return
@@ -995,14 +1008,9 @@ export class Recovery {
     await this.recordCrash({
       id: row.id,
       kind: 'agent-exited',
-      cause:
-        entryFailure !== null
-          ? 'entry-unavailable'
-          : exit === 137 && victim
-            ? 'oom-kill'
-            : 'signal',
-      signal: entryFailure !== null ? null : exit - 128,
-      entryFailure,
+      cause: exit === 137 && victim ? 'oom-kill' : cause,
+      signal: cause === 'signal' ? exit - 128 : null,
+      entryFailure: cause === 'entry-unavailable' ? exit : null,
       victim,
       agentWasHog: victim !== null,
       diedAt: exactDeath ?? now,

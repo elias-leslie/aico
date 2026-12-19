@@ -545,6 +545,11 @@ function startModelNotices(
   return modelNotices
 }
 
+function localAgentGone(context: DaemonContext, id: string): boolean {
+  const row = getWidget(id)
+  return Boolean(row && context.recovery?.agentGone(id, agentExitOf(row)))
+}
+
 /** Lane reports: a launched lane tells its launcher it finished, is blocked
  * or ended (src/lane-reports.ts); only where Tether observes sessions, since
  * the lines are pasted. */
@@ -603,14 +608,7 @@ function startLaneReports(
         },
         heardFrom: (lane, host, receivers, event) =>
           context.waits?.heardFrom(lane, host ?? '', receivers, event) ?? new Set(),
-        agentGone: (id) => {
-          const row = getWidget(id)
-          if (!row) return false
-          const exit = agentExitOf(row)
-          return (
-            (exit?.state === 'exit' && exit.status === 0) || Boolean(context.recovery?.isHeld(id))
-          )
-        },
+        agentGone: (id) => localAgentGone(context, id),
         unheard: (id) => {
           modelNotices?.unheard(id)
           if (getWidget(id)) notifySessionChanged(id, { force: true })
@@ -657,12 +655,7 @@ function startWaits(
   const summitflowRoot =
     env.SUMMITFLOW_SERVICE_STATE_ROOT || join(env.HOME ?? homedir(), '.summitflow', 'services')
   const admissionPath = hostAdmissionPath(env)
-  const agentGone = (id: string) => {
-    const row = getWidget(id)
-    if (!row) return false
-    const exit = agentExitOf(row)
-    return (exit?.state === 'exit' && exit.status === 0) || Boolean(context.recovery?.isHeld(id))
-  }
+  const agentGone = (id: string) => localAgentGone(context, id)
   const readers = new PullReaders({
     paths: {
       jobsDir: env.TETHER_WAIT_JOBS_DIR || join(summitflowRoot, 'jobs'),
