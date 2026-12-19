@@ -412,7 +412,7 @@ export class Fleet {
           (pin?.manage
             ? !(
                 target === 'sync' &&
-                peer.dial === false &&
+                peer.dial !== undefined &&
                 managesGuest(this.options.settings, pin)
               )
             : target !== 'exec' && target !== 'control')
@@ -483,11 +483,13 @@ export class Fleet {
       s.peers.some(
         (p) =>
           p.name === peer &&
-          p.dial === true &&
+          p.dial !== undefined &&
           p.peerHub &&
           p.wan &&
           !p.personal &&
-          p.databases?.length === 0,
+          p.databases?.length === 0 &&
+          p.tools?.length === 0 &&
+          !p.syncUsers?.length,
       )
     ) {
       this.forwardSync(channel, peer, s.syncSocket, socket, true)

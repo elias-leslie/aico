@@ -4,6 +4,7 @@ import { createPublicKey, type KeyObject } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { fingerprint, loadIdentity, publicKeyOf } from '@aico/fleet/identity'
+import { collabGuest } from '@aico/fleet/trust'
 import { recordConfigContents } from '@aico/shared/data-dir'
 import { validateStateRepoUrl } from './collab-state-sync'
 import { objectBody, requiredString } from './http'
@@ -30,6 +31,8 @@ export interface RecordProject {
   patLoginName?: string
   githubCli?: { login: string; id: number }
   owner: string
+  /** Managed Fleet reader, never an independent records signer. */
+  ownerGuest?: string
   devices: Map<string, Device>
   members: Map<string, Member>
 }
@@ -100,6 +103,12 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
     devices.set(device, { ...grant(entry), id: fingerprint(encoded), key, authors, hubUrl })
   }
   const owner = requiredString(data, 'owner', { pattern: alias })
+  const ownerGuest = data.ownerGuest
+  if (
+    ownerGuest !== undefined &&
+    (typeof ownerGuest !== 'string' || !collabGuest.test(ownerGuest) || devices.has(ownerGuest))
+  )
+    throw invalid()
   const authors = new Set([owner])
   for (const [email, raw] of Object.entries(objectBody(data.members))) {
     const entry = objectBody(raw)
@@ -124,6 +133,7 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
     repoUrl,
     scope: id + ':' + repoId,
     owner,
+    ...(ownerGuest && { ownerGuest }),
     devices,
     members,
     ...(github

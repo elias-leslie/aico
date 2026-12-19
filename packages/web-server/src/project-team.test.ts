@@ -2600,6 +2600,38 @@ it('binds shared Review to the dedicated editor or named editor device and reche
   await expect(call(worker, 'worker')).rejects.toMatchObject({ status: 403 })
 })
 
+it('limits the project owner guest to shared reads and separately authorized Review', async () => {
+  const { hub } = fixture()
+  const ownerGuest = 'collab-owner'
+  const project = { id: 'app', name: 'App', root_path: '/project' }
+  const reviewDelivery = vi.fn(async (_req, _peer, _root, actor: () => string) => actor())
+  const alpha = await hub('alpha', { project, reviewDelivery })
+  const call = (op: string, fields = {}, peer = ownerGuest) =>
+    alpha.team.guestTeam(peer, 'collaborator', { op, project: 'app', ...fields })
+  const review = { action: 'status', source: 'org/project' }
+  await expect(call('read')).rejects.toMatchObject({ status: 403 })
+  alpha.configure({ ownerGuest })
+  expect(await call('plan-list')).toMatchObject({ canEdit: false })
+  expect(await call('work-list')).toMatchObject({ hubSnapshot: true })
+  expect(await call('threads')).toMatchObject({ canSend: false, canAskAgent: false, me: 'alex' })
+  expect(await call('read')).toMatchObject({ synced: true, messages: [] })
+  expect(await call('review-preview', review)).toBe('alex')
+  await expect(call('review-preview', { ...review, actor: 'ali' })).rejects.toMatchObject({
+    status: 403,
+  })
+  await expect(call('read', { project: 'other' })).rejects.toMatchObject({ status: 403 })
+  await expect(call('threads', {}, 'collab-elsewhere')).rejects.toMatchObject({ status: 403 })
+  await expect(
+    alpha.team.guestTeam(ownerGuest, 'worker', { op: 'read', project: 'app' }),
+  ).rejects.toMatchObject({ status: 403 })
+  for (const op of ['agent-plan', 'agent-post', 'agent-thread', 'requests']) {
+    await expect(call(op, { body: { change: {} } })).rejects.toMatchObject({ status: 403 })
+  }
+  alpha.configure()
+  await expect(call('review-preview', review)).rejects.toMatchObject({ status: 403 })
+  await expect(call('plan-list')).rejects.toMatchObject({ status: 403 })
+})
+
 it('reads shared discussions as the current dedicated worker member and refuses other machines and projects', async () => {
   const { alpha, member, peer, ask, target, remote } = await teamAgentHub()
   alpha.users.replace({

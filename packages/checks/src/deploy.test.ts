@@ -221,7 +221,7 @@ it('checks the guest checkout and exact published Review tip before using the hu
   const { project, source } = policy
   const installed = {
     ...executor,
-    reviewPeers: { [peer]: 'nate' },
+    reviewPeers: { [peer]: 'nate', 'collab-owner': 'elias' },
     sourceTokenFile: executor.githubTokenFile,
   }
   writeFileSync(
@@ -276,6 +276,16 @@ it('checks the guest checkout and exact published Review tip before using the hu
     expect(reviewRequest({ ...call, ...extra })).toBeUndefined()
   await expect(reviewDelivery(call, 'collab-other', root, () => 'nate', home)).rejects.toThrow()
   await expect(reviewDelivery(call, peer, root, () => 'other', home)).rejects.toThrow()
+  await expect(reviewDelivery(call, peer, root, () => 'elias', home)).rejects.toThrow()
+  await expect(reviewDelivery(call, 'collab-owner', root, () => 'nate', home)).rejects.toThrow()
+  await expect(
+    reviewDelivery({ ...call, action: 'check' }, 'collab-owner', root, () => 'elias', home),
+  ).resolves.toMatchObject({
+    actor: 'elias',
+    state: 'dry_run',
+    target: 'review',
+    revision: sha,
+  })
   await expect(
     reviewDelivery({ ...call, revision }, peer, root, () => 'nate', home),
   ).rejects.toThrow('tip changed')

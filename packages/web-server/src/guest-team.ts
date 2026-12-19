@@ -38,11 +38,13 @@ export function teamHub(settings: FleetSettings, pins: Pin[], now: number) {
     const managers = settings.peers.filter((p) => {
       const grant = pins.find((pin) => pin.name === p.name && pin.role === 'collaborator')?.manage
       return (
-        p.dial === false &&
+        p.dial !== undefined &&
         p.wan &&
         p.peerHub &&
         !p.personal &&
         p.databases?.length === 0 &&
+        p.tools?.length === 0 &&
+        !p.syncUsers?.length &&
         grant?.guest === settings.machine &&
         (grant.expiresAt === null || grant.expiresAt > now)
       )
@@ -73,7 +75,14 @@ export function createGuestTeamClient(
   if (!initial || (!standby && initial.mode !== 'worker' && !collabGuest.test(initial.machine)))
     return
   const machine = initial.machine
-  const hosted = initial.mode === 'worker' && collabGuest.test(machine)
+  // An outbound managed guest has no records identity of its own. Keep
+  // forwarding to its hub even during an outage, never use local owner state.
+  const hosted =
+    collabGuest.test(machine) &&
+    (initial.mode === 'worker' ||
+      initial.peers.some(
+        (p) => p.dial === true && p.peerHub && p.wan && !p.personal && p.databases?.length === 0,
+      ))
   return {
     hosted,
     async send(call) {

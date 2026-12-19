@@ -5,7 +5,7 @@ import { teamHub } from './guest-team'
 
 it('uses a live grant for this particular independent guest, never its unrelated collaborators', () => {
   const machine = 'collab-guest'
-  const peer = { name: 'manager', peerHub: true, wan: true, dial: false, databases: [] }
+  const peer = { name: 'manager', peerHub: true, wan: true, dial: false, databases: [], tools: [] }
   const settings = {
     machine,
     mode: 'full',
@@ -18,6 +18,22 @@ it('uses a live grant for this particular independent guest, never its unrelated
     manage: { guest: machine, expiresAt: 25 },
   }
   expect(teamHub(settings, [grant], 24)).toBe('manager')
+  const outbound = { ...settings, peers: settings.peers.map((p) => ({ ...p, dial: true })) }
+  expect(teamHub(outbound, [grant], 24)).toBe('manager')
+  expect(teamHub(outbound, [grant], 25)).toBeUndefined()
+  for (const invalid of [
+    { tools: ['st'] },
+    { syncUsers: ['any@example.org'] },
+    { dial: undefined },
+  ]) {
+    expect(
+      teamHub(
+        { ...outbound, peers: outbound.peers.map((p) => ({ ...p, ...invalid })) },
+        [grant],
+        24,
+      ),
+    ).toBeUndefined()
+  }
   expect(teamHub(settings, [grant], 25)).toBeUndefined()
   expect(teamHub(settings, [], 24)).toBeUndefined()
   expect(teamHub(settings, [grant, { ...grant, name: 'alias' }], 24)).toBeUndefined()

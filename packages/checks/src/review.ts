@@ -131,8 +131,7 @@ export async function reviewDelivery(
       executor.source !== call.source ||
       !executor.reviewPeers ||
       !Object.hasOwn(executor.reviewPeers, peer) ||
-      executor.reviewPeers[peer] !== actor ||
-      actor === owner
+      executor.reviewPeers[peer] !== actor
     )
       throw new DeploymentError('Review access denied.')
     return { project: call.project, actor: owner, root, executor }

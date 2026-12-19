@@ -1320,11 +1320,21 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return { message, at: post }
   }
 
-  // Only a dedicated worker can read a shared project's discussions without
-  // a dispatch. Resolve its member again on each request, including revocation.
+  // Resolve each machine against the live project. An owner's managed guest
+  // may read shared records but holds neither a signing key nor a hub account.
   async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
     const call = objectBody(input)
     const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
+    function ownerReader() {
+      const directory = users()
+      if (role !== 'collaborator' || !collabGuest.test(peer) || directory.dedicatedHosts[peer])
+        throw denied()
+      const local = directory.resolve({ viaCloudflare: false, email: null })
+      if (!local.ok || local.user.role !== 'owner') throw denied()
+      const team = room(id, local.user)
+      if (team.config?.ownerGuest !== peer || team.me !== team.owner) throw denied()
+      return { team, user: local.user }
+    }
     const dedicatedMember = () => {
       const directory = users()
       const email = directory.dedicatedHosts[peer]
@@ -1356,6 +1366,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         }
         if (role !== 'collaborator') throw denied()
         const team = room(id)
+        if (team.config?.ownerGuest === peer) {
+          const current = ownerReader().team
+          if (!current.canSend) throw denied()
+          return current.me
+        }
         const device = team.config?.devices.get(peer)
         if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
           throw denied()
@@ -1377,12 +1392,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw new HttpError(503, 'Review delivery unavailable.')
       }
     }
-    if (call.op === 'plan-list') return readPlan(id, dedicatedMember().user)
+    const reader = role === 'collaborator' ? ownerReader : dedicatedMember
+    if (call.op === 'plan-list') return readPlan(id, reader().user)
     if (call.op === 'work-list' || call.op === 'work-check') {
-      let { user } = dedicatedMember()
+      let { user } = reader()
       if (call.op === 'work-check') {
         await records.syncWork(id, user)
-        const current = dedicatedMember().user
+        const current = reader().user
         if (current.email !== user.email) throw denied()
         user = current
       }
@@ -1396,12 +1412,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       return { requests: requests.sort((a, b) => b.at - a.at) }
     }
     if (call.op === 'read' || call.op === 'threads') {
-      const { user, team } = dedicatedMember()
-      if (call.op === 'threads') return remoteThreads(team, user).snapshot
+      const { user, team } = reader()
+      if (call.op === 'threads') {
+        const snapshot = remoteThreads(team, user).snapshot
+        return role === 'collaborator'
+          ? { ...snapshot, canSend: false, canAskAgent: false }
+          : snapshot
+      }
       const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
       return readRoom({ params: { id }, user, query })
     }
     if (call.op === 'agent-plan' || call.op === 'agent-post' || call.op === 'agent-thread') {
+      if (
+        role === 'collaborator' &&
+        call.op === 'agent-plan' &&
+        objectBody(call.body).change === undefined
+      )
+        return readPlan(id, ownerReader().user)
       if (!agents) throw denied()
       const body = objectBody(call.body)
       const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
