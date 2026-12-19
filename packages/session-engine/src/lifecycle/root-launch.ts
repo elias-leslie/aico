@@ -92,14 +92,12 @@ export function launchingResume(
   return null
 }
 
-/** True while a launch prompt is set for a session that is not a root. */
-function plainSessionPrompt(widgetId: string): boolean {
-  return prompts.has(widgetId) && !rootRequestForWidget(widgetId)
-}
-
 export function rootLaunchEnvironment(widgetId: string): Record<string, string> {
   const root = rootRequestForWidget(widgetId)
-  if (!root && !plainSessionPrompt(widgetId)) return {}
+  // Pick the ID on the host even for a plain launch without a prompt. Entry
+  // processes expose this ID to continuity when the agent runs in a container.
+  const fresh = getTui(getWidget(widgetId)?.tool ?? '')?.resume?.freshArguments ? randomUUID() : ''
+  if (!root && !prompts.has(widgetId)) return fresh ? { [FRESH_SESSION_ENV]: fresh } : {}
   const prompt = prompts.get(widgetId)
   const options = launchOptions.get(widgetId) ?? (root ? getLaunchOptions(widgetId) : null)
   return {
@@ -114,12 +112,7 @@ export function rootLaunchEnvironment(widgetId: string): Record<string, string> 
     AICO_ROOT_MODEL: options?.model ?? '',
     AICO_ROOT_REASONING_EFFORT: options?.reasoningEffort ?? '',
     AICO_ROOT_DAYBREAK: options?.daybreak?.toString() ?? '',
-    // A tool that starts under an ID Tether picks gets a new one per launch,
-    // picked here so a host reader knows it wherever the agent runs (an
-    // entry's container: continuity.ts findEntryProcess).
-    [FRESH_SESSION_ENV]: getTui(getWidget(widgetId)?.tool ?? '')?.resume?.freshArguments
-      ? randomUUID()
-      : '',
+    [FRESH_SESSION_ENV]: fresh,
   }
 }
 
@@ -178,14 +171,15 @@ function chooseSession(resume: boolean): string {
 
 /** The agent's launch with no launch prompt (restart, a wake or reboot with
  * nothing to resume): plain, unless the root was created with explicit
- * launch options, which it then gets again. A root whose tool starts under an
- * ID Tether picks (Pi) starts a new conversation under the launch's fresh ID,
- * so it stays found (and resumable) after the restart. */
+ * launch options, which it then gets again. Tools that rely on Tether for
+ * their ID get a fresh one so they stay resumable after a restart. */
 export function relaunchLine(widgetId: string, tool: TuiSpec): string | null {
   const line = launchLine(tool)
-  if (!line || !rootRequestForWidget(widgetId)) return line
+  if (!line) return line
   const fresh = tool.resume?.freshArguments
-  const options = Boolean(tool.modelSelection && getLaunchOptions(widgetId))
+  const options = Boolean(
+    tool.modelSelection && rootRequestForWidget(widgetId) && getLaunchOptions(widgetId),
+  )
   if (!options && !fresh) return line
   const selection = options ? selectionFlags(tool) : ''
   if (!fresh) return `set --; ${selection}exec ${cleanEnvironment(tool)} ${line} "$@"`
@@ -194,7 +188,8 @@ export function relaunchLine(widgetId: string, tool: TuiSpec): string | null {
 
 export function initialLaunchLine(widgetId: string, tool: TuiSpec): string | null {
   const line = launchLine(tool)
-  if (!line || (!rootRequestForWidget(widgetId) && !plainSessionPrompt(widgetId))) return line
+  const fresh = tool.resume?.freshArguments
+  if (!line || (!fresh && !prompts.has(widgetId) && !rootRequestForWidget(widgetId))) return line
   // Fixed shell bytes, quoted argv expansion. Even control characters and
   // shell metacharacters in the prompt cannot act as gate input or shell code.
   // Pi's native extension consumes only the explicit per-session selection.
@@ -204,7 +199,6 @@ export function initialLaunchLine(widgetId: string, tool: TuiSpec): string | nul
   const projectTrust = missing.length ? `set -- "$@" ${missing.join(' ')}; ` : ''
   // A tool that keeps no observable session record starts under an ID Tether
   // picks; the agent's environment carries it so continuity can read it.
-  const fresh = tool.resume?.freshArguments
   const chosen = fresh ? chooseSession(true) : ''
   const agentEnv = fresh ? ` ${AGENT_SESSION_ENV}="$${AGENT_SESSION_ENV}"` : ''
   const selected = `${line} "$@"`
