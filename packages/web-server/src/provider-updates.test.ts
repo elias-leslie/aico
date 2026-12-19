@@ -476,7 +476,7 @@ describe('provider-updates API and workflow', () => {
       },
     }
 
-    let mode: 'update' | 'unchanged' | 'fail' = 'update'
+    let mode: 'update' | 'unchanged' | 'fail' | 'downgrade' | 'missing' | 'reject' = 'update'
     const router = new Router()
     const service = registerProviderUpdateRoutes(router, {
       tether: makeFakeTether(state),
@@ -488,6 +488,11 @@ describe('provider-updates API and workflow', () => {
       runCommand: async (argv, onLine) => {
         ranArgvs.push(argv)
         onLine('downloading update…')
+        if (mode === 'reject') throw new Error('runner unavailable')
+        if (mode === 'missing' || mode === 'downgrade') {
+          const item = state.toolVersions.local.items.find((i) => i.slug === 'codex')
+          if (item) item.installedVersion = mode === 'missing' ? '' : '0.173.0'
+        }
         if (mode === 'fail') {
           onLine('network error')
           return { code: 1, error: 'exited with code 1' }
@@ -577,6 +582,17 @@ describe('provider-updates API and workflow', () => {
     }
     expect(log3.run.outcome).toBe('failed')
     expect(log3.run.targets[0]?.outcome).toBe('failed')
+
+    // A successful process exit alone is not evidence of a successful upgrade.
+    for (const result of ['downgrade', 'missing', 'reject'] as const) {
+      mode = result
+      const { runId } = await service.startRun([{ host: 'local', tool: 'codex' }])
+      await (await fetch(`${base}/api/provider-updates/log/${runId}?stream=1`)).text()
+      const run = service.getRunLog(runId)?.run
+      expect(run).toMatchObject({ completed: 1, status: 'done', outcome: 'failed' })
+      expect(run?.targets[0]?.error).toBeTruthy()
+      expect((await service.getStatus()).activeRun).toBeNull()
+    }
   })
 
   it('restricts /api/provider-updates* to hub owners while allowing collaborators to read /api/models', async () => {

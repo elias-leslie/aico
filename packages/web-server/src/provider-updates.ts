@@ -1039,25 +1039,38 @@ class ProviderUpdatesService {
 
       const result = await this.runCmd(argv, (line) => {
         appendLog(`[${hostEntry.hostname}:${target.tool}] ${line}`)
-      })
+      }).catch(() => ({ code: null, error: 'Could not run the update command.' }))
 
-      if (result.code !== 0) {
-        target.outcome = 'failed'
-        target.error = result.error || `exited with code ${result.code ?? 'unknown'}`
-        target.finishedAt = this.now()
-        record.run.completed += 1
-        appendLog(`[${hostEntry.hostname}] ${target.name} failed: ${target.error}`)
-        emitProgress()
-        continue
-      }
-
-      // Re-probe the updated host to verify whether installedVersion actually changed.
-      const afterVersion = await this.probeSingleToolVersion(hostEntry.host, target.tool)
+      const afterVersion =
+        result.code === 0 ? await this.probeSingleToolVersion(hostEntry.host, target.tool) : null
       target.afterVersion = afterVersion
       target.finishedAt = this.now()
       record.run.completed += 1
-
-      if (afterVersion && afterVersion !== target.beforeVersion) {
+      const change = compareSemver(afterVersion, target.beforeVersion)
+      if (!afterVersion && hostEntry.host !== 'local') {
+        const roster = await this.tether.hostRoster().catch(() => null)
+        if (
+          roster &&
+          !roster.items.some(
+            (h) => h.name === hostEntry.host && isOwnedHost(h) && h.state === 'connected',
+          )
+        ) {
+          target.outcome = 'skipped_off'
+          appendLog(`[${hostEntry.hostname}] disconnected before verification — ${target.name}`)
+          emitProgress()
+          continue
+        }
+      }
+      if (result.code !== 0 || !afterVersion || change === -1) {
+        target.outcome = 'failed'
+        target.error =
+          result.code !== 0
+            ? result.error || `Update command exited with code ${result.code ?? 'unknown'}`
+            : !afterVersion
+              ? 'Couldn’t verify the installed version. Check again.'
+              : `An older version was installed (${afterVersion}).`
+        appendLog(`[${hostEntry.hostname}] ${target.name} failed: ${target.error}`)
+      } else if (change === 1 || (change === null && afterVersion !== target.beforeVersion)) {
         target.outcome = 'updated'
         appendLog(
           `[${hostEntry.hostname}] ${target.name} updated (${target.beforeVersion ?? 'none'} → ${afterVersion})`,
