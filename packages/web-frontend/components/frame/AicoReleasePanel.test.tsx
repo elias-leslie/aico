@@ -204,7 +204,7 @@ describe('AicoReleasePanel', () => {
       }),
     )
     const { rerender } = render(<AicoReleasePanel open />)
-    expect(await screen.findByText('Matches local folder')).toBeVisible()
+    expect(await screen.findByText('Local release')).toBeVisible()
     expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
       'Roll back',
     )
@@ -254,9 +254,7 @@ describe('AicoReleasePanel', () => {
     fireEvent.click(
       await screen.findByRole('button', { name: 'Install when idle' }),
     )
-    expect(
-      await screen.findByText('Install scheduled for 3-abcd1234ef56'),
-    ).toBeVisible()
+    expect(await screen.findByText('Version 3 scheduled')).toBeVisible()
     fireEvent.click(
       screen.getByRole('button', { name: 'Cancel scheduled install' }),
     )
@@ -298,7 +296,7 @@ describe('AicoReleasePanel', () => {
 
     expect(await screen.findByTestId('aico-release-panel')).toBeVisible()
     expect(screen.getByTestId('aico-release-version')).toHaveTextContent(
-      'Installed 11112222 · release #2 → Available 3-abcd1234ef56',
+      'Version 2 installed Version 3 available',
     )
     expect(screen.getByTestId('aico-team-baseline')).toHaveTextContent(
       'Team rules v2 of v3 · 2 local edits kept · toolkit fedcba98',
@@ -538,7 +536,7 @@ describe('AicoReleasePanel', () => {
       'Current',
     )
     expect(screen.getByTestId('aico-release-op-done')).toHaveTextContent(
-      'Updated to release #3.',
+      'Update complete',
     )
   })
 
@@ -584,7 +582,7 @@ describe('AicoReleasePanel', () => {
     expect(standbyRow).toHaveTextContent('Standby')
     expect(
       within(standbyRow).getByTestId('linked-peer-drift-aico'),
-    ).toHaveTextContent('Behind')
+    ).toHaveTextContent('Update available')
     const updateStandby = within(standbyRow).getByTestId(
       'linked-peer-update-aico',
     )
@@ -610,14 +608,14 @@ describe('AicoReleasePanel', () => {
     ).toBeNull()
     expect(
       within(nateRow).getByTestId('linked-peer-note-collab-nate-mbp'),
-    ).toHaveTextContent('Managed on that machine')
+    ).toHaveTextContent('Update from this machine’s own Aico.')
 
     // Legacy fa6413c5 peer without release metadata -> Version unknown + Unknown chip
     const legacyRow = within(list).getByTestId('linked-peer-collab-legacy-mac')
     expect(legacyRow).toHaveTextContent('Version unknown')
     expect(
       within(legacyRow).getByTestId('linked-peer-drift-collab-legacy-mac'),
-    ).toHaveTextContent('Unknown')
+    ).toHaveTextContent('No version report')
 
     // Powered-off worker stays calm (Off, never Failed/Late)
     const offRow = within(list).getByTestId('linked-peer-agent-work')
@@ -726,7 +724,7 @@ describe('AicoReleasePanel', () => {
     const { rerender } = render(<AicoReleasePanel open refreshSignal={0} />)
     const gemRow = await screen.findByTestId('linked-peer-collab-kasadis-gem')
     expect(gemRow).not.toHaveTextContent('Updates disabled')
-    expect(gemRow).toHaveTextContent('No project backup or sync report yet')
+    expect(gemRow).not.toHaveTextContent('No project backup or sync report yet')
 
     // Deferred peer keeps Update disabled with visible reason
     const deferredRow = screen.getByTestId('linked-peer-standby-busy')
@@ -771,7 +769,7 @@ describe('AicoReleasePanel', () => {
     ).toBeDisabled()
     expect(
       within(gemRow).getByTestId('linked-peer-op-collab-kasadis-gem'),
-    ).toHaveTextContent('Updating collab-kasadis-gem…')
+    ).toHaveTextContent('Installing update…')
 
     // A current build can still receive Team settings and Tether updates
     await act(async () => {
@@ -781,7 +779,11 @@ describe('AicoReleasePanel', () => {
       within(gemRow).getByTestId('linked-peer-op-done-collab-kasadis-gem'),
     ).toHaveTextContent('collab-kasadis-gem now runs abcd1234.')
     expect(
-      within(gemRow).getByRole('button', { name: 'Update tools' }),
+      within(gemRow).getByTestId('linked-peer-op-done-collab-kasadis-gem'),
+    ).not.toBeVisible()
+    fireEvent.click(within(gemRow).getByText('Details'))
+    expect(
+      within(gemRow).getByRole('button', { name: 'Sync tools' }),
     ).toBeEnabled()
 
     // Peer refresh error renders visibly with Try again
@@ -850,7 +852,7 @@ describe('AicoReleasePanel', () => {
     )
     render(<AicoReleasePanel open />)
     const row = await screen.findByTestId('linked-peer-collab-nate-mbp')
-    expect(within(row).getByText('Matches local folder')).toBeVisible()
+    expect(within(row).getByText('Local release')).toBeVisible()
     expect(row).not.toHaveTextContent('Current')
   })
 
@@ -886,6 +888,7 @@ describe('AicoReleasePanel', () => {
     render(<AicoReleasePanel open />)
     const row = await screen.findByTestId('linked-peer-agent-work')
     expect(within(row).getByText('Last confirmed · Aico 9')).toBeVisible()
+    fireEvent.click(within(row).getByText('Details'))
     expect(
       within(row).getByText(/Last reported mode · Manual updates/),
     ).toBeVisible()
@@ -949,7 +952,7 @@ describe('AicoReleasePanel', () => {
       'Current',
     )
     expect(screen.getByTestId('aico-release-version')).toHaveTextContent(
-      'Installed abcd1234 · release #3',
+      'Version 3 installed',
     )
     expect(screen.getByTestId('aico-release-version')).not.toHaveTextContent(
       /Available/,

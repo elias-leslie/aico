@@ -156,6 +156,9 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     expect(
       await screen.findByText(/couldn.t read tool versions on agent-work/i),
     ).toBeVisible()
+    expect(screen.getByTestId('update-confirm-run')).toHaveTextContent(
+      'Update Claude Code',
+    )
     expect(reads).toBe(2)
     expect(screen.queryByTestId('update-host-off-agent-work')).toBeNull()
     expect(
@@ -295,6 +298,9 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     expect(
       screen.getByTestId('update-row-local-claude-code'),
     ).toHaveTextContent('2 live sessions')
+    expect(screen.getByTestId('update-confirm-run')).toHaveTextContent(
+      'Update 2 tools',
+    )
     // In-place npm warning shown because Codex has 1 live session
     expect(screen.getByTestId('inplace-npm-warning')).toBeVisible()
     // Off host is calmly shown as Off (never Failed/Late)
@@ -380,6 +386,9 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
       'data-update-state',
       'available',
     )
+    fireEvent.click(screen.getByTestId('footer-updates'))
+    expect(await screen.findByTestId('update-confirm-run')).toBeVisible()
+    expect(screen.queryByTestId('update-retry')).toBeNull()
   })
 
   it('surfaces Aico Ready to update, Fault, and Running states alongside CLI tools and stays hidden when Current or Pinned', async () => {

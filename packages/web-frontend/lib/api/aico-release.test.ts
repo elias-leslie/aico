@@ -109,13 +109,13 @@ describe('aico-release pure helpers', () => {
     expect(formatAvailableVersion(legacy)).toBe('0.2.11')
   })
 
-  it('formats source SHA with signed sequence and maps all release state badges', () => {
+  it('shows signed release numbers without source hashes and maps all release state badges', () => {
     const r = makeRelease({
       state: 'Ready to update',
       available: '4-998877665544',
     })
-    expect(formatInstalledVersion(r)).toBe('abcd1234 · release #3')
-    expect(formatAvailableVersion(r)).toBe('4-998877665544')
+    expect(formatInstalledVersion(r)).toBe('3')
+    expect(formatAvailableVersion(r)).toBe('4')
     expect(releaseStateBadge(r)).toEqual({
       label: 'Ready to update',
       tone: 'running',
@@ -181,7 +181,7 @@ describe('aico-release pure helpers', () => {
     })
     expect(peerVersionText(legacyPeer)).toBe('Version unknown')
     expect(compactPeerDriftChip(legacyPeer)).toMatchObject({
-      label: 'Unknown',
+      label: 'No version report',
       compactLabel: 'Aico unknown',
       tone: 'unknown',
       drift: 'unknown',

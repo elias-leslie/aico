@@ -8,11 +8,13 @@ import {
   type AicoReleaseStatus,
   formatAvailableVersion,
   formatInstalledVersion,
+  type LinkedPeerRelease,
   PIN_REASON_MAX_LENGTH,
   peerDriftBadge,
   peerKindLabel,
   peerUpdateState,
   peerVersionText,
+  releaseNumber,
   releaseStateBadge,
   sanitizePinReason,
   shortCommit,
@@ -163,7 +165,9 @@ export function AicoReleaseView({
     ? { tone: 'unknown', dataState: 'Stale', label: 'Last known version' }
     : releaseStateBadge(release)
   const installedText = formatInstalledVersion(release)
-  const availableText = formatAvailableVersion(release)
+  const availableText =
+    formatAvailableVersion(release) ??
+    (release.availableCommit ? 'New build' : null)
   const hasNewerAvailable =
     availableText !== null &&
     (release.available
@@ -177,6 +181,11 @@ export function AicoReleaseView({
     availableText !== null &&
     (hasNewerAvailable || release.state === 'Ready to update' || deferredUpdate)
   const opRunning = release.activeOp?.status === 'running' || aico.reconnecting
+  const showDetail =
+    Boolean(host) ||
+    ['Fault', 'Deferred', 'Offline'].includes(release.state) ||
+    release.source === 'unconfigured' ||
+    (showAvailable && !release.availableDigest)
   const controlsDisabled =
     opRunning || aico.modeBusy || aico.opBusy || Boolean(aico.loadError)
   const isPinned = release.mode === 'pinned' || release.state === 'Pinned'
@@ -263,8 +272,8 @@ export function AicoReleaseView({
           Aico
           {host
             ? ` · ${host}`
-            : release.platform
-              ? ` · ${release.platform}`
+            : linked?.local?.name
+              ? ` · ${linked.local.name}`
               : ''}
         </strong>
         <span
@@ -272,42 +281,32 @@ export function AicoReleaseView({
           data-state={badge.dataState}
           data-testid="aico-release-state"
         >
-          {badge.label}
+          {badge.dataState === 'Disabled' &&
+          release.installKind === 'workstation'
+            ? 'Manual deployment'
+            : badge.label}
         </span>
       </div>
 
       <div className={styles.metaBlock}>
-        {release.enabled && release.source === 'directory' && (
-          <p className={styles.detailText}>
-            Aico checks a local folder. New releases must be added to that
-            folder.
-          </p>
-        )}
-        {release.enabled && release.source === 'github' && (
-          <p className={styles.detailText}>
-            Signed releases from private GitHub
-          </p>
-        )}
-        {release.source === 'unknown' && (
-          <p className={styles.detailText}>
-            Aico couldn’t identify the update source.
-          </p>
-        )}
         {(installedText || showAvailable) && (
           <div
             className={styles.versionLine}
             data-testid="aico-release-version"
           >
-            {installedText && <span>Installed {installedText}</span>}
+            {installedText && <span>Version {installedText} installed</span>}
             {installedText && showAvailable && ' '}
             {showAvailable && (
               <span className={styles.available}>
-                {installedText ? '→ ' : ''}Available {availableText}
+                {availableText === 'New build'
+                  ? 'New build'
+                  : `Version ${availableText}`}{' '}
+                available
               </span>
             )}
           </div>
         )}
-        {release.detail && !opRunning && !aico.loadError && (
+        {release.detail && !opRunning && !aico.loadError && showDetail && (
           <p className={styles.detailText}>{release.detail}</p>
         )}
         {host && isPinned && (
@@ -336,21 +335,58 @@ export function AicoReleaseView({
         </div>
       )}
 
-      {release.team && (
-        <div className={styles.teamCard} data-testid="aico-team-baseline">
-          <div className={styles.teamLine}>
-            {teamParts.length > 0 ? (
-              <span>{teamParts.join(' · ')}</span>
-            ) : (
-              <span>Team rules not yet reported</span>
+      <details className={styles.details}>
+        <summary>Version details</summary>
+        <div className={styles.detailBody}>
+          {release.installedCommit && (
+            <span className={styles.mono}>
+              Installed build {shortCommit(release.installedCommit)}
+            </span>
+          )}
+          {showAvailable && release.availableCommit && (
+            <span>Available build {shortCommit(release.availableCommit)}</span>
+          )}
+          {release.platform && <span>Platform · {release.platform}</span>}
+          {release.enabled && release.source === 'directory' && (
+            <p className={styles.detailText}>
+              Aico checks a local folder. New releases must be added to that
+              folder.
+            </p>
+          )}
+          {release.enabled && release.source === 'github' && (
+            <p className={styles.detailText}>
+              Signed releases from private GitHub
+            </p>
+          )}
+          {release.source === 'unknown' && (
+            <p className={styles.detailText}>
+              Aico couldn’t identify the update source.
+            </p>
+          )}
+          {release.detail && !showDetail && (
+            <p className={styles.detailText}>{release.detail}</p>
+          )}
+          {release.activeOp?.status === 'done' &&
+            release.activeOp.detail &&
+            release.activeOp.detail !== release.detail && (
+              <p className={styles.detailText}>{release.activeOp.detail}</p>
             )}
-          </div>
-          <p className={styles.teamHint}>
-            Personal memories and local edits stay on this machine.
-          </p>
+          {release.team && (
+            <div className={styles.teamCard} data-testid="aico-team-baseline">
+              <div className={styles.teamLine}>
+                {teamParts.length > 0 ? (
+                  <span>{teamParts.join(' · ')}</span>
+                ) : (
+                  <span>Team rules not yet reported</span>
+                )}
+              </div>
+              <p className={styles.teamHint}>
+                Personal memories and local edits stay on this machine.
+              </p>
+            </div>
+          )}
         </div>
-      )}
-
+      </details>
       {opRunning && (
         <div
           className={styles.opBanner}
@@ -377,7 +413,13 @@ export function AicoReleaseView({
             role="status"
             data-testid="aico-release-op-done"
           >
-            {release.activeOp.detail}
+            {release.activeOp.action === 'check'
+              ? 'Check complete'
+              : release.activeOp.action === 'rollback'
+                ? 'Rollback complete'
+                : release.activeOp.action === 'cancel-install'
+                  ? 'Scheduled install canceled'
+                  : 'Update complete'}
           </p>
         )}
 
@@ -407,7 +449,9 @@ export function AicoReleaseView({
       {release.queuedInstall && (
         <div className={styles.pinActive}>
           <div className={styles.pinActiveBody} role="status">
-            <strong>Install scheduled for {release.queuedInstall.id}</strong>
+            <strong>
+              Version {releaseNumber(release.queuedInstall.id)} scheduled
+            </strong>
             <span className={styles.pinReasonText}>
               {isPinned
                 ? 'Paused while updates are pinned.'
@@ -431,7 +475,9 @@ export function AicoReleaseView({
       )}
 
       <div className={styles.modeRow}>
-        <span className={styles.modeLabel}>Update mode</span>
+        {(showSegmentedModes || host) && (
+          <span className={styles.modeLabel}>Update mode</span>
+        )}
         {host ? (
           <span className={styles.modeBadge}>
             {updateModeLabel[release.mode]}
@@ -506,7 +552,9 @@ export function AicoReleaseView({
           <div className={styles.pinActiveBody}>
             <strong>
               Pinned
-              {release.pinnedVersion ? ` on ${release.pinnedVersion}` : ''}
+              {release.pinnedVersion
+                ? ` on version ${releaseNumber(release.pinnedVersion)}`
+                : ''}
             </strong>
             {release.pinReason ? (
               <span className={styles.pinReasonText}>{release.pinReason}</span>
@@ -729,7 +777,7 @@ export function AicoReleaseView({
         (linked.peers.length > 0 || Boolean(linked.error)) && (
           <div className={styles.peersSection} data-testid="linked-installs">
             <h4 className="lantern-sec">
-              Linked installs{' '}
+              Linked machines{' '}
               {linked.peers.length > 0 && (
                 <span className="n">{linked.peers.length}</span>
               )}
@@ -752,169 +800,176 @@ export function AicoReleaseView({
             )}
             {linked.peers.length > 0 && (
               <ul className={styles.peerList} aria-label="Linked installs">
-                {linked.peers.map((peer) => {
-                  const drift = peerDriftBadge(peer)
-                  const update = peerUpdateState(
-                    peer,
-                    linked.busyHost,
-                    linked.peerErrors[peer.name],
-                  )
-                  const versionText = peerVersionText(peer)
-                  const lastMode =
-                    !peer.mode &&
-                    peer.health &&
-                    peer.drift !== 'checking' &&
-                    peer.hostState !== 'identity_changed'
-                      ? peer.health.release.mode
-                      : null
-                  const noteId = `linked-peer-reason-${peer.name}`
-                  return (
-                    <li
-                      key={peer.name}
-                      className={`${styles.peerRow} ${!peer.online ? styles.peerOff : ''}`}
-                      data-testid={`linked-peer-${peer.name}`}
-                    >
-                      <div className={styles.peerMain}>
-                        <div className={styles.peerTop}>
-                          <span className={styles.peerName}>
-                            {peer.hostname || peer.name}
-                          </span>
-                          <span className={styles.peerRole}>
-                            {peerKindLabel(peer.kind)}
-                          </span>
-                          <span
-                            className={`status-chip ${drift.tone}`}
-                            title={drift.title}
-                            data-drift={drift.drift}
-                            data-testid={`linked-peer-drift-${peer.name}`}
-                          >
-                            {drift.label}
-                          </span>
-                        </div>
-                        <div className={styles.peerMeta}>
-                          <span className={styles.mono}>{versionText}</span>
-                          {peer.mode &&
-                            !(
-                              peer.managedByOwner && peer.mode === 'disabled'
-                            ) && <span>· {updateModeLabel[peer.mode]}</span>}
-                          {lastMode &&
-                            !(
-                              peer.managedByOwner && lastMode === 'disabled'
-                            ) && (
-                              <span>
-                                · Last reported mode ·{' '}
-                                {updateModeLabel[lastMode]}
-                              </span>
-                            )}
-                          {peer.teamVersion !== null && (
-                            <span>· rules v{peer.teamVersion}</span>
-                          )}
-                          {peer.managedByOwner && peer.pinReason && (
-                            <span>· {peer.pinReason}</span>
-                          )}
-                        </div>
-                        {update.show && update.reason && (
-                          <p id={noteId} className={styles.peerNote}>
-                            {update.reason}
-                          </p>
-                        )}
-                        {update.updating && (
-                          <p
-                            className={styles.peerStatus}
-                            role="status"
-                            aria-live="polite"
-                            data-testid={`linked-peer-op-${peer.name}`}
-                          >
-                            <RefreshCw
-                              size={12}
-                              className={styles.opIcon}
-                              aria-hidden="true"
-                            />
-                            <span>{update.progress}</span>
-                          </p>
-                        )}
-                        {update.done && (
-                          <p
-                            className={styles.peerDone}
-                            role="status"
-                            data-testid={`linked-peer-op-done-${peer.name}`}
-                          >
-                            {update.done}
-                          </p>
-                        )}
-                        {update.error && (
-                          <p
-                            className={styles.peerError}
-                            role="alert"
-                            data-testid={`linked-peer-error-${peer.name}`}
-                          >
-                            {update.error}
-                          </p>
-                        )}
-                      </div>
-                      <div className={styles.peerRight}>
-                        {update.show ? (
-                          <button
-                            type="button"
-                            className={`lantern-btn small ${
-                              peer.drift === 'behind' &&
-                              !update.updating &&
-                              !update.reason
-                                ? 'primary'
-                                : ''
-                            }`}
-                            disabled={update.updating || Boolean(update.reason)}
-                            aria-busy={update.updating || undefined}
-                            aria-describedby={
-                              update.show && update.reason ? noteId : undefined
-                            }
-                            title={
-                              update.reason ??
-                              (peer.drift === 'current'
-                                ? 'Check Team settings and update Tether on this machine.'
-                                : undefined)
-                            }
-                            data-testid={`linked-peer-update-${peer.name}`}
-                            onClick={() =>
-                              void linked.triggerPeerUpdate(peer.name)
-                            }
-                          >
-                            {update.updating && (
-                              <RefreshCw
-                                size={12}
-                                className={styles.opIcon}
-                                aria-hidden="true"
-                              />
-                            )}
-                            {update.label}
-                          </button>
-                        ) : !peer.managedByOwner ? (
-                          <span
-                            className={styles.peerCollabNote}
-                            data-testid={`linked-peer-note-${peer.name}`}
-                          >
-                            {peer.kind === 'collaborator-vm'
-                              ? 'Managed on that machine'
-                              : 'Managed separately'}
-                          </span>
-                        ) : null}
-                      </div>
-                      {(peer.health ||
-                        peer.kind === 'collaborator-vm' ||
-                        peer.kind === 'hosted-guest') && (
-                        <MachineHealthDetails
-                          name={peer.name}
-                          health={peer.health}
-                          offline={!peer.online}
-                        />
-                      )}
-                    </li>
-                  )
-                })}
+                {linked.peers.map((peer) => (
+                  <LinkedMachine key={peer.name} peer={peer} linked={linked} />
+                ))}
               </ul>
             )}
           </div>
         )}
     </section>
+  )
+}
+
+function LinkedMachine({
+  peer,
+  linked,
+}: {
+  peer: LinkedPeerRelease
+  linked: UseLinkedReleasesResult
+}) {
+  const drift = peerDriftBadge(peer)
+  const update = peerUpdateState(
+    peer,
+    linked.busyHost,
+    linked.peerErrors[peer.name],
+  )
+  const maintenance =
+    peer.drift === 'current' && !update.updating && !update.error
+  const showVersion =
+    peer.drift !== 'checking' &&
+    (peer.installedSequence !== null || !!peer.health?.release.sequence)
+  const noteId = `linked-peer-reason-${peer.name}`
+  const action = update.show && (
+    <button
+      type="button"
+      className={`lantern-btn small ${peer.drift === 'behind' && !update.reason ? 'primary' : ''}`}
+      disabled={update.updating || Boolean(update.reason || linked.error)}
+      aria-busy={update.updating || undefined}
+      aria-describedby={update.reason ? noteId : undefined}
+      data-testid={`linked-peer-update-${peer.name}`}
+      onClick={() => void linked.triggerPeerUpdate(peer.name)}
+    >
+      {update.label === 'Update' ? 'Update Aico' : update.label}
+    </button>
+  )
+  const lastMode =
+    !peer.online &&
+    !peer.mode &&
+    peer.hostState !== 'identity_changed' &&
+    peer.health?.release.mode
+  const op = peer.activeOp
+  return (
+    <li
+      className={`${styles.peerRow} ${!peer.online ? styles.peerOff : ''}`}
+      data-testid={`linked-peer-${peer.name}`}
+    >
+      <div className={styles.peerMain}>
+        <div className={styles.peerTop}>
+          <span className={styles.peerName}>{peer.hostname || peer.name}</span>
+          <span
+            className={`status-chip ${drift.tone}`}
+            title={drift.title}
+            data-drift={drift.drift}
+            data-testid={`linked-peer-drift-${peer.name}`}
+          >
+            {drift.label}
+          </span>
+        </div>
+        <div className={styles.peerMeta}>
+          <span>{peerKindLabel(peer.kind)}</span>
+          {showVersion && <span>{peerVersionText(peer)}</span>}
+          {peer.online &&
+            peer.drift === 'behind' &&
+            peer.available &&
+            !peer.managedByOwner && (
+              <span className={styles.available}>
+                · Version {releaseNumber(peer.available)} available
+              </span>
+            )}
+          {peer.managedByOwner && peer.pinReason && (
+            <span>· {peer.pinReason}</span>
+          )}
+        </div>
+        {peer.online && !peer.managedByOwner && peer.drift === 'behind' && (
+          <p
+            className={styles.peerNote}
+            data-testid={`linked-peer-note-${peer.name}`}
+          >
+            Update from this machine’s own Aico.
+          </p>
+        )}
+        {update.show && update.reason && (
+          <p id={noteId} className={styles.peerNote}>
+            {update.reason}
+          </p>
+        )}
+        {update.updating && (
+          <p
+            className={styles.peerStatus}
+            role="status"
+            data-testid={`linked-peer-op-${peer.name}`}
+          >
+            {update.progress}
+          </p>
+        )}
+        {update.error && (
+          <p
+            className={styles.peerError}
+            role="alert"
+            data-testid={`linked-peer-error-${peer.name}`}
+          >
+            {update.error}
+          </p>
+        )}
+      </div>
+      {!maintenance && action && (
+        <div className={styles.peerRight}>{action}</div>
+      )}
+      <details className={styles.details}>
+        <summary aria-label={`Details for ${peer.hostname || peer.name}`}>
+          Details
+        </summary>
+        <div className={styles.detailBody}>
+          {peer.installedCommit && peer.drift !== 'checking' && (
+            <span>
+              {peer.online ? 'Build' : 'Last build'}{' '}
+              {shortCommit(peer.installedCommit)}
+            </span>
+          )}
+          {peer.online &&
+            !peer.installedCommit &&
+            !showVersion &&
+            peer.drift !== 'checking' && <span>{peerVersionText(peer)}</span>}
+          {peer.mode && !(peer.managedByOwner && peer.mode === 'disabled') && (
+            <span>{updateModeLabel[peer.mode]}</span>
+          )}
+          {lastMode && (
+            <span>Last reported mode · {updateModeLabel[lastMode]}</span>
+          )}
+          {peer.teamVersion !== null && (
+            <span>Team rules v{peer.teamVersion}</span>
+          )}
+          {!peer.managedByOwner && (
+            <span data-testid={`linked-peer-note-details-${peer.name}`}>
+              Managed on that machine
+            </span>
+          )}
+          {peer.detail && <span>{peer.detail}</span>}
+          {op?.status === 'done' && op.detail && (
+            <p
+              className={styles.peerNote}
+              data-testid={`linked-peer-op-done-${peer.name}`}
+            >
+              Last update{op.finishedAt ? ` · ${localTime(op.finishedAt)}` : ''}{' '}
+              — {op.detail}
+            </p>
+          )}
+          {maintenance && action && (
+            <div className={styles.peerRight}>
+              {action}
+              <span>Sync Team settings and tools from this hub.</span>
+            </div>
+          )}
+        </div>
+      </details>
+      {peer.health && (
+        <MachineHealthDetails
+          name={peer.name}
+          health={peer.health}
+          offline={!peer.online}
+        />
+      )}
+    </li>
   )
 }

@@ -1286,7 +1286,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     const hostedMeta = await screen.findByTestId(
       'collab-peer-release-collab-kasadis-gem',
     )
-    expect(hostedMeta).toHaveTextContent('Hosted guest · 11112222 · #2')
+    expect(hostedMeta).toHaveTextContent('Hosted guest · Installed · Aico 2')
     fireEvent.click(hostedMeta)
     fireEvent.click(
       await screen.findByTestId('collab-peer-update-collab-kasadis-gem'),
@@ -1297,7 +1297,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       ]),
     )
 
-    expect(await screen.findByText('Updating hosted guest…')).toBeVisible()
+    expect(await screen.findByText('Installing update…')).toBeVisible()
     const nateMeta = screen.getByTestId('collab-peer-release-collab-nate-mbp')
     expect(nateMeta).toHaveTextContent('Collaborator VM · Version unknown')
     fireEvent.click(nateMeta)

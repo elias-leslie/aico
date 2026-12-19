@@ -489,6 +489,8 @@ export function ProviderSignInPanel({
         }}
         status={updates.status}
         isChecking={updates.isChecking}
+        needsAttention={updates.indicator?.kind === 'attention'}
+        starting={updates.starting}
         error={updates.error}
         activeRun={updates.activeRun}
         lastRun={updates.lastRun}

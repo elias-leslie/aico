@@ -21,6 +21,8 @@ export interface UpdateConfirmSheetProps {
   onOpenChange: (open: boolean) => void
   status: ProviderUpdatesSnapshot | null
   isChecking: boolean
+  needsAttention: boolean
+  starting: boolean
   error: string | null
   activeRun: ProviderUpdateRun | null
   lastRun: ProviderUpdateRun | null
@@ -74,6 +76,8 @@ export function UpdateConfirmSheet({
   onOpenChange,
   status,
   isChecking,
+  needsAttention,
+  starting,
   error,
   activeRun,
   lastRun,
@@ -91,6 +95,19 @@ export function UpdateConfirmSheet({
       (host) => host.owned && host.online && host.versionsUnavailable,
     ) ?? []
 
+  const unverified =
+    status?.hosts
+      .filter((h) => h.owned && h.online && !h.versionsUnavailable)
+      .flatMap((h) =>
+        h.tools.filter(
+          (t) =>
+            t.latestPackage &&
+            (!t.latestVersion ||
+              !t.installedVersion ||
+              (t.behind && !t.canUpdate)),
+        ),
+      ) ?? []
+
   const [selection, setSelection] = useState<Set<string> | null>(null)
   const selectedKeys =
     selection ??
@@ -100,19 +117,21 @@ export function UpdateConfirmSheet({
       ),
     )
   const [releaseCheck, checkRelease] = useState(0)
-  const [showLog, setShowLog] = useState(false)
+  const [logRun, setLogRun] = useState<string | null>(null)
   const logRef = useRef<HTMLPreElement>(null)
 
   // A refresh can finish after the owner has already changed the selection.
   useEffect(() => {
-    if (!open) setSelection(null)
+    if (!open) {
+      setSelection(null)
+      setLogRun(null)
+    }
   }, [open])
 
-  // Auto-open log viewer while running and keep scrolled to bottom.
+  // Keep progress visible. Raw output is opt-in.
   const isRunning = activeRun?.status === 'running'
-  useEffect(() => {
-    if (isRunning) setShowLog(true)
-  }, [isRunning])
+  const shownRun = activeRun ?? lastRun
+  const showLog = logRun === shownRun?.runId
 
   useEffect(() => {
     if (showLog && logLines.length > 0 && logRef.current) {
@@ -124,8 +143,8 @@ export function UpdateConfirmSheet({
     selectedKeys.has(targetKey(item.host, item.tool)),
   )
   const inPlaceNpmWarnings = selectedTools.filter((item) => item.warnInPlaceNpm)
-  const shownRun = activeRun ?? lastRun
   const hasAttention =
+    needsAttention &&
     !isRunning &&
     lastRun?.status === 'done' &&
     (lastRun.outcome === 'failed' || lastRun.outcome === 'unchanged')
@@ -153,246 +172,323 @@ export function UpdateConfirmSheet({
           <SheetTitleBar title="Updates" />
 
           <div className={styles.body}>
-            <AicoReleasePanel open={open} refreshSignal={releaseCheck} />
-            <h3 className={styles.tool}>Tool updates</h3>
-            {error && (
-              <div className={styles.errorBanner} role="alert">
-                {error}
-              </div>
-            )}
-
-            {shownRun && (isRunning || hasAttention) && (
-              <div
-                className={styles.progressBox}
-                data-testid="update-run-status"
-                role="status"
-                aria-live="polite"
-              >
-                <div className={styles.progressHead}>
-                  <strong>
-                    {isRunning
-                      ? `Updating (${shownRun.completed} of ${shownRun.total})…`
-                      : shownRun.outcome === 'failed'
-                        ? 'Update failed'
-                        : 'Update finished unchanged'}
-                  </strong>
-                  <span
-                    className={`${styles.outcomeChip} ${
-                      isRunning
-                        ? styles.outcomeRunning
-                        : shownRun.outcome === 'failed'
-                          ? styles.outcomeFailed
-                          : styles.outcomeUnchanged
-                    }`}
-                  >
-                    {isRunning
-                      ? `${shownRun.completed}/${shownRun.total}`
-                      : shownRun.outcome === 'failed'
-                        ? 'Failed'
-                        : 'Unchanged'}
-                  </span>
+            <section className={styles.tools} aria-label="Agent tools">
+              <h3 className={styles.heading}>Agent tools</h3>
+              {!status && !error && (
+                <p className={styles.quiet} role="status">
+                  Checking tool versions…
+                </p>
+              )}
+              {error && (
+                <div className={styles.errorBanner} role="alert">
+                  {error}
                 </div>
+              )}
 
-                <ul className={styles.list}>
-                  {shownRun.targets.map((target) => (
-                    <li
-                      key={`${target.host}:${target.tool}`}
-                      className={`${styles.row} ${target.outcome === 'skipped_off' ? styles.offRow : ''}`}
+              {shownRun && (isRunning || hasAttention) && (
+                <div
+                  className={styles.progressBox}
+                  data-testid="update-run-status"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className={styles.progressHead}>
+                    <strong>
+                      {isRunning
+                        ? `Updating (${shownRun.completed} of ${shownRun.total})…`
+                        : shownRun.outcome === 'failed'
+                          ? 'Update failed'
+                          : 'Update finished unchanged'}
+                    </strong>
+                    <span
+                      className={`${styles.outcomeChip} ${
+                        isRunning
+                          ? styles.outcomeRunning
+                          : shownRun.outcome === 'failed'
+                            ? styles.outcomeFailed
+                            : styles.outcomeUnchanged
+                      }`}
                     >
-                      <div className={styles.rowMain}>
-                        <div className={styles.rowTop}>
-                          <span className={styles.host}>{target.hostname}</span>
-                          <span className={styles.tool}>{target.name}</span>
-                          {target.beforeVersion && (
-                            <span className={styles.version}>
-                              {target.beforeVersion}
-                              {target.afterVersion
-                                ? ` → ${target.afterVersion}`
-                                : target.latestVersion
-                                  ? ` → ${target.latestVersion}`
-                                  : ''}
+                      {isRunning
+                        ? `${shownRun.completed}/${shownRun.total}`
+                        : shownRun.outcome === 'failed'
+                          ? 'Failed'
+                          : 'Unchanged'}
+                    </span>
+                  </div>
+
+                  <ul className={styles.list}>
+                    {shownRun.targets.map((target) => (
+                      <li
+                        key={`${target.host}:${target.tool}`}
+                        className={`${styles.row} ${target.outcome === 'skipped_off' ? styles.offRow : ''}`}
+                      >
+                        <div className={styles.rowMain}>
+                          <div className={styles.rowTop}>
+                            <span className={styles.host}>
+                              {target.hostname}
+                            </span>
+                            <span className={styles.tool}>{target.name}</span>
+                            {target.beforeVersion && (
+                              <span className={styles.version}>
+                                {target.beforeVersion}
+                                {target.afterVersion
+                                  ? ` → ${target.afterVersion}`
+                                  : target.latestVersion
+                                    ? ` → ${target.latestVersion}`
+                                    : ''}
+                              </span>
+                            )}
+                          </div>
+                          {target.error && (
+                            <span className={styles.sessions}>
+                              {target.error}
                             </span>
                           )}
                         </div>
-                        {target.error && (
-                          <span className={styles.sessions}>
-                            {target.error}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className={`${styles.outcomeChip} ${outcomeClass(target.outcome)}`}
-                      >
-                        {outcomeLabel(target.outcome)}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-
-                <button
-                  type="button"
-                  className={styles.logToggle}
-                  aria-expanded={showLog}
-                  data-testid="update-log-toggle"
-                  onClick={() => setShowLog((prev) => !prev)}
-                >
-                  {showLog ? 'Hide log' : 'Show log'}
-                </button>
-
-                {showLog && (
-                  <pre
-                    ref={logRef}
-                    className={styles.logPre}
-                    data-testid="update-log-output"
-                  >
-                    {logLines.length > 0
-                      ? logLines.join('\n')
-                      : isRunning
-                        ? 'Waiting for output…'
-                        : 'No log output recorded.'}
-                  </pre>
-                )}
-              </div>
-            )}
-
-            {unavailable.map((host) => (
-              <p key={host.host} className={styles.quiet} role="status">
-                Couldn’t read tool versions on {host.hostname}. Check the
-                connection in Machines.
-              </p>
-            ))}
-            {behindTools.length === 0 &&
-            !unavailable.length &&
-            !error &&
-            status &&
-            !isRunning &&
-            !hasAttention ? (
-              <p className={styles.quiet} data-testid="updates-all-current">
-                <Check
-                  size={14}
-                  aria-hidden="true"
-                  style={{
-                    display: 'inline',
-                    verticalAlign: '-2px',
-                    marginRight: 6,
-                    color: 'var(--jade)',
-                  }}
-                />
-                All online tools are up to date.
-              </p>
-            ) : (
-              behindTools.length > 0 && (
-                <ul className={styles.list} aria-label="Available tool updates">
-                  {behindTools.map((item) => {
-                    const key = targetKey(item.host, item.tool)
-                    const checked = selectedKeys.has(key)
-                    const sessionsText = formatLiveSessionsLabel(
-                      item.liveSessions,
-                    )
-                    return (
-                      <li
-                        key={key}
-                        className={styles.row}
-                        data-testid={`update-row-${item.host}-${item.tool}`}
-                      >
-                        <label
-                          className={styles.rowLabel}
-                          title={`${sessionsText} · running sessions keep their process; new sessions use the update`}
+                        <span
+                          className={`${styles.outcomeChip} ${outcomeClass(target.outcome)}`}
                         >
-                          <input
-                            type="checkbox"
-                            className={styles.checkbox}
-                            checked={checked}
-                            disabled={isRunning}
-                            onChange={() => toggleKey(key)}
-                            aria-label={`Update ${item.name} on ${item.hostname}`}
-                          />
-                          <span className={styles.rowMain}>
-                            <span className={styles.rowTop}>
-                              <span className={styles.host}>
-                                {item.hostname}
-                              </span>
-                              <span className={styles.tool}>{item.name}</span>
-                              <span className={styles.version}>
-                                {item.installedVersion} → {item.latestVersion}
+                          {outcomeLabel(target.outcome)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <button
+                    type="button"
+                    className={styles.logToggle}
+                    aria-expanded={showLog}
+                    data-testid="update-log-toggle"
+                    onClick={() => setLogRun(showLog ? null : shownRun.runId)}
+                  >
+                    {showLog ? 'Hide log' : 'Show log'}
+                  </button>
+
+                  {showLog && (
+                    <pre
+                      ref={logRef}
+                      className={styles.logPre}
+                      data-testid="update-log-output"
+                    >
+                      {logLines.length > 0
+                        ? logLines.join('\n')
+                        : isRunning
+                          ? 'Waiting for output…'
+                          : 'No log output recorded.'}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {unavailable.map((host) => (
+                <p key={host.host} className={styles.quiet} role="status">
+                  Couldn’t read tool versions on {host.hostname}. Check the
+                  connection in Machines.
+                </p>
+              ))}
+              {unverified.map((item) => (
+                <p
+                  key={targetKey(item.host, item.tool)}
+                  className={styles.quiet}
+                >
+                  {item.name} on {item.hostname} ·{' '}
+                  {item.behind ? 'Update manually' : 'Version check incomplete'}
+                </p>
+              ))}
+              {behindTools.length === 0 &&
+              !unverified.length &&
+              !unavailable.length &&
+              !error &&
+              status &&
+              !isRunning &&
+              !hasAttention ? (
+                <p className={styles.quiet} data-testid="updates-all-current">
+                  <Check
+                    size={14}
+                    aria-hidden="true"
+                    style={{
+                      display: 'inline',
+                      verticalAlign: '-2px',
+                      marginRight: 6,
+                      color: 'var(--jade)',
+                    }}
+                  />
+                  {isChecking
+                    ? 'Checking tool versions…'
+                    : 'No tool updates available.'}
+                </p>
+              ) : (
+                !isRunning &&
+                !hasAttention &&
+                behindTools.length > 0 && (
+                  <ul
+                    className={styles.list}
+                    aria-label="Available tool updates"
+                  >
+                    {behindTools.map((item) => {
+                      const key = targetKey(item.host, item.tool)
+                      const checked = selectedKeys.has(key)
+                      const sessionsText = formatLiveSessionsLabel(
+                        item.liveSessions,
+                      )
+                      return (
+                        <li
+                          key={key}
+                          className={styles.row}
+                          data-testid={`update-row-${item.host}-${item.tool}`}
+                        >
+                          <label
+                            className={styles.rowLabel}
+                            title={`${sessionsText} · New sessions use the update`}
+                          >
+                            <input
+                              type="checkbox"
+                              className={styles.checkbox}
+                              checked={checked}
+                              disabled={isRunning || starting}
+                              onChange={() => toggleKey(key)}
+                              aria-label={`Update ${item.name} on ${item.hostname}`}
+                            />
+                            <span className={styles.rowMain}>
+                              <span className={styles.rowTop}>
+                                <span className={styles.tool}>{item.name}</span>
+                                <span className={styles.host}>
+                                  {item.hostname}
+                                </span>
+                                <span className={styles.version}>
+                                  {item.installedVersion ||
+                                    'Version unavailable'}{' '}
+                                  → {item.latestVersion || 'Latest'}
+                                </span>
                               </span>
                             </span>
+                            <span className={styles.sessions}>
+                              {sessionsText}
+                            </span>
+                          </label>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                )
+              )}
+
+              {inPlaceNpmWarnings.length > 0 && !isRunning && !hasAttention && (
+                <div
+                  className={styles.warnBanner}
+                  role="note"
+                  data-testid="inplace-npm-warning"
+                >
+                  <AlertTriangle
+                    size={15}
+                    className={styles.warnIcon}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {inPlaceNpmWarnings
+                      .map((item) => `${item.name} on ${item.hostname}`)
+                      .join(', ')}{' '}
+                    may lose access to files in open sessions during the update.
+                  </span>
+                </div>
+              )}
+
+              {offHosts.length > 0 && (
+                <details className={styles.skipped}>
+                  <summary>
+                    {offHosts.length}{' '}
+                    {offHosts.length === 1 ? 'machine' : 'machines'} skipped
+                  </summary>
+                  <ul className={styles.list} aria-label="Skipped machines">
+                    {offHosts.map((host) => (
+                      <li
+                        key={host.host}
+                        className={`${styles.row} ${styles.offRow}`}
+                        data-testid={`update-host-off-${host.host}`}
+                      >
+                        <span className={styles.rowMain}>
+                          <span className={styles.rowTop}>
+                            <span className={styles.host}>{host.hostname}</span>
                           </span>
-                          <span className={styles.sessions}>
-                            {sessionsText}
-                          </span>
-                        </label>
+                        </span>
+                        <span className={styles.offTag}>
+                          {host.state === 'connecting'
+                            ? 'Connecting'
+                            : host.state === 'identity_changed'
+                              ? 'Identity changed'
+                              : host.rawState === 'offline'
+                                ? 'Offline'
+                                : 'Off'}
+                        </span>
                       </li>
-                    )
-                  })}
-                </ul>
-              )
-            )}
-
-            {inPlaceNpmWarnings.length > 0 && !isRunning && (
-              <div
-                className={styles.warnBanner}
-                role="note"
-                data-testid="inplace-npm-warning"
-              >
-                <AlertTriangle
-                  size={15}
-                  className={styles.warnIcon}
-                  aria-hidden="true"
-                />
-                <span>
-                  Running sessions keep their process.{' '}
-                  {inPlaceNpmWarnings
-                    .map((item) => `${item.name} on ${item.hostname}`)
-                    .join(', ')}{' '}
-                  updates an in-place npm install while live sessions are open;
-                  new sessions use the update, and active ones may hit a missing
-                  file if they load new modules.
-                </span>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              <div className={styles.toolActions}>
+                {hasAttention ? (
+                  <>
+                    <button
+                      type="button"
+                      className="lantern-btn small ghost"
+                      data-testid="update-dismiss"
+                      onClick={() => {
+                        onDismissAttention()
+                        onOpenChange(false)
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                    <button
+                      type="button"
+                      className="lantern-btn small primary"
+                      disabled={isRunning || starting || isChecking}
+                      data-testid="update-retry"
+                      onClick={() => void onRetryFailed()}
+                    >
+                      Retry
+                    </button>
+                  </>
+                ) : (
+                  behindTools.length > 0 &&
+                  !isRunning && (
+                    <button
+                      type="button"
+                      className="lantern-btn small primary"
+                      disabled={
+                        isChecking || starting || selectedTools.length === 0
+                      }
+                      data-testid="update-confirm-run"
+                      onClick={() =>
+                        void onStartUpdate(
+                          selectedTools.map((item) => ({
+                            host: item.host,
+                            tool: item.tool,
+                          })),
+                        )
+                      }
+                    >
+                      {starting
+                        ? 'Starting…'
+                        : selectedTools.length === 1
+                          ? `Update ${selectedTools[0]?.name}`
+                          : selectedTools.length
+                            ? `Update ${selectedTools.length} tools`
+                            : 'Update selected'}
+                    </button>
+                  )
+                )}
               </div>
-            )}
-
-            {offHosts.length > 0 && (
-              <ul className={styles.list} aria-label="Skipped machines">
-                {offHosts.map((host) => (
-                  <li
-                    key={host.host}
-                    className={`${styles.row} ${styles.offRow}`}
-                    data-testid={`update-host-off-${host.host}`}
-                  >
-                    <input
-                      type="checkbox"
-                      className={styles.checkbox}
-                      checked={false}
-                      disabled
-                      aria-label={`${host.hostname} skipped`}
-                    />
-                    <span className={styles.rowMain}>
-                      <span className={styles.rowTop}>
-                        <span className={styles.host}>{host.hostname}</span>
-                        <span className={styles.sessions}>Skipped</span>
-                      </span>
-                    </span>
-                    <span className={styles.offTag}>
-                      {host.state === 'connecting'
-                        ? 'Connecting'
-                        : host.state === 'identity_changed'
-                          ? 'Identity changed'
-                          : host.rawState === 'offline'
-                            ? 'Offline'
-                            : 'Off'}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
+            </section>
+            <AicoReleasePanel open={open} refreshSignal={releaseCheck} />
           </div>
 
           <div className={styles.footer}>
             <button
               type="button"
               className="lantern-btn small"
-              disabled={isChecking || isRunning}
+              disabled={isChecking || isRunning || starting}
               data-testid="update-check-now"
               onClick={() => {
                 checkRelease((n) => n + 1)
@@ -405,58 +501,11 @@ export function UpdateConfirmSheet({
 
             <span className={styles.spacer} />
 
-            {hasAttention ? (
-              <>
-                <button
-                  type="button"
-                  className="lantern-btn small ghost"
-                  data-testid="update-dismiss"
-                  onClick={() => {
-                    onDismissAttention()
-                    onOpenChange(false)
-                  }}
-                >
-                  Dismiss
-                </button>
-                <button
-                  type="button"
-                  className="lantern-btn small primary"
-                  disabled={isRunning}
-                  data-testid="update-retry"
-                  onClick={() => void onRetryFailed()}
-                >
-                  Retry
-                </button>
-              </>
-            ) : (
-              <>
-                <Dialog.Close asChild>
-                  <button type="button" className="lantern-btn small ghost">
-                    Not now
-                  </button>
-                </Dialog.Close>
-                <button
-                  type="button"
-                  className="lantern-btn small primary"
-                  disabled={isRunning || selectedTools.length === 0}
-                  data-testid="update-confirm-run"
-                  onClick={() =>
-                    void onStartUpdate(
-                      selectedTools.map((item) => ({
-                        host: item.host,
-                        tool: item.tool,
-                      })),
-                    )
-                  }
-                >
-                  {isRunning
-                    ? 'Updating…'
-                    : selectedTools.length > 0
-                      ? `Update ${selectedTools.length}`
-                      : 'Update tools'}
-                </button>
-              </>
-            )}
+            <Dialog.Close asChild>
+              <button type="button" className="lantern-btn small ghost">
+                Done
+              </button>
+            </Dialog.Close>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

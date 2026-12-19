@@ -264,7 +264,7 @@ export function releaseStateBadge(
     case 'Current':
       if (release.source === 'directory')
         return {
-          label: 'Matches local folder',
+          label: 'Local release',
           tone: 'off',
           dataState: 'Current',
         }
@@ -292,32 +292,28 @@ export function releaseStateBadge(
   }
 }
 
+// Signed IDs pair a release number with its source digest. Only the number
+// belongs in the version line. Keep legacy semantic versions intact.
+export function releaseNumber(id: string): string {
+  return id.replace(/^(\d+)-[0-9a-f]{8,40}$/i, '$1')
+}
+
 export function formatInstalledVersion(
   release: Pick<
     AicoReleaseStatus,
     'installed' | 'installedCommit' | 'installedSequence'
   >,
 ): string | null {
-  const commit = shortCommit(release.installedCommit)
-  if (commit) {
-    return release.installedSequence !== null
-      ? `${commit} · release #${release.installedSequence}`
-      : commit
-  }
-  if (release.installed) {
-    return release.installedSequence !== null &&
-      !release.installed.startsWith(`${release.installedSequence}-`)
-      ? `${release.installed} · release #${release.installedSequence}`
-      : release.installed
-  }
+  if (release.installedSequence !== null)
+    return String(release.installedSequence)
+  if (release.installed) return releaseNumber(release.installed)
   return null
 }
 
 export function formatAvailableVersion(
   release: Pick<AicoReleaseStatus, 'available' | 'availableCommit'>,
 ): string | null {
-  if (release.available) return release.available
-  return shortCommit(release.availableCommit)
+  return release.available ? releaseNumber(release.available) : null
 }
 
 export function peerKindLabel(kind: LinkedPeerRelease['kind']): string {
@@ -356,20 +352,14 @@ export function peerVersionText(
   if (peer.drift === 'checking') return 'Waiting for the next version report.'
   if (peer.hostState === 'identity_changed') return 'Machine identity changed'
   if (peer.hostState === 'connecting') return 'Connecting…'
-  const commit = shortCommit(peer.installedCommit)
-  if (commit) {
-    return peer.installedSequence !== null
-      ? `${commit} · #${peer.installedSequence}`
-      : commit
-  }
   if (peer.installedSequence !== null) {
-    return `release #${peer.installedSequence}`
+    return `${peer.online ? 'Installed' : 'Last installed'} · Aico ${peer.installedSequence}`
   }
+  if (peer.installedCommit)
+    return peer.online ? 'Custom build' : 'Last installed · Custom build'
   const last = peer.health?.release
   if (last && (last.sequence || last.commit)) {
-    const version = last.sequence
-      ? `Aico ${last.sequence}`
-      : shortCommit(last.commit)
+    const version = last.sequence ? `Aico ${last.sequence}` : 'Custom build'
     return `Last confirmed · ${version}`
   }
   if (!peer.online) {
@@ -390,8 +380,8 @@ export interface PeerDriftBadge {
 /** Drift chip details for a linked peer (used both in AicoReleasePanel and compact host badges). */
 function folderBadge(): PeerDriftBadge {
   return {
-    label: 'Matches local folder',
-    compactLabel: 'Matches local folder',
+    label: 'Local release',
+    compactLabel: 'Local release',
     tone: 'off',
     title: 'Aico matches the latest release in this machine’s local folder.',
     drift: 'current',
@@ -407,15 +397,23 @@ export function peerUpdateState(
   const op = peer.activeOp
   const starting = busyHost === peer.name
   const updating = starting || op?.status === 'running'
-  const error = updating
-    ? null
-    : (lastError ??
-      (op?.status === 'failed' ? op.detail || 'Update didn’t finish.' : null))
+  const error =
+    updating || !peer.online
+      ? null
+      : (lastError ??
+        (op?.status === 'failed' ? op.detail || 'Update didn’t finish.' : null))
   const progress =
     starting && op?.status !== 'running'
       ? 'Starting update…'
-      : op?.detail || 'Updating…'
-  const done = !updating && !error && op?.status === 'done' ? op.detail : null
+      : 'Installing update…'
+  const done =
+    !updating &&
+    !error &&
+    peer.online &&
+    peer.drift === 'current' &&
+    op?.status === 'done'
+      ? 'Update complete'
+      : null
   let reason: string | undefined
   if (!updating) {
     if (busyHost) reason = 'Another update is starting.'
@@ -426,9 +424,11 @@ export function peerUpdateState(
   let label = 'Update'
   if (updating) label = 'Updating…'
   else if (error && !reason) label = 'Retry'
-  else if (peer.drift === 'current') label = 'Update tools'
+  else if (peer.drift === 'current') label = 'Sync tools'
   return {
-    show: peer.managedByOwner && (peer.canRemoteUpdate || updating),
+    show:
+      peer.managedByOwner &&
+      (updating || (peer.online && peer.canRemoteUpdate)),
     updating,
     error,
     progress,
@@ -475,7 +475,7 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
       }
     case 'behind':
       return {
-        label: 'Behind',
+        label: 'Update available',
         compactLabel: 'Aico behind',
         tone: 'warn',
         title:
@@ -485,7 +485,7 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
       }
     case 'ahead':
       return {
-        label: 'Ahead',
+        label: 'Newer build',
         compactLabel: 'Aico ahead',
         tone: 'running',
         title: peer.detail || `Ahead of this machine (${version}${teamNote})`,
@@ -511,7 +511,7 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
       }
     case 'stale':
       return {
-        label: 'Stale',
+        label: 'Check again',
         compactLabel: 'Aico stale',
         tone: 'warn',
         title:
@@ -532,7 +532,12 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
       }
     default:
       return {
-        label: 'Unknown',
+        label:
+          peer.hostState === 'identity_changed'
+            ? 'Verify machine'
+            : peer.hostState === 'connecting'
+              ? 'Connecting…'
+              : 'No version report',
         compactLabel: 'Aico unknown',
         tone: 'unknown',
         title:
@@ -595,7 +600,7 @@ export function compactPeerDriftChip(
     }
     if (snap.state === 'Ready to update' || sync.buildMismatch) {
       return {
-        label: 'Behind',
+        label: 'Update available',
         compactLabel: 'Aico behind',
         tone: 'warn',
         title: `Behind this machine (${ver})`,

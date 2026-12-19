@@ -22,6 +22,7 @@ interface ProviderUpdatesStoreState {
   status: ProviderUpdatesSnapshot | null
   isLoading: boolean
   isChecking: boolean
+  starting: boolean
   error: string | null
   activeRun: ProviderUpdateRun | null
   lastRun: ProviderUpdateRun | null
@@ -34,6 +35,7 @@ const EMPTY_STATE: ProviderUpdatesStoreState = {
   status: null,
   isLoading: false,
   isChecking: false,
+  starting: false,
   error: null,
   activeRun: null,
   lastRun: null,
@@ -220,6 +222,7 @@ export interface UseProviderUpdatesResult {
   status: ProviderUpdatesSnapshot | null
   isLoading: boolean
   isChecking: boolean
+  starting: boolean
   error: string | null
   activeRun: ProviderUpdateRun | null
   lastRun: ProviderUpdateRun | null
@@ -251,6 +254,8 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
   }, [enabled])
 
   const checkNow = useCallback(async () => {
+    if (storeState.isChecking || storeState.starting || storeState.activeRun)
+      return
     const version = ++snapshotVersion
     setState({ isChecking: true, error: null })
     try {
@@ -264,6 +269,8 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
         activeRun: next.activeRun,
         lastRun: next.lastRun ?? storeState.lastRun,
       })
+      if (next.activeRun?.status === 'running')
+        attachStream(next.activeRun.runId)
     } catch (failure) {
       if (version !== snapshotVersion) return
       setState({
@@ -275,18 +282,22 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
   }, [])
 
   const startUpdate = useCallback(async (targets?: UpdateTargetSelection[]) => {
+    if (storeState.starting || storeState.activeRun?.status === 'running')
+      return
     snapshotVersion++
     clearSuccessTimer()
     setState({
       isChecking: false,
       error: null,
       logLines: [],
+      starting: true,
       successVisible: false,
     })
     try {
       const { runId, run } = await runProviderUpdates(targets)
       snapshotVersion++
-      setState({ activeRun: run, lastRun: run })
+      writeStoredDismissed(null)
+      setState({ activeRun: run, lastRun: run, dismissedFingerprint: null })
       attachStream(runId)
     } catch (failure) {
       setState({
@@ -295,6 +306,8 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
             ? failure.message
             : 'Couldn’t start tool update',
       })
+    } finally {
+      setState({ starting: false })
     }
   }, [])
 
@@ -302,10 +315,7 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
     const failed = storeState.lastRun?.targets
       .filter((t) => t.outcome === 'failed' || t.outcome === 'unchanged')
       .map((t) => ({ host: t.host, tool: t.tool }))
-    if (!failed?.length) return
-    writeStoredDismissed(null)
-    setState({ dismissedFingerprint: null })
-    await startUpdate(failed)
+    if (failed?.length) await startUpdate(failed)
   }, [startUpdate])
 
   const dismissAttention = useCallback(() => {
@@ -330,6 +340,7 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
     status: enabled ? snap.status : null,
     isLoading: enabled && snap.isLoading,
     isChecking: enabled && snap.isChecking,
+    starting: enabled && snap.starting,
     error: enabled ? snap.error : null,
     activeRun: enabled ? snap.activeRun : null,
     lastRun: enabled ? snap.lastRun : null,

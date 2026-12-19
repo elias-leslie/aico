@@ -458,9 +458,11 @@ describe('ProviderSignInPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Updates' }))
     const summary = await screen.findByRole('region', { name: 'Aico release' })
     expect(summary).toHaveTextContent('Ready to update')
-    expect(summary).toHaveTextContent('Installed 0.2.10 → Available 0.2.11')
+    expect(summary).toHaveTextContent(
+      'Version 0.2.10 installed Version 0.2.11 available',
+    )
     expect(summary).toHaveTextContent(/Checked Dec/)
-    expect(screen.getByTestId('update-confirm-run')).toBeDisabled()
+    expect(screen.queryByTestId('update-confirm-run')).toBeNull()
     fireEvent.click(screen.getByTestId('update-check-now'))
     expect(await screen.findByText('Source offline')).toBeVisible()
   })
