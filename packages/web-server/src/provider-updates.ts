@@ -27,6 +27,8 @@ import {
   writeDiscoveredModels,
 } from '@aico/context'
 import { execArgv } from '@aico/fleet/exec'
+import { fleetFile } from '@aico/fleet/settings'
+import { effectivePeerRole, type FleetRole } from '@aico/fleet/trust'
 import { shellQuoteMinimal as shellQuote } from '@aico/shared/shell-quote'
 import type { HostInfo, SessionDescriptor, TetherClient } from '@aico/tether-client'
 import { type Facts, routeFacts } from '@aico/usage'
@@ -107,6 +109,7 @@ export interface ProviderHostStatus {
   state: NormalizedHostState
   rawState: string
   versionsUnavailable?: boolean
+  sessionsUnavailable?: boolean
   liveSessions: number
   tools: ProviderToolUpdateStatus[]
 }
@@ -150,6 +153,7 @@ export interface ProviderUpdatesSnapshot {
   checkedAt: number | null
   checking: boolean
   behindCount: number
+  sessionsUnavailable?: boolean
   hosts: ProviderHostStatus[]
   activeRun: ProviderUpdateRun | null
   lastRun: ProviderUpdateRun | null
@@ -178,6 +182,8 @@ export interface ProviderUpdatesDeps {
   dataDir: string
   localHostName: string
   configFile?: string
+  fleetConfigPath?: string
+  fleetAllowlistPath?: string
   env?: NodeJS.ProcessEnv
   now?: () => number
   fetchLatestVersion?: LatestVersionFetcher
@@ -440,18 +446,121 @@ function normalizeHostState(rawState: string): NormalizedHostState {
   return 'off'
 }
 
-function isOwnedHost(host: HostInfo): boolean {
-  return (host as HostInfo & { peerHub?: boolean }).peerHub !== true
+interface FleetPeerOwnershipEntry {
+  name: string
+  peerHub?: boolean
+  wan?: boolean
+  personal?: boolean
+}
+
+interface FleetOwnershipPolicy {
+  machine: string
+  peers: FleetPeerOwnershipEntry[]
+  pins: Map<string, FleetRole | 'invalid'>
+  unreadable: boolean
+}
+
+function loadFleetOwnershipPolicy(
+  fleetConfigPath: string,
+  explicitAllowlistPath: string | undefined,
+  localMachine: string,
+): FleetOwnershipPolicy {
+  let machine = localMachine.trim().toLowerCase()
+  let allowlistPath = explicitAllowlistPath ?? '/etc/aico/fleet-peers.json'
+  const peers: FleetPeerOwnershipEntry[] = []
+  const pins = new Map<string, FleetRole | 'invalid'>()
+
+  if (existsSync(fleetConfigPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as unknown
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { machine, peers, pins, unreadable: true }
+      }
+      const doc = parsed as Record<string, unknown>
+      if (typeof doc.machine === 'string' && doc.machine.trim()) {
+        machine = doc.machine.trim().toLowerCase()
+      }
+      if (!explicitAllowlistPath && typeof doc.allowlist === 'string' && doc.allowlist.trim()) {
+        allowlistPath = doc.allowlist.trim()
+      }
+      if (Array.isArray(doc.peers)) {
+        for (const raw of doc.peers) {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+          const rec = raw as Record<string, unknown>
+          const name = typeof rec.name === 'string' ? rec.name.trim().toLowerCase() : ''
+          if (!name) continue
+          peers.push({
+            name,
+            peerHub: rec.peerHub === true,
+            wan: rec.wan === true,
+            personal: rec.personal === true,
+          })
+        }
+      }
+    } catch {
+      return { machine, peers, pins, unreadable: true }
+    }
+  }
+
+  if (existsSync(allowlistPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(allowlistPath, 'utf8')) as unknown
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !Array.isArray((parsed as { pins?: unknown }).pins)
+      ) {
+        return { machine, peers, pins, unreadable: true }
+      }
+      for (const raw of (parsed as { pins: unknown[] }).pins) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const rec = raw as Record<string, unknown>
+        const name = typeof rec.name === 'string' ? rec.name.trim().toLowerCase() : ''
+        if (!name) continue
+        const role =
+          rec.role === 'full' || rec.role === 'worker' || rec.role === 'collaborator'
+            ? rec.role
+            : 'invalid'
+        pins.set(name, role)
+      }
+    } catch {
+      return { machine, peers, pins, unreadable: true }
+    }
+  }
+
+  return { machine, peers, pins, unreadable: false }
+}
+
+function isOwnedHost(host: HostInfo, policy?: FleetOwnershipPolicy): boolean {
+  if ((host as HostInfo & { peerHub?: boolean }).peerHub === true) return false
+  if (!policy) return true
+  if (policy.unreadable) return false
+  const name = host.name.trim().toLowerCase()
+  const pinRole = policy.pins.get(name)
+  if (pinRole === 'invalid') return false
+  if (pinRole) {
+    const effective = effectivePeerRole(
+      { name, publicKey: '', role: pinRole },
+      { machine: policy.machine, peers: policy.peers },
+    )
+    if (effective !== 'full' && effective !== 'worker') return false
+  }
+  const peer = policy.peers.find((entry) => entry.name === name)
+  if (peer && (peer.peerHub === true || peer.wan === true) && peer.personal !== true) {
+    return false
+  }
+  return true
 }
 
 type Roster = Awaited<ReturnType<TetherClient['hostRoster']>>
 
 // The registry cache can outlive a host's entire session. Include the link start
 // so a reconnect between two reads also refreshes the installed tools.
-function ownedLinks(roster: Roster): string {
+function ownedLinks(roster: Roster, policy: FleetOwnershipPolicy): string {
   return JSON.stringify(
     roster.items
-      .filter(isOwnedHost)
+      .filter((host) => isOwnedHost(host, policy))
       .map(({ name, hostname, state, since, control }) => [name, hostname, state, since, control]),
   )
 }
@@ -504,6 +613,8 @@ class ProviderUpdatesService {
   private readonly dataDir: string
   private readonly localHostName: string
   private readonly configFile: string
+  private readonly fleetConfigPath: string
+  private readonly fleetAllowlistPath?: string
   private readonly env: NodeJS.ProcessEnv
   private readonly now: () => number
   private readonly fetchLatest: LatestVersionFetcher
@@ -514,9 +625,14 @@ class ProviderUpdatesService {
   private checkedAt: number | null = null
   private checkedLinks = ''
   private checkInFlight: Promise<ProviderUpdatesSnapshot> | null = null
+  private checkInFlightForced = false
+  private pendingForcedCheck: Promise<ProviderUpdatesSnapshot> | null = null
+  private sessionsUnavailable = false
   private hosts: ProviderHostStatus[] = []
+  private toolAliases = new Map<string, readonly string[]>()
   private lastKnownHostTools = new Map<string, ProviderToolUpdateStatus[]>()
-  private latestCache = new Map<string, { version: string | null; at: number }>()
+  private latestCache = new Map<string, { version: string; at: number }>()
+  private startingRun = false
   private activeRunId: string | null = null
   private lastRunId: string | null = null
   private runs = new Map<string, RunRecord>()
@@ -530,6 +646,8 @@ class ProviderUpdatesService {
       deps.configFile ??
       this.env.AICO_PROVIDER_UPDATES_CONFIG?.trim() ??
       join(deps.dataDir, 'provider-updates.json')
+    this.fleetConfigPath = deps.fleetConfigPath ?? fleetFile(this.env)
+    this.fleetAllowlistPath = deps.fleetAllowlistPath
     this.now = deps.now ?? Date.now
     this.fetchLatest = deps.fetchLatestVersion ?? defaultLatestVersionFetcher
     this.runCmd = deps.runCommand ?? defaultStreamingRunner
@@ -542,10 +660,19 @@ class ProviderUpdatesService {
       })
   }
 
+  private fleetPolicy(): FleetOwnershipPolicy {
+    return loadFleetOwnershipPolicy(
+      this.fleetConfigPath,
+      this.fleetAllowlistPath,
+      this.localHostName,
+    )
+  }
+
   /** Owner maintenance tick. Reuse the normal provider cache and single in-flight check. */
   async refreshIfDue(): Promise<void> {
     if (
       this.activeRunId ||
+      this.startingRun ||
       (this.checkedAt !== null && this.now() - this.checkedAt < NPM_CACHE_TTL_MS)
     )
       return
@@ -568,51 +695,109 @@ class ProviderUpdatesService {
     return { updatedAt, models }
   }
 
-  /** Reuse package versions while the same machines are connected. */
+  /** Reuse package versions while the same machines are connected, keeping live sessions fresh. */
   async getStatus(): Promise<ProviderUpdatesSnapshot> {
+    if (this.pendingForcedCheck) return this.pendingForcedCheck
     if (this.checkInFlight) return this.checkInFlight
     if (this.activeRunId) return this.buildSnapshot()
-    const roster = await this.tether.hostRoster()
-    if (this.checkedLinks !== ownedLinks(roster)) return this.check({ roster })
+    const [roster, sessions] = await Promise.all([
+      this.tether.hostRoster(),
+      this.tether.listSessions().catch(() => null),
+    ])
+    const policy = this.fleetPolicy()
+    if (this.checkedLinks !== ownedLinks(roster, policy)) {
+      return this.check({ roster, sessions })
+    }
+    this.applySessions(sessions)
     return this.buildSnapshot()
   }
 
   /** Re-probe versions across local + owned connected hosts, check latest registry versions,
    * refresh `models.discovered.json`, and preserve calm Off status for offline hosts. */
   async check(
-    options: { forceLatest?: boolean; roster?: Roster } = {},
+    options: { forceLatest?: boolean; roster?: Roster; sessions?: SessionDescriptor[] | null } = {},
   ): Promise<ProviderUpdatesSnapshot> {
-    if (this.checkInFlight) return this.checkInFlight
-    this.checkInFlight = this.performCheck(options.forceLatest === true, options.roster)
+    const forceLatest = options.forceLatest === true
+    if (this.checkInFlight) {
+      if (!forceLatest || this.checkInFlightForced) return this.checkInFlight
+      if (!this.pendingForcedCheck) {
+        const current = this.checkInFlight
+        this.pendingForcedCheck = current
+          .catch(() => undefined)
+          .then(() => {
+            this.pendingForcedCheck = null
+            return this.check({ forceLatest: true })
+          })
+      }
+      return this.pendingForcedCheck
+    }
+    this.checkInFlightForced = forceLatest
+    const run = this.performCheck(forceLatest, options.roster, options.sessions)
       .finally(() => {
-        this.checkInFlight = null
+        if (this.checkInFlight === run) {
+          this.checkInFlight = null
+          this.checkInFlightForced = false
+        }
       })
       .then(() => this.buildSnapshot())
-    return this.checkInFlight
+    this.checkInFlight = run
+    return run
   }
 
-  private async performCheck(forceLatest: boolean, currentRoster?: Roster): Promise<void> {
+  private applySessions(sessions: SessionDescriptor[] | null): void {
+    const unavailable = sessions === null
+    this.sessionsUnavailable = unavailable
+    const liveByHost = new Map<string, SessionDescriptor[]>()
+    if (sessions) {
+      for (const session of sessions) {
+        if (session.status !== 'running') continue
+        const hostKey = session.host || 'local'
+        const list = liveByHost.get(hostKey) ?? []
+        list.push(session)
+        liveByHost.set(hostKey, list)
+      }
+    }
+    for (const host of this.hosts) {
+      if (!host.online) {
+        host.liveSessions = 0
+        delete host.sessionsUnavailable
+        continue
+      }
+      const hostSessions = liveByHost.get(host.host) ?? []
+      host.liveSessions = unavailable ? 0 : hostSessions.length
+      if (unavailable) host.sessionsUnavailable = true
+      else delete host.sessionsUnavailable
+      for (const tool of host.tools) {
+        const aliases = this.toolAliases.get(`${host.host}:${tool.tool}`) ?? []
+        const slugs = new Set([tool.tool, ...aliases])
+        const count = unavailable
+          ? 0
+          : hostSessions.filter((session) => slugs.has(session.tool)).length
+        tool.liveSessions = count
+        tool.warnInPlaceNpm = tool.inPlaceNpm && (unavailable || count > 0)
+      }
+    }
+  }
+
+  private async performCheck(
+    forceLatest: boolean,
+    currentRoster?: Roster,
+    currentSessions?: SessionDescriptor[] | null,
+  ): Promise<void> {
     void this.refreshAuth?.().catch(() =>
       console.warn('[aico-web] Could not recheck model sign-in'),
     )
     const overrides = loadProviderUpdatesConfig(this.configFile, this.env)
     const [roster, sessions] = await Promise.all([
       currentRoster ?? this.tether.hostRoster(),
-      this.tether.listSessions().catch(() => [] as SessionDescriptor[]),
+      currentSessions !== undefined
+        ? Promise.resolve(currentSessions)
+        : this.tether.listSessions().catch(() => null),
     ])
+    const policy = this.fleetPolicy()
     const localHostname = roster.hostname || this.localHostName
-    const ownedRemotes = roster.items.filter(isOwnedHost)
-    const links = ownedLinks(roster)
-
-    // Map live (non-ended) session counts by host and tool slug/alias.
-    const liveByHost = new Map<string, SessionDescriptor[]>()
-    for (const session of sessions) {
-      if (session.status !== 'running') continue
-      const hostKey = session.host || 'local'
-      const list = liveByHost.get(hostKey) ?? []
-      list.push(session)
-      liveByHost.set(hostKey, list)
-    }
+    const ownedRemotes = roster.items.filter((host) => isOwnedHost(host, policy))
+    const links = ownedLinks(roster, policy)
 
     // Probe local + connected owned remote hosts via Tether `GET /v1/tool-versions?models=1`.
     const probeTargets: Array<{
@@ -736,13 +921,13 @@ class ProviderUpdatesService {
 
     // Assemble per-host status rows.
     const nextHosts: ProviderHostStatus[] = probeTargets.map((target) => {
-      const hostSessions = liveByHost.get(target.host) ?? []
       if (!target.online) {
         // Off hosts stay calmly Off (never Failed or Late) and preserve last known tools if any.
         const cached = (this.lastKnownHostTools.get(target.host) ?? []).map((item) => {
-          const latestVersion = item.latestPackage
-            ? (latestByPkg.get(item.latestPackage) ?? item.latestVersion)
-            : item.latestVersion
+          const latestVersion =
+            item.latestPackage && latestByPkg.has(item.latestPackage)
+              ? (latestByPkg.get(item.latestPackage) ?? null)
+              : item.latestVersion
           return {
             ...item,
             latestVersion,
@@ -775,33 +960,33 @@ class ProviderUpdatesService {
           item.updateConfig,
           overrides,
         )
+        this.toolAliases.set(`${target.host}:${item.slug}`, item.aliases ?? [])
+        const installedVersion = item.installedVersion?.trim() || null
         const latestVersion = mergedCfg.latestPackage
           ? (latestByPkg.get(mergedCfg.latestPackage) ?? null)
           : null
-        const behind = isVersionBehind(item.installedVersion, latestVersion)
-        const slugs = new Set([item.slug, ...(item.aliases ?? [])])
-        const liveSessions = hostSessions.filter((session) => slugs.has(session.tool)).length
+        const behind = isVersionBehind(installedVersion, latestVersion)
         return {
           host: target.host,
           hostname: target.hostname,
           tool: item.slug,
           name: item.name,
-          installedVersion: item.installedVersion,
+          installedVersion,
           latestVersion,
           behind,
-          liveSessions,
+          liveSessions: 0,
           installPath: mergedCfg.installPath ?? item.installPath,
           updateCommand: mergedCfg.updateCommand,
           inPlaceNpm: mergedCfg.inPlaceNpm,
-          warnInPlaceNpm: mergedCfg.inPlaceNpm && liveSessions > 0,
+          warnInPlaceNpm: false,
           latestPackage: mergedCfg.latestPackage,
           configSource: mergedCfg.source,
-          canUpdate: mergedCfg.updateCommand !== null && item.installedVersion !== null,
+          canUpdate: mergedCfg.updateCommand !== null && installedVersion !== null,
           hostOnline: true,
           hostState: target.state,
         }
       })
-      if (tools.length > 0) this.lastKnownHostTools.set(target.host, tools)
+      if (tools.length > 0) this.lastKnownHostTools.set(target.host, structuredClone(tools))
       return {
         host: target.host,
         hostname: target.hostname,
@@ -810,12 +995,13 @@ class ProviderUpdatesService {
         state: target.state,
         rawState: target.rawState,
         versionsUnavailable: !Array.isArray(payload?.items),
-        liveSessions: hostSessions.length,
+        liveSessions: 0,
         tools,
       }
     })
 
     this.hosts = nextHosts
+    this.applySessions(sessions)
     this.checkedLinks = links
     this.checkedAt = this.now()
   }
@@ -855,8 +1041,13 @@ class ProviderUpdatesService {
     if (!force && cached && nowMs - cached.at < NPM_CACHE_TTL_MS) {
       return cached.version
     }
-    const version = await this.fetchLatest(pkg)
-    this.latestCache.set(pkg, { version, at: nowMs })
+    const raw = await this.fetchLatest(pkg).catch(() => null)
+    const version = typeof raw === 'string' && parseSemver(raw) ? raw.trim() : null
+    if (version !== null) {
+      this.latestCache.set(pkg, { version, at: this.now() })
+    } else {
+      this.latestCache.delete(pkg)
+    }
     return version
   }
 
@@ -864,104 +1055,135 @@ class ProviderUpdatesService {
   async startRun(
     requestedTargets?: Array<{ host: string; tool: string }>,
   ): Promise<{ runId: string; run: ProviderUpdateRun }> {
-    if (this.activeRunId) {
+    if (this.activeRunId || this.startingRun) {
       throw new HttpError(409, 'A provider CLI update is already running')
     }
-    // An earlier check may have started before a machine disconnected or changed owner.
-    if (this.checkInFlight) await this.checkInFlight
-    await this.getStatus()
-    if (this.activeRunId) throw new HttpError(409, 'A provider CLI update is already running')
-
-    const hostMap = new Map(this.hosts.map((host) => [host.host, host]))
-    const resolved: Array<{
-      hostEntry: ProviderHostStatus
-      toolEntry: ProviderToolUpdateStatus | null
-      toolSlug: string
-    }> = []
-
-    if (requestedTargets) {
-      const seen = new Set<string>()
-      for (const req of requestedTargets) {
-        if (!HOST_NAME_RE.test(req.host) || !TOOL_SLUG_RE.test(req.tool)) {
-          throw new HttpError(422, 'Invalid update target')
-        }
-        const key = `${req.host}:${req.tool}`
-        if (seen.has(key)) continue
-        seen.add(key)
-        const hostEntry = hostMap.get(req.host)
-        if (!hostEntry) {
-          throw new HttpError(403, `Host ${req.host} is not managed by this hub`)
-        }
-        const toolEntry = hostEntry.tools.find((t) => t.tool === req.tool) ?? null
-        if (hostEntry.online && !toolEntry?.updateCommand) {
-          throw new HttpError(
-            400,
-            `No update command is configured for ${req.tool} on ${hostEntry.hostname}`,
-          )
-        }
-        resolved.push({ hostEntry, toolEntry, toolSlug: req.tool })
+    this.startingRun = true
+    try {
+      // Wait for any in-flight or queued check, then refresh installed versions & ownership
+      // so explicit targets cannot retry already-current, unverified, or reassigned tools.
+      while (this.checkInFlight || this.pendingForcedCheck) {
+        await (this.pendingForcedCheck ?? this.checkInFlight)
       }
-    } else {
-      for (const hostEntry of this.hosts) {
-        if (!hostEntry.online) continue
-        for (const toolEntry of hostEntry.tools) {
-          if (toolEntry.behind && toolEntry.canUpdate) {
-            resolved.push({ hostEntry, toolEntry, toolSlug: toolEntry.tool })
+      await this.check({ forceLatest: false })
+      if (this.activeRunId) throw new HttpError(409, 'A provider CLI update is already running')
+
+      const hostMap = new Map(this.hosts.map((host) => [host.host, host]))
+      const resolved: Array<{
+        hostEntry: ProviderHostStatus
+        toolEntry: ProviderToolUpdateStatus | null
+        toolSlug: string
+      }> = []
+
+      if (requestedTargets) {
+        const seen = new Set<string>()
+        for (const req of requestedTargets) {
+          if (!HOST_NAME_RE.test(req.host) || !TOOL_SLUG_RE.test(req.tool)) {
+            throw new HttpError(422, 'Invalid update target')
+          }
+          const key = `${req.host}:${req.tool}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          const hostEntry = hostMap.get(req.host)
+          if (!hostEntry) {
+            throw new HttpError(403, `Host ${req.host} is not managed by this hub`)
+          }
+          const toolEntry = hostEntry.tools.find((t) => t.tool === req.tool) ?? null
+          if (hostEntry.online) {
+            if (hostEntry.versionsUnavailable) {
+              throw new HttpError(400, `Couldn’t verify tool versions on ${hostEntry.hostname}`)
+            }
+            if (!toolEntry?.updateCommand) {
+              throw new HttpError(
+                400,
+                `No update command is configured for ${req.tool} on ${hostEntry.hostname}`,
+              )
+            }
+            if (!toolEntry.canUpdate) {
+              throw new HttpError(
+                400,
+                `Installed version of ${toolEntry.name} on ${hostEntry.hostname} is unavailable`,
+              )
+            }
+            if (!toolEntry.latestVersion) {
+              throw new HttpError(
+                400,
+                `Latest version of ${toolEntry.name} on ${hostEntry.hostname} is unavailable`,
+              )
+            }
+            if (!toolEntry.behind) {
+              throw new HttpError(
+                400,
+                `${toolEntry.name} on ${hostEntry.hostname} is already up to date`,
+              )
+            }
+          }
+          resolved.push({ hostEntry, toolEntry, toolSlug: req.tool })
+        }
+      } else {
+        for (const hostEntry of this.hosts) {
+          if (!hostEntry.online) continue
+          for (const toolEntry of hostEntry.tools) {
+            if (toolEntry.behind && toolEntry.canUpdate) {
+              resolved.push({ hostEntry, toolEntry, toolSlug: toolEntry.tool })
+            }
           }
         }
       }
+
+      if (resolved.length === 0) {
+        throw new HttpError(400, 'No updatable tools selected')
+      }
+
+      const runId = randomUUID()
+      const startedAt = this.now()
+      const logDir = join(this.dataDir, 'provider-updates', 'logs')
+      mkdirSync(logDir, { recursive: true })
+      const logFile = join(logDir, `${runId}.log`)
+
+      const targets: ProviderUpdateRunTarget[] = resolved.map(
+        ({ hostEntry, toolEntry, toolSlug }) => ({
+          host: hostEntry.host,
+          hostname: hostEntry.hostname,
+          tool: toolSlug,
+          name: toolEntry?.name ?? toolSlug,
+          beforeVersion: toolEntry?.installedVersion ?? null,
+          afterVersion: null,
+          latestVersion: toolEntry?.latestVersion ?? null,
+          outcome: hostEntry.online ? 'pending' : 'skipped_off',
+          error: null,
+          startedAt: null,
+          finishedAt: hostEntry.online ? null : startedAt,
+        }),
+      )
+
+      const run: ProviderUpdateRun = {
+        runId,
+        status: 'running',
+        outcome: 'running',
+        completed: targets.filter((t) => t.outcome === 'skipped_off').length,
+        total: targets.length,
+        startedAt,
+        finishedAt: null,
+        targets,
+      }
+
+      const record: RunRecord = {
+        run,
+        lines: [],
+        logFile,
+        listeners: new Set(),
+      }
+      this.runs.set(runId, record)
+      this.trimRunHistory()
+      this.activeRunId = runId
+      this.lastRunId = runId
+
+      void this.executeRun(record, resolved)
+      return { runId, run: structuredClone(run) }
+    } finally {
+      this.startingRun = false
     }
-
-    if (resolved.length === 0) {
-      throw new HttpError(400, 'No updatable tools selected')
-    }
-
-    const runId = randomUUID()
-    const startedAt = this.now()
-    const logDir = join(this.dataDir, 'provider-updates', 'logs')
-    mkdirSync(logDir, { recursive: true })
-    const logFile = join(logDir, `${runId}.log`)
-
-    const targets: ProviderUpdateRunTarget[] = resolved.map(
-      ({ hostEntry, toolEntry, toolSlug }) => ({
-        host: hostEntry.host,
-        hostname: hostEntry.hostname,
-        tool: toolSlug,
-        name: toolEntry?.name ?? toolSlug,
-        beforeVersion: toolEntry?.installedVersion ?? null,
-        afterVersion: null,
-        latestVersion: toolEntry?.latestVersion ?? null,
-        outcome: hostEntry.online ? 'pending' : 'skipped_off',
-        error: null,
-        startedAt: null,
-        finishedAt: hostEntry.online ? null : startedAt,
-      }),
-    )
-
-    const run: ProviderUpdateRun = {
-      runId,
-      status: 'running',
-      outcome: 'running',
-      completed: targets.filter((t) => t.outcome === 'skipped_off').length,
-      total: targets.length,
-      startedAt,
-      finishedAt: null,
-      targets,
-    }
-
-    const record: RunRecord = {
-      run,
-      lines: [],
-      logFile,
-      listeners: new Set(),
-    }
-    this.runs.set(runId, record)
-    this.trimRunHistory()
-    this.activeRunId = runId
-    this.lastRunId = runId
-
-    void this.executeRun(record, resolved)
-    return { runId, run: structuredClone(run) }
   }
 
   private async executeRun(
@@ -972,6 +1194,15 @@ class ProviderUpdatesService {
       toolSlug: string
     }>,
   ): Promise<void> {
+    const notify = (event: RunStreamEvent) => {
+      for (const listener of [...record.listeners]) {
+        try {
+          listener(event)
+        } catch {
+          record.listeners.delete(listener)
+        }
+      }
+    }
     const appendLog = (line: string) => {
       if (record.lines.length < MAX_LOG_LINES) record.lines.push(line)
       try {
@@ -979,135 +1210,166 @@ class ProviderUpdatesService {
       } catch {
         // Keep streaming even if log disk write fails.
       }
-      for (const listener of record.listeners) listener({ type: 'log', line })
+      notify({ type: 'log', line })
     }
     const emitProgress = () => {
-      const copy = structuredClone(record.run)
-      for (const listener of record.listeners) listener({ type: 'progress', run: copy })
+      notify({ type: 'progress', run: structuredClone(record.run) })
     }
 
-    for (let i = 0; i < resolved.length; i += 1) {
-      const entry = resolved[i]
-      const target = record.run.targets[i]
-      if (!entry || !target) continue
-      const { hostEntry, toolEntry } = entry
+    let finalOutcome: UpdateRunOutcome = 'failed'
+    try {
+      for (let i = 0; i < resolved.length; i += 1) {
+        const entry = resolved[i]
+        const target = record.run.targets[i]
+        if (!entry || !target) continue
+        const { hostEntry, toolEntry } = entry
 
-      if (!hostEntry.online) {
-        appendLog(`[${hostEntry.hostname}] off — skipped ${target.name}`)
-        emitProgress()
-        continue
-      }
+        if (!hostEntry.online) {
+          appendLog(`[${hostEntry.hostname}] off — skipped ${target.name}`)
+          emitProgress()
+          continue
+        }
 
-      const command = toolEntry?.updateCommand
-      if (!command) {
-        target.outcome = 'failed'
-        target.error = 'No update command configured'
-        target.finishedAt = this.now()
-        record.run.completed += 1
-        appendLog(`[${hostEntry.hostname}] ${target.name}: no update command configured`)
-        emitProgress()
-        continue
-      }
-
-      target.outcome = 'running'
-      target.startedAt = this.now()
-      appendLog(
-        `[${hostEntry.hostname}] updating ${target.name}${target.beforeVersion && target.latestVersion ? ` (${target.beforeVersion} → ${target.latestVersion})` : ''}…`,
-      )
-      emitProgress()
-
-      const unitName = `aico-cli-update-${record.run.runId.slice(0, 8)}-${target.tool}`
-      let argv: string[]
-      if (hostEntry.host === 'local') {
-        argv = buildLocalSystemdUpdateArgv(unitName, command)
-      } else {
-        // A preceding update can take a while. Never reuse a socket from the version check.
-        const roster = await this.tether.hostRoster().catch(() => null)
-        const control = roster?.items.find(
-          (host) => host.name === hostEntry.host && isOwnedHost(host) && host.state === 'connected',
-        )?.control
-        if (!control) {
-          target.outcome = 'skipped_off'
+        const command = toolEntry?.updateCommand
+        if (!command) {
+          target.outcome = 'failed'
+          target.error = 'No update command configured'
           target.finishedAt = this.now()
           record.run.completed += 1
-          appendLog(`[${hostEntry.hostname}] unavailable — skipped ${target.name}`)
+          appendLog(`[${hostEntry.hostname}] ${target.name}: no update command configured`)
           emitProgress()
           continue
         }
-        argv = buildRemoteSystemdUpdateArgv(control, unitName, command)
-      }
 
-      const result = await this.runCmd(argv, (line) => {
-        appendLog(`[${hostEntry.hostname}:${target.tool}] ${line}`)
-      }).catch(() => ({ code: null, error: 'Could not run the update command.' }))
+        target.outcome = 'running'
+        target.startedAt = this.now()
+        appendLog(
+          `[${hostEntry.hostname}] updating ${target.name}${target.beforeVersion && target.latestVersion ? ` (${target.beforeVersion} → ${target.latestVersion})` : ''}…`,
+        )
+        emitProgress()
 
-      const afterVersion =
-        result.code === 0 ? await this.probeSingleToolVersion(hostEntry.host, target.tool) : null
-      target.afterVersion = afterVersion
-      target.finishedAt = this.now()
-      record.run.completed += 1
-      const change = compareSemver(afterVersion, target.beforeVersion)
-      if (!afterVersion && hostEntry.host !== 'local') {
-        const roster = await this.tether.hostRoster().catch(() => null)
-        if (
-          roster &&
-          !roster.items.some(
-            (h) => h.name === hostEntry.host && isOwnedHost(h) && h.state === 'connected',
+        const unitName = `aico-cli-update-${record.run.runId.slice(0, 8)}-${target.tool}`
+        let argv: string[]
+        if (hostEntry.host === 'local') {
+          argv = buildLocalSystemdUpdateArgv(unitName, command)
+        } else {
+          // A preceding update can take a while. Never reuse a socket from the version check.
+          const roster = await this.tether.hostRoster().catch(() => null)
+          const policy = this.fleetPolicy()
+          const control = roster?.items.find(
+            (host) =>
+              host.name === hostEntry.host &&
+              isOwnedHost(host, policy) &&
+              host.state === 'connected',
+          )?.control
+          if (!control) {
+            target.outcome = 'skipped_off'
+            target.finishedAt = this.now()
+            record.run.completed += 1
+            appendLog(`[${hostEntry.hostname}] unavailable — skipped ${target.name}`)
+            emitProgress()
+            continue
+          }
+          argv = buildRemoteSystemdUpdateArgv(control, unitName, command)
+        }
+
+        let result: CommandStreamResult
+        try {
+          result = await this.runCmd(argv, (line) => {
+            appendLog(`[${hostEntry.hostname}:${target.tool}] ${line}`)
+          })
+        } catch {
+          result = { code: null, error: 'Could not run the update command.' }
+        }
+
+        const afterVersion =
+          result.code === 0 ? await this.probeSingleToolVersion(hostEntry.host, target.tool) : null
+        target.afterVersion = afterVersion
+        target.finishedAt = this.now()
+        record.run.completed += 1
+        const change = compareSemver(afterVersion, target.beforeVersion)
+        if (result.code === 0 && !afterVersion && hostEntry.host !== 'local') {
+          const roster = await this.tether.hostRoster().catch(() => null)
+          const policy = this.fleetPolicy()
+          if (
+            roster &&
+            !roster.items.some(
+              (h) => h.name === hostEntry.host && isOwnedHost(h, policy) && h.state === 'connected',
+            )
+          ) {
+            target.outcome = 'skipped_off'
+            appendLog(`[${hostEntry.hostname}] disconnected before verification — ${target.name}`)
+            emitProgress()
+            continue
+          }
+        }
+        if (result.code !== 0 || !afterVersion || change === -1) {
+          target.outcome = 'failed'
+          target.error =
+            result.code !== 0
+              ? result.error || `Update command exited with code ${result.code ?? 'unknown'}`
+              : !afterVersion
+                ? 'Couldn’t verify the installed version. Check again.'
+                : `An older version was installed (${afterVersion}).`
+          appendLog(`[${hostEntry.hostname}] ${target.name} failed: ${target.error}`)
+        } else if (change === 1 || (change === null && afterVersion !== target.beforeVersion)) {
+          target.outcome = 'updated'
+          appendLog(
+            `[${hostEntry.hostname}] ${target.name} updated (${target.beforeVersion ?? 'none'} → ${afterVersion})`,
           )
-        ) {
-          target.outcome = 'skipped_off'
-          appendLog(`[${hostEntry.hostname}] disconnected before verification — ${target.name}`)
-          emitProgress()
-          continue
+        } else {
+          target.outcome = 'unchanged'
+          appendLog(
+            `[${hostEntry.hostname}] ${target.name} finished unchanged (${afterVersion ?? target.beforeVersion ?? 'unknown'})`,
+          )
+        }
+        emitProgress()
+      }
+
+      const outcomes = record.run.targets.map((t) => t.outcome)
+      if (outcomes.includes('failed')) {
+        finalOutcome = 'failed'
+      } else if (outcomes.every((outcome) => outcome === 'skipped_off')) {
+        finalOutcome = 'skipped'
+      } else if (outcomes.includes('unchanged') || !outcomes.includes('updated')) {
+        finalOutcome = 'unchanged'
+      } else {
+        finalOutcome = 'updated'
+      }
+
+      // Refresh cached state & discovered models while still holding activeRunId so another
+      // run cannot overlap post-check and listeners see refreshed versions on `done`.
+      if (finalOutcome !== 'skipped') {
+        try {
+          if (this.checkInFlight) await this.checkInFlight.catch(() => undefined)
+          await this.check({ forceLatest: false })
+        } catch {
+          // Keep run outcome intact even if post-check fails.
         }
       }
-      if (result.code !== 0 || !afterVersion || change === -1) {
-        target.outcome = 'failed'
-        target.error =
-          result.code !== 0
-            ? result.error || `Update command exited with code ${result.code ?? 'unknown'}`
-            : !afterVersion
-              ? 'Couldn’t verify the installed version. Check again.'
-              : `An older version was installed (${afterVersion}).`
-        appendLog(`[${hostEntry.hostname}] ${target.name} failed: ${target.error}`)
-      } else if (change === 1 || (change === null && afterVersion !== target.beforeVersion)) {
-        target.outcome = 'updated'
-        appendLog(
-          `[${hostEntry.hostname}] ${target.name} updated (${target.beforeVersion ?? 'none'} → ${afterVersion})`,
-        )
-      } else {
-        target.outcome = 'unchanged'
-        appendLog(
-          `[${hostEntry.hostname}] ${target.name} finished unchanged (${afterVersion ?? target.beforeVersion ?? 'unknown'})`,
-        )
+    } catch (error) {
+      const message =
+        error instanceof Error && error.message ? error.message : 'Update run failed unexpectedly.'
+      for (const target of record.run.targets) {
+        if (target.outcome === 'pending' || target.outcome === 'running') {
+          target.outcome = 'failed'
+          target.error = message
+          target.finishedAt = this.now()
+        }
       }
-      emitProgress()
+      record.run.completed = record.run.targets.filter(
+        (t) => t.outcome !== 'pending' && t.outcome !== 'running',
+      ).length
+      finalOutcome = 'failed'
+      appendLog(`[aico] update run failed: ${message}`)
+    } finally {
+      record.run.outcome = finalOutcome
+      record.run.status = 'done'
+      record.run.finishedAt ??= this.now()
+      if (this.activeRunId === record.run.runId) this.activeRunId = null
+      notify({ type: 'done', run: structuredClone(record.run) })
+      record.listeners.clear()
     }
-
-    const outcomes = record.run.targets.map((t) => t.outcome)
-    if (outcomes.includes('failed')) {
-      record.run.outcome = 'failed'
-    } else if (outcomes.every((outcome) => outcome === 'skipped_off')) {
-      record.run.outcome = 'skipped'
-    } else if (outcomes.includes('unchanged') || !outcomes.includes('updated')) {
-      record.run.outcome = 'unchanged'
-    } else {
-      record.run.outcome = 'updated'
-    }
-    record.run.status = 'done'
-    record.run.finishedAt = this.now()
-    this.activeRunId = null
-
-    // Refresh cached state & discovered models after update run finishes.
-    try {
-      await this.check({ forceLatest: false })
-    } catch {
-      // Keep run outcome intact even if post-check fails.
-    }
-
-    const finalCopy = structuredClone(record.run)
-    for (const listener of record.listeners) listener({ type: 'done', run: finalCopy })
-    record.listeners.clear()
   }
 
   private async probeSingleToolVersion(host: string, toolSlug: string): Promise<string | null> {
@@ -1117,7 +1379,7 @@ class ProviderUpdatesService {
       const path = query.size ? `/v1/tool-versions?${query}` : '/v1/tool-versions'
       const { body } = await this.tether.request<TetherToolVersionsPayload>('GET', path)
       const found = body?.items?.find((item) => item.slug === toolSlug)
-      return found?.installedVersion ?? null
+      return found?.installedVersion?.trim() || null
     } catch {
       return null
     }
@@ -1174,8 +1436,9 @@ class ProviderUpdatesService {
     const { summary } = summarizeCatalog(this.dataDir, this.now())
     return {
       checkedAt: this.checkedAt,
-      checking: this.checkInFlight !== null,
+      checking: this.checkInFlight !== null || this.pendingForcedCheck !== null,
       behindCount,
+      ...(this.sessionsUnavailable ? { sessionsUnavailable: true } : {}),
       hosts: structuredClone(this.hosts),
       activeRun: activeRun ? structuredClone(activeRun) : null,
       lastRun: lastRun ? structuredClone(lastRun) : null,
