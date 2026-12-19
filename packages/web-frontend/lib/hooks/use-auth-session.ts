@@ -2,6 +2,7 @@
 
 import { useEffect, useSyncExternalStore } from 'react'
 import type { UserPermissions, UserRole } from '@/lib/api/collab'
+import { ApiError, isPermanentRefusal } from '@/lib/api-fetch'
 
 export interface AuthSession {
   localMachine?: string
@@ -47,6 +48,28 @@ let inFlightFetch: typeof fetch | null = null
 let failedFetch: typeof fetch | null = null
 let failedAt = 0
 const listeners = new Set<() => void>()
+let transientFailure = false
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+
+function recoverSession() {
+  if (
+    transientFailure &&
+    document.visibilityState !== 'hidden' &&
+    navigator.onLine !== false
+  ) {
+    retryAuthSession()
+  }
+}
+
+function scheduleRecovery() {
+  clearTimeout(retryTimer)
+  if (transientFailure && listeners.size) {
+    retryTimer = setTimeout(
+      recoverSession,
+      Math.max(0, RETRY_COOLDOWN_MS - (Date.now() - failedAt)),
+    )
+  }
+}
 
 function emit() {
   for (const listener of listeners) listener()
@@ -54,8 +77,18 @@ function emit() {
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener)
+  if (listeners.size === 1) {
+    window.addEventListener('online', recoverSession)
+    document.addEventListener('visibilitychange', recoverSession)
+    scheduleRecovery()
+  }
   return () => {
     listeners.delete(listener)
+    if (!listeners.size) {
+      window.removeEventListener('online', recoverSession)
+      document.removeEventListener('visibilitychange', recoverSession)
+      clearTimeout(retryTimer)
+    }
   }
 }
 
@@ -140,13 +173,15 @@ function loadAuthSession(): void {
     return
   }
 
+  transientFailure = false
+  clearTimeout(retryTimer)
   inFlightFetch = fetchFn
   inFlight = (async () => {
     try {
       const res = await fetchFn('/api/auth/session', {
         credentials: 'include',
       })
-      if (!res?.ok) throw new Error('Session unavailable')
+      if (!res?.ok) throw new ApiError('Session unavailable', res?.status ?? 0)
       const data = (await res.json()) as AuthSessionResponse
       const next = parseAuthSession(data)
       loadedFetch = fetchFn
@@ -155,10 +190,12 @@ function loadAuthSession(): void {
         currentSession = next
         emit()
       }
-    } catch {
+    } catch (error) {
+      transientFailure = !isPermanentRefusal(error)
       failedFetch = fetchFn
       failedAt = Date.now()
-      currentSession = { ...currentSession, status: 'failed' }
+      currentSession = { ...DEFAULT_SESSION, status: 'failed' }
+      scheduleRecovery()
       emit()
     } finally {
       if (inFlightFetch === fetchFn) {
@@ -177,6 +214,8 @@ export function resetAuthSessionForTest(): void {
   inFlightFetch = null
   failedFetch = null
   failedAt = 0
+  transientFailure = false
+  clearTimeout(retryTimer)
   emit()
 }
 

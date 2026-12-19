@@ -224,6 +224,8 @@ export function useApprovals() {
     refetchOnWindowFocus: true,
   })
   return {
+    failed: enabled && (query.isError || query.data?.state === 'unavailable'),
+    refetch: query.refetch,
     approvals: enabled ? (query.data ?? null) : null,
     known: enabled && query.data !== undefined,
     isLoading: query.isLoading,

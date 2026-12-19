@@ -12,6 +12,8 @@ const state = vi.hoisted(() => ({
   asks: [] as OwnerAsk[],
   isLoading: false,
   isError: false,
+  approvalError: false,
+  retryApprovals: vi.fn(),
   approvals: { state: 'ok', taps: [] } as Approvals,
   sent: [] as unknown[],
   push: vi.fn(),
@@ -29,7 +31,9 @@ vi.mock('@/lib/hooks/use-asks', async (importOriginal) => ({
     refetch: vi.fn(),
   }),
   useApprovals: () => ({
-    approvals: state.approvals,
+    approvals: state.approvalError ? null : state.approvals,
+    failed: state.approvalError,
+    refetch: state.retryApprovals,
     known: true,
     isLoading: false,
   }),
@@ -103,6 +107,7 @@ const makeAsk = (patch: Partial<OwnerAsk> = {}): OwnerAsk => ({
 
 beforeEach(() => {
   state.asks = []
+  state.approvalError = false
   state.isLoading = false
   state.isError = false
   state.approvals = { state: 'ok', taps: [] }
@@ -203,6 +208,19 @@ describe('NeedsYouSection unified top group', () => {
     unmount()
     render(<NeedsYouPage />)
     expect(screen.getByText('Check email?')).toBeVisible()
+  })
+
+  it('does not claim the queue is empty when approval requests could not load', () => {
+    state.approvalError = true
+    const { unmount } = render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+    expect(screen.queryByText(/Nothing waiting/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(state.retryApprovals).toHaveBeenCalledOnce()
+    unmount()
+    render(<NeedsYouPage />)
+    expect(screen.queryByText(/Nothing waiting/)).toBeNull()
+    expect(screen.getByText(/Couldn’t check approvals/)).toBeVisible()
   })
 
   it('shows honest empty, loading, and error states', () => {

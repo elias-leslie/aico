@@ -107,6 +107,28 @@ export function NeedsYouLauncher(props: Partial<WaitingSessions>) {
 
 type TeamRequests = ReturnType<typeof useTeamRequests>
 
+function ApprovalStatus({
+  grants,
+}: {
+  grants: ReturnType<typeof useApprovals>
+}) {
+  if (grants.failed)
+    return (
+      <Note>
+        Couldn’t check approvals. You can also check the Aico tray on your
+        computer.{' '}
+        <button
+          type="button"
+          className="lantern-btn ghost small"
+          onClick={() => void grants.refetch()}
+        >
+          Try again
+        </button>
+      </Note>
+    )
+  return grants.isLoading ? <Note>Checking approvals…</Note> : null
+}
+
 function TeamRequestStatus({ team }: { team: TeamRequests }) {
   if (team.failed) {
     return (
@@ -169,14 +191,14 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const frame = useFrame()
   const team = useTeamRequests()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
-  const { approvals, isLoading: approvalsLoading } = useApprovals()
+  const grants = useApprovals()
   const unreachable = useServerReach().down && !known && !team.teamOnly
   const now = useClock(30_000)
   const waiting = orderFocused(openAsks(asks, now), focus)
   const snoozed = snoozedAsks(asks, now)
   const focusedSnoozed =
     focus !== null && snoozed.some((ask) => ask.id === focus)
-  const taps = approvals?.taps ?? []
+  const taps = grants.approvals?.taps ?? []
   const [sent, setSent] = useSentNote()
   const [viewing, setViewing] = useState<{
     file: AttachedFile
@@ -201,7 +223,11 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const priority = <PriorityRows taps={taps} team={team} />
   const waitingCount = taps.length + team.requests.length + waiting.length
   const summary =
-    waitingCount || ((known || team.teamOnly) && team.known)
+    waitingCount ||
+    ((known || team.teamOnly) &&
+      team.known &&
+      !grants.failed &&
+      !grants.isLoading)
       ? [
           taps.length ? plural(taps.length, 'grant') : null,
           team.requests.length
@@ -261,6 +287,7 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           <AsOfNote />
         </div>
         <TeamRequestStatus team={team} />
+        <ApprovalStatus grants={grants} />
         {sent && !team.teamOnly && (
           <p role="status" className={`mb-2.5 ${styles.sent}`}>
             {sent}{' '}
@@ -277,12 +304,6 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
             </Link>
           </p>
         )}
-        {!approvalsLoading && approvals && approvals.state !== 'ok' && (
-          <Note>
-            Can’t read grant requests right now. Open the Aico tray on your
-            computer to see them.
-          </Note>
-        )}
         <AsksState
           unreachable={unreachable}
           isLoading={isLoading}
@@ -295,7 +316,9 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           }
         >
           {waitingCount === 0 ? (
-            team.known && (
+            team.known &&
+            !grants.failed &&
+            !grants.isLoading && (
               <Note>
                 {team.teamOnly
                   ? 'Nothing waiting for you.'
@@ -381,7 +404,7 @@ export function NeedsYouSection({
     () => (team.teamOnly ? [] : waitingSessionEntries(slots, attention)),
     [slots, attention, team.teamOnly],
   )
-  const { approvals } = useApprovals()
+  const grants = useApprovals()
   const unreachable = useServerReach().down && !known && !team.teamOnly
   const frame = useFrame()
   const closePopover = usePopoverClose()
@@ -401,7 +424,7 @@ export function NeedsYouSection({
   const snoozed = snoozedAsks(asks, now)
   const focusedSnoozed =
     focus !== null && snoozed.some((ask) => ask.id === focus)
-  const taps = approvals?.taps ?? []
+  const taps = grants.approvals?.taps ?? []
 
   useNeedsYouRequests((request) => {
     setFocus(request.focus)
@@ -416,8 +439,8 @@ export function NeedsYouSection({
   const priority = <PriorityRows taps={taps} team={team} />
   const total =
     waiting.length + taps.length + waitingSessions.length + team.requests.length
-  const problem = unreachable || isError || team.failed
-  const checking = (isLoading && !known) || !team.known
+  const problem = unreachable || isError || team.failed || grants.failed
+  const checking = (isLoading && !known) || !team.known || grants.isLoading
   const head: GlanceHead =
     problem && !total
       ? { value: unreachable ? 'Can’t reach' : 'Couldn’t read', tone: 'failed' }
@@ -435,6 +458,7 @@ export function NeedsYouSection({
       )}
       <AsOfNote />
       <TeamRequestStatus team={team} />
+      <ApprovalStatus grants={grants} />
       <AsksState
         unreachable={unreachable}
         isLoading={isLoading}
@@ -447,7 +471,9 @@ export function NeedsYouSection({
         }
       >
         {total === 0 ? (
-          team.known && (
+          team.known &&
+          !grants.failed &&
+          !grants.isLoading && (
             <div className={styles.quiet}>
               <Check
                 className="h-3.5 w-3.5 flex-none"
