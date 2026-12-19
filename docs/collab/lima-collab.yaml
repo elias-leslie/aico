@@ -41,6 +41,8 @@ portForwards:
     hostPortRange: [3100, 3199]
   # Suppress Lima's catch-all forward for other listeners, including Fleet.
   - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: any
     ignore: true
 
 provision:

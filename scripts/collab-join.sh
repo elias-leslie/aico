@@ -3,6 +3,7 @@
 #
 #   ./scripts/collab-join.sh --bundle ~/Downloads/aico-join-nate-mbp.json
 #
+# Add --existing-vm NAME on macOS to use a running guest without touching the Mac dashboard or ports.
 # On macOS: creates/starts an isolated Lima VM (`collab-<deviceSlug>`) and runs the
 # Linux phase inside it (zero host home mounts, forwardAgent: false).
 # On Linux (or inside Lima/WSL2): installs Aico, applies identity/users/Caddy/cloudflared
@@ -12,12 +13,18 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUNDLE=""
+EXISTING_VM=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --bundle)
       [ $# -ge 2 ] || { echo "collab-join: --bundle requires a file path" >&2; exit 2; }
       BUNDLE="$2"
+      shift 2
+      ;;
+    --existing-vm)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "collab-join: --existing-vm requires a name" >&2; exit 2; }
+      EXISTING_VM="$2"
       shift 2
       ;;
     -h | --help)
@@ -80,7 +87,11 @@ check_aico() {
 }
 
 finish_join() {
-  echo "==> Verified Aico and Tether at http://localhost:$PORT"
+  if [ -n "$EXISTING_VM" ]; then
+    echo "==> Verified Aico and Tether inside $PEER_NAME"
+  else
+    echo "==> Verified Aico and Tether at http://localhost:$PORT"
+  fi
   if [ "$PAIR" = peer ]; then
     local identity
     identity="$("$@" fleet identity collaborator)"
@@ -104,36 +115,43 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "collab-join: Cannot list Lima instances. Check limactl list before retrying." >&2
     exit 1
   }
-  # Install lightweight aico-lima-host LaunchAgent (~15 MB idle RAM) so the VM can be started/stopped
-  # on demand from http://127.0.0.1:7489 without burning battery/RAM when not collaborating.
-  LIMA_HOST_DIR="$HOME/.local/share/aico-lima-host"
-  LIMA_CFG_DIR="$HOME/.config/aico-lima-host"
-  mkdir -p "$LIMA_HOST_DIR" "$LIMA_CFG_DIR" "$HOME/Library/LaunchAgents"
-  chmod 700 "$LIMA_CFG_DIR"
-  cp "$REPO/native/lima-host/lima-host.mjs" "$REPO/native/lima-host/server.mjs" "$REPO/native/lima-host/aico-vm.5s.sh" "$LIMA_HOST_DIR/"
-  chmod +x "$LIMA_HOST_DIR/aico-vm.5s.sh"
-  if [ ! -f "$LIMA_CFG_DIR/token" ]; then
-    (umask 077 && openssl rand -hex 32 > "$LIMA_CFG_DIR/token")
-  fi
-  PLIST="$HOME/Library/LaunchAgents/com.aico.lima-host.plist"
-  node - "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST" <<'NODE'
+  if [ -n "$EXISTING_VM" ]; then
+    if [ "$PEER_NAME" != "$EXISTING_VM" ] || ! grep -Fx "$EXISTING_VM" >/dev/null <<< "$instances"; then
+      echo "collab-join: Choose the existing Lima VM named in this setup file." >&2
+      exit 1
+    fi
+  else
+    # Install lightweight aico-lima-host LaunchAgent (~15 MB idle RAM) so the VM can be started/stopped
+    # on demand from http://127.0.0.1:7489 without burning battery/RAM when not collaborating.
+    LIMA_HOST_DIR="$HOME/.local/share/aico-lima-host"
+    LIMA_CFG_DIR="$HOME/.config/aico-lima-host"
+    mkdir -p "$LIMA_HOST_DIR" "$LIMA_CFG_DIR" "$HOME/Library/LaunchAgents"
+    chmod 700 "$LIMA_CFG_DIR"
+    cp "$REPO/native/lima-host/lima-host.mjs" "$REPO/native/lima-host/server.mjs" "$REPO/native/lima-host/aico-vm.5s.sh" "$LIMA_HOST_DIR/"
+    chmod +x "$LIMA_HOST_DIR/aico-vm.5s.sh"
+    if [ ! -f "$LIMA_CFG_DIR/token" ]; then
+      (umask 077 && openssl rand -hex 32 > "$LIMA_CFG_DIR/token")
+    fi
+    PLIST="$HOME/Library/LaunchAgents/com.aico.lima-host.plist"
+    node - "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST" <<'NODE'
 const xml = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 const paths = { REPLACE_HOME: process.env.HOME, REPLACE_NODE: process.execPath }
 const template = require('node:fs').readFileSync(process.argv[2], 'utf8')
 process.stdout.write(template.replace(/REPLACE_(?:HOME|NODE)/g, key => xml(paths[key])))
 NODE
-  launchctl unload "$PLIST" >/dev/null 2>&1 || true
-  if launchctl load -w "$PLIST"; then
-    echo "==> VM dashboard installed at http://127.0.0.1:7489"
-  else
-    echo "collab-join: Could not load the optional dashboard. Use limactl to manage the VM." >&2
-  fi
+    launchctl unload "$PLIST" >/dev/null 2>&1 || true
+    if launchctl load -w "$PLIST"; then
+      echo "==> VM dashboard installed at http://127.0.0.1:7489"
+    else
+      echo "collab-join: Could not load the optional dashboard. Use limactl to manage the VM." >&2
+    fi
 
-  if ! grep -Fx "$PEER_NAME" >/dev/null <<< "$instances"; then
-    echo "==> Creating isolated Lima VM $PEER_NAME"
-    limactl start --yes --name="$PEER_NAME" "$REPO/docs/collab/lima-collab.yaml"
-  else
-    limactl start --yes "$PEER_NAME"
+    if ! grep -Fx "$PEER_NAME" >/dev/null <<< "$instances"; then
+      echo "==> Creating isolated Lima VM $PEER_NAME"
+      limactl start --yes --name="$PEER_NAME" "$REPO/docs/collab/lima-collab.yaml"
+    else
+      limactl start --yes "$PEER_NAME"
+    fi
   fi
   # The host cwd and home are not mounted. Resolve all paths in the guest.
   guest=(limactl shell --workdir / "$PEER_NAME" -- bash -ec)
@@ -147,8 +165,12 @@ NODE
       exit 1
     fi
     if [ -f "$HOME/.config/aico/users.json" ]; then node -e "$2" "$3"; fi
-    sudo hostnamectl set-hostname "$1"
-  ' bash "$PEER_NAME" "$check_owner" "$OWNER_HASH"
+    if [ -n "$4" ]; then
+      [ "$(hostname -s)" = "$1" ] || { echo "collab-join: The running guest hostname does not match." >&2; exit 1; }
+    else
+      sudo hostnamectl set-hostname "$1"
+    fi
+  ' bash "$PEER_NAME" "$check_owner" "$OWNER_HASH" "$EXISTING_VM"
   # Export this commit only. Never stream the working tree, Git history or local state.
   git -C "$REPO" archive --format=tar "$SOURCE_SHA" -- . \
     ':(exclude)docs' ':(exclude)evidence' ':(exclude)native/lima-host' ':(exclude).env*' ':(exclude)**/.env*' \
@@ -169,22 +191,28 @@ NODE
     export AICO_INSTALL_SOURCE_SHA="$1" AICO_LIMA_JOIN=1
     bash "$HOME/.local/lib/aico/releases/$1/scripts/collab-join.sh" --bundle "$bundle"
   ' bash "$SOURCE_SHA" < "$BUNDLE"
-  check_aico || {
-    echo "collab-join: Ubuntu is ready but Mac port $PORT is not reaching Aico. Check port conflicts and Lima forwarding." >&2
-    exit 1
-  }
-  # The assisted kit removes the checkout after joining. Keep the two committed
-  # Mac sources beside the dashboard, without building or installing the app.
-  if git -C "$REPO" archive --format=tar "$SOURCE_SHA:native/lima-host" -- AicoMenu.swift install-menu.sh |
-    tar -xf - -C "$LIMA_HOST_DIR"; then
-    echo "==> Optional Mac menu: bash ~/.local/share/aico-lima-host/install-menu.sh --guest $PEER_NAME --web-url http://127.0.0.1:$PORT"
-  else
-    echo 'collab-join: Could not save the optional menu installer. Use limactl to manage the VM.' >&2
+  if [ -z "$EXISTING_VM" ]; then
+    check_aico || {
+      echo "collab-join: Ubuntu is ready but Mac port $PORT is not reaching Aico. Check port conflicts and Lima forwarding." >&2
+      exit 1
+    }
+    # The assisted kit removes the checkout after joining. Keep the two committed
+    # Mac sources beside the dashboard, without building or installing the app.
+    if git -C "$REPO" archive --format=tar "$SOURCE_SHA:native/lima-host" -- AicoMenu.swift install-menu.sh |
+      tar -xf - -C "$LIMA_HOST_DIR"; then
+      echo "==> Optional Mac menu: bash ~/.local/share/aico-lima-host/install-menu.sh --guest $PEER_NAME --web-url http://127.0.0.1:$PORT"
+    else
+      echo 'collab-join: Could not save the optional menu installer. Use limactl to manage the VM.' >&2
+    fi
   fi
   finish_join limactl shell --workdir / "$PEER_NAME" -- bash -ec '"$HOME/.local/bin/tether" "$@"' bash
   exit 0
 fi
 
+if [ -n "$EXISTING_VM" ]; then
+  echo "collab-join: Use --existing-vm on the Mac host." >&2
+  exit 2
+fi
 echo "==> Configuring Collab Aico hub $PEER_NAME"
 if [ -f "$HOME/.config/aico/users.json" ]; then node -e "$check_owner" "$OWNER_HASH"; fi
 if [ "$NETWORK" = tunnel ] && ! command -v cloudflared >/dev/null; then

@@ -107,6 +107,12 @@ Wait for **Verified Aico and Tether**, then open [local Aico](http://localhost:3
 
 The installer adds Git, GitHub CLI, ripgrep, Node, Aico, ST and Tether to Ubuntu. Use `limactl shell --workdir / collab-nate-mbp` to work in the guest. Use your own GitHub and agent accounts there. Follow the project README for the checkout, development database and any additional tools.
 
+### Another VM on the same Mac
+
+Use a fresh Ubuntu guest, its own setup file and a unique name. Keep the first VM running. For a guest without Mac ports, replace the template’s entire `portForwards` list with just its final ignore rule before creation. Keep the isolation and provisioning settings. Set the Linux hostname to the new guest name and verify it inside Ubuntu.
+
+On the Mac, run `./scripts/collab-join.sh --existing-vm NAME --bundle FILE` from the verified installer checkout. The named guest must already be running. Aico checks the setup file, guest hostname and existing owner before installing. It verifies Aico and Tether inside Ubuntu and leaves the Mac menu, dashboard and port forwards alone. A private remote connection needs separate enrollment. The Mac administrator can still access the guest.
+
 ### Optional Mac menu
 
 The Mac kit leaves the menu source beside the VM dashboard. To install it on macOS 13 or newer with Apple’s command line developer tools, use the **Optional Mac menu** command printed after setup. For example, for `collab-nate-mbp` on the default ports, run these commands on the Mac.

@@ -79,7 +79,7 @@ function fixture(team = false) {
   for (const name of ['launchctl', 'openssl', 'cloudflared', 'caddy', 'systemctl'])
     stub(name, 'exit 0')
   stub('uname', 'if [ "$HOME" = "$ROOT/guest" ]; then echo Linux; else echo Darwin; fi')
-  stub('hostname', 'echo collab-mac')
+  stub('hostname', 'echo "${GUEST_HOST:-collab-mac}"')
   stub('findmnt', `echo "\${MOUNTED:-ext4}"`)
   stub(
     'curl',
@@ -113,6 +113,7 @@ case "$1" in
     [[ -z "\${LIST_FAIL:-}" ]] || exit 1
     if [ -f "$ROOT/started" ]; then echo collab-mac; fi ;;
   start)
+    [[ -z "\${NO_START:-}" ]] || exit 1
     if [ -f "$ROOT/started" ]; then
       [[ "$*" == 'start --yes collab-mac' ]]
     else
@@ -198,9 +199,9 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
   writeFileSync(join(repo, 'native/lima-host/install-menu.sh'), 'uncommitted')
   writeFileSync(join(repo, 'scripts/committed'), 'uncommitted')
   writeFileSync(join(repo, 'scripts/untracked'), 'private')
-  const run = (extra = {}) => {
+  const run = (extra = {}, flags = []) => {
     writeFileSync(bundleFile, JSON.stringify(bundle))
-    const result = spawnSync('bash', ['scripts/collab-join.sh', '--bundle', bundleFile], {
+    const result = spawnSync('bash', ['scripts/collab-join.sh', '--bundle', bundleFile, ...flags], {
       env: { ...env, ...extra },
       cwd: repo,
       encoding: 'utf8',
@@ -302,6 +303,26 @@ it('distinguishes a failed service from a broken Mac port forward', () => {
   expect(blocked.status).not.toBe(0)
   expect(blocked.stderr).toContain('Mac port')
   expect(blocked.stdout).not.toContain('aico-peer:')
+})
+
+it('targets only a prepared running second VM without replacing the Mac dashboard or checking the first VM’s port', () => {
+  const { run, root, env, config } = fixture()
+  const args = ['--existing-vm', 'collab-mac']
+  expect(run({}, args).status).not.toBe(0)
+  expect(existsSync(join(root, 'started'))).toBe(false)
+  writeFileSync(join(root, 'started'), '')
+  expect(run({}, ['--existing-vm', 'collab-other']).status).not.toBe(0)
+  expect(run({ GUEST_HOST: 'collab-other' }, args).status).not.toBe(0)
+  expect(existsSync(join(config, 'users.json'))).toBe(false)
+  const opts = { NO_START: 'yes', FORWARD_DOWN: 'yes' }
+  const result = run(opts, args)
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('Verified Aico and Tether inside collab-mac')
+  expect(result.stdout).not.toContain('localhost:')
+  expect(result.stdout).toContain('aico-peer:')
+  expect(existsSync(join(env.HOME, '.local/share/aico-lima-host'))).toBe(false)
+  expect(existsSync(join(env.HOME, 'Library/LaunchAgents'))).toBe(false)
+  expect(run({ ...opts, WEB_DOWN: 'yes' }, args).status).not.toBe(0)
 })
 
 it('keeps local setup independent of Cloudflare and protects existing VM ownership', () => {
@@ -441,6 +462,7 @@ it('uses an isolated Ubuntu guest with syntactically valid provisioning', () => 
   expect(template).toMatch(/^vmType: "vz"$/m)
   expect(template).toMatch(/^mounts: \[\]$/m)
   expect(template).toMatch(/^ {2}forwardAgent: false$/m)
+  expect(template).toContain('guestIPMustBeZero: false\n    proto: any\n    ignore: true')
   const provision = template.split('    script: |\n')[1].replace(/^ {6}/gm, '')
   execFileSync('bash', ['-n'], { input: provision })
 })
