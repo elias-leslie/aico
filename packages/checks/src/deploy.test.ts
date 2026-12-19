@@ -14,11 +14,13 @@ import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import example from '../data/deploy/example.json' with { type: 'json' }
 import config from '../data/deploy.json' with { type: 'json' }
+import { collaborationCli } from './collaboration'
 import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
 import { pushPreview } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
+import { guestReview, reviewDelivery, reviewRequest } from './review'
 
 // Never let a fixture reach the developer's active GitHub CLI or transport.
 const gh = vi.hoisted(() => vi.fn())
@@ -78,7 +80,7 @@ function fixture() {
   const ctx: DeployContext = { project: policy.project, actor: 'elias', root, executor, out, err }
   return { ctx, out, err, executor, root }
 }
-function checkout(root: string, branch = 'preview/elias', workflow?: string) {
+function checkout(root: string, branch = 'preview/elias', workflow?: string, reviewBuild = false) {
   const git = (...args: string[]) => vcs.git(root, args).trim()
   git('init', '-q', '-b', branch)
   git('remote', 'add', 'origin', `https://github.com/${policy.source}.git`)
@@ -87,7 +89,7 @@ function checkout(root: string, branch = 'preview/elias', workflow?: string) {
     writeFileSync(join(root, '.github/workflows/nate-preview.yml'), workflow)
   }
   const build = config.builds.find((item) => item.branches.includes(branch))
-  if (build && branch !== 'preview/review') {
+  if (build && (branch !== 'preview/review' || reviewBuild)) {
     for (const file of build.paths) {
       mkdirSync(dirname(join(root, file)), { recursive: true })
       writeFileSync(join(root, file), 'test fixture')
@@ -112,6 +114,7 @@ function mockHub(
     corrupt?: boolean
     stage?: boolean
     changed?: boolean
+    reviewTip?: string
   } = {},
 ) {
   const calls: Record<string, string>[] = []
@@ -121,6 +124,11 @@ function mockHub(
     'fetch',
     vi.fn(async (url: string, init: RequestInit) => {
       const path = new URL(url).pathname
+      if (options.reviewTip && path === `/repos/${policy.source}/git/ref/heads/preview/review`)
+        return json({
+          ref: 'refs/heads/preview/review',
+          object: { type: 'commit', sha: options.reviewTip },
+        })
       if (path === '/user') return json({ login })
       if (path === '/repos/example/private-actions' || path === `/repos/${policy.source}`)
         return json({
@@ -202,6 +210,127 @@ function mockHub(
   )
   return calls
 }
+
+it('checks the guest checkout and exact published Review tip before using the hub transport', async () => {
+  const { root, executor } = fixture()
+  const { sha, check } = checkout(root, 'preview/review', undefined, true)
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const peer = 'collab-guest'
+  const { project, source } = policy
+  const installed = {
+    ...executor,
+    reviewPeers: { [peer]: 'nate' },
+    sourceTokenFile: executor.githubTokenFile,
+  }
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({ projects: { [project]: { actor: 'elias', executor: installed } } }),
+    { mode: 0o600 },
+  )
+  const calls = mockHub({ reviewTip: sha })
+  const api = fetch
+  const command = (...args: string[]) =>
+    guestReview(args, project, { source }, () => root, 'http://localhost')
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.startsWith('http://localhost/') && !url.startsWith('http://127.0.0.1:4040/'))
+      return api(url, init)
+    const call = reviewRequest(JSON.parse(String(init.body)))
+    if (!call) throw new Error('invalid request')
+    return Response.json(await reviewDelivery(call, peer, root, () => 'nate', home))
+  })
+  await expect(command('status', '--target', 'review')).resolves.toMatchObject({
+    state: 'source_verified',
+    revision: sha,
+  })
+  await expect(command('preview', '--target', 'review')).rejects.toThrow('acceptance')
+  check('acceptance')
+  const { openTasksDb, Registry } = await import('@aico/tasks')
+  const dbFile = join(home, 'tasks.db')
+  const db = openTasksDb(dbFile)
+  new Registry(db).register({ id: project, root: join(home, 'other-checkout') })
+  db.close()
+  const guest = join(home, 'guest')
+  mkdirSync(join(guest, '.config/aico'), { recursive: true })
+  writeFileSync(
+    join(guest, '.config/aico/delivery.json'),
+    JSON.stringify({
+      projects: { [project]: { actor: 'nate', reviewHub: { source, checkout: root } } },
+    }),
+    { mode: 0o600 },
+  )
+  vi.stubEnv('HOME', guest)
+  vi.spyOn(process, 'cwd').mockReturnValue(root)
+  const printed = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const env = { AICO_PROJECT_ID: project, AICO_TASKS_DB: dbFile, AICO_WEB_PORT: '4040' }
+  expect(
+    await collaborationCli('delivery', ['preview', '--target', 'review', '--dry-run'], env),
+  ).toBe(0)
+  expect(JSON.parse(printed.mock.calls[0][0])).toMatchObject({
+    state: 'dry_run',
+    revision: sha,
+  })
+  const call = { op: 'review-preview', action: 'preview', source, project, revision: sha } as const
+  for (const extra of [{ target: 'production' }, { actor: 'nate' }, { action: 'rollback' }])
+    expect(reviewRequest({ ...call, ...extra })).toBeUndefined()
+  await expect(reviewDelivery(call, 'collab-other', root, () => 'nate', home)).rejects.toThrow()
+  await expect(reviewDelivery(call, peer, root, () => 'other', home)).rejects.toThrow()
+  await expect(
+    reviewDelivery({ ...call, revision }, peer, root, () => 'nate', home),
+  ).rejects.toThrow('tip changed')
+  await expect(
+    reviewDelivery(
+      call,
+      peer,
+      root,
+      vi.fn().mockReturnValueOnce('nate').mockReturnValue('other'),
+      home,
+    ),
+  ).rejects.toThrow()
+  expect(calls).toEqual([])
+  await expect(command('preview', '--target', 'review')).resolves.toMatchObject({
+    state: 'submitted',
+    revision: sha,
+  })
+  expect(calls).toEqual([
+    {
+      actor: 'nate',
+      project,
+      source,
+      target: 'review',
+      revision: sha,
+      action: 'preview',
+      version: '',
+      ...targets.review,
+    },
+  ])
+})
+
+it('allows only a named Review preview through the project hub transport', () => {
+  const trusted = { ...policy, reviewHub: { [login]: 'nate' } }
+  const req = {
+    project: policy.project,
+    source: policy.source,
+    actor: 'nate',
+    target: 'review',
+    action: 'preview',
+    revision,
+    version: '',
+    ...targets.review,
+  }
+  expect(() => authorize(policy, req, login)).toThrow()
+  expect(authorize(trusted, req, login)).toBe('preview-review')
+  for (const change of [
+    { actor: 'other' },
+    { project: 'other' },
+    { action: 'rollback', version },
+    { action: 'inspect', revision: '' },
+    { target: 'nate', ...targets.nate },
+    { target: 'production', action: 'production', version, ...targets.production },
+  ])
+    expect(() => authorize(trusted, { ...req, ...change }, login)).toThrow()
+})
 
 it('requires an explicit target, clean matching branch, correct project, exact whole-tree proof and an unchanged workflow', async () => {
   const { root, ctx, out } = fixture()

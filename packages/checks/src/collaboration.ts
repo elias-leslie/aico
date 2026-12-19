@@ -1,14 +1,14 @@
 import { spawnSync } from 'node:child_process'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { readFileSync, realpathSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { driveText } from '@aico/shared/team-drive-links'
 import { registryProjects } from '@aico/tasks'
-import { type DeployExecutor, deployCli } from './deploy'
+import { deployCli } from './deploy'
+import { DeploymentError } from './deploy-source'
 import { commonDir, repoRoot } from './git'
 import { planningHelp, planningRequest } from './project-planning'
+import { deliveryPolicy, guestReview } from './review'
 import { webUrl } from './status'
 import {
   agentThreadContext,
@@ -19,6 +19,8 @@ import {
 } from './team-threads'
 import { teamWork, workHelp } from './team-work'
 import { timeHelp, timeRequest } from './time'
+
+export { deliveryPolicy }
 
 const help = {
   ...planningHelp,
@@ -32,6 +34,7 @@ Use --until-blocked to stay available through progress. Returns all reports on a
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
+st -P PROJECT delivery preview --target review --dry-run (project hub route)
 st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
 st -P PROJECT delivery rollback --target mine|review|production --version VERSION
@@ -72,24 +75,6 @@ export function selectedCheckout(registered: string, cwd: string) {
   if (realpathSync(commonDir(here)) !== realpathSync(commonDir(registered)))
     throw new Error('Different repository')
   return here
-}
-
-export function deliveryPolicy(project: string, home = homedir()) {
-  const file = join(home, '.config/aico/delivery.json')
-  const info = lstatSync(file)
-  if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o022)
-    throw new Error('Invalid policy')
-  const { projects } = JSON.parse(readFileSync(file, 'utf8'))
-  const row = Object.hasOwn(projects, project) && projects[project]
-  if (!row || typeof row.actor !== 'string' || !row.executor) throw new Error('Missing policy')
-  const gate: unknown = row.productionGate
-  if (gate !== undefined && gate !== 'nominate' && gate !== 'worker')
-    throw new Error('Unknown production gate')
-  return {
-    actor: row.actor as string,
-    executor: row.executor as DeployExecutor,
-    productionGate: gate,
-  }
 }
 
 // On private plans without required reviewers, an editor can nominate a
@@ -326,6 +311,21 @@ export async function collaborationCli(
   }
   try {
     const policy = deliveryPolicy(selected.id)
+    if (policy.reviewHub) {
+      const result = await guestReview(
+        args,
+        selected.id,
+        policy.reviewHub,
+        () => selectedCheckout(policy.reviewHub?.checkout ?? selected.root, process.cwd()),
+        webUrl({ ...env, AICO_WEB_URL: undefined }),
+      )
+      if (result !== undefined) {
+        console.log(JSON.stringify(result))
+        return 0
+      }
+    }
+    if (!policy.executor)
+      throw new DeploymentError('Only the shared Review preview is configured here.')
     const intent = policy.productionGate && productionIntent(args)
     if (intent && policy.productionGate === 'nominate') {
       const { action, value } = intent
@@ -355,8 +355,17 @@ export async function collaborationCli(
     }
     const root =
       args[0] === 'preview' ? selectedCheckout(selected.root, process.cwd()) : selected.root
-    return await deployCli(args, { project: selected.id, root, ...policy })
-  } catch {
+    return await deployCli(args, {
+      project: selected.id,
+      root,
+      actor: policy.actor,
+      executor: policy.executor,
+    })
+  } catch (error) {
+    if (error instanceof DeploymentError) {
+      console.error(error.message)
+      return 1
+    }
     console.error('Check ~/.config/aico/delivery.json and the selected project checkout.')
     return 1
   }

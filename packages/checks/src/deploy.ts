@@ -14,6 +14,11 @@ import {
   previewSourceStatus,
   pushPreview,
 } from './deploy-source'
+export type ReviewRequest = {
+  op: 'review-preview'
+  project: string
+  source: string
+} & ({ action: 'status' } | { action: 'check' | 'preview'; revision: string })
 
 interface DispatchExecutor {
   sourceGithubCli?: false
@@ -27,6 +32,7 @@ interface DispatchExecutor {
   stageFromReview?: boolean
   githubTokenFile: string
   sourceTokenFile?: string
+  reviewPeers?: Record<string, string>
   targets: Record<string, DeployTarget>
 }
 
@@ -170,6 +176,74 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
       'GitHub did not confirm the deployment run. Inspect Actions before submitting again.',
     )
   return { id: Number(id), url }
+}
+
+export class ReviewTipChanged extends DeploymentError {}
+
+/** A guest can select only the published tip. No source, token or build crosses Fleet. */
+export async function hubPreview(
+  ctx: DeployContext & { executor: DispatchExecutor },
+  actor: string,
+  call: ReviewRequest,
+  recheck: () => void,
+) {
+  const { executor, project, root } = ctx
+  const { branch, hostname, worker, workflowSha256 } = targetFor(ctx, 'review')
+  if (
+    !executor.sourceTokenFile ||
+    workflowSha256 ||
+    !slug.test(actor) ||
+    ['production', 'review', 'mine'].includes(actor)
+  )
+    throw new DeploymentError('Invalid Review route.')
+  const source = await authorized(
+    root,
+    executor.sourceLogin ?? executor.login,
+    executor.source,
+    executor.sourceTokenFile,
+  )
+  const transport = await authorized(
+    root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  if (
+    source.defaultBranch === branch ||
+    !source.defaultBranch ||
+    transport.defaultBranch !== executor.ref
+  )
+    throw new DeploymentError('Invalid Review branch.')
+  const ref = await github(source.key, `/repos/${executor.source}/git/ref/heads/${branch}`)
+  const { sha, type } = row(ref.object)
+  if (
+    ref.ref !== `refs/heads/${branch}` ||
+    type !== 'commit' ||
+    typeof sha !== 'string' ||
+    !commit.test(sha)
+  )
+    throw new DeploymentError('Could not verify the published Review branch.')
+  if (call.action !== 'status' && call.revision !== sha)
+    throw new ReviewTipChanged('Review tip changed.')
+  const inputs = {
+    project,
+    actor,
+    source: executor.source,
+    branch,
+    worker,
+    hostname,
+    target: 'review',
+    revision: sha,
+  }
+  recheck()
+  if (call.action !== 'preview')
+    return {
+      ...inputs,
+      state: call.action === 'check' ? 'dry_run' : 'source_verified',
+      deployment: 'unverified',
+    }
+  const run = await dispatch(executor, transport.key, { ...inputs, action: 'preview', version: '' })
+  return { ...inputs, state: 'submitted', run }
 }
 
 async function requireReviewer(executor: DispatchExecutor, key: string) {

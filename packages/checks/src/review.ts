@@ -1,0 +1,148 @@
+// Shared Review uses the authenticated Fleet peer, never credentials from the guest.
+import { lstatSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { type DeployExecutor, hubPreview, type ReviewRequest } from './deploy'
+import { checkedPreview, DeploymentError } from './deploy-source'
+
+export function deliveryPolicy(project: string, home = homedir()) {
+  const file = join(home, '.config/aico/delivery.json')
+  const info = lstatSync(file)
+  if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o022)
+    throw new Error('Invalid policy')
+  const { projects } = JSON.parse(readFileSync(file, 'utf8'))
+  const row = Object.hasOwn(projects, project) && projects[project]
+  if (!row || typeof row.actor !== 'string' || (!row.executor && !row.reviewHub))
+    throw new Error('Missing policy')
+  const gate: unknown = row.productionGate
+  if (gate !== undefined && gate !== 'nominate' && gate !== 'worker')
+    throw new Error('Unknown production gate')
+  return {
+    actor: row.actor as string,
+    executor: row.executor as DeployExecutor | undefined,
+    reviewHub: row.reviewHub as { source: string; checkout?: string } | undefined,
+    productionGate: gate,
+  }
+}
+
+// Reparse on the hub. Nothing in the call selects the actor, workflow, Worker or host.
+export function reviewRequest(input: unknown): ReviewRequest | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return
+  const { op, project, source, action, revision } = input as Record<string, unknown>
+  if (
+    op !== 'review-preview' ||
+    typeof project !== 'string' ||
+    !/^[a-z][a-z0-9-]*$/.test(project) ||
+    typeof source !== 'string' ||
+    !/^[\w-]+\/[\w.-]+$/.test(source) ||
+    Object.keys(input).some(
+      (key) => !['op', 'project', 'source', 'action', 'revision'].includes(key),
+    )
+  )
+    return
+  if (action === 'status' && revision === undefined) return { op, project, source, action }
+  if (
+    (action === 'check' || action === 'preview') &&
+    typeof revision === 'string' &&
+    /^[0-9a-f]{40}$/.test(revision)
+  )
+    return { op, project, source, action, revision }
+}
+
+export async function guestReview(
+  [action, ...args]: string[],
+  project: string,
+  hub: { source: string; checkout?: string },
+  checkout: () => string,
+  origin: string | null,
+) {
+  if (action !== 'preview' && action !== 'status') return
+  const { values, tokens } = parseArgs({
+    args,
+    tokens: true,
+    options: {
+      target: { type: 'string' },
+      json: { type: 'boolean' },
+      'dry-run': { type: 'boolean' },
+    },
+  })
+  if (values.target !== 'review') return
+  if (
+    !origin ||
+    Object.keys(values).length !== tokens.length ||
+    (action === 'status' && values['dry-run']) ||
+    (hub.checkout !== undefined && !isAbsolute(hub.checkout))
+  )
+    throw new DeploymentError('Check the Review command and the local hub settings.')
+  const target = { branch: 'preview/review', hostname: '', worker: '' }
+  const request = reviewRequest({
+    op: 'review-preview',
+    project,
+    source: hub.source,
+    action: action === 'status' ? action : values['dry-run'] ? 'check' : 'preview',
+    ...(action === 'preview' && { revision: checkedPreview(checkout(), target, hub.source) }),
+  })
+  if (!request) throw new DeploymentError('Check this project’s Review settings.')
+  const response = await fetch(`${origin}/api/projects/${project}/delivery/review`, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request),
+  }).catch(() => null)
+  const data = (await response?.json().catch(() => null)) as Record<string, unknown> | null
+  if (
+    !response?.ok ||
+    data?.project !== project ||
+    data.target !== 'review' ||
+    data.source !== request.source ||
+    data.branch !== target.branch ||
+    data.state !==
+      (request.action === 'preview'
+        ? 'submitted'
+        : request.action === 'check'
+          ? 'dry_run'
+          : 'source_verified') ||
+    ('revision' in request && data.revision !== request.revision)
+  )
+    throw new DeploymentError(
+      response?.status === 409
+        ? 'Review requires the exact published preview/review tip. No source was sent.'
+        : response?.status === 403
+          ? 'This guest cannot deliver Review for this project.'
+          : 'Could not confirm Review with the project hub. Check its connection and the last run before submitting again.',
+    )
+  return data
+}
+
+export async function reviewDelivery(
+  call: ReviewRequest,
+  peer: string,
+  root: string,
+  resolveActor: () => string,
+  home = homedir(),
+) {
+  const actor = resolveActor()
+  function policy() {
+    const { executor, actor: owner } = deliveryPolicy(call.project, home)
+    if (
+      !executor ||
+      executor.sourceGithubCli ||
+      executor.source !== call.source ||
+      !executor.reviewPeers ||
+      !Object.hasOwn(executor.reviewPeers, peer) ||
+      executor.reviewPeers[peer] !== actor ||
+      actor === owner
+    )
+      throw new DeploymentError('Review access denied.')
+    return { project: call.project, actor: owner, root, executor }
+  }
+  const ctx = policy()
+  return hubPreview(ctx, actor, call, () => {
+    if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
+      throw new DeploymentError('Review access changed.')
+  })
+}
+
+export { type ReviewRequest, ReviewTipChanged } from './deploy'
+export { DeploymentError }

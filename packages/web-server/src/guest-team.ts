@@ -1,6 +1,7 @@
 // Team requests return to the dispatching hub over the authenticated Fleet
 // connection. No guest supplies a URL, an account, or a hub credential.
 import { join } from 'node:path'
+import type { ReviewRequest } from '@aico/checks/review'
 import { peerRequest } from '@aico/fleet/peer-http'
 import { type FleetSettings, readSettings } from '@aico/fleet/settings'
 import {
@@ -14,6 +15,7 @@ import type { WebConfig } from './config'
 import { HttpError } from './tether'
 
 export type GuestCall =
+  | ReviewRequest
   | {
       op: 'read' | 'threads' | 'requests' | 'work-list' | 'work-check'
       project: string
@@ -90,6 +92,11 @@ export function createGuestTeamClient(
           { maxResponseBytes: config.uploads.maxBytes },
         )
         if (response.status === 200) return response.body
+        if (call.op === 'review-preview')
+          throw new HttpError(
+            response.status === 403 || response.status === 409 ? response.status : 503,
+            'Could not confirm the Review request with the project hub.',
+          )
         if (response.status === 403)
           throw new HttpError(403, 'This agent cannot use that Team discussion.')
         if (response.status === 404)

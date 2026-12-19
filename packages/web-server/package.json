@@ -8,6 +8,7 @@
     "layer": 5,
     "imports": [
       "@aico/shared",
+      "@aico/checks",
       "@aico/store",
       "@aico/context",
       "@aico/notify",
@@ -38,6 +39,7 @@
   },
   "dependencies": {
     "@aico/agent": "0.1.0",
+    "@aico/checks": "0.1.0",
     "@aico/context": "0.1.0",
     "@aico/fleet": "0.1.0",
     "@aico/notes": "0.1.0",

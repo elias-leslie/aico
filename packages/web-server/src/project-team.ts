@@ -2,6 +2,12 @@
 // Only the composer action dispatches a post. Agents read Team as untrusted
 // reference text and can reply to the post they were explicitly asked about.
 import { createHash, randomUUID } from 'node:crypto'
+import {
+  DeploymentError,
+  ReviewTipChanged,
+  reviewDelivery,
+  reviewRequest,
+} from '@aico/checks/review'
 import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
 import {
@@ -65,6 +71,7 @@ import {
 interface Project {
   id: string
   name: string
+  root_path?: string | null
   archived?: boolean
   retired_at?: number | null
 }
@@ -82,6 +89,7 @@ interface Deps {
   agentTether?: TeamAgentTether
   sessionControl?: Parameters<typeof teamAgents>[4]
   guestClient?: GuestTeamClient
+  reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
   reports?: MachineReports
@@ -1008,6 +1016,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return isLocalDesktopRequest(ctx) && !ctx.req.headers.origin
   }
 
+  router.on('POST', '/api/projects/:id/delivery/review', async (ctx) => {
+    if (!deps.guestClient || !localTool(ctx)) throw denied()
+    const call = reviewRequest(await ctx.body())
+    if (!call || call.project !== ctx.params.id || !registry.get(call.project)) throw denied()
+    return deps.guestClient.send(call)
+  })
+
   // A missing and a replaced session both fail the proof. Never expose
   // Tether's underlying diagnostic or try another signing identity.
   function proofFailed(error: unknown): never {
@@ -1317,6 +1332,40 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const team = room(id, user)
       if (!team.config) throw denied()
       return { user, team }
+    }
+    if (call.op === 'review-preview') {
+      const request = reviewRequest(call)
+      const root = registry.get(id)?.root_path
+      if (!root || !request || !collabGuest.test(peer)) throw denied()
+      const actor = () => {
+        if (registry.get(id)?.root_path !== root) throw denied()
+        if (role === 'worker') {
+          const { team } = dedicatedMember()
+          if (!team.canSend) throw denied()
+          return team.me
+        }
+        if (role !== 'collaborator') throw denied()
+        const team = room(id)
+        const device = team.config?.devices.get(peer)
+        if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
+          throw denied()
+        const author = device.authors[0]
+        const email = [...team.emails].find(([, name]) => name === author)?.[0]
+        if (!email) throw denied()
+        const member = users().resolve({ viaCloudflare: true, email })
+        if (!member.ok || member.user.role !== 'collaborator') throw denied()
+        const current = room(id, member.user)
+        if (current.me !== author || !current.canSend) throw denied()
+        return author
+      }
+      try {
+        return await (deps.reviewDelivery ?? reviewDelivery)(request, peer, root, actor)
+      } catch (error) {
+        if (error instanceof ReviewTipChanged)
+          throw new HttpError(409, 'The Review branch changed.')
+        if (error instanceof HttpError || error instanceof DeploymentError) throw denied()
+        throw new HttpError(503, 'Review delivery unavailable.')
+      }
     }
     if (call.op === 'work-list' || call.op === 'work-check') {
       let { user } = dedicatedMember()

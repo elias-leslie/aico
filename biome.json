@@ -1261,8 +1261,6 @@
                 "patterns": [
                   {
                     "group": [
-                      "@aico/checks",
-                      "@aico/checks/**",
                       "@aico/cli",
                       "@aico/cli/**",
                       "@aico/jobs",
@@ -1276,7 +1274,7 @@
                       "@aico/web-frontend",
                       "@aico/web-frontend/**"
                     ],
-                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/store, @aico/context, @aico/notify, @aico/ops, @aico/status, @aico/tasks, @aico/usage, @aico/time, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
+                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/checks, @aico/store, @aico/context, @aico/notify, @aico/ops, @aico/status, @aico/tasks, @aico/usage, @aico/time, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
                   }
                 ]
               }

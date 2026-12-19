@@ -95,6 +95,16 @@ For Elias, set `actor` to `elias`, use his own logins and files, and replace the
 - The optional source credential needs Contents write on only the project repository, without Workflows write. A repository token alone is not a branch restriction. Enforce branch protections upstream wherever available. The managed transport independently checks the project, branch, exact clean commit and acceptance, refuses other workflows, and pushes only the named preview ref through Aico's outgoing-history verifier. Install the verifier, secret path policy and gitleaks in the guest. Without this credential, the executor can build an already published preview tip. The native Nate workflow needs a source connection.
 - The Nate workflow digest pins the reviewed `.github/workflows/nate-preview.yml` on `preview/nate`. A push triggers that workflow alone. Its existing variable, secret and access checks remain in the source repository. An unchanged tip does not trigger another deployment. Only revise the pin after reviewing an intentional workflow change. A changed workflow or an additional workflow blocks this transport.
 
+### Shared Review through the project hub
+
+Use this route when a project editor has an authenticated Fleet connection to the owner hub. The hub must be online at submission. GitHub can finish the run independently. There are no new credentials on either guest.
+
+1. In the private executor, use the reviewed `authorize` implementation from `deploy-executor.ts`. In its policy, set `reviewHub` to a map from the existing hub dispatch login to the permitted project author. Keep the existing `actors` entry. This delegation covers only `preview` on `review`.
+2. In the hub’s delivery policy, set the project executor’s `reviewPeers` map from each permitted Fleet guest name to that same project author. Use the existing project source and private executor connections. The hub resolves the current dedicated editor on a hosted guest. A managed laptop needs an active editor device of the same name, bound to one current project editor.
+3. In each guest’s project entry, set `actor` to the editor and add `"reviewHub": {"source": "SeeYouSundayOrg/seeyousunday"}`. Preserve the personal preview executor if present. For a separate approved Review clone, add its absolute path as `reviewHub.checkout`. Otherwise use the registered project or a linked worktree.
+
+Run `st -P seeyousunday delivery status --target review` on the guest to read the published branch tip. Run `st -P seeyousunday delivery preview --target review --dry-run` in the checked Review worktree to verify the exact accepted commit against that tip. Neither command starts Actions or verifies live traffic. Publishing the branch is separate. Only omit `--dry-run` on an explicit request to deploy. If the response is lost, check the private executor before submitting again.
+
 ## Run and verify
 
 Run these commands in the selected project's actual checkout, including a linked worktree if applicable. A preview requires a full or acceptance pass for its own exact commit. Use `mine` from your own branch or `review` from the shared `preview/review` branch.

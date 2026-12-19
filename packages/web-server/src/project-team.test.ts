@@ -92,8 +92,15 @@ function fixture(alphaMachine = 'alpha') {
       relayPort?: number
       agentTether?: TeamAgentTether
       guestClient?: Parameters<typeof registerProjectTeam>[1]['guestClient']
+      reviewDelivery?: Parameters<typeof registerProjectTeam>[1]['reviewDelivery']
       agentCaller?: typeof teamAgentCaller
-      project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
+      project?: {
+        id: string
+        name: string
+        root_path?: string
+        archived?: boolean
+        retired_at?: number | null
+      }
     } = {},
   ) {
     const hostName = identity === 'alpha' ? alphaMachine : identity
@@ -186,6 +193,7 @@ function fixture(alphaMachine = 'alpha') {
       tether: options.agentTether ?? { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
       guestClient: options.guestClient,
+      reviewDelivery: options.reviewDelivery,
       agentCaller: options.agentCaller,
     })
     let caller: RequestUser | undefined = localOwner
@@ -2519,6 +2527,50 @@ it('uses the dedicated work snapshot for hosted tools, requiring proof for an ag
     [{ project: 'app', op: 'work-list' }],
     [{ project: 'app', op: 'work-check' }],
   ])
+})
+
+it('binds shared Review to the dedicated editor or named editor device and rechecks revocation', async () => {
+  const { hub, devices } = fixture()
+  const project = { id: 'app', name: 'App', root_path: '/project' }
+  const worker = 'collab-app'
+  const device = 'collab-laptop'
+  const member = {
+    ...editor,
+    email: editor.email!,
+    permissions: { ...editor.permissions, hosts: [worker], interactiveTerminals: true },
+  }
+  const users = new UserDirectory({
+    users: [{ ...owner, email: owner.email! }, member],
+    dedicatedHosts: { [worker]: member.email },
+  })
+  const reviewDelivery = vi.fn(async (_req, _peer, _root, getActor: () => string) => ({
+    actor: getActor(),
+  }))
+  const alpha = await hub('alpha', { project, users, reviewDelivery })
+  const input = { op: 'review-preview', action: 'status', source: 'org/project', project: 'app' }
+  const call = (name: string, role: 'worker' | 'collaborator', data: object = input) =>
+    alpha.team.guestTeam(name, role, data)
+  const send = vi.fn((body: unknown) => call(worker, 'worker', body as object))
+  const beta = await hub('beta', { project, guestClient: { hosted: true, send } })
+  const path = '/projects/app/delivery/review'
+  await beta.request(input, editor, 403, path, 'POST')
+  expect(send).not.toHaveBeenCalled()
+  expect(await beta.request(input, localOwner, 200, path, 'POST')).toMatchObject({ actor: 'ali' })
+  await expect(call(device, 'collaborator')).rejects.toMatchObject({ status: 403 })
+  alpha.configure({
+    devices: { alpha: devices.alpha, [device]: { ...devices.beta, authors: ['ali'] } },
+  })
+  expect(await call(device, 'collaborator')).toMatchObject({ actor: 'ali' })
+  await expect(call(device, 'worker')).rejects.toMatchObject({ status: 403 })
+  await expect(call(worker, 'collaborator')).rejects.toMatchObject({ status: 403 })
+  await expect(call(worker, 'worker', { ...input, actor: 'owner' })).rejects.toMatchObject({
+    status: 403,
+  })
+  await expect(call(worker, 'worker', { ...input, project: 'elsewhere' })).rejects.toMatchObject({
+    status: 403,
+  })
+  alpha.configure({ members: { 'editor@example.com': { role: 'reader', author: 'ali' } } })
+  await expect(call(worker, 'worker')).rejects.toMatchObject({ status: 403 })
 })
 
 it('reads shared discussions as the current dedicated worker member and refuses other machines and projects', async () => {
