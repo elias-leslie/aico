@@ -661,6 +661,63 @@ it('an omitted nested project cannot be published as a completed snapshot view',
   }).catch(() => {})
   expect(all[0]?.entries.slice(1).some((e) => e.source === 'auto-periodic')).toBe(false)
 })
+it('waits briefly for a transient Git lock to clear before taking a work snapshot', async () => {
+  const root = temp(),
+    project = join(root, 'projects', 'ordinary'),
+    catalogue = temp(),
+    lock = join(project, '.git', 'index.lock')
+  mkdirSync(join(project, '.git'), { recursive: true })
+  writeFileSync(lock, '')
+  setTimeout(() => rmSync(lock, { force: true }), 150)
+  const all: { path: string; entries: RetentionView[] }[] = []
+  const run = vi.fn(async (argv: string[]) => {
+    if (argv[0] === 'aico')
+      return { code: 0, out: JSON.stringify([{ id: 'ordinary', root_path: project }]), err: '' }
+    if (argv[0] === 'btrfs' && argv.includes('snapshot')) {
+      const capturedGit = join(argv.at(-1) as string, 'projects/ordinary/.git')
+      mkdirSync(capturedGit, { recursive: true })
+      try {
+        writeFileSync(join(capturedGit, 'index.lock'), readFileSync(lock))
+      } catch {}
+    }
+    return { code: 0, out: argv.includes('rev-parse') ? 'a'.repeat(40) : '', err: '' }
+  })
+  await captureWorkspace({ cfg: cfg(), run, now: () => new Date(now) }, all, {
+    root,
+    catalogue,
+    lockWaitMs: 2000,
+  })
+  expect(
+    all.some((m) =>
+      m.entries.some((e) => e.project_id === 'ordinary' && e.source === 'auto-periodic'),
+    ),
+  ).toBe(true)
+})
+it('names the failing project and reason when work snapshot qualification fails', async () => {
+  const root = temp(),
+    project = join(root, 'projects', 'locked'),
+    catalogue = temp()
+  mkdirSync(join(project, '.git'), { recursive: true })
+  writeFileSync(join(project, '.git', 'index.lock'), '')
+  const all: { path: string; entries: RetentionView[] }[] = []
+  const run = vi.fn(async (argv: string[]) => {
+    if (argv[0] === 'aico')
+      return { code: 0, out: JSON.stringify([{ id: 'locked', root_path: project }]), err: '' }
+    if (argv[0] === 'btrfs' && argv.includes('snapshot')) {
+      const capturedGit = join(argv.at(-1) as string, 'projects/locked/.git')
+      mkdirSync(capturedGit, { recursive: true })
+      writeFileSync(join(capturedGit, 'index.lock'), '')
+    }
+    return { code: 0, out: argv.includes('rev-parse') ? 'a'.repeat(40) : '', err: '' }
+  })
+  await expect(
+    captureWorkspace({ cfg: cfg(), run, now: () => new Date(now) }, all, {
+      root,
+      catalogue,
+      lockWaitMs: 50,
+    }),
+  ).rejects.toThrow('locked: A Git transaction was in progress at capture.')
+})
 
 it('a proven unchanged offline guest keeps its old data age without becoming late', () => {
   const dataAt = new Date(now - 200 * 3600000).toISOString(),

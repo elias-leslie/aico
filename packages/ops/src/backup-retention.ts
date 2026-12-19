@@ -275,11 +275,27 @@ export async function scratchSnapshots(
   return deleted
 }
 
+const GIT_LOCK_FILES = ['index.lock', 'HEAD.lock', 'packed-refs.lock'] as const
+
+async function waitForGitLocks(projects: string[], maxWaitMs = 5000, stepMs = 100): Promise<void> {
+  const hasLock = () =>
+    projects.some((project) =>
+      GIT_LOCK_FILES.some((name) => existsSync(join(project, '.git', name))),
+    )
+  const deadline = Date.now() + maxWaitMs
+  while (hasLock() && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, stepMs))
+  }
+}
+
 /** One physical workspace point per sweep; project views share it. Protected projects are never inspected. */
 export async function captureWorkspace(
   rt: Runtime,
   all: ReturnType<typeof manifests>,
-  options = { root: ops.snapshots.workspacesRoot, catalogue: homePath(ops.snapshots.catalogue) },
+  options: { root: string; catalogue: string; lockWaitMs?: number } = {
+    root: ops.snapshots.workspacesRoot,
+    catalogue: homePath(ops.snapshots.catalogue),
+  },
 ): Promise<Set<string>> {
   const root = options.root,
     physicalRoot = realpathSync(root)
@@ -354,6 +370,10 @@ export async function captureWorkspace(
       rt.cfg.retention.snapshot.intervalMinutes * 60000
   )
     return registeredIds
+  await waitForGitLocks(
+    active.map((item) => item.project),
+    options.lockWaitMs,
+  )
   const now = rt.now().toISOString(),
     id = pointId(now)
   const parent = join(root, '.snapshots', 'aico-autosnap', 'projects', 'workspace'),
@@ -391,14 +411,14 @@ export async function captureWorkspace(
     publish(item.manifest)
   }
   await checked(rt.run, ['btrfs', 'subvolume', 'snapshot', '-r', root, path])
-  let incomplete = false
+  const failures: string[] = []
   for (const item of active) {
     const captured = join(path, item.inside),
       point = item.manifest.entries.find((e) => e.id === id) as RetentionView
     try {
       if (!existsSync(join(captured, '.git')) || !lstatSync(join(captured, '.git')).isDirectory())
         throw new Error('The project Git directory was omitted from the frozen point.')
-      for (const name of ['index.lock', 'HEAD.lock', 'packed-refs.lock'])
+      for (const name of GIT_LOCK_FILES)
         if (existsSync(join(captured, '.git', name)))
           throw new Error('A Git transaction was in progress at capture.')
       const status = await checked(rt.run, [
@@ -419,14 +439,15 @@ export async function captureWorkspace(
       point.source = 'auto-periodic'
       point.deletion_error = null
     } catch (error) {
-      point.deletion_error = (error as Error).message
-      incomplete = true
+      const message = (error as Error).message
+      point.deletion_error = message
+      failures.push(`${item.id}: ${message}`)
     }
     publish(item.manifest)
   }
-  if (incomplete)
+  if (failures.length)
     throw new Error(
-      'Some work snapshots could not be qualified. Their points remain held and the previous copies are preserved.',
+      `Some work snapshots could not be qualified (${failures.join('; ')}). Their points remain held and the previous copies are preserved.`,
     )
   return registeredIds
 }
