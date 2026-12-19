@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import type { LookupAddress } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { isIP } from 'node:net'
+import { BlockList, isIP } from 'node:net'
 import { basename, dirname, join } from 'node:path'
 import { type ConnectionOptions, checkServerIdentity, connect, type TLSSocket } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
@@ -470,6 +470,7 @@ const titles = {
   dns: 'Unexpected DNS routing record',
   unproxied: 'A DNS record bypasses the Cloudflare proxy',
   bypass: 'A policy bypasses Cloudflare Access',
+  decision: 'A Cloudflare Access policy decision changed',
   empty: 'A Cloudflare Access app has no policies',
   app: 'An unapproved Cloudflare Access app was found',
   'app-scope': 'A Cloudflare Access app covers an unapproved destination',
@@ -492,6 +493,32 @@ interface Finding {
   detail: string
   critical: boolean
 }
+const knownDecisions = new Set(['allow', 'deny', 'non_identity', 'bypass'])
+const broadIncludeRules = new Set(['login_method', 'auth_method', 'ip_list', 'certificate'])
+const ipv4MappedV6 = new BlockList()
+ipv4MappedV6.addSubnet('::ffff:0:0', 96, 'ipv6')
+
+function classifyIpRule(raw: string): 'broad' | 'invalid' | null {
+  const parts = raw.split('/')
+  if (parts.length > 2) return 'invalid'
+  const [address, prefixText] = parts
+  if (address.includes('%')) return 'invalid'
+  const family = isIP(address)
+  if (family !== 4 && family !== 6) return 'invalid'
+  if (prefixText === undefined) return null
+  if (!/^(?:0|[1-9]\d*)$/.test(prefixText)) return 'invalid'
+  const prefix = Number(prefixText)
+  const maxPrefix = family === 4 ? 32 : 128
+  if (!Number.isSafeInteger(prefix) || prefix > maxPrefix) return 'invalid'
+  const limit =
+    family === 4
+      ? settings.broadPrefixMax.ipv4
+      : ipv4MappedV6.check(address, 'ipv6')
+        ? 96 + settings.broadPrefixMax.ipv4
+        : settings.broadPrefixMax.ipv6
+  return prefix <= limit ? 'broad' : null
+}
+
 function drift(data: Data, now: number) {
   const findings: Finding[] = []
   const add = (category: Category, detail: string, critical = true) => {
@@ -600,24 +627,57 @@ function drift(data: Data, now: number) {
     }
   }
 
+  const approvedGroups: readonly (string | { id: string })[] = baseline.groups
+  const isApprovedGroup = (groupId: string) =>
+    approvedGroups.some((g) => (typeof g === 'string' ? g : g.id) === groupId)
+
   const examine = (p: Data['groups'][number] | Data['policies'][number]) => {
-    if ('decision' in p && p.decision.toLowerCase() === 'bypass') add('bypass', p.name)
-    const approved = baseline.policies.find((b) => b.id === p.id)?.memberHashes ?? []
-    for (const rule of [...p.include, ...p.exclude, ...p.require]) {
+    const base = 'decision' in p ? baseline.policies.find((b) => b.id === p.id) : undefined
+    const decision = 'decision' in p ? p.decision.trim().toLowerCase() : undefined
+    if (decision === 'bypass') add('bypass', p.name)
+    else if (decision !== undefined) {
+      if (!knownDecisions.has(decision))
+        add('decision', `${p.name} uses unknown decision ${decision}`)
+      else if (base && decision !== base.decision.toLowerCase() && decision !== 'deny')
+        add(
+          'decision',
+          `${p.name} changed decision from ${base.decision.toLowerCase()} to ${decision}`,
+        )
+    }
+    const approved = base?.memberHashes ?? []
+    const checkRule = (
+      rule: Data['policies'][number]['include'][number],
+      listKind: 'include' | 'exclude' | 'require',
+    ) => {
       const kind = Object.keys(rule)[0]
-      if (settings.broadRules.includes(kind)) add('broad', `${p.name} uses ${kind}`)
-      if (rule.ip) {
-        const [address, prefix] = rule.ip.ip.split('/')
-        const limit = address.includes(':')
-          ? settings.broadPrefixMax.ipv6
-          : settings.broadPrefixMax.ipv4
-        if (prefix !== undefined && Number(prefix) <= limit)
-          add('broad', `${p.name} uses a broad IP range`)
+      if (settings.broadRules.includes(kind)) {
+        add('broad', `${p.name} uses ${kind}`)
+      } else if (rule.ip) {
+        const ipStatus = classifyIpRule(rule.ip.ip)
+        if (ipStatus === 'broad') add('broad', `${p.name} uses a broad IP range`)
+        else if (ipStatus === 'invalid') add('broad', `${p.name} uses an invalid IP range`)
+        else if (listKind === 'include' && decision === 'non_identity')
+          add('broad', `${p.name} includes ip in a non_identity policy`)
+      } else if (listKind === 'include' && decision !== 'deny') {
+        if (decision === 'non_identity' && kind !== 'service_token')
+          add('broad', `${p.name} includes ${kind} in a non_identity policy`)
+        else if (broadIncludeRules.has(kind)) add('broad', `${p.name} uses ${kind}`)
+        else if (
+          rule.common_name &&
+          !approved.includes(
+            hash(`common_name:${rule.common_name.common_name.trim().toLowerCase()}`),
+          )
+        )
+          add('broad', `${p.name} uses common_name`)
+        else if (rule.group && !isApprovedGroup(rule.group.id)) add('broad', `${p.name} uses group`)
       }
       const value = rule.email?.email ?? rule.service_token?.token_id
       if (value && !approved.includes(hash(`${kind}:${value.trim().toLowerCase()}`)))
         add(rule.email ? 'email' : 'token', p.name)
     }
+    for (const rule of p.include) checkRule(rule, 'include')
+    for (const rule of p.exclude) checkRule(rule, 'exclude')
+    for (const rule of p.require) checkRule(rule, 'require')
   }
   for (const p of [...data.policies, ...data.groups, ...data.apps.flatMap((a) => a.policies)])
     examine(p)

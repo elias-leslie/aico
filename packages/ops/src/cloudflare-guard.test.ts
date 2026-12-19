@@ -64,10 +64,11 @@ beforeAll(() => {
   }
 })
 function policy(id: string) {
+  const decision = baseline.policies.find((p) => p.id === id)?.decision ?? 'allow'
   return {
     id,
     name: 'Family',
-    decision: id === fleetPolicy ? 'non_identity' : 'allow',
+    decision,
     include: (id === fleetPolicy ? [{ service_token: { token_id: testToken } }] : []) as Rule[],
     exclude: [] as Rule[],
     require: [] as Rule[],
@@ -720,12 +721,15 @@ it.each(['order', 'subpaths', 'origin', 'app', 'policy', 'token'])(
     if (change === 'app') h.data.apps.splice(h.data.apps.indexOf(app), 1)
     if (change === 'policy') app.policies[0].decision = 'allow'
     if (change === 'token') app.policies[0].include = [{ service_token: { token_id: fakeId(56) } }]
-    expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
-      expect.objectContaining({
-        category: change === 'token' ? 'token' : 'fleet-route',
-        critical: true,
-      }),
-    ])
+    const expected =
+      change === 'token'
+        ? ['token']
+        : change === 'policy'
+          ? ['decision', 'fleet-route']
+          : ['fleet-route']
+    expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual(
+      expected.map((category) => expect.objectContaining({ category, critical: true })),
+    )
   },
 )
 
@@ -951,6 +955,222 @@ it('rejects broad policy and group selectors in every rule list, while a host IP
     expect(JSON.parse(output).findings).toEqual([
       { category: 'broad', critical: true, detail: expect.any(String) },
     ])
+  }
+})
+
+it('detects Access policy decision drift against baseline while allowing restrictive deny', async () => {
+  const h = harness()
+  const allowPolicy = h.data.policies.find((p) => p.decision === 'allow')
+  const nonIdentityPolicy = h.data.policies.find(
+    (p) => p.decision === 'non_identity' && p.id !== fleetPolicy,
+  )
+  if (!allowPolicy || !nonIdentityPolicy) throw new Error('Missing baseline policies')
+
+  // Restricting an allow or non_identity policy to deny is not broadening.
+  allowPolicy.decision = 'deny'
+  nonIdentityPolicy.decision = 'deny'
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([])
+
+  // Flipping allow -> non_identity drops human identity checks and raises a critical alert.
+  allowPolicy.decision = 'non_identity'
+  nonIdentityPolicy.decision = 'non_identity'
+  await h.check()
+  expect(h.notices()).toEqual([
+    expect.objectContaining({
+      key: 'cloudflare-drift:decision',
+      interrupt: 'security',
+      severity: 'critical',
+      body: expect.stringContaining('allow to non_identity'),
+    }),
+  ])
+  expect(JSON.parse(h.file('state.json')).active).toEqual(['decision'])
+
+  // Restoring resolves the decision alert cleanly.
+  allowPolicy.decision = 'allow'
+  h.posts.length = 0
+  await h.check()
+  expect(h.notices()).toEqual([])
+  expect(JSON.parse(h.file('state.json')).active).toEqual([])
+
+  // Flipping non_identity -> allow triggers critical decision drift.
+  nonIdentityPolicy.decision = 'allow'
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    {
+      category: 'decision',
+      critical: true,
+      detail: expect.stringContaining('non_identity to allow'),
+    },
+  ])
+
+  // Unknown decision values trigger critical decision drift on baseline and standalone policies.
+  nonIdentityPolicy.decision = 'service_auth'
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    {
+      category: 'decision',
+      critical: true,
+      detail: expect.stringContaining('unknown decision service_auth'),
+    },
+  ])
+  nonIdentityPolicy.decision = 'non_identity'
+  h.data.policies.push({ ...policy(fakeId(61)), decision: 'custom_mode' })
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    {
+      category: 'decision',
+      critical: true,
+      detail: expect.stringContaining('unknown decision custom_mode'),
+    },
+  ])
+
+  // Bypass keeps its dedicated bypass category without duplicate decision findings.
+  h.data.policies.pop()
+  allowPolicy.decision = 'bypass'
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    { category: 'bypass', critical: true, detail: allowPolicy.name },
+  ])
+})
+
+it('detects broadening include selectors on policies and groups while preserving restricting require/exclude', async () => {
+  const h = harness()
+  const allowPolicy = h.data.policies.find((p) => p.decision === 'allow')
+  const nonIdentityPolicy = h.data.policies.find(
+    (p) => p.decision === 'non_identity' && p.id !== fleetPolicy,
+  )
+  if (!allowPolicy || !nonIdentityPolicy) throw new Error('Missing baseline policies')
+
+  const restrictingSelectors: Rule[] = [
+    { auth_method: { auth_method: 'hwk' } },
+    { certificate: {} },
+    { common_name: { common_name: 'device.example.invalid' } },
+    { login_method: { id: fakeId(62) } },
+    { ip_list: { id: fakeId(63) } },
+    { group: { id: fakeId(64) } },
+    { ip: { ip: '192.0.2.1/32' } },
+    { ip: { ip: '2001:db8::1/128' } },
+    { ip: { ip: '192.0.2.1' } },
+    { ip: { ip: '2001:db8::1' } },
+    { ip: { ip: '::ffff:192.0.2.1/128' } },
+  ]
+  allowPolicy.require = [...restrictingSelectors]
+  allowPolicy.exclude = [...restrictingSelectors]
+  allowPolicy.include = [
+    { ip: { ip: '192.0.2.1/32' } },
+    { ip: { ip: '2001:db8::1/128' } },
+    { ip: { ip: '192.0.2.1' } },
+    { ip: { ip: '2001:db8::1' } },
+    { ip: { ip: '::ffff:192.0.2.1/128' } },
+  ]
+  nonIdentityPolicy.require = [...restrictingSelectors]
+  nonIdentityPolicy.exclude = [...restrictingSelectors]
+  h.data.groups = [
+    {
+      ...policy(fakeId(65)),
+      require: [...restrictingSelectors],
+      exclude: [...restrictingSelectors],
+    },
+  ]
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([])
+
+  // Deny policies with include selectors are restrictive denylists, not broadening grants.
+  allowPolicy.decision = 'deny'
+  allowPolicy.include = [{ ip_list: { id: fakeId(63) } }, { login_method: { id: fakeId(62) } }]
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([])
+
+  // Broadening include selectors on allow policies AND groups trigger critical broad drift.
+  allowPolicy.decision = 'allow'
+  allowPolicy.include = []
+  allowPolicy.require = []
+  allowPolicy.exclude = []
+  nonIdentityPolicy.require = []
+  nonIdentityPolicy.exclude = []
+  const broadeningInclude: Rule[] = [
+    { login_method: { id: fakeId(62) } },
+    { auth_method: { auth_method: 'hwk' } },
+    { ip_list: { id: fakeId(63) } },
+    { certificate: {} },
+    { common_name: { common_name: 'secret-client-cn.example.invalid' } },
+    { group: { id: fakeId(64) } },
+  ]
+  for (const r of broadeningInclude) {
+    allowPolicy.include = [r]
+    h.data.groups = []
+    const policyResult = await h.check('--dry-run')
+    expect(JSON.parse(policyResult.output).findings).toEqual([
+      { category: 'broad', critical: true, detail: expect.any(String) },
+    ])
+    expect(policyResult.output).not.toContain('secret-client-cn.example.invalid')
+
+    allowPolicy.include = []
+    h.data.groups = [{ ...policy(fakeId(65)), include: [r] }]
+    const groupResult = await h.check('--dry-run')
+    expect(JSON.parse(groupResult.output).findings).toEqual([
+      { category: 'broad', critical: true, detail: expect.any(String) },
+    ])
+    expect(groupResult.output).not.toContain('secret-client-cn.example.invalid')
+  }
+})
+
+it('flags non-service-token includes on non_identity policies and malformed or broad IP CIDRs', async () => {
+  const h = harness()
+  const appWithServicePolicy = h.data.apps.find((a) =>
+    a.policies.some((p) => p.decision === 'non_identity' && p.id !== fleetPolicy),
+  )
+  const nonIdentityPolicy = appWithServicePolicy?.policies.find(
+    (p) => p.decision === 'non_identity' && p.id !== fleetPolicy,
+  )
+  const allowPolicy = h.data.policies.find((p) => p.decision === 'allow')
+  if (!nonIdentityPolicy || !allowPolicy) throw new Error('Missing baseline policies')
+
+  // Any non-service_token selector in a non_identity policy's include bypasses service token auth.
+  const nonTokenIncludes: Rule[] = [
+    { ip: { ip: '192.0.2.1/32' } },
+    { ip: { ip: '2001:db8::1/128' } },
+    { ip: { ip: '192.0.2.1' } },
+    { ip_list: { id: fakeId(66) } },
+    { login_method: { id: fakeId(67) } },
+    { auth_method: { auth_method: 'hwk' } },
+    { certificate: {} },
+    { common_name: { common_name: 'client.example.invalid' } },
+    { group: { id: fakeId(68) } },
+  ]
+  for (const r of nonTokenIncludes) {
+    nonIdentityPolicy.include = [r]
+    expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+      { category: 'broad', critical: true, detail: expect.any(String) },
+    ])
+  }
+  nonIdentityPolicy.include = [{ email: { email: 'unexpected@example.org' } }]
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    { category: 'broad', critical: true, detail: expect.any(String) },
+    { category: 'email', critical: true, detail: nonIdentityPolicy.name },
+  ])
+  nonIdentityPolicy.include = []
+
+  // Malformed CIDRs, invalid IPs, and broad prefixes (including IPv4-mapped IPv6) fail closed as broad.
+  const badIps = [
+    '192.0.2.1/bad',
+    '192.0.2.1/33',
+    '2001:db8::1/129',
+    '192.0.2.1/-1',
+    '192.0.2.1/',
+    '192.0.2.1/32/0',
+    '192.0.2.1/032',
+    'not-an-ip',
+    'not-an-ip/32',
+    'fe80::1%lo/128',
+    '192.0.2.0/24',
+    '2001:db8::/64',
+    '::ffff:192.0.2.0/120',
+    '::ffff:0:0/96',
+  ]
+  for (const [i, ip] of badIps.entries()) {
+    allowPolicy.include = i % 3 === 0 ? [{ ip: { ip } }] : []
+    allowPolicy.require = i % 3 === 1 ? [{ ip: { ip } }] : []
+    allowPolicy.exclude = i % 3 === 2 ? [{ ip: { ip } }] : []
+    const { output } = await h.check('--dry-run')
+    expect(JSON.parse(output).findings, ip).toEqual([
+      { category: 'broad', critical: true, detail: expect.any(String) },
+    ])
+    expect(output).not.toContain(ip)
   }
 })
 
