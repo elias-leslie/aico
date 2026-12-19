@@ -81,7 +81,9 @@ it('uses only the selected personal VM on the hub and queues the selected releas
   fireEvent.click(screen.getByRole('button', { name: 'b' }))
   expect(await screen.findByText('Aico · b')).toBeVisible()
   expect(screen.getByTestId('aico-release-update')).toBeEnabled()
-  expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent('tmux')
+  expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
+    'sessions can stay open',
+  )
   fireEvent.click(
     screen.getByRole('button', { name: 'Check for Aico updates' }),
   )

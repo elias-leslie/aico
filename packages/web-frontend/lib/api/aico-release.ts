@@ -19,6 +19,7 @@ export type PeerDriftState =
   | 'current'
   | 'checking'
   | 'behind'
+  | 'different'
   | 'ahead'
   | 'pinned'
   | 'deferred'
@@ -62,6 +63,7 @@ export interface AicoReleaseStatus {
   installed: string | null
   /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
   installedCommit: string | null
+  syncCommit?: string
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
@@ -193,6 +195,8 @@ export function normalizeAicoReleaseStatus(
     installed: typeof raw?.installed === 'string' ? raw.installed : null,
     installedCommit:
       typeof raw?.installedCommit === 'string' ? raw.installedCommit : null,
+    syncCommit:
+      typeof raw?.syncCommit === 'string' ? raw.syncCommit : undefined,
     installedSequence:
       typeof raw?.installedSequence === 'number' ? raw.installedSequence : null,
     available: typeof raw?.available === 'string' ? raw.available : null,
@@ -356,10 +360,12 @@ export function peerVersionText(
     return `${peer.online ? 'Installed' : 'Last installed'} · Aico ${peer.installedSequence}`
   }
   if (peer.installedCommit)
-    return peer.online ? 'Custom build' : 'Last installed · Custom build'
+    return `${peer.online ? 'Build' : 'Last build'} ${shortCommit(peer.installedCommit)}`
   const last = peer.health?.release
   if (last && (last.sequence || last.commit)) {
-    const version = last.sequence ? `Aico ${last.sequence}` : 'Custom build'
+    const version = last.sequence
+      ? `Aico ${last.sequence}`
+      : `Build ${shortCommit(last.commit)}`
     return `Last confirmed · ${version}`
   }
   if (!peer.online) {
@@ -425,10 +431,12 @@ export function peerUpdateState(
   let label = 'Update Aico'
   if (updating) label = 'Updating…'
   else if (error && !reason) label = 'Retry'
-  else if (peer.drift === 'current') label = 'Sync with hub'
+  else if (peer.drift === 'current' || peer.drift === 'different')
+    label = 'Sync with hub'
   return {
     show:
       peer.managedByOwner &&
+      peer.kind !== 'worker' &&
       (updating || (peer.online && peer.canRemoteUpdate)),
     updating,
     error,
@@ -473,6 +481,14 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
         tone: 'ok',
         title: `Up to date (${version}${teamNote})`,
         drift: 'current',
+      }
+    case 'different':
+      return {
+        label: 'Out of sync',
+        compactLabel: 'Aico out of sync',
+        tone: 'warn',
+        title: peer.detail,
+        drift: 'different',
       }
     case 'behind':
       return {

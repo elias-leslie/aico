@@ -511,6 +511,28 @@ it('does not judge the workstation by a guest build or mistake an unknown link f
   ).toMatchObject({ online: false, canRemoteUpdate: false, drift: 'unknown' })
 })
 
+it('reports the web build separately from the CLI release used for peer sync', () => {
+  const home = tempHome()
+  const root = join(home, '.local/lib/aico')
+  const web = 'a'.repeat(40)
+  const cli = 'b'.repeat(40)
+  const out = join(root, 'releases', web, 'packages/web-frontend/out')
+  const ops = join(root, 'releases', cli)
+  for (const dir of [out, ops, join(root, 'web')]) mkdirSync(dir, { recursive: true })
+  symlinkSync(out, join(root, 'web/current'))
+  symlinkSync(ops, join(root, 'ops'))
+  const status = collabReleaseStatus(home, { hostName: 'davion-sidarli' })
+  expect(status).toMatchObject({ installedCommit: web, syncCommit: cli })
+  expect(
+    listLinkedPeerReleases(status, {
+      home,
+      hostName: 'davion-sidarli',
+      fleetConfigPath: join(home, 'fleet.json'),
+      fleetAllowlistPath: join(home, 'pins.json'),
+    }).local.commit,
+  ).toBe(cli)
+})
+
 it('enforces owner-managed allowlist for peer release listing and detached remote updates', async () => {
   const home = tempHome()
   const fleetConfig = join(home, 'fleet.json')
@@ -538,6 +560,7 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     JSON.stringify({
       pins: [
         { name: 'aico', publicKey: 'k1', role: 'full' },
+        { name: 'agent-work', publicKey: 'k4', role: 'worker' },
         { name: 'collab-kasadis-gem', publicKey: 'k2', role: 'worker' },
         { name: 'collab-nate-mbp', publicKey: 'k3', role: 'collaborator' },
       ],
@@ -567,6 +590,7 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     peerReleaseScriptPath: peerScript,
     tetherHosts: [
       { name: 'aico', hostname: 'aico-gem', ssh: 'aico-gem', state: 'connected' },
+      { name: 'agent-work', ssh: 'agent-work', state: 'connected' },
       {
         name: 'collab-kasadis-gem',
         hostname: 'collab-kasadis-gem',
@@ -607,7 +631,7 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     kind: 'standby',
     managedByOwner: true,
     canRemoteUpdate: true,
-    drift: 'behind',
+    drift: 'different',
   })
   expect(list.peers.find((p) => p.name === 'collab-kasadis-gem')).toMatchObject({
     kind: 'hosted-guest',
@@ -658,6 +682,17 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     dispatchPeerReleaseUpdate('collab-kasadis-gem', localStatus, opts),
   ).rejects.toMatchObject({ status: 409 })
 
+  expect(list.peers.find((p) => p.name === 'agent-work')).toMatchObject({
+    kind: 'worker',
+    managedByOwner: true,
+    canRemoteUpdate: false,
+  })
+  const launch = vi.fn()
+  await expect(
+    dispatchPeerReleaseUpdate('agent-work', localStatus, { ...opts, runSystemd: launch }),
+  ).rejects.toMatchObject({ status: 409 })
+  expect(launch).not.toHaveBeenCalled()
+
   // 202 detached systemd-run for online unpinned standby.
   const calls: string[][] = []
   const started = await dispatchPeerReleaseUpdate('aico', localStatus, {
@@ -686,10 +721,14 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
     canRemoteUpdate: false,
     activeOp: { status: 'done', finishedAt: new Date(finished).toISOString() },
   })
+  await expect(
+    dispatchPeerReleaseUpdate('aico', localStatus, { ...opts, runSystemd: launch }),
+  ).rejects.toMatchObject({ status: 409 })
+  expect(launch).not.toHaveBeenCalled()
   // A fresh mismatch is real. Never infer success from an exit code alone.
   const sample = opts.syncPeers[0]!
   sample.releaseObservedAt = finished + 1
-  expect(standby()).toMatchObject({ drift: 'behind', canRemoteUpdate: true })
+  expect(standby()).toMatchObject({ drift: 'different', canRemoteUpdate: true })
   sample.release!.commit = localSha
   expect(standby()).toMatchObject({ drift: 'current', installedCommit: localSha })
 })

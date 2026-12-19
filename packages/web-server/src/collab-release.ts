@@ -36,6 +36,7 @@ export type PeerDriftState =
   | 'current'
   | 'checking'
   | 'behind'
+  | 'different'
   | 'ahead'
   | 'pinned'
   | 'deferred'
@@ -80,6 +81,8 @@ export interface AicoReleaseStatus {
   installed: string | null
   /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
   installedCommit: string | null
+  /** Accepted release sent by peer-release.sh when the CLI was upgraded separately. */
+  syncCommit?: string
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
@@ -502,6 +505,22 @@ function readReleaseMetaCommit(root: string): string | null {
   return null
 }
 
+function installedWebCommit(home: string): string | null {
+  const root = join(home, '.local/lib/aico')
+  try {
+    const web = realpathSync(join(root, 'web/current'))
+    const release = dirname(dirname(dirname(web)))
+    const commit = basename(release)
+    return COMMIT_RE.test(commit) &&
+      dirname(release) === realpathSync(join(root, 'releases')) &&
+      web === join(release, 'packages/web-frontend/out')
+      ? commit
+      : null
+  } catch {
+    return null
+  }
+}
+
 function resolveInstalledCommit(
   home: string,
   activeCurrent: Record<string, unknown> | null,
@@ -851,7 +870,9 @@ export function collabReleaseStatus(
       ? (activeDoc.current as Record<string, unknown>)
       : null
   const installed = text(currentObj?.id)
-  const installedCommit = resolveInstalledCommit(home, currentObj, options.installedCommit)
+  const opsCommit = resolveInstalledCommit(home, currentObj, options.installedCommit)
+  const installedCommit =
+    !currentObj && !options.installedCommit ? (installedWebCommit(home) ?? opsCommit) : opsCommit
   const rawSeq = currentObj?.sequence
   const installedSequence =
     typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0
@@ -872,6 +893,7 @@ export function collabReleaseStatus(
     mode: pin.mode,
     installed,
     installedCommit,
+    ...(opsCommit && opsCommit !== installedCommit && { syncCommit: opsCommit }),
     installedSequence,
     pinReason: pin.pinReason,
     pinnedVersion: pin.pinnedVersion,
@@ -1492,6 +1514,7 @@ function resolveLinkedPeers(
   const home = options.home ?? homedir()
   const nowMs = (options.now ?? Date.now)()
   const localLower = options.hostName.trim().toLowerCase()
+  const syncCommit = localStatus.syncCommit ?? localStatus.installedCommit
   const localIsCollab = localLower.startsWith('collab-')
   const localIsStandby = options.standby === true
 
@@ -1619,13 +1642,8 @@ function resolveLinkedPeers(
     } else if (observedMs !== null && nowMs - observedMs > STALE_RELEASE_MS) {
       drift = 'stale'
       detail = 'Release status is stale.'
-    } else if (
-      !localIsCollab &&
-      !isIndependentCollab &&
-      localStatus.installedCommit &&
-      release.commit
-    ) {
-      if (release.commit === localStatus.installedCommit) {
+    } else if (!localIsCollab && !isIndependentCollab && syncCommit && release.commit) {
+      if (release.commit === syncCommit) {
         drift = 'current'
         detail = 'Matches this Aico release.'
       } else if (
@@ -1635,9 +1653,17 @@ function resolveLinkedPeers(
       ) {
         drift = 'ahead'
         detail = `Ahead on release #${release.sequence}.`
-      } else {
+      } else if (
+        localStatus.installedSequence !== null &&
+        release.sequence !== null &&
+        release.sequence < localStatus.installedSequence
+      ) {
         drift = 'behind'
-        detail = `Running ${release.commit.slice(0, 8)} (behind ${localStatus.installedCommit.slice(0, 8)}).`
+        detail = 'An update is available from the hub.'
+      } else {
+        // Unequal commits alone do not tell us which release is newer.
+        drift = 'different'
+        detail = 'This machine and the hub have different builds.'
       }
     } else if (release.state === 'Ready to update') {
       drift = 'behind'
@@ -1654,7 +1680,7 @@ function resolveLinkedPeers(
     // The detached installer can finish before the next sync hello. A sample
     // taken before it finished cannot tell us whether the peer is still behind.
     if (
-      drift === 'behind' &&
+      (drift === 'behind' || drift === 'different') &&
       activeOp?.status === 'done' &&
       activeOp.finishedAt &&
       observedMs !== null &&
@@ -1663,7 +1689,7 @@ function resolveLinkedPeers(
       drift = 'checking'
       detail = 'Waiting for the next version report.'
     }
-    const canRemoteUpdate = canUpdatePeer({ managedByOwner, online, drift, activeOp })
+    const canRemoteUpdate = canUpdatePeer({ kind, managedByOwner, online, drift, activeOp })
 
     results.push({
       view: {
@@ -1702,7 +1728,7 @@ export function listLinkedPeerReleases(
   return {
     local: {
       name: options.hostName,
-      commit: localStatus.installedCommit,
+      commit: localStatus.syncCommit ?? localStatus.installedCommit,
       sequence: localStatus.installedSequence,
       teamVersion: localStatus.team?.version ?? null,
       mode: localStatus.mode,
@@ -1712,11 +1738,15 @@ export function listLinkedPeerReleases(
 }
 
 function canUpdatePeer(
-  peer: Pick<LinkedPeerRelease, 'managedByOwner' | 'online' | 'drift' | 'activeOp'>,
+  peer: Pick<LinkedPeerRelease, 'kind' | 'managedByOwner' | 'online' | 'drift' | 'activeOp'>,
 ) {
   return (
+    // peer-release.sh installs a full hub or hosted guest, never a Tether-only worker.
+    (peer.kind === 'standby' || peer.kind === 'hosted-guest') &&
     peer.managedByOwner &&
     peer.online &&
+    peer.drift !== 'ahead' &&
+    peer.drift !== 'deferred' &&
     peer.drift !== 'pinned' &&
     peer.drift !== 'checking' &&
     peer.activeOp?.status !== 'running'
@@ -1775,6 +1805,14 @@ export async function dispatchPeerReleaseUpdate(
   }
   if (target.view.drift === 'pinned' || target.view.mode === 'pinned') {
     throw new HttpError(409, `${host} is pinned and cannot be updated remotely`)
+  }
+  if (!canUpdatePeer({ ...target.view, activeOp: null })) {
+    throw new HttpError(
+      409,
+      target.view.kind === 'worker'
+        ? 'Workers run Tether only. Aico hub updates do not apply.'
+        : target.view.detail,
+    )
   }
   const existing = readPeerOp(home, host)
   if (existing?.status === 'running') {

@@ -26,7 +26,6 @@ import {
   useAicoRelease,
   useLinkedReleases,
 } from '@/lib/hooks/use-aico-release'
-import { MachineHealthDetails } from '../machines/MachineHealthDetails'
 import styles from './AicoReleasePanel.module.css'
 
 export interface AicoReleasePanelProps {
@@ -341,6 +340,11 @@ export function AicoReleaseView({
           {release.installedCommit && (
             <span className={styles.mono}>
               Installed build {shortCommit(release.installedCommit)}
+            </span>
+          )}
+          {release.syncCommit && (
+            <span>
+              Tools and sync target · {shortCommit(release.syncCommit)}
             </span>
           )}
           {showAvailable && release.availableCommit && (
@@ -719,10 +723,10 @@ export function AicoReleaseView({
           <p className={styles.busyNote} data-testid="aico-release-busy-note">
             {release.busySessions} open{' '}
             {release.busySessions === 1 ? 'session' : 'sessions'} including idle
-            terminals.{' '}
+            ones.{' '}
             {showUpdateButton && queueDigest
               ? release.supportsLiveUpdate
-                ? 'Aico checks that tmux can keep them running. Your view may reconnect briefly.'
+                ? 'Aico checks that sessions can stay open before updating. You may reconnect briefly.'
                 : 'Install when idle keeps them open and updates Aico after they close.'
               : showRollbackButton
                 ? 'Roll back is available after they close.'
@@ -765,13 +769,6 @@ export function AicoReleaseView({
         </div>
       )}
 
-      {linked && !linked.unavailable && linked.local?.health && (
-        <MachineHealthDetails
-          name={linked.local.name}
-          local
-          health={linked.local.health}
-        />
-      )}
       {linked &&
         !linked.unavailable &&
         (linked.peers.length > 0 || Boolean(linked.error)) && (
@@ -828,7 +825,10 @@ function LinkedMachine({
     peer.drift === 'current' && !update.updating && !update.error
   const showVersion =
     peer.drift !== 'checking' &&
-    (peer.installedSequence !== null || !!peer.health?.release.sequence)
+    (peer.installedSequence !== null ||
+      !!peer.installedCommit ||
+      !!peer.health?.release.sequence ||
+      !!peer.health?.release.commit)
   const noteId = `linked-peer-reason-${peer.name}`
   const action = update.show && (
     <button
@@ -891,7 +891,9 @@ function LinkedMachine({
         )}
         {update.show && !maintenance && !update.updating && !update.reason && (
           <p className={styles.peerNote}>
-            Includes hub tools. Aico may restart.
+            {peer.drift === 'different' && linked.local?.commit
+              ? `Installs hub build ${shortCommit(linked.local.commit)} and tools. Aico may restart.`
+              : 'Includes hub tools. Aico may restart.'}
           </p>
         )}
         {update.show && update.reason && (
@@ -926,12 +928,14 @@ function LinkedMachine({
           Details
         </summary>
         <div className={styles.detailBody}>
-          {peer.installedCommit && peer.drift !== 'checking' && (
-            <span>
-              {peer.online ? 'Build' : 'Last build'}{' '}
-              {shortCommit(peer.installedCommit)}
-            </span>
-          )}
+          {peer.installedCommit &&
+            peer.installedSequence !== null &&
+            peer.drift !== 'checking' && (
+              <span>
+                {peer.online ? 'Build' : 'Last build'}{' '}
+                {shortCommit(peer.installedCommit)}
+              </span>
+            )}
           {peer.online &&
             !peer.installedCommit &&
             !showVersion &&
@@ -945,6 +949,7 @@ function LinkedMachine({
           {peer.teamVersion !== null && (
             <span>Team rules v{peer.teamVersion}</span>
           )}
+          {peer.kind === 'worker' && <span>Tether only</span>}
           {!peer.managedByOwner && (
             <span data-testid={`linked-peer-note-details-${peer.name}`}>
               Managed on that machine
@@ -971,13 +976,6 @@ function LinkedMachine({
           )}
         </div>
       </details>
-      {peer.health && (
-        <MachineHealthDetails
-          name={peer.name}
-          health={peer.health}
-          offline={!peer.online}
-        />
-      )}
     </li>
   )
 }

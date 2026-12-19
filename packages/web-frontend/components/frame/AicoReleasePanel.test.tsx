@@ -489,7 +489,7 @@ describe('AicoReleasePanel', () => {
     )
     expect(screen.getByTestId('aico-release-update')).toBeDisabled()
     expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
-      '2 open sessions including idle terminals.',
+      '2 open sessions including idle ones.',
     )
 
     // Check works even when sessions are active
@@ -854,6 +854,38 @@ describe('AicoReleasePanel', () => {
     const row = await screen.findByTestId('linked-peer-collab-nate-mbp')
     expect(within(row).getByText('Local release')).toBeVisible()
     expect(row).not.toHaveTextContent('Current')
+  })
+
+  it('labels different builds without implying a newer version, and never offers hub sync to a worker', async () => {
+    const linked = makeLinkedPeers()
+    Object.assign(linked.peers[0]!, {
+      installedSequence: null,
+      drift: 'different',
+    })
+    Object.assign(linked.peers.find((p) => p.kind === 'worker')!, {
+      online: true,
+      hostState: 'connected',
+      managedByOwner: true,
+      canRemoteUpdate: true,
+      drift: 'unknown',
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        Response.json(
+          String(input) === '/api/collab/releases/peers'
+            ? linked
+            : makeGuestRelease(),
+        ),
+      ),
+    )
+    render(<AicoReleasePanel open />)
+    const row = within(await screen.findByTestId('linked-peer-aico'))
+    expect(row.getByText('Out of sync')).toBeVisible()
+    expect(row.getByText(/Build 11112222/)).toBeVisible()
+    expect(row.getByText(/Installs hub build abcd1234/)).toBeVisible()
+    expect(row.getByRole('button', { name: 'Sync with hub' })).toBeEnabled()
+    expect(screen.queryByTestId('linked-peer-update-agent-work')).toBeNull()
   })
 
   it('uses a signed last confirmation when the live version is absent, never the offer', async () => {
