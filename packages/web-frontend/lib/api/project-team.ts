@@ -4,6 +4,7 @@ export interface TeamProject {
   roomId: string
   id: string
   name: string
+  supportRepo?: boolean
   online: number
   unread: number
   latestId: string | null

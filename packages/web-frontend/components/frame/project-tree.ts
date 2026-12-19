@@ -145,7 +145,10 @@ export function buildProjectTree({
   const quiet = projects
     ? projects
         .filter(
-          (project) => !project.archived && !activeProjectIds.has(project.id),
+          (project) =>
+            !project.archived &&
+            !project.supportRepo &&
+            !activeProjectIds.has(project.id),
         )
         .map((project) => ({
           id: project.id,

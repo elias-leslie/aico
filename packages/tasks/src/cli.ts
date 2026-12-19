@@ -23,6 +23,7 @@ const PROJECTS_USAGE = `Usage: aico projects <command>
   show ID                              one project, its settings and lifecycle events
   register ID --root PATH [--name N] [--category C]
   rename ID NAME                       the name shown for a project (the id stays)
+  visibility ID normal|support         hide idle support repos from Team and quiet projects
   runtime ID [--set JSON | --clear]    where the project runs: a JSON list of places
                                        {kind: host|vm|ct, id?, label, power, machine?, ssh?}
   retire ID --reason TEXT              the project leaves lists; its history stays`
@@ -87,6 +88,13 @@ export async function runProjects(argv: string[], deps: Deps, io: Io): Promise<n
       if (!id || name.length === 0) throw new UsageError('aico projects rename ID NAME')
       registry.rename(id, name.join(' '))
       io.out(`PASS Project ${id} is now called ${name.join(' ').trim()}.`)
+    } else if (command === 'visibility') {
+      const { positionals } = opts(rest, {})
+      if (positionals.length !== 2)
+        throw new UsageError('aico projects visibility ID normal|support')
+      const [id, visibility] = positionals
+      registry.setVisibility(id, visibility)
+      io.out(`PASS Project ${id} visibility is ${visibility}.`)
     } else if (command === 'runtime') {
       const { values, positionals } = opts(rest, {
         set: { type: 'string' },

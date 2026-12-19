@@ -45,6 +45,7 @@ export function TeamWindow() {
     actor,
     auth.status === 'ready',
     visible,
+    selected,
   )
 
   useEffect(() => {

@@ -24,6 +24,7 @@ interface Problem {
 export interface ProjectSummary {
   id: string
   name: string
+  supportRepo?: boolean
   archived: boolean
   top: string | null
   waiting: { askId: string; title: string } | null

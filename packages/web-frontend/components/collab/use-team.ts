@@ -145,6 +145,8 @@ export function useTeamProjects(
   actor: string,
   enabled: boolean,
   visible: boolean,
+  selected: string | null,
+  current?: string | null,
 ) {
   const summary = useQuery({
     queryKey: ['team-projects', actor],
@@ -159,13 +161,19 @@ export function useTeamProjects(
         : 10_000,
     gcTime: 0,
   })
-  const projects = useMemo(
-    () =>
-      enabled && !isPermanentRefusal(summary.error)
-        ? (summary.data ?? EMPTY_TEAM_PROJECTS)
-        : EMPTY_TEAM_PROJECTS,
-    [enabled, summary.data, summary.error],
-  )
+  // Keep the full authorized list in the cache for unread notices and direct links.
+  const projects = useMemo(() => {
+    if (!enabled || isPermanentRefusal(summary.error) || !summary.data)
+      return EMPTY_TEAM_PROJECTS
+    return summary.data.filter(
+      (p) =>
+        !p.supportRepo ||
+        p.id === selected ||
+        p.id === current ||
+        p.unread > 0 ||
+        p.online > 0,
+    )
+  }, [enabled, summary.data, summary.error, selected, current])
   return { summary, projects }
 }
 

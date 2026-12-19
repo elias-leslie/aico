@@ -277,6 +277,35 @@ describe('TeamWindow standalone page', () => {
     expect(screen.getByText('Billing thread')).toBeVisible()
   })
 
+  it('hides idle support rooms while keeping links and unread activity reachable', async () => {
+    const { client, projects, externalProject } = createFixture()
+    const room = projects[1]
+    room.supportRepo = true
+    room.unread = 0
+    await screen.findByText('Standalone works!')
+    const refresh = () =>
+      act(async () => {
+        await client.invalidateQueries({ queryKey: ['team-projects'] })
+      })
+    await refresh()
+    await waitFor(() =>
+      expect(screen.queryByRole('combobox', { name: 'Project' })).toBeNull(),
+    )
+    room.unread = 1
+    await refresh()
+    expect(await screen.findByRole('option', { name: /Billing/ })).toBeVisible()
+    room.unread = 0
+    await refresh()
+    await waitFor(() =>
+      expect(screen.queryByRole('combobox', { name: 'Project' })).toBeNull(),
+    )
+    externalProject(room.id)
+    expect(await screen.findByText('Billing thread')).toBeVisible()
+    expect(screen.getByRole('combobox', { name: 'Project' })).toHaveValue(
+      room.id,
+    )
+  })
+
   it('refuses to silently switch rooms when an unknown ?project= is requested', async () => {
     nav.params = new URLSearchParams('project=revoked')
     createFixture()

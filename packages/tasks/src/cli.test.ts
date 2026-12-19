@@ -50,6 +50,21 @@ describe('aico projects', () => {
     expect(err.at(-1)).toBe('ERROR no project nope (aico projects list shows the registered ones)')
   })
 
+  it('keeps support repos active with their own publication policy and restores visibility', async () => {
+    const { db, projects } = setup()
+    const registry = new Registry(db)
+    registry.publication('aico', { mode: 'manual' })
+    const before = registry.get('aico')
+    expect(await projects('visibility', 'aico', 'support')).toBe(0)
+    expect(registry.list()).toMatchObject([{ id: 'aico', supportRepo: true }])
+    expect(registry.forCwd('/srv/aico')?.id).toBe('aico')
+    expect(registry.publication('aico').mode).toBe('manual')
+    expect(await projects('visibility', 'nope', 'normal')).toBe(1)
+    expect(await projects('visibility', 'aico', 'retire')).toBe(1)
+    expect(await projects('visibility', 'aico', 'normal')).toBe(0)
+    expect(registry.get('aico')).toEqual(before)
+  })
+
   it('renames a project and keeps its id', async () => {
     const { projects, take, err } = setup()
     expect(await projects('rename', 'aico', 'Aico', 'Hub')).toBe(0)

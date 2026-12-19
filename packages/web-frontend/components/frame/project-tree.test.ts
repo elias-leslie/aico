@@ -180,18 +180,20 @@ describe('buildProjectTree', () => {
     ).toEqual([['Done', 'Live'], ['Done too']])
   })
 
-  it('folds projects with nothing running into the quiet list, archived ones left out', () => {
+  it('keeps active support sessions but omits idle support repos and archives from quiet projects', () => {
     const tree = buildProjectTree({
       teams: teams([slot('aa', 'Live', 'aico')], {
         aa: group('working', NOW),
       }),
       projects: [
-        project('aico', 'Aico', null),
+        { ...project('aico', 'Aico', null), supportRepo: true },
+        { ...project('helper', 'Helper', null), supportRepo: true },
         project('old', 'Old', '2026-11-07T10:00:00Z'),
         project('new', 'New', '2026-11-01T00:00:00Z'),
         project('gone', 'Gone', null, true),
       ],
     })
+    expect(tree.groups.map((g) => g.name)).toEqual(['Aico'])
     expect(tree.quiet?.map((q) => q.name)).toEqual(['New', 'Old'])
   })
 

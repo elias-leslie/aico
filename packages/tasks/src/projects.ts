@@ -31,6 +31,8 @@ export interface Project {
   browser_scripts_dir: string | null
   data_dir: string | null
   agent_configs: Record<string, unknown>
+  /** Keep a support repository registered without offering it as an everyday workspace. */
+  supportRepo?: boolean
   /** Where the project runs; empty when nothing is deployed. Kept in agent_configs.runtime. */
   runtime: Place[]
   environments?: ProjectEnvironment[]
@@ -228,6 +230,7 @@ function toProject(row: Row): Project {
   return {
     ...(row as unknown as Project),
     agent_configs,
+    ...(agent_configs.support_repo === true ? { supportRepo: true } : {}),
     runtime,
     environments,
     merge_mode,
@@ -303,6 +306,16 @@ export class Registry {
     if (CONTROL_CHARS_RE.test(trimmed)) throw new ProjectError('project name must be on one line')
     this.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(trimmed, id)
     return this.get(id) as Project
+  }
+
+  setVisibility(id: string, visibility: string): void {
+    if (visibility !== 'normal' && visibility !== 'support')
+      throw new ProjectError('visibility must be normal or support')
+    const patch = JSON.stringify({ support_repo: visibility === 'support' ? true : null })
+    const result = this.db
+      .prepare('UPDATE projects SET agent_configs = json_patch(agent_configs, ?) WHERE id = ?')
+      .run(patch, id)
+    if (!result.changes) throw new ProjectError(`no project ${id}`)
   }
 
   /** Change both lists together. Legacy callers may still replace just runtime. */

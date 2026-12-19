@@ -71,6 +71,7 @@ import {
 interface Project {
   id: string
   name: string
+  supportRepo?: boolean
   root_path?: string | null
   archived?: boolean
   retired_at?: number | null
@@ -2010,6 +2011,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
               id: team.id,
               roomId: team.roomId,
               name: project.name,
+              ...(project.supportRepo ? { supportRepo: true } : {}),
               online,
               ...store.teamUnread(team.scope, team.me, team.viewer),
             },

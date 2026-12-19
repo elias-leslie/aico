@@ -119,6 +119,7 @@ export function problemsOf(rows: readonly ShownRow[], project: string): ProblemG
 export interface OverviewRow {
   id: string
   name: string
+  supportRepo?: boolean
   archived: boolean
   top: string | null
   waiting: { askId: string; title: string } | null
@@ -1165,6 +1166,7 @@ export class ProjectsService {
         return {
           id: project.id,
           name: project.name,
+          ...(project.supportRepo ? { supportRepo: true } : {}),
           archived: project.retired_at !== null,
           top,
           waiting: waiting.get(project.id) ?? null,

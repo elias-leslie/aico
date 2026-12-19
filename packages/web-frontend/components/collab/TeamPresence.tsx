@@ -123,21 +123,22 @@ export function TeamPresence({
   const [openedForActor, setOpenedForActor] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const latest = useRef<Map<string, string | null> | null>(null)
-  const { summary, projects } = useTeamProjects(
-    actor,
-    auth.status === 'ready',
-    visible,
-  )
   const page =
     frame?.page &&
     frame.pathname === '/projects' &&
     typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('id')
       : null
+  const currentProject = page ?? (frame?.page ? null : sessionProject)
+  const { summary, projects } = useTeamProjects(
+    actor,
+    auth.status === 'ready',
+    visible,
+    selected,
+    currentProject,
+  )
   const current =
-    projects.find(
-      (p) => p.id === (page ?? (frame?.page ? null : sessionProject)),
-    ) ??
+    projects.find((p) => p.id === currentProject) ??
     (!frame?.page && !sessionProject && projects.length === 1
       ? projects[0]
       : undefined)
