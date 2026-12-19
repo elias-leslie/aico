@@ -380,9 +380,42 @@
   font-size: 11.5px;
 }
 
-.peerError {
+.peerNote {
   margin: 2px 0 0;
-  color: var(--term-error-text);
+  color: var(--mist);
+  font-size: 11.5px;
+}
+
+.peerStatus {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 5px 8px;
+  border: 1px solid rgb(var(--lantern-rgb) / 0.35);
+  border-radius: 7px;
+  background: rgb(var(--lantern-rgb) / 0.1);
+  color: var(--bone);
+  font-size: 11.5px;
+}
+
+.peerDone {
+  margin: 4px 0 0;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--jade) 32%, transparent);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--jade) 10%, transparent);
+  color: var(--jade);
+  font-size: 11.5px;
+}
+
+.peerError {
+  margin: 4px 0 0;
+  padding: 5px 8px;
+  border: 1px solid color-mix(in srgb, var(--ember) 45%, transparent);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ember) 12%, transparent);
+  color: var(--bone);
   font-size: 11.5px;
 }
 

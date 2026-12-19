@@ -723,117 +723,228 @@ export function AicoReleaseView({
           health={linked.local.health}
         />
       )}
-      {linked && !linked.unavailable && linked.peers.length > 0 && (
-        <div className={styles.peersSection} data-testid="linked-installs">
-          <h4 className="lantern-sec">
-            Linked installs <span className="n">{linked.peers.length}</span>
-          </h4>
-          <ul className={styles.peerList} aria-label="Linked installs">
-            {linked.peers.map((peer) => {
-              const drift = peerDriftBadge(peer)
-              const peerUpdating =
-                peer.activeOp?.status === 'running' ||
-                linked.busyHost === peer.name
-              const peerError =
-                linked.peerErrors[peer.name] ??
-                (peer.activeOp?.status === 'failed'
-                  ? peer.activeOp.detail || 'Update didn’t finish.'
-                  : null)
-              const versionText = peerVersionText(peer)
-              const lastMode =
-                !peer.mode &&
-                peer.health &&
-                peer.drift !== 'checking' &&
-                peer.hostState !== 'identity_changed'
-                  ? peer.health.release.mode
-                  : null
-              const showRemoteTrigger =
-                peer.canRemoteUpdate && peer.managedByOwner
-              return (
-                <li
-                  key={peer.name}
-                  className={`${styles.peerRow} ${!peer.online ? styles.peerOff : ''}`}
-                  data-testid={`linked-peer-${peer.name}`}
+      {linked &&
+        !linked.unavailable &&
+        (linked.peers.length > 0 || Boolean(linked.error)) && (
+          <div className={styles.peersSection} data-testid="linked-installs">
+            <h4 className="lantern-sec">
+              Linked installs{' '}
+              {linked.peers.length > 0 && (
+                <span className="n">{linked.peers.length}</span>
+              )}
+            </h4>
+            {linked.error && (
+              <div
+                className={styles.errorBanner}
+                role="alert"
+                data-testid="linked-installs-error"
+              >
+                {linked.error}{' '}
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  onClick={() => void linked.refresh()}
                 >
-                  <div className={styles.peerMain}>
-                    <div className={styles.peerTop}>
-                      <span className={styles.peerName}>
-                        {peer.hostname || peer.name}
-                      </span>
-                      <span className={styles.peerRole}>
-                        {peerKindLabel(peer.kind)}
-                      </span>
-                      <span
-                        className={`status-chip ${drift.tone}`}
-                        title={drift.title}
-                        data-drift={drift.drift}
-                        data-testid={`linked-peer-drift-${peer.name}`}
-                      >
-                        {drift.label}
-                      </span>
-                    </div>
-                    <div className={styles.peerMeta}>
-                      <span className={styles.mono}>{versionText}</span>
-                      {peer.mode && <span>· {updateModeLabel[peer.mode]}</span>}
-                      {lastMode && (
-                        <span>
-                          · Last reported mode · {updateModeLabel[lastMode]}
-                        </span>
+                  Try again
+                </button>
+              </div>
+            )}
+            {linked.peers.length > 0 && (
+              <ul className={styles.peerList} aria-label="Linked installs">
+                {linked.peers.map((peer) => {
+                  const drift = peerDriftBadge(peer)
+                  const peerStarting = linked.busyHost === peer.name
+                  const peerRunning = peer.activeOp?.status === 'running'
+                  const peerUpdating = peerStarting || peerRunning
+                  const otherPeerStarting =
+                    linked.busyHost !== null && linked.busyHost !== peer.name
+                  const peerError = peerUpdating
+                    ? null
+                    : (linked.peerErrors[peer.name] ??
+                      (peer.activeOp?.status === 'failed'
+                        ? peer.activeOp.detail || 'Update didn’t finish.'
+                        : null))
+                  const disabledReason = peerUpdating
+                    ? null
+                    : otherPeerStarting
+                      ? 'Another update is starting.'
+                      : peer.drift === 'current'
+                        ? peer.localChannel
+                          ? 'Matches local folder.'
+                          : 'Up to date.'
+                        : peer.drift === 'ahead'
+                          ? 'Ahead of this machine.'
+                          : peer.drift === 'deferred'
+                            ? peer.detail || 'Waiting for active sessions.'
+                            : null
+                  const versionText = peerVersionText(peer)
+                  const lastMode =
+                    !peer.mode &&
+                    peer.health &&
+                    peer.drift !== 'checking' &&
+                    peer.hostState !== 'identity_changed'
+                      ? peer.health.release.mode
+                      : null
+                  const showRemoteTrigger =
+                    peer.managedByOwner &&
+                    (peer.canRemoteUpdate || peerUpdating)
+                  const peerDone =
+                    !peerUpdating &&
+                    !peerError &&
+                    peer.activeOp?.status === 'done' &&
+                    peer.activeOp.detail
+                      ? peer.activeOp.detail
+                      : null
+                  const showDisabledNote =
+                    showRemoteTrigger &&
+                    Boolean(disabledReason) &&
+                    peer.drift !== 'current'
+                  const noteId = `linked-peer-reason-${peer.name}`
+                  return (
+                    <li
+                      key={peer.name}
+                      className={`${styles.peerRow} ${!peer.online ? styles.peerOff : ''}`}
+                      data-testid={`linked-peer-${peer.name}`}
+                    >
+                      <div className={styles.peerMain}>
+                        <div className={styles.peerTop}>
+                          <span className={styles.peerName}>
+                            {peer.hostname || peer.name}
+                          </span>
+                          <span className={styles.peerRole}>
+                            {peerKindLabel(peer.kind)}
+                          </span>
+                          <span
+                            className={`status-chip ${drift.tone}`}
+                            title={drift.title}
+                            data-drift={drift.drift}
+                            data-testid={`linked-peer-drift-${peer.name}`}
+                          >
+                            {drift.label}
+                          </span>
+                        </div>
+                        <div className={styles.peerMeta}>
+                          <span className={styles.mono}>{versionText}</span>
+                          {peer.mode && (
+                            <span>· {updateModeLabel[peer.mode]}</span>
+                          )}
+                          {lastMode && (
+                            <span>
+                              · Last reported mode · {updateModeLabel[lastMode]}
+                            </span>
+                          )}
+                          {peer.teamVersion !== null && (
+                            <span>· rules v{peer.teamVersion}</span>
+                          )}
+                          {peer.managedByOwner && peer.pinReason && (
+                            <span>· {peer.pinReason}</span>
+                          )}
+                        </div>
+                        {showDisabledNote && (
+                          <p id={noteId} className={styles.peerNote}>
+                            {disabledReason}
+                          </p>
+                        )}
+                        {peerUpdating && (
+                          <p
+                            className={styles.peerStatus}
+                            role="status"
+                            aria-live="polite"
+                            data-testid={`linked-peer-op-${peer.name}`}
+                          >
+                            <RefreshCw
+                              size={12}
+                              className={styles.opIcon}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              {peerStarting && !peerRunning
+                                ? 'Starting update…'
+                                : peer.activeOp?.detail || 'Updating…'}
+                            </span>
+                          </p>
+                        )}
+                        {peerDone && (
+                          <p
+                            className={styles.peerDone}
+                            role="status"
+                            data-testid={`linked-peer-op-done-${peer.name}`}
+                          >
+                            {peerDone}
+                          </p>
+                        )}
+                        {peerError && (
+                          <p
+                            className={styles.peerError}
+                            role="alert"
+                            data-testid={`linked-peer-error-${peer.name}`}
+                          >
+                            {peerError}
+                          </p>
+                        )}
+                      </div>
+                      <div className={styles.peerRight}>
+                        {showRemoteTrigger ? (
+                          <button
+                            type="button"
+                            className={`lantern-btn small ${
+                              peer.drift === 'behind' &&
+                              !peerUpdating &&
+                              !disabledReason
+                                ? 'primary'
+                                : ''
+                            }`}
+                            disabled={peerUpdating || Boolean(disabledReason)}
+                            aria-busy={peerUpdating || undefined}
+                            aria-describedby={
+                              showDisabledNote ? noteId : undefined
+                            }
+                            title={disabledReason ?? undefined}
+                            data-testid={`linked-peer-update-${peer.name}`}
+                            onClick={() =>
+                              void linked.triggerPeerUpdate(peer.name)
+                            }
+                          >
+                            {peerUpdating && (
+                              <RefreshCw
+                                size={12}
+                                className={styles.opIcon}
+                                aria-hidden="true"
+                              />
+                            )}
+                            {peerUpdating
+                              ? 'Updating…'
+                              : peerError && !disabledReason
+                                ? 'Retry'
+                                : 'Update'}
+                          </button>
+                        ) : !peer.managedByOwner ? (
+                          <span
+                            className={styles.peerCollabNote}
+                            data-testid={`linked-peer-note-${peer.name}`}
+                          >
+                            {peer.kind === 'collaborator-vm'
+                              ? 'Managed on that machine'
+                              : 'Managed separately'}
+                          </span>
+                        ) : null}
+                      </div>
+                      {(peer.health ||
+                        peer.kind === 'collaborator-vm' ||
+                        peer.kind === 'hosted-guest') && (
+                        <MachineHealthDetails
+                          name={peer.name}
+                          health={peer.health}
+                          offline={!peer.online}
+                        />
                       )}
-                      {peer.teamVersion !== null && (
-                        <span>· rules v{peer.teamVersion}</span>
-                      )}
-                      {peer.managedByOwner && peer.pinReason && (
-                        <span>· {peer.pinReason}</span>
-                      )}
-                    </div>
-                    {peerError && (
-                      <p className={styles.peerError} role="alert">
-                        {peerError}
-                      </p>
-                    )}
-                  </div>
-                  <div className={styles.peerRight}>
-                    {showRemoteTrigger ? (
-                      <button
-                        type="button"
-                        className={`lantern-btn small ${
-                          peer.drift === 'behind' && !peerUpdating
-                            ? 'primary'
-                            : ''
-                        }`}
-                        disabled={peerUpdating}
-                        data-testid={`linked-peer-update-${peer.name}`}
-                        onClick={() => void linked.triggerPeerUpdate(peer.name)}
-                      >
-                        {peerUpdating ? 'Updating…' : 'Update'}
-                      </button>
-                    ) : !peer.managedByOwner ? (
-                      <span
-                        className={styles.peerCollabNote}
-                        data-testid={`linked-peer-note-${peer.name}`}
-                      >
-                        {peer.kind === 'collaborator-vm'
-                          ? 'Managed on that machine'
-                          : 'Managed separately'}
-                      </span>
-                    ) : null}
-                  </div>
-                  {(peer.health ||
-                    peer.kind === 'collaborator-vm' ||
-                    peer.kind === 'hosted-guest') && (
-                    <MachineHealthDetails
-                      name={peer.name}
-                      health={peer.health}
-                      offline={!peer.online}
-                    />
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        </div>
-      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        )}
     </section>
   )
 }

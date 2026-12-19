@@ -625,6 +625,212 @@ describe('AicoReleasePanel', () => {
     expect(offRow).not.toHaveTextContent(/failed|late/i)
   })
 
+  it('shows peer update progress, completion detail, disabled states, and errors visibly', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let resolveUpdate!: (res: Response) => void
+    const pendingUpdate = new Promise<Response>((resolve) => {
+      resolveUpdate = resolve
+    })
+    let pollStep = 0
+    let failPeers = false
+    const base = makeLinkedPeers()
+    base.peers = [
+      {
+        ...base.peers[0]!,
+        name: 'collab-kasadis-gem',
+        hostname: 'collab-kasadis-gem.summitflow.dev',
+        kind: 'hosted-guest',
+        managedByOwner: true,
+        canRemoteUpdate: true,
+        drift: 'behind',
+      },
+      {
+        ...base.peers[0]!,
+        name: 'standby-busy',
+        hostname: 'standby-busy',
+        kind: 'standby',
+        managedByOwner: true,
+        canRemoteUpdate: true,
+        drift: 'deferred',
+        detail: 'Waiting for active sessions.',
+      },
+    ]
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') {
+          return Response.json(
+            makeGuestRelease({ state: 'Current', available: null }),
+          )
+        }
+        if (url === '/api/collab/releases/peers') {
+          if (failPeers) {
+            return Response.json(
+              { detail: 'Linked status unavailable.' },
+              { status: 503 },
+            )
+          }
+          pollStep += 1
+          if (pollStep === 1) return Response.json(base)
+          if (pollStep === 2) {
+            return Response.json({
+              ...base,
+              peers: [
+                {
+                  ...base.peers[0]!,
+                  canRemoteUpdate: false,
+                  activeOp: {
+                    id: 'rem-gem',
+                    startedAt: '2026-12-18T12:00:00Z',
+                    status: 'running',
+                    detail: 'Updating collab-kasadis-gem…',
+                  },
+                },
+                base.peers[1]!,
+              ],
+            })
+          }
+          return Response.json({
+            ...base,
+            peers: [
+              {
+                ...base.peers[0]!,
+                drift: 'current',
+                installedCommit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+                canRemoteUpdate: true,
+                activeOp: {
+                  id: 'rem-gem',
+                  startedAt: '2026-12-18T12:00:00Z',
+                  finishedAt: '2026-12-18T12:00:10Z',
+                  status: 'done',
+                  detail: 'collab-kasadis-gem now runs abcd1234.',
+                },
+              },
+              base.peers[1]!,
+            ],
+          })
+        }
+        if (
+          url === '/api/collab/releases/peers/collab-kasadis-gem/update' &&
+          init?.method === 'POST'
+        ) {
+          return pendingUpdate
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { rerender } = render(<AicoReleasePanel open refreshSignal={0} />)
+    const gemRow = await screen.findByTestId('linked-peer-collab-kasadis-gem')
+    expect(gemRow).toHaveTextContent('No project backup or sync report yet')
+
+    // Deferred peer keeps Update disabled with visible reason
+    const deferredRow = screen.getByTestId('linked-peer-standby-busy')
+    expect(
+      within(deferredRow).getByTestId('linked-peer-update-standby-busy'),
+    ).toBeDisabled()
+    expect(deferredRow).toHaveTextContent('Waiting for active sessions.')
+
+    // Starting update shows immediate busy feedback before POST settles
+    const updateBtn = within(gemRow).getByTestId(
+      'linked-peer-update-collab-kasadis-gem',
+    )
+    fireEvent.click(updateBtn)
+    expect(updateBtn).toBeDisabled()
+    expect(updateBtn).toHaveAttribute('aria-busy', 'true')
+    expect(updateBtn).toHaveTextContent('Updating…')
+    expect(
+      within(gemRow).getByTestId('linked-peer-op-collab-kasadis-gem'),
+    ).toHaveTextContent('Starting update…')
+
+    await act(async () => {
+      resolveUpdate(
+        Response.json(
+          {
+            id: 'rem-gem',
+            host: 'collab-kasadis-gem',
+            status: 'running',
+            detail: 'Updating collab-kasadis-gem…',
+          },
+          { status: 202 },
+        ),
+      )
+      await Promise.resolve()
+    })
+
+    // Running poll with canRemoteUpdate: false keeps Updating… button and status visible
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(
+      within(gemRow).getByTestId('linked-peer-update-collab-kasadis-gem'),
+    ).toBeDisabled()
+    expect(
+      within(gemRow).getByTestId('linked-peer-op-collab-kasadis-gem'),
+    ).toHaveTextContent('Updating collab-kasadis-gem…')
+
+    // Settled poll shows completion detail and disables Update when current
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(
+      within(gemRow).getByTestId('linked-peer-op-done-collab-kasadis-gem'),
+    ).toHaveTextContent('collab-kasadis-gem now runs abcd1234.')
+    expect(
+      within(gemRow).getByTestId('linked-peer-update-collab-kasadis-gem'),
+    ).toBeDisabled()
+
+    // Peer refresh error renders visibly with Try again
+    failPeers = true
+    rerender(<AicoReleasePanel open refreshSignal={1} />)
+    const listErr = await screen.findByTestId('linked-installs-error')
+    expect(listErr).toHaveTextContent('Linked status unavailable.')
+    expect(
+      within(listErr).getByRole('button', { name: 'Try again' }),
+    ).toBeVisible()
+  })
+
+  it('surfaces remote peer update failure with Retry recovery', async () => {
+    const base = makeLinkedPeers()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') {
+          return Response.json(
+            makeGuestRelease({ state: 'Current', available: null }),
+          )
+        }
+        if (url === '/api/collab/releases/peers') return Response.json(base)
+        if (
+          url === '/api/collab/releases/peers/aico/update' &&
+          init?.method === 'POST'
+        ) {
+          return Response.json(
+            { detail: 'Detached systemd user manager is unavailable' },
+            { status: 503 },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    render(<AicoReleasePanel open />)
+    const row = await screen.findByTestId('linked-peer-aico')
+    const btn = within(row).getByTestId('linked-peer-update-aico')
+    fireEvent.click(btn)
+
+    const err = await within(row).findByTestId('linked-peer-error-aico')
+    expect(err).toHaveAttribute('role', 'alert')
+    expect(err).toHaveTextContent(
+      'Detached systemd user manager is unavailable',
+    )
+    expect(btn).toBeEnabled()
+    expect(btn).toHaveTextContent('Retry')
+  })
+
   it('labels a linked guest using a local folder without suggesting a newer release is known', async () => {
     const linked = makeLinkedPeers()
     const guest = linked.peers.find((p) => p.name === 'collab-nate-mbp')!

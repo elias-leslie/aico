@@ -72,7 +72,7 @@ it('keeps project sync, staging, independent recovery, and tool discovery separa
   expect(screen.getByText('Stored locally')).toBeVisible()
   expect(screen.getByText('Unconfirmed')).toBeVisible()
   rerender(<MachineHealthDetails name="guest" />)
-  expect(screen.getByText('No backup or sync report yet')).toBeVisible()
+  expect(screen.getByText('No project backup or sync report yet')).toBeVisible()
 })
 
 it('shows the last checked schedule and oldest queued change without warning on sleeping machines', () => {

@@ -120,7 +120,9 @@ export function MachineHealthDetails({
   local?: boolean
 }) {
   if (!health)
-    return <p className={styles.missing}>No backup or sync report yet</p>
+    return (
+      <p className={styles.missing}>No project backup or sync report yet</p>
+    )
   const { release, projects } = health
   const title = summary(health, offline)
   return (
