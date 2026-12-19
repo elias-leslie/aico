@@ -11,6 +11,7 @@ import {
   PIN_REASON_MAX_LENGTH,
   peerDriftBadge,
   peerKindLabel,
+  peerUpdateState,
   peerVersionText,
   releaseStateBadge,
   sanitizePinReason,
@@ -753,30 +754,11 @@ export function AicoReleaseView({
               <ul className={styles.peerList} aria-label="Linked installs">
                 {linked.peers.map((peer) => {
                   const drift = peerDriftBadge(peer)
-                  const peerStarting = linked.busyHost === peer.name
-                  const peerRunning = peer.activeOp?.status === 'running'
-                  const peerUpdating = peerStarting || peerRunning
-                  const otherPeerStarting =
-                    linked.busyHost !== null && linked.busyHost !== peer.name
-                  const peerError = peerUpdating
-                    ? null
-                    : (linked.peerErrors[peer.name] ??
-                      (peer.activeOp?.status === 'failed'
-                        ? peer.activeOp.detail || 'Update didn’t finish.'
-                        : null))
-                  const disabledReason = peerUpdating
-                    ? null
-                    : otherPeerStarting
-                      ? 'Another update is starting.'
-                      : peer.drift === 'current'
-                        ? peer.localChannel
-                          ? 'Matches local folder.'
-                          : 'Up to date.'
-                        : peer.drift === 'ahead'
-                          ? 'Ahead of this machine.'
-                          : peer.drift === 'deferred'
-                            ? peer.detail || 'Waiting for active sessions.'
-                            : null
+                  const update = peerUpdateState(
+                    peer,
+                    linked.busyHost,
+                    linked.peerErrors[peer.name],
+                  )
                   const versionText = peerVersionText(peer)
                   const lastMode =
                     !peer.mode &&
@@ -785,20 +767,6 @@ export function AicoReleaseView({
                     peer.hostState !== 'identity_changed'
                       ? peer.health.release.mode
                       : null
-                  const showRemoteTrigger =
-                    peer.managedByOwner &&
-                    (peer.canRemoteUpdate || peerUpdating)
-                  const peerDone =
-                    !peerUpdating &&
-                    !peerError &&
-                    peer.activeOp?.status === 'done' &&
-                    peer.activeOp.detail
-                      ? peer.activeOp.detail
-                      : null
-                  const showDisabledNote =
-                    showRemoteTrigger &&
-                    Boolean(disabledReason) &&
-                    peer.drift !== 'current'
                   const noteId = `linked-peer-reason-${peer.name}`
                   return (
                     <li
@@ -825,14 +793,19 @@ export function AicoReleaseView({
                         </div>
                         <div className={styles.peerMeta}>
                           <span className={styles.mono}>{versionText}</span>
-                          {peer.mode && (
-                            <span>· {updateModeLabel[peer.mode]}</span>
-                          )}
-                          {lastMode && (
-                            <span>
-                              · Last reported mode · {updateModeLabel[lastMode]}
-                            </span>
-                          )}
+                          {peer.mode &&
+                            !(
+                              peer.managedByOwner && peer.mode === 'disabled'
+                            ) && <span>· {updateModeLabel[peer.mode]}</span>}
+                          {lastMode &&
+                            !(
+                              peer.managedByOwner && lastMode === 'disabled'
+                            ) && (
+                              <span>
+                                · Last reported mode ·{' '}
+                                {updateModeLabel[lastMode]}
+                              </span>
+                            )}
                           {peer.teamVersion !== null && (
                             <span>· rules v{peer.teamVersion}</span>
                           )}
@@ -840,12 +813,12 @@ export function AicoReleaseView({
                             <span>· {peer.pinReason}</span>
                           )}
                         </div>
-                        {showDisabledNote && (
+                        {update.show && update.reason && (
                           <p id={noteId} className={styles.peerNote}>
-                            {disabledReason}
+                            {update.reason}
                           </p>
                         )}
-                        {peerUpdating && (
+                        {update.updating && (
                           <p
                             className={styles.peerStatus}
                             role="status"
@@ -857,66 +830,63 @@ export function AicoReleaseView({
                               className={styles.opIcon}
                               aria-hidden="true"
                             />
-                            <span>
-                              {peerStarting && !peerRunning
-                                ? 'Starting update…'
-                                : peer.activeOp?.detail || 'Updating…'}
-                            </span>
+                            <span>{update.progress}</span>
                           </p>
                         )}
-                        {peerDone && (
+                        {update.done && (
                           <p
                             className={styles.peerDone}
                             role="status"
                             data-testid={`linked-peer-op-done-${peer.name}`}
                           >
-                            {peerDone}
+                            {update.done}
                           </p>
                         )}
-                        {peerError && (
+                        {update.error && (
                           <p
                             className={styles.peerError}
                             role="alert"
                             data-testid={`linked-peer-error-${peer.name}`}
                           >
-                            {peerError}
+                            {update.error}
                           </p>
                         )}
                       </div>
                       <div className={styles.peerRight}>
-                        {showRemoteTrigger ? (
+                        {update.show ? (
                           <button
                             type="button"
                             className={`lantern-btn small ${
                               peer.drift === 'behind' &&
-                              !peerUpdating &&
-                              !disabledReason
+                              !update.updating &&
+                              !update.reason
                                 ? 'primary'
                                 : ''
                             }`}
-                            disabled={peerUpdating || Boolean(disabledReason)}
-                            aria-busy={peerUpdating || undefined}
+                            disabled={update.updating || Boolean(update.reason)}
+                            aria-busy={update.updating || undefined}
                             aria-describedby={
-                              showDisabledNote ? noteId : undefined
+                              update.show && update.reason ? noteId : undefined
                             }
-                            title={disabledReason ?? undefined}
+                            title={
+                              update.reason ??
+                              (peer.drift === 'current'
+                                ? 'Check Team settings and update Tether on this machine.'
+                                : undefined)
+                            }
                             data-testid={`linked-peer-update-${peer.name}`}
                             onClick={() =>
                               void linked.triggerPeerUpdate(peer.name)
                             }
                           >
-                            {peerUpdating && (
+                            {update.updating && (
                               <RefreshCw
                                 size={12}
                                 className={styles.opIcon}
                                 aria-hidden="true"
                               />
                             )}
-                            {peerUpdating
-                              ? 'Updating…'
-                              : peerError && !disabledReason
-                                ? 'Retry'
-                                : 'Update'}
+                            {update.label}
                           </button>
                         ) : !peer.managedByOwner ? (
                           <span

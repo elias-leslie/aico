@@ -398,6 +398,46 @@ function folderBadge(): PeerDriftBadge {
   }
 }
 
+// The hub also delivers Team settings and Tether when Aico already matches.
+export function peerUpdateState(
+  peer: LinkedPeerRelease,
+  busyHost: string | null,
+  lastError?: string,
+) {
+  const op = peer.activeOp
+  const starting = busyHost === peer.name
+  const updating = starting || op?.status === 'running'
+  const error = updating
+    ? null
+    : (lastError ??
+      (op?.status === 'failed' ? op.detail || 'Update didn’t finish.' : null))
+  const progress =
+    starting && op?.status !== 'running'
+      ? 'Starting update…'
+      : op?.detail || 'Updating…'
+  const done = !updating && !error && op?.status === 'done' ? op.detail : null
+  let reason: string | undefined
+  if (!updating) {
+    if (busyHost) reason = 'Another update is starting.'
+    else if (peer.drift === 'ahead') reason = 'Ahead of this machine.'
+    else if (peer.drift === 'deferred')
+      reason = peer.detail || 'Waiting for active sessions.'
+  }
+  let label = 'Update'
+  if (updating) label = 'Updating…'
+  else if (error && !reason) label = 'Retry'
+  else if (peer.drift === 'current') label = 'Update tools'
+  return {
+    show: peer.managedByOwner && (peer.canRemoteUpdate || updating),
+    updating,
+    error,
+    progress,
+    done,
+    reason,
+    label,
+  }
+}
+
 export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
   const version = peerVersionText(peer)
   const teamNote =

@@ -52,10 +52,42 @@ const EMPTY_RELEASE_STATE: AicoReleaseStoreState = {
   opBusy: false,
 }
 
+// The sidebar, sheets and poll timer can all ask for the same status. A
+// slow reply stays valid across ticks, but never across a successful write.
+function releaseReads<T>(
+  read: (
+    fetchFn: typeof fetch,
+    isPoll: boolean,
+    current: () => boolean,
+  ) => Promise<T | null>,
+) {
+  let pending: { fetchFn: typeof fetch; result: Promise<T | null> } | undefined
+  function refresh(isPoll = false): Promise<T | null> {
+    const fetchFn = globalThis.fetch
+    if (typeof fetchFn !== 'function') return Promise.resolve(null)
+    if (pending?.fetchFn === fetchFn) return pending.result
+    const current = (): boolean => pending?.result === result
+    const result = read(fetchFn, isPoll, current).finally(() => {
+      if (current()) pending = undefined
+    })
+    pending = { fetchFn, result }
+    return result
+  }
+  return {
+    refresh,
+    invalidate() {
+      pending = undefined
+    },
+  }
+}
+
+const { refresh: refreshAicoRelease, invalidate: invalidateRelease } =
+  releaseReads(readAicoRelease)
+const { refresh: refreshLinkedPeers, invalidate: invalidatePeers } =
+  releaseReads(readLinkedPeers)
+
 let releaseState: AicoReleaseStoreState = EMPTY_RELEASE_STATE
-let releaseVersion = 0
 let releaseLoadedFetch: typeof fetch | null = null
-let releaseInFlightFetch: typeof fetch | null = null
 let releaseFailedFetch: typeof fetch | null = null
 let releaseFailedAt = 0
 let releasePollTimer: ReturnType<typeof setInterval> | null = null
@@ -108,12 +140,11 @@ function syncReleasePoll(): void {
   }
 }
 
-async function refreshAicoRelease(
-  isPoll = false,
+async function readAicoRelease(
+  fetchFn: typeof fetch,
+  isPoll: boolean,
+  current: () => boolean,
 ): Promise<AicoReleaseStatus | null> {
-  if (typeof globalThis.fetch !== 'function') return null
-  const fetchFn = globalThis.fetch
-  const version = ++releaseVersion
   const wasRunning = releaseState.status?.activeOp?.status === 'running'
   if (!isPoll) {
     setReleaseState({
@@ -123,7 +154,7 @@ async function refreshAicoRelease(
   }
   try {
     const next = await fetchAicoRelease()
-    if (version !== releaseVersion) return null
+    if (!current()) return null
     releaseLoadedFetch = fetchFn
     releaseFailedFetch = null
     setReleaseState({
@@ -144,7 +175,7 @@ async function refreshAicoRelease(
     }
     return next
   } catch (failure) {
-    if (version !== releaseVersion) return null
+    if (!current()) return null
     if (isUnavailableError(failure)) {
       releaseLoadedFetch = fetchFn
       releaseFailedFetch = null
@@ -189,7 +220,7 @@ async function refreshAicoRelease(
 function ensureReleaseLoaded(): void {
   if (typeof globalThis.fetch !== 'function') return
   const fetchFn = globalThis.fetch
-  if (releaseLoadedFetch === fetchFn || releaseInFlightFetch === fetchFn) {
+  if (releaseLoadedFetch === fetchFn && releaseState.unavailable) {
     syncReleasePoll()
     return
   }
@@ -199,14 +230,7 @@ function ensureReleaseLoaded(): void {
   ) {
     return
   }
-  releaseInFlightFetch = fetchFn
-  setReleaseState({
-    isLoading: releaseState.status === null,
-    unavailable: false,
-  })
-  void refreshAicoRelease(false).finally(() => {
-    if (releaseInFlightFetch === fetchFn) releaseInFlightFetch = null
-  })
+  void refreshAicoRelease()
 }
 
 export interface UseAicoReleaseResult {
@@ -262,7 +286,7 @@ export function useAicoRelease(enabled = true): UseAicoReleaseResult {
     setReleaseState({ modeBusy: true, actionError: null })
     try {
       const updated = await setAicoReleaseMode(mode, reason)
-      releaseVersion += 1
+      invalidateRelease()
       releaseLoadedFetch = globalThis.fetch
       setReleaseState({
         status: updated,
@@ -291,7 +315,7 @@ export function useAicoRelease(enabled = true): UseAicoReleaseResult {
       setReleaseState({ opBusy: true, actionError: null })
       try {
         const { op } = await triggerAicoReleaseOp(action, digest)
-        releaseVersion += 1
+        invalidateRelease()
         setReleaseState({
           opBusy: false,
           reconnecting: false,
@@ -366,13 +390,7 @@ const EMPTY_PEERS_STATE: LinkedPeersStoreState = {
 }
 
 let peersState: LinkedPeersStoreState = EMPTY_PEERS_STATE
-let peersVersion = 0
 let peersLoadedFetch: typeof fetch | null = null
-let peersReading: {
-  fetch: typeof fetch
-  version: number
-  result: Promise<LinkedPeersResponse | null>
-} | null = null
 let peersFailedFetch: typeof fetch | null = null
 let peersFailedAt = 0
 let peersPollTimer: ReturnType<typeof setInterval> | null = null
@@ -425,34 +443,17 @@ function syncPeersPoll(): void {
   }
 }
 
-function refreshLinkedPeers(
-  isPoll = false,
-): Promise<LinkedPeersResponse | null> {
-  if (typeof globalThis.fetch !== 'function') return Promise.resolve(null)
-  const fetchFn = globalThis.fetch
-  // Several surfaces can open together. Never let the polling interval
-  // invalidate every reply from a slower machine. A mutation bumps the version.
-  if (peersReading?.fetch === fetchFn && peersReading.version === peersVersion)
-    return peersReading.result
-  const version = ++peersVersion
-  const result = readLinkedPeers(fetchFn, version, isPoll).finally(() => {
-    if (peersReading?.version === version) peersReading = null
-  })
-  peersReading = { fetch: fetchFn, version, result }
-  return result
-}
-
 async function readLinkedPeers(
   fetchFn: typeof fetch,
-  version: number,
   isPoll: boolean,
+  current: () => boolean,
 ): Promise<LinkedPeersResponse | null> {
   if (!isPoll && peersState.local === null) {
     setPeersState({ isLoading: true })
   }
   try {
     const next = await fetchLinkedPeerReleases()
-    if (version !== peersVersion) return null
+    if (!current()) return null
     peersLoadedFetch = fetchFn
     peersFailedFetch = null
     setPeersState({
@@ -465,7 +466,7 @@ async function readLinkedPeers(
     syncPeersPoll()
     return next
   } catch (failure) {
-    if (version !== peersVersion) return null
+    if (!current()) return null
     if (isUnavailableError(failure)) {
       peersLoadedFetch = fetchFn
       peersFailedFetch = null
@@ -495,7 +496,7 @@ async function readLinkedPeers(
 function ensurePeersLoaded(): void {
   if (typeof globalThis.fetch !== 'function') return
   const fetchFn = globalThis.fetch
-  if (peersLoadedFetch === fetchFn) {
+  if (peersLoadedFetch === fetchFn && peersState.unavailable) {
     syncPeersPoll()
     return
   }
@@ -556,7 +557,7 @@ export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
     setPeersState({ busyHost: host, peerErrors: nextErrors })
     try {
       const res = await triggerOwnerPeerUpdate(host)
-      peersVersion += 1
+      invalidatePeers()
       const nowIso = new Date().toISOString()
       setPeersState({
         busyHost: null,
@@ -607,20 +608,18 @@ export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
 
 /** Reset cached release & linked-peer stores between unit tests. */
 export function resetAicoReleaseForTest(): void {
-  releaseVersion += 1
+  invalidateRelease()
   stopReleasePoll()
   releaseState = EMPTY_RELEASE_STATE
   releaseLoadedFetch = null
-  releaseInFlightFetch = null
   releaseFailedFetch = null
   releaseFailedAt = 0
   releaseEnabledCount = 0
 
-  peersVersion += 1
+  invalidatePeers()
   stopPeersPoll()
   peersState = EMPTY_PEERS_STATE
   peersLoadedFetch = null
-  peersReading = null
   peersFailedFetch = null
   peersFailedAt = 0
   peersEnabledCount = 0

@@ -15,6 +15,7 @@ import {
   type LinkedPeerRelease,
   peerDriftBadge,
   peerKindLabel,
+  peerUpdateState,
   peerVersionText,
   type ReleaseChipTone,
 } from '@/lib/api/aico-release'
@@ -589,16 +590,11 @@ export function CollaboratorsPage() {
             <Group title="Linked hubs" count={linkedHubs.length}>
               {linkedHubs.map((peer) => {
                 const drift = peerDriftBadge(peer)
-                const peerUpdating =
-                  peer.activeOp?.status === 'running' ||
-                  linked.busyHost === peer.name
-                const peerError =
-                  linked.peerErrors[peer.name] ??
-                  (peer.activeOp?.status === 'failed'
-                    ? peer.activeOp.detail || 'Update didn’t finish.'
-                    : null)
-                const showRemoteTrigger =
-                  peer.canRemoteUpdate && peer.managedByOwner
+                const update = peerUpdateState(
+                  peer,
+                  linked.busyHost,
+                  linked.peerErrors[peer.name],
+                )
                 const metaParts = [
                   peerKindLabel(peer.kind),
                   peerVersionText(peer),
@@ -623,23 +619,30 @@ export function CollaboratorsPage() {
                     chipTitle={drift.title}
                   >
                     {peer.detail && <Quiet>{peer.detail}</Quiet>}
-                    {peerError && <Notice failed>{peerError}</Notice>}
-                    {showRemoteTrigger ? (
+                    {update.updating && (
+                      <span role="status">{update.progress}</span>
+                    )}
+                    {update.done && <span role="status">{update.done}</span>}
+                    {update.error && <Notice failed>{update.error}</Notice>}
+                    {update.show ? (
                       <Actions>
                         <button
                           type="button"
                           className={`lantern-btn small ${
-                            peer.drift === 'behind' && !peerUpdating
+                            peer.drift === 'behind' &&
+                            !update.updating &&
+                            !update.reason
                               ? 'primary'
                               : ''
                           }`}
-                          disabled={peerUpdating}
+                          disabled={update.updating || Boolean(update.reason)}
+                          title={update.reason}
                           data-testid={`collab-peer-update-${peer.name}`}
                           onClick={() =>
                             void linked.triggerPeerUpdate(peer.name)
                           }
                         >
-                          {peerUpdating ? 'Updating…' : 'Update'}
+                          {update.label}
                         </button>
                       </Actions>
                     ) : !peer.managedByOwner ? (

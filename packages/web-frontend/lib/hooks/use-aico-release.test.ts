@@ -89,6 +89,44 @@ describe('useAicoRelease and useLinkedReleases', () => {
     expect(forbidden.current.loadError).toBeNull()
   })
 
+  it('accepts a slow local update result across multiple poll ticks and refreshes on reopen', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const op = {
+      id: 'local',
+      action: 'update' as const,
+      status: 'running' as const,
+      startedAt: new Date().toISOString(),
+    }
+    let finish!: (res: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve
+    })
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(makeStatus({ activeOp: op })))
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(Response.json(makeStatus({ state: 'Current' })))
+    vi.stubGlobal('fetch', fetch)
+    const { result, rerender } = renderHook((open) => useAicoRelease(open), {
+      initialProps: true,
+    })
+    await waitFor(() =>
+      expect(result.current.status?.activeOp?.status).toBe('running'),
+    )
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS * 3)
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      finish(Response.json(makeStatus({ activeOp: { ...op, status: 'done' } })))
+    })
+    expect(result.current.status?.activeOp?.status).toBe('done')
+    rerender(false)
+    rerender(true)
+    await waitFor(() => expect(result.current.status?.state).toBe('Current'))
+    expect(fetch).toHaveBeenCalledTimes(3)
+  })
+
   it('polls every 2.5s while activeOp is running, survives a web restart outage, and stops when settled', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     let pollStep = 0

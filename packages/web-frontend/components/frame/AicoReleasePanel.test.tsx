@@ -640,6 +640,7 @@ describe('AicoReleasePanel', () => {
         name: 'collab-kasadis-gem',
         hostname: 'collab-kasadis-gem.summitflow.dev',
         kind: 'hosted-guest',
+        mode: 'disabled',
         managedByOwner: true,
         canRemoteUpdate: true,
         drift: 'behind',
@@ -724,6 +725,7 @@ describe('AicoReleasePanel', () => {
 
     const { rerender } = render(<AicoReleasePanel open refreshSignal={0} />)
     const gemRow = await screen.findByTestId('linked-peer-collab-kasadis-gem')
+    expect(gemRow).not.toHaveTextContent('Updates disabled')
     expect(gemRow).toHaveTextContent('No project backup or sync report yet')
 
     // Deferred peer keeps Update disabled with visible reason
@@ -771,7 +773,7 @@ describe('AicoReleasePanel', () => {
       within(gemRow).getByTestId('linked-peer-op-collab-kasadis-gem'),
     ).toHaveTextContent('Updating collab-kasadis-gem…')
 
-    // Settled poll shows completion detail and disables Update when current
+    // A current build can still receive Team settings and Tether updates
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
     })
@@ -779,8 +781,8 @@ describe('AicoReleasePanel', () => {
       within(gemRow).getByTestId('linked-peer-op-done-collab-kasadis-gem'),
     ).toHaveTextContent('collab-kasadis-gem now runs abcd1234.')
     expect(
-      within(gemRow).getByTestId('linked-peer-update-collab-kasadis-gem'),
-    ).toBeDisabled()
+      within(gemRow).getByRole('button', { name: 'Update tools' }),
+    ).toBeEnabled()
 
     // Peer refresh error renders visibly with Try again
     failPeers = true

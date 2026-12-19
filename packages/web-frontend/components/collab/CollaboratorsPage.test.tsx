@@ -1285,6 +1285,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       ]),
     )
 
+    expect(await screen.findByText('Updating hosted guest…')).toBeVisible()
     const nateMeta = screen.getByTestId('collab-peer-release-collab-nate-mbp')
     expect(nateMeta).toHaveTextContent('Collaborator VM · Version unknown')
     fireEvent.click(nateMeta)
