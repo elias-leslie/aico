@@ -1404,8 +1404,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       }
       return { ...records.workSnapshot(id, user), hubSnapshot: true }
     }
-    if (call.op === 'requests') {
-      const { user, team } = dedicatedMember()
+    if (call.op === 'requests' && call.body === undefined) {
+      const { user, team } = reader()
       const project = registry.get(id)
       if (!team.canSend || !project) return { requests: [] }
       const requests = threadState(discussion(team, user, false)).personal(project.name)

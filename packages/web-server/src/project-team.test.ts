@@ -2615,6 +2615,20 @@ it('limits the project owner guest to shared reads and separately authorized Rev
   expect(await call('work-list')).toMatchObject({ hubSnapshot: true })
   expect(await call('threads')).toMatchObject({ canSend: false, canAskAgent: false, me: 'alex' })
   expect(await call('read')).toMatchObject({ synced: true, messages: [] })
+  const start = (member: string) =>
+    alpha.request(
+      { action: 'start', id: randomUUID(), requested: [member], text: 'Review this change?' },
+      editor,
+      200,
+      '/projects/app/team/threads',
+    )
+  const mine = await start('alex')
+  await start('ali')
+  expect(await call('requests')).toMatchObject({
+    requests: [{ threadId: mine.threadId, project: 'app' }],
+  })
+  await expect(call('requests', { project: 'other' })).rejects.toMatchObject({ status: 403 })
+  await expect(call('requests', {}, 'collab-elsewhere')).rejects.toMatchObject({ status: 403 })
   expect(await call('review-preview', review)).toBe('alex')
   await expect(call('review-preview', { ...review, actor: 'ali' })).rejects.toMatchObject({
     status: 403,
@@ -2628,6 +2642,7 @@ it('limits the project owner guest to shared reads and separately authorized Rev
     await expect(call(op, { body: { change: {} } })).rejects.toMatchObject({ status: 403 })
   }
   alpha.configure()
+  await expect(call('requests')).rejects.toMatchObject({ status: 403 })
   await expect(call('review-preview', review)).rejects.toMatchObject({ status: 403 })
   await expect(call('plan-list')).rejects.toMatchObject({ status: 403 })
 })
