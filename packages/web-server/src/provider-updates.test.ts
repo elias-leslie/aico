@@ -1127,7 +1127,7 @@ describe('provider-updates API and workflow', () => {
       error: 'npm ERR! EACCES',
     })
 
-    // Exit 0 + remote disconnect before verification remains skipped_off (preserving b594a6d7).
+    // The command already ran before disconnect. Do not claim it was skipped or verified.
     const gem = state.hosts.find((h) => h.name === 'kasadis-gem')
     if (gem) gem.state = 'connected'
     state.toolVersions['kasadis-gem'] = {
@@ -1159,7 +1159,10 @@ describe('provider-updates API and workflow', () => {
       { host: 'kasadis-gem', tool: 'codex' },
     ])
     await (await fetch(`${base}/api/provider-updates/log/${okDisconnectRun}?stream=1`)).text()
-    expect(service.getRunLog(okDisconnectRun)?.run.targets[0]?.outcome).toBe('skipped_off')
+    expect(service.getRunLog(okDisconnectRun)?.run).toMatchObject({
+      outcome: 'unverified',
+      targets: [{ outcome: 'unverified', afterVersion: null, error: null }],
+    })
 
     // #2: Explicit targets require fresh behind && canUpdate (prevents known-current retries).
     const runsBeforeRejects = ranArgvs.length

@@ -48,6 +48,8 @@ function outcomeLabel(outcome: UpdateTargetOutcome): string {
       return 'Unchanged'
     case 'failed':
       return 'Failed'
+    case 'unverified':
+      return 'Not verified'
     case 'skipped_off':
       return 'Off · skipped'
     case 'running':
@@ -91,6 +93,12 @@ export function UpdateConfirmSheet({
 }: UpdateConfirmSheetProps) {
   const behindTools = useMemo(() => behindToolsOf(status), [status])
   const offHosts = useMemo(() => offHostsOf(status), [status])
+  const disconnected =
+    lastRun?.targets.filter(
+      (target) =>
+        target.outcome === 'unverified' &&
+        offHosts.some((host) => host.host === target.host),
+    ) ?? []
   const unavailable =
     status?.hosts.filter(
       (host) => host.owned && host.online && host.versionsUnavailable,
@@ -288,6 +296,18 @@ export function UpdateConfirmSheet({
                 </div>
               )}
 
+              {!isRunning &&
+                !hasAttention &&
+                disconnected.map((target) => (
+                  <p
+                    key={targetKey(target.host, target.tool)}
+                    className={styles.quiet}
+                    role="status"
+                  >
+                    {target.name} update ran on {target.hostname}. Check the
+                    version after it reconnects.
+                  </p>
+                ))}
               {unavailable.map((host) => (
                 <p key={host.host} className={styles.quiet} role="status">
                   Couldn’t read tool versions on {host.hostname}. Check the
@@ -306,6 +326,7 @@ export function UpdateConfirmSheet({
               {behindTools.length === 0 &&
               !unverified.length &&
               !unavailable.length &&
+              !disconnected.length &&
               !error &&
               status &&
               !isRunning &&
@@ -408,9 +429,9 @@ export function UpdateConfirmSheet({
                 <details className={styles.skipped}>
                   <summary>
                     {offHosts.length}{' '}
-                    {offHosts.length === 1 ? 'machine' : 'machines'} skipped
+                    {offHosts.length === 1 ? 'machine' : 'machines'} unavailable
                   </summary>
-                  <ul className={styles.list} aria-label="Skipped machines">
+                  <ul className={styles.list} aria-label="Unavailable machines">
                     {offHosts.map((host) => (
                       <li
                         key={host.host}

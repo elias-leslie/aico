@@ -136,3 +136,41 @@ it('does not claim zero sessions when unreadable or offer a stale action after a
   )
   expect(screen.getByTestId('update-confirm-run')).toBeDisabled()
 })
+
+it('keeps disconnected installs distinct from failures, skipped and verified tools', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        activeRun: null,
+        lastRun: {
+          runId: 'r2',
+          status: 'done',
+          outcome: 'unverified',
+          targets: [
+            {
+              host: 'gem',
+              hostname: 'Gem',
+              name: 'Codex',
+              tool: 'codex',
+              outcome: 'unverified',
+            },
+          ],
+        },
+        hosts: [
+          {
+            host: 'gem',
+            hostname: 'Gem',
+            owned: true,
+            online: false,
+            tools: [],
+          },
+        ],
+      }),
+    ),
+  )
+  render(<Sheet />)
+  expect(await screen.findByText(/Codex update ran on Gem/)).toBeVisible()
+  expect(screen.queryByTestId('update-retry')).toBeNull()
+  expect(screen.queryByTestId('updates-all-current')).toBeNull()
+})

@@ -48,6 +48,7 @@ export type UpdateTargetOutcome =
   | 'updated'
   | 'unchanged'
   | 'failed'
+  | 'unverified'
   | 'skipped_off'
 
 export type UpdateRunOutcome =
@@ -55,6 +56,7 @@ export type UpdateRunOutcome =
   | 'updated'
   | 'unchanged'
   | 'failed'
+  | 'unverified'
   | 'skipped'
 
 export interface ProviderUpdateRunTarget {

@@ -120,9 +120,16 @@ export type UpdateTargetOutcome =
   | 'updated'
   | 'unchanged'
   | 'failed'
+  | 'unverified'
   | 'skipped_off'
 
-export type UpdateRunOutcome = 'running' | 'updated' | 'unchanged' | 'failed' | 'skipped'
+export type UpdateRunOutcome =
+  | 'running'
+  | 'updated'
+  | 'unchanged'
+  | 'failed'
+  | 'unverified'
+  | 'skipped'
 
 export interface ProviderUpdateRunTarget {
   host: string
@@ -1297,7 +1304,7 @@ class ProviderUpdatesService {
               (h) => h.name === hostEntry.host && isOwnedHost(h, policy) && h.state === 'connected',
             )
           ) {
-            target.outcome = 'skipped_off'
+            target.outcome = 'unverified'
             appendLog(`[${hostEntry.hostname}] disconnected before verification — ${target.name}`)
             emitProgress()
             continue
@@ -1329,6 +1336,8 @@ class ProviderUpdatesService {
       const outcomes = record.run.targets.map((t) => t.outcome)
       if (outcomes.includes('failed')) {
         finalOutcome = 'failed'
+      } else if (outcomes.includes('unverified')) {
+        finalOutcome = 'unverified'
       } else if (outcomes.every((outcome) => outcome === 'skipped_off')) {
         finalOutcome = 'skipped'
       } else if (outcomes.includes('unchanged') || !outcomes.includes('updated')) {
