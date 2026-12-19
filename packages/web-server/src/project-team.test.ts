@@ -2276,6 +2276,22 @@ it.each(['worker', 'collaborator'] as const)(
     expect(result.records).toHaveLength(1)
     expect(result.records[0]).toMatchObject({ kind: 'milestone', id: input.id })
     expect(result.records[0]).not.toHaveProperty('history')
+    expect(result.canEdit).toBe(true)
+    local.tool = 'shell'
+    const shell = await guest.request(undefined, localOwner, 200, plan)
+    expect(shell).toEqual({ ...result, canEdit: false })
+    if (hosted) {
+      expect(send).toHaveBeenLastCalledWith({ op: 'plan-list', project: 'app' })
+      configure(false)
+      await guest.request(undefined, localOwner, 403, plan)
+      configure(true)
+    }
+    await guest.request(input, localOwner, 403, plan, 'POST')
+    await write(403)
+    local.available = false
+    await guest.request(undefined, localOwner, 403, plan)
+    local.available = true
+    local.tool = remote.tool
     const update = { ...input, id: randomUUID() }
     expect((await guest.request(update, localOwner, 200, plan, 'POST')).records).toHaveLength(2)
     await guest.request({ ...input, kind: 'work' }, localOwner, 403, plan, 'POST')
@@ -2529,6 +2545,17 @@ it('uses the dedicated work snapshot for hosted tools, requiring proof for an ag
   ])
 })
 
+it('uses the dedicated Plan for a hosted CLI without substituting it for an unverified session or browser', async () => {
+  const send = vi.fn(async () => ({ enabled: true, canEdit: false, records: [] }))
+  const guest = await fixture('collab-app').hub('alpha', { guestClient: { hosted: true, send } })
+  guest.local()
+  const path = '/projects/app/records'
+  expect(await guest.request(undefined, localOwner, 200, path)).toMatchObject({ enabled: true })
+  await guest.request(undefined, localOwner, 403, path + '?session=aaaabbbb')
+  expect(await guest.request(undefined, owner, 200, path)).toMatchObject({ enabled: false })
+  expect(send.mock.calls).toEqual([[{ op: 'plan-list', project: 'app' }]])
+})
+
 it('binds shared Review to the dedicated editor or named editor device and rechecks revocation', async () => {
   const { hub, devices } = fixture()
   const project = { id: 'app', name: 'App', root_path: '/project' }
@@ -2585,6 +2612,11 @@ it('reads shared discussions as the current dedicated worker member and refuses 
   expect(await read(peer.name, 'threads')).toMatchObject({ threads: [] })
   expect(await read(peer.name, 'requests')).toEqual({ requests: [] })
   await expect(read('collab-other', 'requests')).rejects.toMatchObject({ status: 403 })
+  await expect(read('collab-other', 'plan-list')).rejects.toMatchObject({ status: 403 })
+  await expect(read(peer.name, 'plan-list', 'other')).rejects.toMatchObject({ status: 403 })
+  await expect(
+    alpha.team.guestTeam(peer.name, 'collaborator', { op: 'plan-list', project: 'app' }),
+  ).rejects.toMatchObject({ status: 403 })
   expect(await read(peer.name, 'work-list')).toMatchObject({
     hubSnapshot: true,
     enabled: true,

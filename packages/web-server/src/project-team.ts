@@ -1050,6 +1050,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return session
   }
 
+  function readPlan(project: string, user: RequestUser) {
+    return { ...records.guestPlan(project, user), canEdit: false }
+  }
+
   // Choose one signing authority before any write. An independent editor VM
   // signs with its own device and syncs normally even when the hub is offline.
   type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread'
@@ -1059,7 +1063,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const id = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
     if (!client.hosted && store.sessionOwner(id, true)) return
     const project = ctx.params.id
-    return proveGuest(ctx, id).then(async (session) => {
+    const read = op === 'agent-plan' && ctx.req.method === 'GET'
+    return proveGuest(ctx, id, read ? project : undefined).then(async (session) => {
+      if (read && session.tool === 'shell') {
+        if (client.hosted) return client.send({ op: 'plan-list', project })
+        if (!ctx.user || store.sessionOwner(id, true)) throw denied()
+        return readPlan(project, ctx.user)
+      }
       const generation = session.generation
       if (client.hosted) return client.send({ op, project, body, generation })
       const user = ctx.user
@@ -1367,6 +1377,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw new HttpError(503, 'Review delivery unavailable.')
       }
     }
+    if (call.op === 'plan-list') return readPlan(id, dedicatedMember().user)
     if (call.op === 'work-list' || call.op === 'work-check') {
       let { user } = dedicatedMember()
       if (call.op === 'work-check') {
@@ -1506,11 +1517,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   async function sessionUser(ctx: RequestContext, project: string) {
     return (await posting(ctx, project, ctx.query.get('session') ?? '')).user
   }
-  records.onSessionUser(sessionUser, (ctx, change) =>
-    ctx.query.has('session')
-      ? guestAgent(ctx, 'agent-plan', { session: ctx.query.get('session'), change })
-      : undefined,
-  )
+  records.onSessionUser(sessionUser, (ctx, change) => {
+    if (ctx.query.has('session'))
+      return guestAgent(ctx, 'agent-plan', { session: ctx.query.get('session'), change })
+    if (ctx.req.method === 'GET' && deps.guestClient?.hosted && localTool(ctx))
+      return deps.guestClient.send({ op: 'plan-list', project: ctx.params.id })
+  })
 
   async function askAgent(
     ctx: RequestContext,

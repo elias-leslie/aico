@@ -17,7 +17,7 @@ import { HttpError } from './tether'
 export type GuestCall =
   | ReviewRequest
   | {
-      op: 'read' | 'threads' | 'requests' | 'work-list' | 'work-check'
+      op: 'read' | 'threads' | 'requests' | 'work-list' | 'work-check' | 'plan-list'
       project: string
       query?: string
     }
