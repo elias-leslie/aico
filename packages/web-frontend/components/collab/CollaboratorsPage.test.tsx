@@ -957,6 +957,8 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(screen.getByText(/No sessions shared with you yet/)).toBeVisible()
     fireEvent.click(screen.getByText('Connect my computer'))
     expect(screen.getByText(/keeps session access separate/)).toBeVisible()
+    expect(screen.getByLabelText('Device name')).toHaveValue('collab-nate-mbp')
+    expect(screen.getByLabelText('Device name')).toHaveAttribute('readonly')
     // Changing dropdown locally to 'host' must NOT show Download button until saved!
     expect(
       screen.queryByRole('link', { name: /Download join bundle/i }),
@@ -980,6 +982,11 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       screen.getByText(/Use Setup Assist to connect your VM/i),
     ).toBeVisible()
     expect(screen.queryByText(/until the tunnel is configured/i)).toBeNull()
+    fireEvent.change(screen.getByLabelText('VM / environment setup'), {
+      target: { value: 'existing_vm' },
+    })
+    expect(screen.queryByText(/Copy setup command/i)).toBeNull()
+    expect(screen.queryByText(/using Lima/i)).toBeNull()
 
     // Revoked notice
     cleanup()

@@ -109,6 +109,7 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
       setManualCommand(res.manualCommand)
       setBundleUrl(res.bundleUrl)
       setBundleFilename(res.bundleFilename)
+      setDeviceSlug(res.invite.enrolledDevice ?? res.invite.deviceSlug ?? '')
       setDetail((prev) => (prev ? { ...prev, invite: res.invite } : prev))
       setMessage('Setup instructions are ready.')
     } catch (err) {
@@ -160,6 +161,9 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
   }
 
   const { invite, hub, projects } = detail
+  const assignedDevice =
+    invite.enrolledDevice ??
+    (invite.domainMode === 'host' ? invite.deviceSlug : null)
   const canPair =
     invite.domainMode === 'custom' &&
     hub.name.startsWith('collab-') &&
@@ -299,7 +303,13 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
               Mac VM, start in an Aico checkout on the Mac. The setup script
               copies the files into Ubuntu.
             </Quiet>
-            <Form onSubmit={(e) => void handleGenerate(e)}>
+            <Form
+              onChange={() => {
+                setAgentPrompt(null)
+                setMessage('')
+              }}
+              onSubmit={(e) => void handleGenerate(e)}
+            >
               <label>
                 <span>Your display name</span>
                 <input
@@ -344,7 +354,10 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                 <span>Device name</span>
                 <input
                   type="text"
-                  value={deviceSlug}
+                  value={
+                    assignedDevice ? `collab-${assignedDevice}` : deviceSlug
+                  }
+                  readOnly={Boolean(assignedDevice)}
                   placeholder="nate-mbp"
                   onChange={(e) => setDeviceSlug(e.target.value)}
                 />

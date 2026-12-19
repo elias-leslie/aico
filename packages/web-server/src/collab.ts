@@ -359,6 +359,16 @@ function toInviteView(
   }
 }
 
+function assignedDevice(row: CollabInviteRow) {
+  return row.enrolled_device ?? (row.domain_mode === 'host' ? row.device_slug : null)
+}
+
+function joinCommand(os: OnboardingOs, vmMode: OnboardingVmMode, deviceSlug: string) {
+  const existing =
+    os === 'macos' && vmMode === 'existing_vm' ? ` --existing-vm collab-${deviceSlug}` : ''
+  return `./scripts/collab-join.sh${existing} --bundle ~/Downloads/aico-join-${deviceSlug}.json`
+}
+
 /** Build a tailored, copy-paste-ready setup prompt for the collaborator's own coding agent. */
 function buildAgentSetupPrompt(input: {
   invite: CollabInviteView
@@ -372,8 +382,6 @@ function buildAgentSetupPrompt(input: {
   domainMode: 'host' | 'custom'
   customDomain: string | null
   projects: { id: string; name: string; repoUrl?: string | null }[]
-  bundleFilename: string
-  bundleAvailable: boolean
 }): string {
   const peerName = `collab-${input.deviceSlug}`
   const osLabel = input.os === 'macos' ? 'macOS' : input.os === 'windows' ? 'Windows' : 'Linux'
@@ -382,7 +390,7 @@ function buildAgentSetupPrompt(input: {
   const vmPlan =
     input.os === 'macos'
       ? input.vmMode === 'existing_vm'
-        ? `Use my existing Linux VM on macOS (ask me which VM/SSH host if not obvious), verify Ubuntu/Debian with systemd + Node 22 + tmux, and keep my macOS home directory unmounted/isolated.`
+        ? `Confirm the existing Lima VM "${peerName}" is running and isolated from the Mac home directory. Leave the Mac dashboard and port settings unchanged.`
         : `Check for Git, Node 22+ and Lima on the Mac (brew install lima node). The join script creates the isolated Ubuntu VM "${peerName}" with no host mounts or SSH agent forwarding.`
       : input.os === 'windows'
         ? input.vmMode === 'existing_vm'
@@ -405,8 +413,8 @@ function buildAgentSetupPrompt(input: {
     return [
       `Prepare "${peerName}" for the shared workspace at ${input.hubUrl}.`,
       vmPlan,
-      `Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. The bundle installs Aico locally. Keep existing VMs, sessions and credentials separate.`,
-      `Run ./scripts/collab-join.sh --bundle ~/Downloads/${input.bundleFilename} from the checkout only for a fresh install. For a running guest, confirm its name and use the existing VM instructions in Setup Assist.`,
+      `Use the agreed Aico checkout ${input.os === 'macos' ? 'on the Mac, outside the VM' : 'inside Linux'}. Keep other VMs, sessions and credentials separate.`,
+      `Run ${joinCommand(input.os, input.vmMode, input.deviceSlug)} from the checkout to install Aico locally.`,
       'Keep the guest on loopback. Use Setup Assist to verify the guest identity and connect it to the shared site. Do not create a separate site or copy personal logins.',
       'Check these shared projects after enrollment.',
       projectLines,
@@ -419,7 +427,7 @@ function buildAgentSetupPrompt(input: {
     ``,
     `Steps to complete:`,
     `1. VM / host prep: ${vmPlan}`,
-    `2. Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. ${input.bundleAvailable ? 'Run scripts/collab-join.sh from the repository root with the saved bundle.' : 'Follow the manual setup. Do not run scripts/collab-join.sh without a join bundle.'}`,
+    `2. Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. Follow the manual setup. Do not run scripts/collab-join.sh without a join bundle.`,
     `3. Use manual setup for my own domain (${input.customDomain || 'confirm the domain'}), tunnel and Cloudflare Access audience. Do not print credentials.`,
     `4. Register these shared projects in Aico (aico projects register ...):`,
     projectLines,
@@ -1600,8 +1608,6 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
               domainMode: invite.domainMode,
               customDomain: invite.customDomain,
               projects: grantedProjects,
-              bundleFilename,
-              bundleAvailable: invite.domainMode === 'host',
             })
           : null
 
@@ -1619,7 +1625,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         bundleFilename,
         bundleUrl: `/api/invites/${encodeURIComponent(invite.id)}/bundle`,
         agentPrompt,
-        manualCommand: `./scripts/collab-join.sh --bundle ~/Downloads/${bundleFilename}`,
+        manualCommand: joinCommand(os, vmMode, deviceSlug),
       }
     },
     { collaborator: true },
@@ -1650,22 +1656,20 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(422, 'vmMode must be fresh_vm, existing_vm, or direct')
       }
       const vmMode: OnboardingVmMode = rawVmMode
+      const assigned = assignedDevice(row)
       const rawDevice =
-        optionalString(body, 'deviceSlug', { max: 40 }) ?? row.device_slug ?? row.name
-      const requestedSlug = suggestDeviceSlug(nextName, rawDevice)
-      requirePeerName(requestedSlug)
+        optionalString(body, 'deviceSlug', { max: 40 }) ?? assigned ?? row.device_slug ?? row.name
+      const deviceSlug = suggestDeviceSlug(nextName, rawDevice)
+      requirePeerName(deviceSlug)
       const rawDomainMode = optionalString(body, 'domainMode') ?? row.domain_mode
       if (rawDomainMode !== 'host' && rawDomainMode !== 'custom') {
         throw new HttpError(422, 'domainMode must be "host" or "custom"')
       }
       const domainMode: 'host' | 'custom' = rawDomainMode
-      // A repeated setup keeps the machine selected by the inviter.
-      const deviceSlug = domainMode === 'host' && row.device_slug ? row.device_slug : requestedSlug
-      if (deviceSlug !== requestedSlug) requirePeerName(deviceSlug)
-      if (row.status === 'paired' && row.enrolled_device !== deviceSlug) {
+      if (assigned && deviceSlug !== assigned) {
         throw new HttpError(
           409,
-          'This device is paired. Use a new invitation for a different device.',
+          `This invite is for collab-${assigned}. Use a new invite for a different VM.`,
         )
       }
       const customDomain =
@@ -1744,8 +1748,6 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
             domainMode,
             customDomain,
             projects: grantedProjects,
-            bundleFilename,
-            bundleAvailable: domainMode === 'host',
           })
 
       return {
@@ -1753,7 +1755,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         bundleFilename,
         bundleUrl: `/api/invites/${encodeURIComponent(invite.id)}/bundle`,
         agentPrompt,
-        manualCommand: `./scripts/collab-join.sh --bundle ~/Downloads/${bundleFilename}`,
+        manualCommand: joinCommand(os, vmMode, deviceSlug),
       }
     },
     { collaborator: true },
@@ -1911,6 +1913,9 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         }
       }
       requirePeerName(decoded.deviceSlug)
+      const assigned = assignedDevice(row)
+      if (assigned && decoded.deviceSlug !== assigned)
+        throw new HttpError(409, `This invite is for collab-${assigned}. Check the VM name.`)
 
       const updated = store.updateCollabInvite(
         row.id,

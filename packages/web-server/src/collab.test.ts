@@ -677,14 +677,33 @@ describe('Collab invites, permissions & peer onboarding', () => {
     })
     expect(hubHijack.status).toBe(409)
 
-    // Repeating /setup with a different slug keeps owner-provisioned slug locked without spawning extra tunnels.
+    // Reject a different VM instead of silently returning a bundle for the first one.
+    for (const [action, fields] of [
+      ['setup', { domainMode: 'host' }],
+      ['setup', { domainMode: 'custom', customDomain: 'nate.example.com' }],
+      ['enroll', { publicKey: NATE_PUBKEY, dial: true }],
+    ] as const) {
+      const mismatch = await req(`/api/invites/${created.invite.id}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({ deviceSlug: 'other-box', ...fields }),
+      })
+      expect(mismatch.status).toBe(409)
+      expect(await mismatch.text()).toContain('collab-nate-box')
+    }
     const setupRes = await req(`/api/invites/${created.invite.id}/setup`, {
       method: 'POST',
-      body: JSON.stringify({ deviceSlug: 'spam-new-tunnel', domainMode: 'host' }),
+      body: JSON.stringify({ os: 'macos', vmMode: 'existing_vm', domainMode: 'host' }),
     })
     expect(setupRes.status).toBe(200)
-    const setup = (await setupRes.json()) as { invite: { deviceSlug: string } }
-    expect(setup.invite.deviceSlug).toBe('nate-box')
+    const command =
+      './scripts/collab-join.sh --existing-vm collab-nate-box --bundle ~/Downloads/aico-join-nate-box.json'
+    for (const response of [setupRes, await req(`/api/invites/${created.invite.id}`)]) {
+      expect(await response.json()).toMatchObject({
+        invite: { deviceSlug: 'nate-box' },
+        manualCommand: command,
+        agentPrompt: expect.stringContaining(command),
+      })
+    }
 
     // Enroll + approve, then attempting to re-enroll after paired returns 409.
     const enroll1 = await req(`/api/invites/${created.invite.id}/enroll`, {

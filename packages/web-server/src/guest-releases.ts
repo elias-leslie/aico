@@ -22,7 +22,7 @@ const actions = ['check', 'update', 'install-when-idle', 'cancel-install'] as co
 type Action = (typeof actions)[number]
 type Invite = Pick<
   CollabInviteRow,
-  'status' | 'email' | 'enrolled_device' | 'domain_mode' | 'peer_hostname'
+  'status' | 'email' | 'device_slug' | 'enrolled_device' | 'domain_mode' | 'peer_hostname'
 >
 type Guest = { host: string; ownerHash: string; action?: Action; digest?: string }
 type Dependencies = {
@@ -264,8 +264,8 @@ export function registerGuestReleases(router: Router, d: Dependencies) {
     const dedicated = d.dedicatedHosts()
     const grants = live.user.permissions.hosts
     // A managed VM can use a separate Fleet link without web-sync pairing.
-    // A setup form can change a slug, so it must never choose between hosts
-    // or claim a dedicated fallback. Only the hub owner grants the explicit scope.
+    // Shared-site invites use the selected device name. Preserve the hostname
+    // check for older invites. Neither may choose between hosts or claim a fallback.
     const personal = !Array.isArray(grants)
       ? []
       : grants.filter(
@@ -284,7 +284,9 @@ export function registerGuestReleases(router: Router, d: Dependencies) {
         (personal.length !== 1 ||
           personal[0] !== host ||
           invite.domain_mode !== 'host' ||
-          invite.peer_hostname?.toLowerCase().split('.')[0] !== host)
+          (invite.peer_hostname === null
+            ? invite.device_slug !== invite.enrolled_device
+            : invite.peer_hostname.toLowerCase().split('.')[0] !== host))
       )
         continue
       if (

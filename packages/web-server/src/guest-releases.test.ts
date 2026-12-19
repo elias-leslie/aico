@@ -48,6 +48,7 @@ describe('Own guest release controls', () => {
   const roster = vi.fn(async () => ({ machineFingerprint: 'b'.repeat(64), items: [machine] }))
   const run = vi.fn<NonNullable<Parameters<typeof registerGuestReleases>[1]['run']>>()
   const invite = () => ({
+    device_slug: 'mac',
     enrolled_device: 'mac',
     email,
     domain_mode: 'host' as const,
@@ -110,6 +111,28 @@ describe('Own guest release controls', () => {
     viewer = account()
     viewer.role = 'owner'
     expect((await get()).status).toBe(403)
+    expect(run).not.toHaveBeenCalled()
+  })
+  it('lists and checks the single granted VM on the shared site without a personal hostname', async () => {
+    enrolled.peer_hostname = null
+    expect(await (await get(base)).json()).toEqual({ hosts: [host] })
+    run.mockResolvedValueOnce({ status: 202, data: { op: { action: 'check' } } })
+    expect((await post('check', {})).status).toBe(200)
+    expect(run.mock.calls[0][0]).toMatchObject({
+      host,
+      action: 'check',
+      ownerHash: createHash('sha256').update(email).digest('hex'),
+    })
+  })
+  it.each([
+    { peer_hostname: null, device_slug: null },
+    { peer_hostname: null, device_slug: 'other' },
+    { peer_hostname: 'collab-other.example.test', device_slug: 'mac' },
+  ])('rejects a missing or mismatched setup location %o', async (fields) => {
+    Object.assign(enrolled, fields)
+    expect(await (await get(base)).json()).toEqual({ hosts: [] })
+    expect((await post('check', {})).status).toBe(403)
+    expect(roster).not.toHaveBeenCalled()
     expect(run).not.toHaveBeenCalled()
   })
   it('does not let setup select between hosts, claim a fallback, or rely on wildcard access', async () => {
