@@ -122,7 +122,7 @@ export interface LinkedPeerOp {
   id: string
   startedAt: string
   finishedAt?: string
-  status: 'running' | 'done' | 'failed'
+  status: 'running' | 'done' | 'failed' | 'skipped'
   detail?: string
 }
 
@@ -799,7 +799,11 @@ function readPeerOp(home: string, host: string): LinkedPeerOp | null {
     const id = text(parsed.id)
     const startedAt = text(parsed.startedAt)
     const status = text(parsed.status)
-    if (!id || !startedAt || (status !== 'running' && status !== 'done' && status !== 'failed')) {
+    if (
+      !id ||
+      !startedAt ||
+      (status !== 'running' && status !== 'done' && status !== 'failed' && status !== 'skipped')
+    ) {
       return null
     }
     const finished = Date.parse(text(parsed.finishedAt) ?? '')

@@ -869,6 +869,12 @@ describe('AicoReleasePanel', () => {
     Object.assign(linked.peers[0]!, {
       installedSequence: null,
       drift: 'different',
+      activeOp: {
+        id: 'p1',
+        startedAt: '2026-12-16T12:00:00Z',
+        status: 'skipped',
+        detail: 'A deploy is running.',
+      },
     })
     Object.assign(linked.peers.find((p) => p.kind === 'worker')!, {
       online: true,
@@ -890,6 +896,9 @@ describe('AicoReleasePanel', () => {
     render(<AicoReleasePanel open />)
     const row = within(await screen.findByTestId('linked-peer-aico'))
     expect(row.getByText('Out of sync')).toBeVisible()
+    fireEvent.click(row.getByText('Details'))
+    expect(row.getByText(/Update skipped/)).toBeVisible()
+    expect(row.queryByText(/Update complete/)).toBeNull()
     expect(row.getByText(/Build 11112222/)).toBeVisible()
     expect(row.getByText(/Installs hub build abcd1234/)).toBeVisible()
     expect(row.getByRole('button', { name: 'Sync with hub' })).toBeEnabled()

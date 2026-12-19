@@ -960,13 +960,14 @@ function LinkedMachine({
             <span>Last release check · {localTime(peer.checkedAt)}</span>
           )}
           {peer.detail && <span>{peer.detail}</span>}
-          {op?.status === 'done' && op.detail && (
+          {(op?.status === 'done' || op?.status === 'skipped') && op.detail && (
             <p
               className={styles.peerNote}
               data-testid={`linked-peer-op-done-${peer.name}`}
             >
-              Last update{op.finishedAt ? ` · ${localTime(op.finishedAt)}` : ''}{' '}
-              — {op.detail}
+              {op.status === 'skipped' ? 'Update skipped' : 'Last update'}
+              {op.finishedAt ? ` · ${localTime(op.finishedAt)}` : ''} —{' '}
+              {op.detail}
             </p>
           )}
           {maintenance && action && (

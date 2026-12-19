@@ -396,6 +396,7 @@ set -eu
 if [ "$1 $2" = "fleet push-update" ]; then
   echo "push:$3" >> "${log}"
   echo "Tether up to date"
+  echo
   exit 0
 fi
 [ "$1 $2 $3 $4" = "fleet exec ${socket} --" ] || exit 90
@@ -417,10 +418,11 @@ exit 91
     { mode: 0o755 },
   )
 
-  const runCollab = (extraEnv: Record<string, string> = {}) =>
+  const runCollab = (extraEnv: Record<string, string> = {}, busy = false) =>
     spawnSync(
-      'bash',
+      busy ? 'flock' : 'bash',
       [
+        ...(busy ? [join(releases, '.peer-collab-kasadis-gem.flock'), 'bash'] : []),
         join(workDir, 'peer-release.sh'),
         '--collab-build',
         'collab-kasadis-gem',
@@ -445,10 +447,17 @@ exit 91
       },
     )
 
+  const busy = runCollab({}, true)
+  expect(busy.status, busy.stderr).toBe(0)
+  expect(busy.stdout).toContain('already running on collab-kasadis-gem')
+  expect(JSON.parse(readFileSync(opFile, 'utf8')).status).toBe('skipped')
+  expect(existsSync(log)).toBe(false)
+
   // 1. Powered off / away guest exits 0 calmly.
   const away = runCollab({ AWAY: '1' })
   expect(away.status, away.stderr).toBe(0)
   expect(away.stdout).toContain("collab-kasadis-gem isn't answering")
+  expect(JSON.parse(readFileSync(opFile, 'utf8')).status).toBe('skipped')
   expect(existsSync(log)).toBe(false)
 
   // 2. Online unpinned guest deploys via deploy-remote.sh --fleet-socket --collab-build (no SSH, no peer-tools) and records opFile.
@@ -466,7 +475,11 @@ exit 91
   expect(calls).not.toContain('ssh-forbidden')
   expect(calls).not.toContain('tools:')
   const opDoc = JSON.parse(readFileSync(opFile, 'utf8'))
-  expect(opDoc).toMatchObject({ id: 'peer-op-1', status: 'done' })
+  expect(opDoc).toMatchObject({
+    id: 'peer-op-1',
+    status: 'done',
+    detail: expect.stringContaining('Tether up to date'),
+  })
 })
 
 it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json in portable builds', () => {

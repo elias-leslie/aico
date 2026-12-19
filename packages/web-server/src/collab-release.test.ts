@@ -754,6 +754,17 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
   const finished = Date.now() + 1000
   writeFileSync(
     opPath,
+    JSON.stringify({ ...running, status: 'skipped', finishedAt: new Date(finished).toISOString() }),
+  )
+  expect(
+    listLinkedPeerReleases(localStatus, opts).peers.find((p) => p.name === 'aico'),
+  ).toMatchObject({
+    activeOp: { status: 'skipped' },
+    canRemoteUpdate: true,
+    drift: 'different',
+  })
+  writeFileSync(
+    opPath,
     JSON.stringify({ ...running, status: 'done', finishedAt: new Date(finished).toISOString() }),
   )
   const standby = () =>

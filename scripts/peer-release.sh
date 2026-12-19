@@ -83,6 +83,8 @@ if [ "$COLLAB_BUILD" = 1 ] && [ -z "$FLEET_SOCKET" ]; then
   FLEET_SOCKET="${AICO_FLEET_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/aico/fleet/$MACHINE/exec.sock}"
 fi
 
+# Scheduled skips are healthy exits, but are never installation receipts.
+OP_STATUS=skipped
 OP_LAST_MSG=""
 say_exit() {
   OP_LAST_MSG="$1"
@@ -96,7 +98,7 @@ on_exit() {
   local code=$?
   [ -z "$COLLAB_TMP" ] || rm -rf "$COLLAB_TMP"
   if [ -n "$OP_FILE" ]; then
-    python3 - "$OP_FILE" "$MACHINE" "$code" "$OP_LAST_MSG" <<'PY' || true
+    python3 - "$OP_FILE" "$MACHINE" "$code" "$OP_LAST_MSG" "$OP_STATUS" <<'PY' || true
 import datetime, json, os, re, sys, tempfile
 from pathlib import Path
 raw_path, machine, code_str, msg = sys.argv[1:5]
@@ -124,7 +126,7 @@ record = {
     "id": existing.get("id") if isinstance(existing.get("id"), str) else machine,
     "startedAt": existing.get("startedAt") if isinstance(existing.get("startedAt"), str) else now,
     "finishedAt": now,
-    "status": "done" if code == 0 else "failed",
+    "status": sys.argv[5] if code == 0 else "failed",
     "detail": clean,
 }
 target.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +147,10 @@ exec 9>>"$RELEASES/.deploy.flock"
 flock -s -n 9 || {
   say_exit "A deploy is running here; the next run sends its release to $MACHINE." 0
 }
+
+# The scheduled job and the button stage to the same per-peer directory.
+exec 8>>"$RELEASES/.peer-${MACHINE//\//_}.flock"
+flock -n 8 || say_exit "An update is already running on $MACHINE." 0
 
 want="$(tr -d '[:space:]' <"$RELEASES/.accepted" 2>/dev/null || true)"
 if [ -z "$want" ]; then
@@ -552,15 +558,17 @@ if [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
   fi
 fi
 
-tether="$("$TETHER" fleet push-update "$MACHINE" "$TETHER_LIB" 2>&1 | tail -n 1)" || {
+tether="$("$TETHER" fleet push-update "$MACHINE" "$TETHER_LIB" 2>&1 | awk 'NF { last = $0 } END { print last }')" || {
   stop_if_away
   say_exit "$MACHINE $release, but its Tether update failed: $tether" 1
 }
 if [ "$COLLAB_BUILD" = 1 ]; then
+  OP_STATUS=done
   say_exit "$MACHINE $release. Tether: ${tether:-sent}." 0
 fi
-tools="$("$HERE/peer-tools.sh" "$HOST" 2>&1 | tail -n 1)" || {
+tools="$("$HERE/peer-tools.sh" "$HOST" 2>&1 | awk 'NF { last = $0 } END { print last }')" || {
   stop_if_away
   say_exit "$MACHINE $release. Tether: ${tether:-sent}. Peer tools failed: $tools" 1
 }
+OP_STATUS=done
 say_exit "$MACHINE $release. Tether: ${tether:-sent}. ${tools#"$HOST "}" 0
