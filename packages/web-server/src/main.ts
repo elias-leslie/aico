@@ -859,7 +859,9 @@ function serve(): void {
     app.stop()
     notify.stop()
     sync.stop()
-    server.close(() => {
+    const notices = coordination.shutdown()
+    server.close(async () => {
+      await notices
       store.close()
       notes.close()
       status.close()

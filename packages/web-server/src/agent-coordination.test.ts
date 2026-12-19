@@ -65,7 +65,7 @@ async function fixture(guest?: GuestTeamClient) {
     ],
     dedicatedHosts: { [host]: 'guest@example.test' },
   })
-  const requests = vi.fn(async (_method: string, path: string) => {
+  const requests = vi.fn(async (_method: string, path: string, _body?: { source: string }) => {
     const receiver = sessions[path.split('/')[3] as keyof typeof sessions]
     return { body: { id: 'b'.repeat(12), sessionId: receiver.id, host: receiver.host } }
   })
@@ -268,6 +268,56 @@ describe('live agent message links', () => {
     expect((await call(ask)).status).toBe(403)
     expect(grant).not.toHaveBeenCalled()
   })
+  it.each(['stop', 'shutdown'])(
+    'coalesces unread notices per recipient and retires them on read or %s',
+    async (end) => {
+      const { access, call, incoming, requests, links } = await fixture()
+      await call(ask)
+      access.state = 'confirmed'
+      await links.tick()
+      await incoming({ action: 'send', text: 'First' })
+      await incoming({ action: 'send', text: 'Second' })
+      await call({ action: 'send', id, text: 'Other direction' })
+      const [first, second, reverse] = requests.mock.calls.map(([, , body]) => body?.source)
+      expect(first).toMatch(/^coordination:/)
+      expect(second).toBe(first)
+      expect(reverse).not.toBe(first)
+      const read = await call({ action: 'read', id })
+      expect(await read.json()).toMatchObject({
+        messages: [{ text: 'First' }, { text: 'Second' }, { text: 'Other direction' }],
+      })
+      const path = (session: string, source: string | undefined) =>
+        `/v1/sessions/${session}/deliveries?source=${encodeURIComponent(String(source))}`
+      expect(requests).toHaveBeenLastCalledWith('DELETE', path(owner, first))
+      expect(requests).not.toHaveBeenCalledWith('DELETE', path(agent, reverse))
+      await incoming({ action: 'send', text: 'Third' })
+      const next = requests.mock.calls.at(-1)?.[2]?.source
+      expect(next).not.toBe(first)
+      if (end === 'stop') await incoming({ action: 'stop' })
+      else await links.shutdown()
+      expect(requests).toHaveBeenCalledWith('DELETE', path(agent, reverse))
+      expect(requests).toHaveBeenCalledWith('DELETE', path(owner, next))
+    },
+  )
+
+  it('retires a delayed enqueue even when a new unread message follows the read', async () => {
+    const { access, call, incoming, requests, links } = await fixture()
+    await call(ask)
+    access.state = 'confirmed'
+    await links.tick()
+    requests.mockImplementationOnce(async () => {
+      await incoming({ action: 'read' })
+      await call({ action: 'send', id, text: 'Still unread' })
+      return { body: { id: 'b'.repeat(12), sessionId: agent, host } }
+    })
+    await call({ action: 'send', id, text: 'Already read' })
+    const [first, read, next, late] = requests.mock.calls
+    expect(first[2]?.source).not.toBe(next[2]?.source)
+    expect(late).toEqual(read)
+    expect(late[0]).toBe('DELETE')
+    expect(decodeURIComponent(late[1])).toContain(first[2]?.source)
+  })
+
   it('binds a single consent to two runs and never pastes an agent-supplied message', async () => {
     const { access, call, grant, incoming, requests, links, base } = await fixture()
     expect(await (await call(ask)).json()).toMatchObject({
