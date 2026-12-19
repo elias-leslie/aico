@@ -20,7 +20,8 @@
 // older of the two newest reports. The phone alarms when it is more than 60 minutes old.
 
 import { createHash } from 'node:crypto'
-import { createReadStream, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { type NotifyStore, type StoredNotice, siteType, typeOf } from '@aico/notify'
@@ -380,6 +381,24 @@ interface LiveStream {
   keep: ReturnType<typeof setInterval>
 }
 
+// Validate and stream one open file even if a release is replaced mid-download.
+async function downloadApk(ctx: RequestContext, dataDir: string) {
+  const file = await open(apkPath(dataDir), 'r').catch(() => null)
+  const release = file && currentRelease(dataDir, file.fd)
+  if (!file || !release || ctx.res.destroyed) {
+    await file?.close()
+    if (!ctx.res.destroyed) sendJson(ctx.res, 404, { error: 'The app is not published yet.' })
+    return RAW
+  }
+  ctx.res.setHeader('Content-Type', 'application/vnd.android.package-archive')
+  ctx.res.setHeader('Content-Length', release.size)
+  const stream = file.createReadStream()
+  ctx.res.once('close', () => stream.destroy())
+  stream.once('error', () => ctx.res.destroy())
+  stream.pipe(ctx.res)
+  return RAW
+}
+
 export class AppApi {
   /** Each live feed with the device that opened it. */
   private readonly streams = new Map<ServerResponse, LiveStream>()
@@ -691,17 +710,7 @@ export class AppApi {
         return { removed: await this.deps.phones.remove(ctx.params.id as string) }
       }),
     )
-    router.on('GET', '/app/aico.apk', async (ctx) => {
-      const release = currentRelease(this.deps.dataDir)
-      if (!release) {
-        sendJson(ctx.res, 404, { error: 'The app is not published yet.' })
-        return RAW
-      }
-      ctx.res.setHeader('Content-Type', 'application/vnd.android.package-archive')
-      ctx.res.setHeader('Content-Length', release.size)
-      createReadStream(apkPath(this.deps.dataDir)).pipe(ctx.res)
-      return RAW
-    })
+    router.on('GET', '/app/aico.apk', (ctx) => downloadApk(ctx, this.deps.dataDir))
     router.on(
       'GET',
       '/api/app/health',
@@ -822,15 +831,7 @@ export class AppApi {
     router.on(
       'GET',
       '/api/app/apk',
-      this.wrap(async (ctx) => {
-        const release = currentRelease(this.deps.dataDir)
-        if (!release) throw new AppError(404, 'nothing is published')
-        ctx.res.statusCode = 200
-        ctx.res.setHeader('Content-Type', 'application/vnd.android.package-archive')
-        ctx.res.setHeader('Content-Length', release.size)
-        createReadStream(apkPath(this.deps.dataDir)).pipe(ctx.res)
-        return RAW
-      }),
+      this.wrap((ctx) => downloadApk(ctx, this.deps.dataDir)),
     )
     router.on(
       'GET',

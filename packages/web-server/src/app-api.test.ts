@@ -1,5 +1,5 @@
 import { generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -1313,6 +1313,26 @@ describe('update and apk', () => {
     expect(apk.type).toBe('application/vnd.android.package-archive')
     expect(apk.raw.length).toBe(302)
     expect(readFileSync(join(dir, 'app', 'aico.apk')).equals(apk.raw)).toBe(true)
+  })
+
+  it('keeps the previous download available after invalid release metadata', async () => {
+    publishApk(dir, buildApk(13, '0.3.0'))
+    for (const [code, name] of [
+      [0, 'v1'],
+      [14, '   '],
+    ] as const) {
+      expect(() => publishApk(dir, buildApk(code, name))).toThrow(/version/)
+    }
+    const phone = await call('GET', '/api/app/apk')
+    const browser = await call('GET', '/app/aico.apk')
+    expect(browser.status).toBe(200)
+    expect(browser.raw).toEqual(phone.raw)
+    expect((await call('GET', '/api/app/update')).body.version_code).toBe(13)
+    const app = join(dir, 'app', 'aico.apk')
+    rmSync(app)
+    mkdirSync(app)
+    expect((await call('GET', '/app/aico.apk')).status).toBe(404)
+    expect((await call('GET', '/api/app/apk')).status).toBe(404)
   })
 
   it('does not publish something that is not an APK', () => {

@@ -4,15 +4,7 @@
 // `aico app publish-apk` writes both together; the record never names bytes that are not there.
 
 import { createHash } from 'node:crypto'
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
+import { fstatSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
 const APK_NAME = 'aico.apk'
@@ -40,16 +32,20 @@ export function publishApk(dataDir: string, source: string): Release & { publish
     (e: { outputFile?: string }) => e.outputFile === basename(source),
   )
   if (!element) throw new Error(`output-metadata.json does not list ${basename(source)}`)
+  const version_code = Number(element.versionCode)
+  const version_name = String(element.versionName ?? '').trim()
+  if (!Number.isSafeInteger(version_code) || version_code <= 0 || !version_name)
+    throw new Error('The APK needs a positive version code and a version name.')
   const record = {
-    version_code: Number(element.versionCode),
-    version_name: String(element.versionName ?? ''),
+    version_code,
+    version_name,
     sha256: createHash('sha256').update(data).digest('hex'),
     size: data.length,
     published_at: Math.floor(Date.now() / 1000),
   }
   mkdirSync(releaseDir(dataDir), { recursive: true, mode: 0o700 })
   const apk = apkPath(dataDir)
-  copyFileSync(source, `${apk}.tmp`)
+  writeFileSync(`${apk}.tmp`, data)
   renameSync(`${apk}.tmp`, apk)
   writeFileSync(`${recordPath(dataDir)}.tmp`, JSON.stringify(record))
   renameSync(`${recordPath(dataDir)}.tmp`, recordPath(dataDir))
@@ -57,13 +53,20 @@ export function publishApk(dataDir: string, source: string): Release & { publish
 }
 
 /** The published release; null when none is, or the record and the file disagree (a half-done publish). */
-export function currentRelease(dataDir: string): Release | null {
+export function currentRelease(dataDir: string, fd?: number): Release | null {
   try {
     const record = JSON.parse(readFileSync(recordPath(dataDir), 'utf8'))
-    if (!existsSync(apkPath(dataDir)) || statSync(apkPath(dataDir)).size !== record.size)
-      return null
+    const file = fd === undefined ? statSync(apkPath(dataDir)) : fstatSync(fd)
+    if (!file.isFile() || file.size !== record.size) return null
     const { version_code, version_name, sha256, size } = record
-    if (!Number.isInteger(version_code) || typeof sha256 !== 'string') return null
+    if (
+      !Number.isSafeInteger(version_code) ||
+      version_code <= 0 ||
+      typeof version_name !== 'string' ||
+      !version_name.trim() ||
+      typeof sha256 !== 'string'
+    )
+      return null
     return { version_code, version_name: String(version_name), sha256, size }
   } catch {
     return null
