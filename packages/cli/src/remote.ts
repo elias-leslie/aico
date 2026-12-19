@@ -8,6 +8,10 @@ const usage = `Usage: st aico remote list
        st aico remote agent HOST REQUEST_ID "PROMPT" --tool TOOL --work-role ROLE --project P --project-root PATH
        st aico remote reboot HOST
 
+Copy files over Fleet with rsync installed on both machines
+  rsync -srt --partial-dir=.rsync-partial -e 'st aico remote rsync' ./src/ HOST:/dest/
+Swap the paths to pull. Use --dry-run to preview. Repeat to resume an interrupted copy.
+
 Use a registered machine name. Commands stay on that machine. Shell sessions stay
 available after Ctrl+]. Agent uses st aico create on the selected host. Use the
 project folder on that machine. Reboot checks for an idle guest and a new boot ID.`
@@ -37,6 +41,9 @@ export async function remoteCommand(args: string[], options: RemoteOptions): Pro
     return 0
   }
   if (verb === 'exec' && rest[0] === '--' && rest[1]) return fleetExec(host, rest.slice(1))
+  // rsync -e appends HOST rsync --server ... without exec's separator.
+  if (verb === 'rsync' && rest[0] === 'rsync' && rest[1] === '--server')
+    return fleetExec(host, rest)
   if (verb === 'reboot' && !rest.length) return fleetReboot(host)
   if (verb === 'shell') {
     const { values } = parseArgs({

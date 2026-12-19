@@ -38,6 +38,14 @@ it('passes exactly the literal command tail and exit status', async () => {
   expect(await remoteCommand(['exec', host, '--', ...args], options)).toBe(17)
   expect(fleetExec).toHaveBeenCalledWith(host, args)
 })
+it('carries rsync pulls and pushes over the same verified exec channel', async () => {
+  vi.mocked(fleetExec).mockResolvedValue(23)
+  for (const direction of [[], ['--sender']]) {
+    const args = ['rsync', '--server', ...direction, '-srt']
+    expect(await remoteCommand(['rsync', host, ...args], options)).toBe(23)
+    expect(fleetExec).toHaveBeenLastCalledWith(host, args)
+  }
+})
 it('routes a reconnect to the requested VM and project', async () => {
   await remoteCommand(['shell', host, '--attach', 'aabb1234'], { ...options, project: 'p' })
   expect(fleetShell).toHaveBeenCalledWith(host, 'p', 'aabb1234')
@@ -63,6 +71,9 @@ it('never acts on help, missing separators or ambiguous power requests', async (
     ['reboot', 'local'],
     ['reboot', host, 'extra'],
     ['exec', host, 'cat'],
+    ['rsync', host, 'cat', '--server'],
+    ['rsync', host, 'rsync', 'path'],
+    ['rsync', 'user@host', 'rsync', '--server'],
   ])
     await expect(remoteCommand(args, options)).rejects.toThrow()
   expect(fleetReboot).not.toHaveBeenCalled()

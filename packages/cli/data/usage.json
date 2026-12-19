@@ -84,9 +84,10 @@
     "surface": "st.aico.remote",
     "tier": "reference",
     "cmd": "st aico remote list | status HOST | shell HOST [--project PROJECT] [--attach SESSION] | exec HOST -- COMMAND [ARG ...] | agent HOST REQUEST_ID PROMPT ... | reboot HOST",
-    "when": "inspect linked machines, open or resume a terminal, run a command, start an agent or reboot an idle guest",
+    "when": "copy files or resume a transfer with rsync, inspect linked machines, open a terminal, run a command, start an agent or reboot an idle guest",
     "precautions": [
-      "Check the host's available actions with st aico remote status HOST. Use paths on that machine. Ctrl+] detaches a shell."
+      "Check the host's available actions with st aico remote status HOST. Use paths on that machine. Ctrl+] detaches a shell.",
+      "With exec access, use rsync -srt --partial-dir=.rsync-partial -e 'st aico remote rsync' ./src/ HOST:/dest/ or swap paths to pull. Repeat to resume."
     ],
     "examples": ["st aico remote list", "st aico remote --help"]
   },

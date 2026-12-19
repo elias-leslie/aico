@@ -270,6 +270,7 @@ describe('CLI cutover', () => {
     expect(h.output.at(-1)).toContain('remote')
     expect(await h.go(['aico', 'remote', '--help'])).toBe(0)
     expect(h.output.at(-1)).toContain('st aico remote shell HOST')
+    expect(h.output.at(-1)).toContain("-e 'st aico remote rsync'")
     expect(await h.go(['tools', 'manifest', '--discover', 'remote', '--format', 'json'])).toBe(0)
     expect(JSON.parse(h.output.at(-1)!).tools).toContainEqual(
       expect.objectContaining({
@@ -277,6 +278,8 @@ describe('CLI cutover', () => {
         cmd: expect.stringContaining('st aico remote'),
       }),
     )
+    expect(await h.go(['tools', 'manifest', '--discover', 'copy files'])).toBe(0)
+    expect(h.output.at(-1)).toContain('st aico remote rsync')
     expect(await h.go(['tools', 'manifest', '--surface', 'st.routines'])).toBe(0)
     expect(h.output.join('\n')).toContain('st routines list')
     expect(h.calls).toEqual([])
