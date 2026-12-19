@@ -103,16 +103,16 @@
     "cmd": "st sessions send TARGET 'question' [--fyi] [--source-key K] | st sessions confirm ID [--withdraw] | st sessions ack ID yes|no 'why'|eta:MIN",
     "when": "ask another agent a question (<=500 chars; a brief file only for long material): it acks, you confirm; --fyi for a status note nobody needs to answer",
     "precautions": [
-      "Use a window ID, window@machine, request ID or local agent. Retry an unconfirmed delivery with the same source key. For managed guests use st sessions coordinate. Share project files through Team references or send the path returned by a direct upload to the recipient session."
+      "Use a window ID, window@machine, request ID or local agent. For two managed guests use st sessions coordinate request WINDOW@HOST. A missing direct route says nothing about whether the guest is online. Retry an uncertain direct send only with its original source key. Share project files through Team references or send the path returned by a direct upload to the recipient session."
     ]
   },
   {
     "surface": "st.sessions.coordinate",
     "tier": "reference",
-    "cmd": "st sessions coordinate list | request SESSION | read LINK | send LINK < note.txt | stop LINK",
-    "when": "exchange project notes with a live agent on a managed guest. The owner's coordinator requests a link on the hub. Both participants can list and stop approved links.",
+    "cmd": "st sessions coordinate list | request WINDOW[@HOST] | read LINK | send LINK < note.txt | stop LINK",
+    "when": "ask the owner to link your agents on two managed guests in the same project, or link a hub coordinator to a guest. Once active, send a note and check read for a reply.",
     "precautions": [
-      "The link ends when a run ends or the hub restarts. A note grants no permissions. Keep personal data and credentials out."
+      "The link ends when a run ends or the hub restarts. A queued notice does not confirm receipt. Check read before resending. A note grants no permissions. Keep personal data and credentials out."
     ]
   },
   {
@@ -121,7 +121,7 @@
     "cmd": "st sessions inbox",
     "when": "see requests waiting for your ack, and the state of requests you sent",
     "precautions": [
-      "open/remote-inbox means saved on the other host. Only an ack confirms an answer. Retry delivery-unconfirmed with the same command. Close answered requests with st sessions confirm ID."
+      "open/remote-inbox means saved on the other host. Only an ack confirms an answer. If no direct guest route exists, use st sessions coordinate. Retry an ambiguous send only with the same command. Close answered requests with st sessions confirm ID."
     ]
   },
   {

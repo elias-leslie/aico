@@ -2,6 +2,7 @@ import type { TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerAgentCoordination } from './agent-coordination'
 import { registerGrantRoutes } from './grants'
+import type { GuestTeamClient } from './guest-team'
 import { descriptor, serveRoutes } from './testing'
 import { UserDirectory } from './users'
 
@@ -10,6 +11,8 @@ const project = 'shared'
 const host = 'collab-test'
 const owner = '11111111'
 const agent = '22222222'
+const otherAgent = '33333333'
+const otherHost = 'collab-remote'
 const ask = { action: 'request', target: agent }
 const message = 'Please check the shared plan.'
 const cleanup: (() => Promise<void>)[] = []
@@ -17,7 +20,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
 })
 
-async function fixture() {
+async function fixture(guest?: GuestTeamClient) {
   const sessions = {
     [owner]: {
       ...descriptor({
@@ -29,28 +32,45 @@ async function fixture() {
       }),
       visibility: 'owner',
     },
-    [agent]: descriptor({ id: agent, projectId: project, host, tool: 'codex', name: 'Review' }),
+    [agent]: {
+      ...descriptor({
+        id: agent,
+        projectId: project,
+        host: guest ? undefined : host,
+        tool: 'codex',
+        name: 'Review',
+      }),
+      visibility: 'collaborator',
+    },
+    [otherAgent]: {
+      ...descriptor({ id: otherAgent, projectId: project, host: otherHost, tool: 'codex' }),
+      visibility: 'collaborator',
+    },
   }
   const users = new UserDirectory({
     users: [
       { email: 'host@example.test', role: 'owner', name: 'Owner' },
-      {
-        email: 'guest@example.test',
-        role: 'collaborator',
+      ...['guest@example.test', 'other@example.test'].map((email) => ({
+        email,
+        role: 'collaborator' as const,
         name: 'Guest',
         permissions: {
-          projects: [project],
-          hosts: [host],
+          projects: [project, 'second'],
+          hosts: [host, otherHost],
           interactiveTerminals: true,
           managePreviews: false,
           linkPeerHub: false,
         },
-      },
+      })),
     ],
     dedicatedHosts: { [host]: 'guest@example.test' },
   })
-  const requests = vi.fn(async () => ({ body: { id: 'b'.repeat(12), sessionId: agent, host } }))
-  const access = { state: 'pending', prove: true }
+  const requests = vi.fn(async (_method: string, path: string) => {
+    const receiver = sessions[path.split('/')[3] as keyof typeof sessions]
+    return { body: { id: 'b'.repeat(12), sessionId: receiver.id, host: receiver.host } }
+  })
+  const otherOwner = { email: 'guest@example.test', name: 'Guest', machineScoped: false }
+  const access = { state: 'pending', prove: true, stored: true }
   const grant = vi.fn(async (body: Record<string, unknown>) => {
     if (body.op === 'list') return { requests: [], uses: [] }
     return body.op === 'coordination-approval'
@@ -67,9 +87,15 @@ async function fixture() {
   let links!: ReturnType<typeof registerAgentCoordination>
   const server = await serveRoutes((router) => {
     links = registerAgentCoordination(router, {
-      host: 'main',
+      host: guest ? host : 'main',
+      guest,
       users: () => users,
-      store: { sessionOwner: () => null },
+      store: {
+        sessionOwner: (key) => {
+          if (key === agent && access.stored) return { email: 'guest@example.test', name: 'Guest' }
+          return key === otherAgent ? otherOwner : null
+        },
+      },
       tether: {
         getSession: async (key: string) => sessions[key as keyof typeof sessions],
         request: requests as unknown as TetherClient['request'],
@@ -81,6 +107,7 @@ async function fixture() {
   })
   cleanup.push(async () => {
     links.end(owner)
+    links.end(agent, host)
     await server.close()
   })
   const call = (body: Record<string, unknown>, headers?: Record<string, string>) =>
@@ -96,10 +123,107 @@ async function fixture() {
       project,
       body: { session: agent, id, ...body },
     })
-  return { access, call, requests, grant, incoming, links, sessions, users, base: server.base }
+  const other = (body: Record<string, unknown>) =>
+    incoming({ session: otherAgent, ...body }, otherHost)
+  return {
+    access,
+    call,
+    requests,
+    grant,
+    incoming,
+    other,
+    otherOwner,
+    links,
+    sessions,
+    users,
+    base: server.base,
+  }
 }
 
 describe('live agent message links', () => {
+  it('requires local process proof before routing a guest request through the hub', async () => {
+    const hub = await fixture()
+    const guest = await fixture({ hosted: true, send: (input) => hub.links.remote(host, input) })
+    const proposal = { action: 'request', session: agent, target: otherAgent }
+    guest.access.prove = false
+    expect((await guest.call(proposal)).status).toBe(403)
+    expect(hub.grant).not.toHaveBeenCalled()
+    guest.access.prove = true
+    expect(await (await guest.call(proposal)).json()).toEqual({ id, state: 'pending' })
+    expect(guest.grant).not.toHaveBeenCalled()
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    expect(await (await guest.call({ action: 'stop', session: agent, id })).json()).toEqual({
+      stopped: true,
+    })
+    await expect(hub.other({ action: 'read' })).rejects.toMatchObject({ status: 403 })
+  })
+
+  it('uses one owner decision for a same-person guest handoff in either direction', async () => {
+    const { access, grant, incoming, other, requests, links, sessions } = await fixture()
+    const toOther = { action: 'request', target: otherAgent, targetHost: otherHost }
+    const pending = { id, state: 'pending' }
+    expect(await Promise.all([incoming(toOther), other(ask)])).toEqual([pending, pending])
+    expect(await other(ask)).toEqual(pending)
+    expect(grant.mock.calls.filter(([r]) => r.op === 'coordination-approval')).toHaveLength(1)
+    const send = { action: 'send', text: message }
+    await expect(incoming(send)).rejects.toMatchObject({ status: 403 })
+    expect(requests).not.toHaveBeenCalled()
+    access.state = 'confirmed'
+    await links.tick()
+    expect(await other(ask)).toEqual({ id, state: 'active' })
+    expect(await incoming({ action: 'list' })).toMatchObject({ links: [{ id, peer: otherAgent }] })
+    expect(await other({ action: 'list' })).toMatchObject({ links: [{ id, peer: agent }] })
+    expect(await incoming(send)).toMatchObject({ notice: 'queued' })
+    expect(await other({ action: 'send', text: 'Received' })).toMatchObject({ notice: 'queued' })
+    expect(await incoming({ action: 'read' })).toMatchObject({
+      messages: [
+        { from: agent, text: message },
+        { from: otherAgent, text: 'Received' },
+      ],
+    })
+    expect(JSON.stringify(requests.mock.calls)).not.toContain(message)
+    sessions[agent].visibility = 'owner'
+    await expect(other(send)).rejects.toMatchObject({ status: 403 })
+    expect(links.active()).toEqual([])
+  })
+
+  it('rejects substituted senders, mismatched runs, projects, hosts and owners before proposing', async () => {
+    const { incoming, links, grant, otherOwner, sessions, access } = await fixture()
+    const request = { action: 'request', target: otherAgent }
+    const denied = { status: 403 }
+    await expect(incoming(request, otherHost)).rejects.toMatchObject(denied)
+    await expect(incoming(request, host, 'old')).rejects.toMatchObject(denied)
+    await expect(
+      links.remote(host, {
+        op: 'coordinate',
+        project: 'second',
+        generation: 'g1',
+        body: { session: agent, ...request },
+      }),
+    ).rejects.toMatchObject(denied)
+    await expect(incoming({ ...request, targetHost: host })).rejects.toMatchObject(denied)
+    await expect(incoming({ ...request, target: owner })).rejects.toMatchObject(denied)
+    access.stored = false
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    access.stored = true
+    const target = sessions[otherAgent]
+    target.projectId = 'second'
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    target.projectId = project
+    target.host = host
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    target.host = otherHost
+    otherOwner.machineScoped = true
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    otherOwner.machineScoped = false
+    otherOwner.email = 'other@example.test'
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    otherOwner.email = 'host@example.test'
+    await expect(incoming(request)).rejects.toMatchObject(denied)
+    expect(grant).not.toHaveBeenCalled()
+  })
+
   it('redeems a tray decision without waiting for either agent or scheduled maintenance', async () => {
     const { call, access, links, grant } = await fixture()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

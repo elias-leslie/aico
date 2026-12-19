@@ -601,8 +601,18 @@ export class Fleet {
   }
 
   async coordinate(peer: string, body: unknown): Promise<unknown> {
+    const settings = this.options.settings
+    if (!settings.peers.some((entry) => entry.name === peer))
+      throw new HttpError(421, 'coordination_no_route')
     await this.authorizeCoordination(peer, body)
-    return sendCoordination(this.options.settings, peer, body)
+    try {
+      return await sendCoordination(settings, peer, body)
+    } catch (error) {
+      // Only a local 421 guarantees no send was attempted.
+      if (error instanceof HttpError && error.status === 421)
+        throw new HttpError(503, 'coordination_unavailable')
+      throw error
+    }
   }
 
   /**

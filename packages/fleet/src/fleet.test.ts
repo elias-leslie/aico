@@ -392,10 +392,16 @@ describe('session coordination over the authenticated sync channel', () => {
   it('binds both directions to the authenticated peer, with explicit offline and rejected responses', async () => {
     const receive = vi.fn(async (peer: string, _body: unknown) => ({ peer }))
     const p = await pair(undefined, undefined, undefined, receive)
-    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({ status: 503 })
+    const unavailable = { status: 503, code: 'coordination_unavailable' }
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(unavailable)
     await p.fb.start()
     await p.fa.start()
     await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    await expect(p.fa.coordinate('collab-other', message)).rejects.toMatchObject({
+      status: 421,
+      code: 'coordination_no_route',
+    })
+    expect(receive).not.toHaveBeenCalled()
     expect(await p.fa.coordinate(p.b.name, message)).toEqual({ peer: p.a.name })
     const ack = { ...message, action: 'ack', to: message.from, from: message.to }
     expect(await p.fb.coordinate(p.a.name, ack)).toEqual({ peer: p.b.name })
@@ -428,9 +434,11 @@ describe('session coordination over the authenticated sync channel', () => {
       status: 503,
       message: 'coordination_unavailable',
     })
+    receive.mockRejectedValueOnce(new HttpError(421, 'coordination_no_route'))
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(unavailable)
     p.setPins([])
     await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(denied)
-    expect(receive).toHaveBeenCalledTimes(5)
+    expect(receive).toHaveBeenCalledTimes(6)
   })
 
   it('reports a lost response as unavailable without repeating the request', async () => {

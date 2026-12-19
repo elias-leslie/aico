@@ -113,6 +113,12 @@ func (h *Hook) Relay(row map[string]any, action string) error {
 	if err != nil || accepted.ID != id || !accepted.Accepted {
 		reason := "peer is offline or unavailable, delivery unconfirmed"
 		switch status {
+		case 421:
+			target, host := str(row["to_window"]), str(row["host"])
+			if action == "send" && widgetID.MatchString(target) && peerName.MatchString(host) {
+				return fmt.Errorf("remote send %s: not sent. No direct route from this machine to %s. Run st sessions coordinate request %s@%s. After approval, pipe the message to st sessions coordinate send LINK", id, host, target, host)
+			}
+			return fmt.Errorf("remote %s %s: not sent. No direct route from this machine to that peer", action, id)
 		case 403:
 			if target := str(row["to_window"]); action == "send" && widgetID.MatchString(target) {
 				return fmt.Errorf("remote send %s: session or project access denied. For a managed guest, check st sessions coordinate list. If there is no link, the owner's coordinator can run st sessions coordinate request %s on the hub for that guest session. Both machines need to support this command", id, target)

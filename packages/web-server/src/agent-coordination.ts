@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { collabGuest } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
 import { type SessionDescriptor, type TetherClient, TetherError } from '@aico/tether-client'
 import type { WebStore } from './db'
@@ -100,7 +101,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     live(session, id)
     return session
   }
-  function endpoint(s: SessionDescriptor, master = false): Endpoint {
+  function endpoint(s: SessionDescriptor, mode: 'master' | 'guest' | 'peer' = 'peer'): Endpoint {
     const project = live(s, s.id)
     const users = opts.users()
     const saved = opts.store.sessionOwner(s.id, true)
@@ -121,7 +122,14 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       !canAccessProject(u, project) ||
       !canAccessHost(u, host, opts.host) ||
       (u.role !== 'owner' && (!u.permissions.interactiveTerminals || !email)) ||
-      (master && (!s.coordinator || s.host || u.role !== 'owner' || scope === 'collaborator'))
+      (mode === 'master' &&
+        (!s.coordinator || s.host || u.role !== 'owner' || scope === 'collaborator')) ||
+      (mode === 'guest' &&
+        (!s.host ||
+          !collabGuest.test(s.host) ||
+          !saved?.email ||
+          scope !== 'collaborator' ||
+          u.role !== 'collaborator'))
     )
       throw denied()
     return {
@@ -135,6 +143,14 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       tool: s.tool,
       label: safe(s.name || s.taskName || s.tool),
     }
+  }
+  function participants(source: SessionDescriptor, target: SessionDescriptor) {
+    if (!source.host) return { a: endpoint(source, 'master'), b: endpoint(target) }
+    // A dedicated machine alone cannot identify the creator of a guest run.
+    const a = endpoint(source, 'guest')
+    const b = endpoint(target, 'guest')
+    if (a.host === b.host || a.owner !== b.owner || a.project !== b.project) throw denied()
+    return { a, b }
   }
   function discard(p: Pair) {
     clearTimeout(p.decision)
@@ -156,14 +172,9 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     if (a?.status === 'running' && b?.status === 'running' && (!a.available || !b.available))
       throw denied()
     try {
-      if (
-        !a ||
-        !b ||
-        pairs.get(p.id) !== p ||
-        !same(p.a, endpoint(a, true)) ||
-        !same(p.b, endpoint(b))
-      )
-        throw denied()
+      if (!a || !b || pairs.get(p.id) !== p) throw denied()
+      const current = participants(a, b)
+      if (!same(p.a, current.a) || !same(p.b, current.b)) throw denied()
     } catch {
       discard(p)
       throw denied()
@@ -197,21 +208,31 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     if (!p.active) await grant({ op: 'revoke', id: p.id })
     return { stopped: true }
   }
-  const proposing = new Map<string, Promise<unknown>>()
-  async function propose(s: SessionDescriptor, target: unknown) {
-    if (typeof target !== 'string' || !widget.test(target)) throw malformed()
-    const key = JSON.stringify([s.id, s.generation, target])
+  const proposing = new Map<string, ReturnType<typeof open>>()
+  async function propose(s: SessionDescriptor, body: Record<string, unknown>) {
+    const target = await lookup(body.target)
+    const { a, b } = participants(s, target)
+    if (body.targetHost !== undefined && body.targetHost !== b.host) throw denied()
+    if (a.id === b.id) throw malformed()
+    const key = JSON.stringify(a.id < b.id ? [a, b] : [b, a], [
+      'id',
+      'generation',
+      'host',
+      'project',
+      'owner',
+      'role',
+      'tool',
+    ])
     const prior = proposing.get(key)
     if (prior) return prior
-    const request = open(s, target).finally(() => proposing.delete(key))
+    const request = open(a, b).finally(() => proposing.delete(key))
     proposing.set(key, request)
     return request
   }
-  async function open(s: SessionDescriptor, target: unknown) {
-    const a = endpoint(s, true)
-    const b = endpoint(await lookup(target))
-    if (a.id === b.id) throw malformed()
-    const previous = [...pairs.values()].find((p) => same(a, p.a) && same(b, p.b))
+  async function open(a: Endpoint, b: Endpoint) {
+    const previous = [...pairs.values()].find(
+      (p) => (same(a, p.a) && same(b, p.b)) || (same(a, p.b) && same(b, p.a)),
+    )
     if (previous) {
       await activate(previous)
       if (pairs.get(previous.id) === previous)
@@ -262,9 +283,9 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     throw denied()
   }
   async function exchange(s: SessionDescriptor, body: Record<string, unknown>) {
-    const caller = endpoint(s)
     const op = body.action
     if (op === 'list') {
+      const caller = endpoint(s)
       const links = []
       for (const p of pairs.values()) {
         if (!same(p.a, caller) && !same(p.b, caller)) continue
@@ -287,6 +308,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     }
     const p = typeof body.id === 'string' && pairs.get(body.id)
     if (!p) throw denied()
+    const caller = endpoint(s, p.a.role === 'collaborator' ? 'guest' : 'peer')
     const peer = relative(p, caller)
     if (op === 'stop') return stop(p)
     await activate(p)
@@ -340,7 +362,6 @@ export function registerAgentCoordination(api: Router, opts: Options) {
       const s = await lookup(body.session)
       if (s.host || !(await (opts.prove ?? teamAgentCaller)(ctx.req.socket, s))) throw denied()
       if (opts.guest) {
-        if (body.action === 'request') throw denied()
         return opts.guest.send({
           op: 'coordinate',
           project: live(s, s.id),
@@ -348,7 +369,7 @@ export function registerAgentCoordination(api: Router, opts: Options) {
           body,
         })
       }
-      if (body.action === 'request') return propose(s, body.target)
+      if (body.action === 'request') return propose(s, body)
       return exchange(s, body)
     },
     { ownerOnly: true },
@@ -366,29 +387,18 @@ export function registerAgentCoordination(api: Router, opts: Options) {
     async remote(peer: string, input: Record<string, unknown>) {
       if (opts.guest || input.op !== 'coordinate') throw denied()
       const body = objectBody(input.body)
-      const p = typeof body.id === 'string' && pairs.get(body.id)
-      if (
-        body.action !== 'list' &&
-        (!p ||
-          p.b.host !== peer ||
-          p.b.id !== body.session ||
-          p.b.generation !== input.generation ||
-          p.b.project !== input.project)
-      )
-        throw denied()
-      if (
-        ![...pairs.values()].some(
-          (x) =>
-            x.b.host === peer &&
-            x.b.id === body.session &&
-            x.b.generation === input.generation &&
-            x.b.project === input.project,
-        )
-      )
-        return { links: [] }
       const s = await lookup(body.session)
-      if (s.host !== peer || s.generation !== input.generation || s.projectId !== input.project)
+      if (
+        !s.host ||
+        s.host !== peer ||
+        s.generation !== input.generation ||
+        s.projectId !== input.project
+      )
         throw denied()
+      if (body.action === 'request') {
+        const { id, state } = await propose(s, body)
+        return { id, state }
+      }
       return exchange(s, body)
     },
     async tick() {

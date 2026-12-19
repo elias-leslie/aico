@@ -39,6 +39,19 @@ func TestRouteOrdinaryAndRootPeerSession(t *testing.T) {
 	if err = h.Relay(row, "send"); err == nil || !strings.Contains(err.Error(), "support session mail") {
 		t.Fatalf("older peer: %v", err)
 	}
+	fake.Relay = func(map[string]any) (int, any) { return 421, nil }
+	if err = h.Relay(row, "send"); err == nil ||
+		!strings.Contains(err.Error(), "not sent. No direct route") ||
+		!strings.Contains(err.Error(), "st sessions coordinate request afe00000@peer") ||
+		!strings.Contains(err.Error(), "After approval, pipe the message to st sessions coordinate send LINK") ||
+		strings.Contains(err.Error(), "offline") || strings.Contains(err.Error(), "Retry") || strings.Contains(err.Error(), o.Text) {
+		t.Fatalf("missing direct route needs a qualified approval path: %v", err)
+	}
+	fake.Relay = func(map[string]any) (int, any) { return 503, nil }
+	if err = h.Relay(row, "send"); err == nil || !strings.Contains(err.Error(), "delivery unconfirmed") ||
+		!strings.Contains(err.Error(), "Retry the same command") || strings.Contains(err.Error(), "coordinate request") {
+		t.Fatalf("configured peer unavailable: %v", err)
+	}
 	fake.Relay = func(map[string]any) (int, any) { return 403, nil }
 	if err = h.Relay(row, "send"); err == nil ||
 		!strings.Contains(err.Error(), "st sessions coordinate list") ||
