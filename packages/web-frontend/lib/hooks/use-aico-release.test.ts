@@ -428,6 +428,8 @@ describe('useAicoRelease and useLinkedReleases', () => {
 
     // Start an in-flight GET refresh, then trigger a remote update before it resolves.
     const inFlightRefresh = result.current.refresh()
+    const sameRefresh = result.current.refresh()
+    expect(peerGets).toBe(2)
     await act(async () => {
       const ok = await result.current.triggerPeerUpdate('aico')
       expect(ok).toBe(true)
@@ -437,7 +439,7 @@ describe('useAicoRelease and useLinkedReleases', () => {
     // Now the stale earlier GET (with activeOp: null) arrives — it must be ignored!
     await act(async () => {
       resolveStaleGet(Response.json(initial))
-      await inFlightRefresh
+      await Promise.all([inFlightRefresh, sameRefresh])
     })
     expect(result.current.peers[0]?.activeOp?.status).toBe('running')
 

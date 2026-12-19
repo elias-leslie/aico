@@ -4,7 +4,12 @@ import { createHash } from 'node:crypto'
 import { requestExec } from '@aico/fleet/exec'
 import { collabGuest } from '@aico/fleet/trust'
 import { controlSocketPath } from '@aico/tether-client/term'
-import type { AicoReleaseOp, AicoReleaseStatus } from './collab-release'
+import {
+  type AicoReleaseOp,
+  type AicoReleaseStatus,
+  sanitizePeerReleaseSnapshot,
+  type TetherHostLike,
+} from './collab-release'
 import type { CollabInviteRow } from './db'
 import { objectBody, type RequestContext, type Router } from './http'
 import type { SharingRoster } from './machine-sharing'
@@ -12,6 +17,7 @@ import { HttpError } from './tether'
 import { canAccessHost, canCollaboratorInteractOnHost, type UserDirectory } from './users'
 
 const base = '/api/collab/my-releases'
+const guestTimeoutMs = 20_000
 const actions = ['check', 'update', 'install-when-idle', 'cancel-install'] as const
 type Action = (typeof actions)[number]
 type Invite = Pick<
@@ -129,9 +135,85 @@ function summary(data: AicoReleaseStatus) {
   }
 }
 
+// Fleet guests do not necessarily exchange sync/hello or share a backup
+// receipt. Ask the guest for just the public release fields. This path never
+// forwards a URL, an action, owner data or a project's inventory.
+async function readGuestSnapshot(host: string) {
+  const result = await requestExec(
+    controlSocketPath(host),
+    [
+      '/usr/bin/python3',
+      '-I',
+      '-c',
+      `
+import http.client,json,pathlib,socket,sys
+host,timeout=sys.argv[1:]
+if socket.gethostname().lower().split(".")[0] not in (host,"lima-"+host):
+    sys.exit(1)
+port=json.loads((pathlib.Path.home()/".config/aico/identity.json").read_text())["runtime"]["backend_port"]
+c=http.client.HTTPConnection("127.0.0.1",int(port),timeout=int(timeout)/1000)
+c.request("GET","/api/collab/release")
+r=c.getresponse()
+if r.status!=200:
+    sys.exit(1)
+d=json.load(r)
+if d.get("installKind")!="collab-guest":
+    sys.exit(1)
+print(json.dumps(dict(commit=d.get("installedCommit"),sequence=d.get("installedSequence"),
+    teamVersion=(d.get("team") or {}).get("version"),mode=d["mode"],state=d["state"],
+    localChannel=d.get("source")=="directory",available=d.get("available"))))
+`,
+      host,
+      String(guestTimeoutMs),
+    ],
+    Buffer.alloc(0),
+    AbortSignal.timeout(guestTimeoutMs),
+  )
+  if (result.ended && result.code === 0) return JSON.parse(result.stdout) as unknown
+}
+
+export function guestReleaseReader(read = readGuestSnapshot) {
+  const pending = new Map<string, Promise<unknown>>()
+  return async (roster: SharingRoster, now: () => number): Promise<TetherHostLike[]> => {
+    const items: (TetherHostLike & { control?: string; machineFingerprint?: string })[] =
+      roster.items
+    return Promise.all(
+      items.map(async (peer) => {
+        const { name, machineFingerprint } = peer
+        const short = peer.hostname?.toLowerCase().split('.')[0]
+        if (
+          !collabGuest.test(name) ||
+          peer.state !== 'connected' ||
+          !(short === name || short === 'lima-' + name) ||
+          peer.control !== controlSocketPath(name) ||
+          !machineFingerprint ||
+          !/^[a-f0-9]{64}$/.test(machineFingerprint) ||
+          !/^[a-f0-9]{64}$/.test(roster.machineFingerprint ?? '') ||
+          machineFingerprint === roster.machineFingerprint ||
+          items.filter((item) => item.name === name).length !== 1
+        )
+          return peer
+        const key = name + ':' + machineFingerprint
+        try {
+          let reading = pending.get(key)
+          if (!reading) {
+            reading = read(name).finally(() => pending.delete(key))
+            pending.set(key, reading)
+          }
+          const release = sanitizePeerReleaseSnapshot(await reading)
+          if (release) return { ...peer, release, releaseObservedAt: now() }
+        } catch {
+          // A disconnected or older guest must not hide healthy peers.
+        }
+        return peer
+      }),
+    )
+  }
+}
+
 export function registerGuestReleases(router: Router, d: Dependencies) {
   // Bound the status/dispatch exchange only. The detached installation keeps running.
-  const timeoutMs = d.timeoutMs ?? 20_000
+  const timeoutMs = d.timeoutMs ?? guestTimeoutMs
   const reads = new Map<
     string,
     { controller: AbortController; result: Promise<unknown>; viewers: Set<RequestContext['res']> }

@@ -368,7 +368,11 @@ const EMPTY_PEERS_STATE: LinkedPeersStoreState = {
 let peersState: LinkedPeersStoreState = EMPTY_PEERS_STATE
 let peersVersion = 0
 let peersLoadedFetch: typeof fetch | null = null
-let peersInFlightFetch: typeof fetch | null = null
+let peersReading: {
+  fetch: typeof fetch
+  version: number
+  result: Promise<LinkedPeersResponse | null>
+} | null = null
 let peersFailedFetch: typeof fetch | null = null
 let peersFailedAt = 0
 let peersPollTimer: ReturnType<typeof setInterval> | null = null
@@ -421,12 +425,28 @@ function syncPeersPoll(): void {
   }
 }
 
-async function refreshLinkedPeers(
+function refreshLinkedPeers(
   isPoll = false,
 ): Promise<LinkedPeersResponse | null> {
-  if (typeof globalThis.fetch !== 'function') return null
+  if (typeof globalThis.fetch !== 'function') return Promise.resolve(null)
   const fetchFn = globalThis.fetch
+  // Several surfaces can open together. Never let the polling interval
+  // invalidate every reply from a slower machine. A mutation bumps the version.
+  if (peersReading?.fetch === fetchFn && peersReading.version === peersVersion)
+    return peersReading.result
   const version = ++peersVersion
+  const result = readLinkedPeers(fetchFn, version, isPoll).finally(() => {
+    if (peersReading?.version === version) peersReading = null
+  })
+  peersReading = { fetch: fetchFn, version, result }
+  return result
+}
+
+async function readLinkedPeers(
+  fetchFn: typeof fetch,
+  version: number,
+  isPoll: boolean,
+): Promise<LinkedPeersResponse | null> {
   if (!isPoll && peersState.local === null) {
     setPeersState({ isLoading: true })
   }
@@ -475,7 +495,7 @@ async function refreshLinkedPeers(
 function ensurePeersLoaded(): void {
   if (typeof globalThis.fetch !== 'function') return
   const fetchFn = globalThis.fetch
-  if (peersLoadedFetch === fetchFn || peersInFlightFetch === fetchFn) {
+  if (peersLoadedFetch === fetchFn) {
     syncPeersPoll()
     return
   }
@@ -485,14 +505,11 @@ function ensurePeersLoaded(): void {
   ) {
     return
   }
-  peersInFlightFetch = fetchFn
   setPeersState({
     isLoading: peersState.local === null,
     unavailable: false,
   })
-  void refreshLinkedPeers(false).finally(() => {
-    if (peersInFlightFetch === fetchFn) peersInFlightFetch = null
-  })
+  void refreshLinkedPeers(false)
 }
 
 export interface UseLinkedReleasesResult {
@@ -603,7 +620,7 @@ export function resetAicoReleaseForTest(): void {
   stopPeersPoll()
   peersState = EMPTY_PEERS_STATE
   peersLoadedFetch = null
-  peersInFlightFetch = null
+  peersReading = null
   peersFailedFetch = null
   peersFailedAt = 0
   peersEnabledCount = 0

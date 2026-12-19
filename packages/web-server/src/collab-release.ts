@@ -198,6 +198,8 @@ export interface PeerReleaseDispatchOptions {
 
 export interface TetherHostLike {
   name: string
+  release?: PeerReleaseSnapshot
+  releaseObservedAt?: number
   hostname?: string | null
   ssh?: string
   state?: string
@@ -1581,10 +1583,11 @@ function resolveLinkedPeers(
     }
 
     const online = hostState === 'connected'
-    const release = sanitizePeerReleaseSnapshot(syncPeer?.release) ?? null
+    const snapshot = tetherHost?.release ? tetherHost : syncPeer
+    const release = sanitizePeerReleaseSnapshot(snapshot?.release) ?? null
     const observedMs =
-      typeof syncPeer?.releaseObservedAt === 'number' && Number.isFinite(syncPeer.releaseObservedAt)
-        ? syncPeer.releaseObservedAt
+      typeof snapshot?.releaseObservedAt === 'number' && Number.isFinite(snapshot.releaseObservedAt)
+        ? snapshot.releaseObservedAt
         : null
     const observedAt = observedMs !== null ? new Date(observedMs).toISOString() : null
     const isPinned =

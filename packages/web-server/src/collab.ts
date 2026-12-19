@@ -45,7 +45,7 @@ import {
   normalizePersonId,
 } from './collab-state-sync'
 import type { CollabInviteRow, WebStore } from './db'
-import { registerGuestReleases } from './guest-releases'
+import { guestReleaseReader, registerGuestReleases } from './guest-releases'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import type { SharingRoster } from './machine-sharing'
 import { registerMaintenance } from './maintenance'
@@ -105,6 +105,7 @@ export interface HubFleetIdentity {
 }
 
 export interface CollabRouteOptions {
+  readGuestSnapshot?: (host: string) => Promise<unknown>
   readGuestTools?: () => Promise<string[]>
   addReports?: (linked: LinkedPeersResponse) => void
   store: WebStore
@@ -1076,9 +1077,12 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       options.onReleaseChanged?.()
     },
   })
-  const readTetherHosts = async (): Promise<TetherHostLike[]> => {
+  const guestReleases = guestReleaseReader(options.readGuestSnapshot)
+  const readTetherHosts = async (versions = false): Promise<TetherHostLike[]> => {
     if (!options.tether) return []
     try {
+      if (versions && roster && !collabGuest.test(hostName))
+        return await guestReleases(await roster({ machineFingerprints: true }), now)
       return await options.tether.hosts()
     } catch {
       return []
@@ -1160,7 +1164,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     async () => {
       const [localStatus, tetherHosts] = await Promise.all([
         readReleaseStatus(false),
-        readTetherHosts(),
+        readTetherHosts(true),
       ])
       const linked = listLinkedPeerReleases(localStatus, {
         home,

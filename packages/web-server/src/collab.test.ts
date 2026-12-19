@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openTasksDb, Registry } from '@aico/tasks'
+import { controlSocketPath } from '@aico/tether-client/term'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { buildApi } from './api'
@@ -2772,7 +2773,23 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     let busyCount = 0
     let actor = 'eliasleslie@gmail.com'
     const relRouter = new Router()
+    const guestSnapshot = vi.fn(async (host: string) => ({
+      commit: host === 'collab-kasadis-gem' ? 'b'.repeat(40) : 'd'.repeat(40),
+      mode: host === 'collab-kasadis-gem' ? 'disabled' : 'manual',
+      sequence: host === 'collab-kasadis-gem' ? null : 14,
+      state: host === 'collab-kasadis-gem' ? 'Disabled' : 'Current',
+      pinReason: 'private',
+    }))
+    const guests = ['collab-kasadis-gem', 'collab-nate-mbp'].map((name, i) => ({
+      name,
+      hostname: name,
+      peerHub: i === 1,
+      control: controlSocketPath(name),
+      state: 'connected',
+      machineFingerprint: String(i).repeat(64),
+    }))
     registerCollabRoutes(relRouter, {
+      readGuestSnapshot: guestSnapshot,
       store: relStore,
       users: relUsers,
       usersFile: relUsersFile,
@@ -2789,6 +2806,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       updaterPath,
       peerReleaseScriptPath: peerScript,
       tether: {
+        hostRoster: async () => ({ machineFingerprint: 'a'.repeat(64), items: guests }),
         listSessions: async () =>
           Array.from({ length: busyCount }, (_, i) => ({
             host: null,
@@ -2937,15 +2955,31 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       failSystemd = false
 
       // Linked peers list & remote update gates: 403 collaborator VM, 409 offline standby, 202 hosted guest with --collab-build!
+      expect(guestSnapshot).not.toHaveBeenCalled()
       const peersRes = await call('/api/collab/releases/peers')
       expect(peersRes.status).toBe(200)
       const peersBody = (await peersRes.json()) as {
         peers: { name: string; drift: string; canRemoteUpdate: boolean }[]
       }
       expect(peersBody.peers.find((p) => p.name === 'collab-nate-mbp')).toMatchObject({
-        drift: 'unknown',
+        drift: 'current',
+        installedSequence: 14,
+        installedCommit: 'd'.repeat(40),
+        pinReason: null,
         canRemoteUpdate: false,
       })
+      expect(peersBody.peers.find((p) => p.name === 'collab-kasadis-gem')).toMatchObject({
+        drift: 'current',
+        installedCommit: 'b'.repeat(40),
+      })
+      expect(guestSnapshot).toHaveBeenCalledTimes(2)
+      guests[0]!.state = 'identity_changed'
+      guests[1]!.machineFingerprint = 'a'.repeat(64)
+      const changed = await (await call('/api/collab/releases/peers')).json()
+      expect(guestSnapshot).toHaveBeenCalledTimes(2)
+      expect(JSON.stringify(changed)).not.toContain('d'.repeat(40))
+      guests[0]!.state = 'connected'
+      guests[1]!.machineFingerprint = '1'.repeat(64)
       expect(
         (await call('/api/collab/releases/peers/collab-nate-mbp/update', { method: 'POST' }))
           .status,
