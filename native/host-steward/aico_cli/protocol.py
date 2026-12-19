@@ -113,6 +113,7 @@ PROMPT_BYTES = 2000
 THREAD = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 GENERATION = r"[0-9a-f]{64}"
 WIDGET = r"[0-9a-f]{8}"
+CATALOG_ROUTE = re.compile(rf"/v1/(?:roots|sessions|sessions/{WIDGET}/waits)")
 # Tether reports a root's stored origin as its owner; web app roots are only read.
 ROOT_OWNERS = ("aico", "a-term")
 # Agent tool slugs, as Tether's registry spells them (src/tools.ts SLUG_RE).

@@ -73,8 +73,16 @@ def test_inventory_redacts_secret_shaped_titles():
     assert admin.session_inventory_item(session(displayTitle="secret=fixture-value"))["title"] == "[redacted]"
 
 
-def test_inventory_uses_catalog_response_bound_without_dropping_windows(tmp_path, capfd):
-    rows = [session(f"{index:08x}", displayTitle="x" * 300) for index in range(60)]
+@pytest.mark.parametrize(("args", "route"), [
+    (["sessions"], "/v1/sessions"),
+    (["waits", "--widget-id", "aabbcc01", "--recent"], "/v1/sessions/aabbcc01/waits?recent=1"),
+])
+def test_lists_use_catalog_response_bound_without_dropping_rows(tmp_path, capfd, args, route):
+    if args[0] == "waits":
+        rows = [{"id": f"{i:012x}", "kind": "session", "state": "fired", "line": "Done. " * 160}
+                for i in range(20)]
+    else:
+        rows = [session(f"{index:08x}", displayTitle="x" * 300) for index in range(60)]
     payload = json.dumps({"items": rows}).encode()
     assert admin.RECEIPT_LIMIT < len(payload) < admin.CATALOG_LIMIT
     routes = []
@@ -92,9 +100,12 @@ def test_inventory_uses_catalog_response_bound_without_dropping_windows(tmp_path
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            assert admin.main(["sessions", "--owner-socket", socket_path]) == 0
+            assert admin.main([*args, "--owner-socket", socket_path]) == 0
         finally:
             server.shutdown()
             thread.join()
-    assert routes == ["/v1/sessions"]
-    assert len(json.loads(capfd.readouterr().out)["items"]) == 60
+    assert routes == [route]
+    items = json.loads(capfd.readouterr().out)["items"]
+    assert len(items) == len(rows)
+    if args[0] == "waits":
+        assert items[-1]["line"] == rows[-1]["line"]

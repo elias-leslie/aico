@@ -23,6 +23,7 @@ from aico_cli.chrome import classify, group_is_shells, is_shell
 from aico_cli.protocol import (
     CAPTURE_LIMIT,
     CATALOG_LIMIT,
+    CATALOG_ROUTE,
     COORD_DOC_LIMIT,
     COORD_DOC_ROUTE,
     HOST_NAME,
@@ -78,7 +79,7 @@ class Collector:
                 headers: dict[str, str] | None = None) -> tuple[int, dict]:
         path_only = route.split("?")[0]
         limit = (COORD_DOC_LIMIT if route == COORD_DOC_ROUTE
-                 else CATALOG_LIMIT if path_only in ("/v1/roots", "/v1/sessions")
+                 else CATALOG_LIMIT if CATALOG_ROUTE.fullmatch(path_only)
                  else REPORT_LIMIT if REPORT_ROUTE.fullmatch(path_only) else RECEIPT_LIMIT)
         connection = http.client.HTTPConnection("localhost", timeout=min(timeout, self.remaining()))
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
