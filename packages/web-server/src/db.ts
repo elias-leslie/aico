@@ -1570,6 +1570,20 @@ export class WebStore {
     return new Map(rows.map((row) => [String(row.session_id), Number(row.seen_at)]))
   }
 
+  /** A restored shared hub must not silently revert to single-owner access. */
+  hasSharedAccessHistory(): boolean {
+    return Boolean(
+      this.db
+        .prepare(`
+      SELECT 1 WHERE EXISTS (SELECT 1 FROM collab_invites)
+        OR EXISTS (SELECT 1 FROM session_owners)
+        OR EXISTS (SELECT 1 FROM machine_shares)
+        OR EXISTS (SELECT 1 FROM machine_session_owners)
+    `)
+        .get(),
+    )
+  }
+
   /** Work-grant launches and their permissions stay on the granting hub. */
   setSessionOwner(sessionId: string, email: string, name: string, machineScoped = false): void {
     const normalized = email.trim().toLowerCase()

@@ -1,7 +1,7 @@
 // Deployment-configured users for multi-user (Collab Aico) hubs.
 //
-// Absence of users.json leaves Aico in its single-owner mode (exact existing
-// behavior on personal workstations). When configured, every Cloudflare Access
+// A fresh hub without users.json defaults to single-owner mode.
+// On shared hubs every Cloudflare Access
 // request must carry a verified email matching an allowlisted user; local
 // loopback requests resolve to this hub's owner.
 
@@ -502,7 +502,10 @@ export class UserDirectory {
   private readonly byEmail = new Map<string, UserRecord>()
   private primaryOwner: UserRecord | null = null
 
-  constructor(config: UsersConfig | null) {
+  constructor(
+    config: UsersConfig | null,
+    private readonly requireDirectory = false,
+  ) {
     this.config = config
     this.rebuild()
   }
@@ -553,6 +556,8 @@ export class UserDirectory {
 
   resolve(identity: AccessIdentity, options: { phoneHost?: boolean } = {}): UserResolution {
     if (!this.config || !this.primaryOwner) {
+      if (this.requireDirectory && identity.viaCloudflare)
+        return { ok: false, refusal: 'user_not_allowed' }
       return {
         ok: true,
         user: {

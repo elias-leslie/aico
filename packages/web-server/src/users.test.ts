@@ -235,6 +235,31 @@ describe('AccessVerifier.verify and UserDirectory', () => {
     }
   })
 
+  it('keeps a restored shared hub local when its directory is missing', () => {
+    const store = new WebStore(':memory:', { hostName: 'standby' })
+    try {
+      expect(store.hasSharedAccessHistory()).toBe(false)
+      store.setSessionOwner('shared', 'collab@example.com', 'Partner')
+      const users = new UserDirectory(null, store.hasSharedAccessHistory())
+      for (const email of ['collab@example.com', null]) {
+        expect(users.resolve({ viaCloudflare: true, email }, { phoneHost: !email })).toEqual({
+          ok: false,
+          refusal: 'user_not_allowed',
+        })
+      }
+      expect(users.resolve({ viaCloudflare: false, email: null })).toMatchObject({
+        ok: true,
+        user: { role: 'owner', mode: 'local' },
+      })
+      users.replace({ users: [{ email: 'owner@example.com', name: 'Owner', role: 'owner' }] })
+      expect(users.resolve({ viaCloudflare: true, email: 'owner@example.com' })).toMatchObject({
+        ok: true,
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('resolves allowlisted users, refuses unlisted Gmail, and preserves single-user defaults', () => {
     const single = new UserDirectory(null)
     expect(single.enabled).toBe(false)

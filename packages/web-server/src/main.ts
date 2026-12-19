@@ -161,14 +161,21 @@ function serve(): void {
   })
   let monthly: ((project: string, owner: string) => Promise<void>) | undefined
   let registryRef: Registry | undefined
-  let usersRef: UserDirectory | undefined
+  const directory = loadUsersConfig(config.usersFile)
+  const missingDirectory =
+    !directory && (Boolean(process.env.AICO_USERS_CONFIG?.trim()) || store.hasSharedAccessHistory())
+  if (missingDirectory)
+    console.warn(
+      '[aico-web] Remote access paused. Restore the missing users file and restart Aico.',
+    )
+  const users = new UserDirectory(directory, missingDirectory)
   const timeRecorder = new TimeActivityRecorder({
     store,
     registry: {
       list: () => registryRef?.list() ?? [],
       get: (id) => registryRef?.get(id) ?? null,
     },
-    users: () => usersRef ?? new UserDirectory(null),
+    users: () => users,
   })
   const sessionControl = new SessionControl({ localHostName: config.hostName })
   const terminals = new TerminalHub({
@@ -330,7 +337,7 @@ function serve(): void {
           console.warn('[aico-web] Could not prepare project milestone reminders'),
         )
       if (config.ownerTether && registryRef) {
-        const owner = usersRef?.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
+        const owner = users.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
         for (const [project, settings] of store.allProjectSettings()) {
           if (settings.billing_enabled) {
             await collectWorkNotes(store, tether, registryRef, project, owner).catch(() =>
@@ -345,7 +352,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
-    users: () => usersRef,
+    users: () => users,
     sessionControl,
     machine,
     publicHost: config.publicHost,
@@ -613,7 +620,7 @@ function serve(): void {
     registry,
     hostName: config.hostName,
     tether,
-    users: () => usersRef ?? new UserDirectory(null),
+    users: () => users,
     collabStateSync,
     recorder: timeRecorder,
   })
@@ -722,8 +729,6 @@ function serve(): void {
   app.register(api)
   registerMonitorRoutes(api, monitors, () => app.changed())
   registerExportRoutes(api, config, sync.loop)
-  const users = new UserDirectory(loadUsersConfig(config.usersFile))
-  usersRef = users
   const execFileAsync = promisify(execFile)
   let cachedIdentity: HubFleetIdentity | null = null
   const readHubIdentity = async (): Promise<HubFleetIdentity | null> => {
