@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { Duplex } from 'node:stream'
+import type { Duplex, Readable, Writable } from 'node:stream'
 
 export function execArgv(socket: string, argv: string[], env = process.env): string[] {
   return [
@@ -40,32 +40,67 @@ export function serveExec(channel: Duplex, argv: string[]): void {
   }
   child.stdin.on('error', discardInput)
   child.stdin.once('close', discardInput)
+  const resumeOutput = () => {
+    child.stdout.resume()
+    child.stderr.resume()
+  }
   const send = (fd: number, data: Buffer) => {
+    if (channel.destroyed) return
     if (!channel.write(packet(fd, data))) {
       child.stdout.pause()
       child.stderr.pause()
-      channel.once('drain', () => {
-        child.stdout.resume()
-        child.stderr.resume()
-      })
+      channel.once('drain', resumeOutput)
     }
   }
   child.stdout.on('data', (data: Buffer) => send(1, data))
   child.stderr.on('data', (data: Buffer) => send(2, data))
   child.once('error', (error) => send(2, Buffer.from(error.message)))
-  child.once('close', (code) => channel.end(packet(3, Buffer.from(String(code ?? 1)))))
+  child.once('close', (code) => {
+    if (!channel.destroyed) channel.end(packet(3, Buffer.from(String(code ?? 1))))
+  })
   // A broken view does not kill work. stdin closes; the command owns its lifetime.
-  channel.once('close', () => child.stdin.end())
+  channel.once('close', () => {
+    child.stdin.end()
+    // A closed channel will never drain. Discard remaining output so the child can finish.
+    channel.off('drain', resumeOutput)
+    resumeOutput()
+  })
 }
 
-export async function runExec(socketPath: string, argv: string[]): Promise<number> {
+export async function runExec(
+  socketPath: string,
+  argv: string[],
+  { stdin, stdout, stderr }: { stdin: Readable; stdout: Writable; stderr: Writable } = process,
+): Promise<number> {
   return new Promise((resolve) => {
     const socket = createConnection(socketPath)
     let buffer: Buffer = Buffer.alloc(0)
     let code = 255
+    let failed = false
+    let closed = false
+    let pending = 0
+    const fail = () => {
+      failed = true
+      socket.destroy()
+    }
+    const finish = () => {
+      if (!closed || pending) return
+      for (const stream of [stdin, stdout, stderr]) stream.off('error', fail)
+      resolve(failed ? 1 : code)
+    }
+    for (const stream of [stdin, stdout, stderr]) stream.on('error', fail)
+    const written = (error?: Error | null) => {
+      pending--
+      if (error) fail()
+      if (!pending) {
+        // Node emits a write error after its callback.
+        if (closed) setImmediate(finish)
+        else if (!failed) socket.resume()
+      }
+    }
     socket.once('connect', () => {
       socket.write(`${JSON.stringify(argv)}\n`)
-      process.stdin.pipe(socket)
+      stdin.pipe(socket)
     })
     socket.on('data', (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk])
@@ -78,17 +113,20 @@ export async function runExec(socketPath: string, argv: string[]): Promise<numbe
         if (buffer.length < size + 5) break
         const fd = buffer[0]
         const data = buffer.subarray(5, size + 5)
-        if (fd === 1) process.stdout.write(data)
-        else if (fd === 2) process.stderr.write(data)
-        else if (fd === 3) code = Number(data.toString())
+        if (fd === 1 || fd === 2) {
+          // Finish parsing this chunk, but pull no more until both sinks catch up.
+          pending++
+          if (!(fd === 1 ? stdout : stderr).write(data, written)) socket.pause()
+        } else if (fd === 3) code = Number(data.toString())
         buffer = buffer.subarray(size + 5)
       }
     })
     socket.on('error', (error) => console.error(`Fleet command: ${error.message}`))
     socket.once('close', () => {
-      process.stdin.unpipe(socket)
-      process.stdin.pause()
-      resolve(code)
+      stdin.unpipe(socket)
+      stdin.pause()
+      closed = true
+      finish()
     })
   })
 }

@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable, Writable } from 'node:stream'
 import { expect, it } from 'vitest'
-import { requestExec } from './exec'
+import { requestExec, runExec } from './exec'
 
 const frame = (fd: number, text: string) => {
   const data = Buffer.from(text)
@@ -66,3 +67,37 @@ it('lets a caller abort an accepted but silent read without waiting for the peer
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it.each([false, true])(
+  'flushes both outputs before reporting status (broken pipe %s)',
+  async (broken) => {
+    const dir = mkdtempSync(join(tmpdir(), 'exec-pipe-'))
+    const socketPath = join(dir, 'exec.sock')
+    const server = createServer((socket) => {
+      socket.once('data', () => {
+        socket.end(Buffer.concat([frame(1, 'out'), frame(2, 'warning'), frame(3, '7')]))
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve))
+    const received: string[] = []
+    const output = (fail: boolean) =>
+      new Writable({
+        highWaterMark: 1,
+        write(data, _encoding, done) {
+          setImmediate(() => {
+            received.push(data.toString())
+            done(fail ? Object.assign(new Error('broken pipe'), { code: 'EPIPE' }) : null)
+          })
+        },
+      })
+    const io = { stdin: Readable.from([]), stdout: output(broken), stderr: output(false) }
+    try {
+      expect(await runExec(socketPath, ['x'], io)).toBe(broken ? 1 : 7)
+      expect(received).toEqual(['out', 'warning'])
+      for (const stream of Object.values(io)) expect(stream.listenerCount('error')).toBe(0)
+    } finally {
+      server.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
