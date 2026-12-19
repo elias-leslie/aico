@@ -207,13 +207,25 @@ function fixture(sessionProject = 'app', viewing?: string) {
   }
 }
 
-it('sends only the shared session address and clears it on opening Team', async () => {
+it('keeps the shared session visible while inviting a teammate in the same project', async () => {
   const { actions, open } = fixture('app', 'abcd1234@guest')
   await waitFor(() =>
     expect(actions[0]).toMatchObject({ viewing: 'abcd1234@guest' }),
   )
   await open()
-  await waitFor(() => expect(actions.at(-1)).not.toHaveProperty('viewing'))
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Share what you’re working on' }),
+  )
+  fireEvent.change(screen.getByLabelText('Visible to this project'), {
+    target: { value: 'Come look' },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+  await waitFor(() =>
+    expect(actions.at(-1)).toMatchObject({
+      focus: 'Come look',
+      viewing: 'abcd1234@guest',
+    }),
+  )
 })
 
 it('limits presence and notifications to shared projects and opens only the sessions supplied by the server', async () => {

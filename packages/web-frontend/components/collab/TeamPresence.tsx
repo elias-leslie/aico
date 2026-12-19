@@ -148,7 +148,7 @@ export function TeamPresence({
     project?.id ?? '',
     actor,
     visible,
-    !opened && project?.id === sessionProject ? viewing : undefined,
+    project?.id === sessionProject ? viewing : undefined,
   )
   const team =
     query.isError || query.isPaused || !query.data?.enabled ? null : query.data

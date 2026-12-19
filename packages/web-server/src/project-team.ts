@@ -124,7 +124,7 @@ interface Pulse {
   focus: string | null
   author: string
   // Only on this hub. Never relay session addresses or save them in Team records.
-  viewing?: { project: string; address: string }
+  viewing?: { project: string; address: string; focused: boolean; since: number }
   viaRelay?: boolean
   peer?: string
 }
@@ -434,13 +434,20 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return views
   }
 
-  function latest(team: Room, localOnly = false) {
+  function latest(team: Room, mode: 'all' | 'local' | 'viewing' = 'all') {
     const found = new Map<string, Pulse>()
     for (const pulse of pulses(team).values()) {
-      if (localOnly && pulse.peer) continue
+      if (mode !== 'all' && pulse.peer) continue
+      if (mode === 'viewing' && !pulse.viewing) continue
       const prior = found.get(pulse.author)
       const active = pulse.active && (pulse.viaRelay || now() - pulse.at < heartbeatMs * 3)
-      if (!prior || (active && !prior.active) || (active === prior.active && prior.at < pulse.at))
+      // A background window or a separate Team chat must not steal the shortcut on every heartbeat.
+      const newer =
+        !prior ||
+        (mode === 'viewing'
+          ? (prior.viewing?.since ?? 0) < (pulse.viewing?.since ?? 0)
+          : prior.at < pulse.at)
+      if (!prior || (active && !prior.active) || (active === prior.active && newer))
         found.set(pulse.author, { ...pulse, active })
     }
     return found
@@ -472,7 +479,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         key: signingKey,
         device: local.id,
         tip: store.projectCheckpoint(team.scope)?.tip ?? null,
-        members: [...latest(team, true).values()]
+        members: [...latest(team, 'local').values()]
           .filter((m) => local.authors.includes(m.author))
           .map((m) => [m.author, m.active]),
       }
@@ -599,7 +606,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     })
     return {
       ...(inventory ? { inventory } : {}),
-      members: [...latest(team, true).values()]
+      members: [...latest(team, 'local').values()]
         .filter((p) => allowed.includes(p.author))
         .map(({ author, active, focus }) => ({ author, active, focus })),
       tip: store.projectCheckpoint(team.scope)?.tip ?? null,
@@ -1944,10 +1951,17 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             max: 256,
             pattern: /^[a-zA-Z0-9_-]+(?:@[A-Za-z0-9_.-]+)?$/,
           })
+          const at = now()
+          const focused = body.viewFocused === true
+          const last = prior?.viewing
+          const since =
+            last && last.address === address && (!focused || last.focused) ? last.since : at
           views.set(view, {
-            ...(address && body.active ? { viewing: { project: team.id, address } } : {}),
+            ...(address && body.active
+              ? { viewing: { project: team.id, address, focused, since } }
+              : {}),
             audienceId: team.audienceId,
-            at: now(),
+            at,
             author: team.me,
             active: body.active,
             focus: focus === undefined ? (views.get(view)?.focus ?? null) : focusText(focus),
@@ -2031,7 +2045,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           continue
         }
         if (audience.scope !== scope) continue
-        for (const [member, pulse] of latest(audience, true)) {
+        for (const [member, pulse] of latest(audience, 'viewing')) {
           const target = pulse.viewing
           if (!pulse.active || member === audience.me || target?.project !== project) continue
           const session = sessions.find(

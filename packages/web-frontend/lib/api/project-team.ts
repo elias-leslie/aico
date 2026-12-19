@@ -71,6 +71,7 @@ export type TeamAction =
   | {
       action: 'heartbeat'
       viewing?: string
+      viewFocused?: boolean
       viewId: string
       active: boolean
       focus?: string

@@ -307,6 +307,19 @@ it('shares a live viewing hint only for visible sessions in the same project on 
   for (const changed of [{ host: null }, { project_id: 'other' }, { is_alive: false }]) {
     expect(alpha.team.sessionViewers(owner, [{ ...row, ...changed }]).size).toBe(0)
   }
+  const chat = { action: 'heartbeat', active: true, viewId: '3a453234-0152-4779-b5be-57b6d2ba2e91' }
+  alpha.advance(1)
+  await alpha.request(chat, editor)
+  expect(viewers().get(address)).toHaveLength(1)
+  await alpha.request({ ...chat, viewing: 'private@mac', viewFocused: true }, editor)
+  alpha.advance(1)
+  await visit()
+  expect(viewers().size).toBe(0)
+  await alpha.request(
+    { action: 'heartbeat', active: true, viewing: address, viewFocused: true },
+    editor,
+  )
+  expect(viewers().get(address)).toHaveLength(1)
   await alpha.request({ action: 'leave' }, editor)
   expect(viewers().size).toBe(0)
   await visit()

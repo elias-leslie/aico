@@ -217,6 +217,7 @@ export function useProjectPresence(
           viewId,
           knownRevision: previous?.revision,
           viewing,
+          viewFocused: viewing ? document.hasFocus() : undefined,
           active: Date.now() - lastInput.current < 60_000,
         },
         signal,
@@ -322,6 +323,8 @@ export function useProjectPresence(
               action: 'heartbeat',
               viewId,
               active: true,
+              viewing,
+              viewFocused: viewing ? document.hasFocus() : undefined,
               focus: body.focus,
               roomId: body.roomId,
             }
@@ -332,7 +335,7 @@ export function useProjectPresence(
       client.setQueryData(key, snapshot(next))
       void client.invalidateQueries({ queryKey: ['team-projects', actor] })
     },
-    [project, actor, key, viewId, client],
+    [project, actor, key, viewId, client, viewing],
   )
   return { query, act }
 }
