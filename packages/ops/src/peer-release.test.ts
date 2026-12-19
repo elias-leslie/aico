@@ -624,6 +624,41 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
     { mode: 0o755 },
   )
   writeFileSync(join(bin, 'hostname'), '#!/bin/sh\necho collab-kasadis-gem\n', { mode: 0o755 })
+  writeFileSync(join(bin, 'nightshift'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  writeFileSync(
+    join(bin, 'systemctl'),
+    `#!/bin/sh
+set -eu
+case "$*" in
+  *aico-web.service) pkg=web-server; pid=101 ;;
+  *aico-jobs.service) pkg=jobs; pid=102 ;;
+  *) exit 97 ;;
+esac
+state=active
+if [ -f "$HOME/state-$pkg" ]; then state=$(cat "$HOME/state-$pkg"); fi
+[ "$state" != unreadable ] || exit 1
+echo "ActiveState=$state"
+echo "MainPID=$pid"
+echo "WorkingDirectory=$HOME/.local/lib/aico/releases/${sha}/packages/$pkg"
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(
+    join(bin, 'readlink'),
+    `#!/bin/sh
+set -eu
+case "$*" in
+  */proc/101/cwd) pkg=web-server ;;
+  */proc/102/cwd) pkg=jobs ;;
+  */proc/*) exit 98 ;;
+  *) exec /usr/bin/readlink "$@" ;;
+esac
+release=${sha}
+if [ -f "$HOME/previous-$pkg" ]; then release=${'a'.repeat(40)}; fi
+echo "$HOME/.local/lib/aico/releases/$release/packages/$pkg"
+`,
+    { mode: 0o755 },
+  )
 
   const run = (project: string) =>
     spawnSync(
@@ -658,6 +693,38 @@ HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec "$@"
   }
   return { build, run, config, log, peerHome, workDir, sha }
 }
+
+it.each(['web-server', 'jobs'])('repairs a stale %s process behind a current ops link', (pkg) => {
+  const { build, run, peerHome, log } = autoGuest(true)
+  build('site')
+  // Even the unit files can already be current if the restart failed.
+  const previous = join(peerHome, `previous-${pkg}`)
+  writeFileSync(previous, '')
+  const repair = run('site')
+  expect(repair.status, repair.stderr).toBe(0)
+  expect(repair.stdout).toContain('repaired an incomplete install')
+  expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2)
+  rmSync(previous)
+  const current = run('site')
+  expect(current.status, current.stderr).toBe(0)
+  expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2)
+})
+
+it('leaves a changing or uninspectable service alone and repairs a confirmed failure', () => {
+  const { build, run, peerHome, log } = autoGuest(true)
+  build('site')
+  const deployed = readFileSync(log, 'utf8')
+  const state = join(peerHome, 'state-jobs')
+  writeFileSync(state, 'activating')
+  expect(run('site').status).toBe(0)
+  writeFileSync(state, 'unreadable')
+  expect(run('site').status).toBe(1)
+  expect(readFileSync(log, 'utf8')).toBe(deployed)
+  writeFileSync(state, 'failed')
+  const repair = run('site')
+  expect(repair.status, repair.stderr).toBe(0)
+  expect(readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(2)
+})
 
 it('packs the selected release’s reviewed primer from the real checkout, including a managed launch', () => {
   const { workDir, build, peerHome } = autoGuest(true, true)

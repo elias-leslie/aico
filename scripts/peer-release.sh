@@ -220,12 +220,48 @@ case "$pin_status" in
     ;;
 esac
 
+# install.sh moves ops before installing the units. Even after daemon-reload
+# the previous processes may still be running if the restart failed.
 # shellcheck disable=SC2016
-have="$(remote_sh 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')" || {
+have="$(remote_sh '
+base="$HOME/.local/lib/aico"
+ops=$(readlink -f "$base/ops") || ops=
+have=${ops##*/}
+if [ "$have" = "'"$want"'" ]; then
+  [ "$ops" = "$base/releases/$have" ] || exit 1
+  for pkg in web-server jobs; do
+    unit="aico-${pkg%-server}.service"
+    info=$(systemctl --user --no-ask-password show -p ActiveState,MainPID,WorkingDirectory "$unit") || exit 1
+    state= pid= dir=
+    while IFS="=" read -r key value; do
+      case "$key" in
+        ActiveState) state=$value ;;
+        MainPID) pid=$value ;;
+        WorkingDirectory) dir=$value ;;
+      esac
+    done <<EOF
+$info
+EOF
+    case "$state" in
+      active)
+        [ -n "$dir" ] && [ "$pid" -gt 0 ] || exit 1
+        cwd=$(readlink "/proc/$pid/cwd") || exit 1
+        if [ "$dir" != "$ops/packages/$pkg" ] || [ "$cwd" != "$dir" ]; then have=incomplete; fi ;;
+      inactive|failed) have=incomplete ;;
+      activating|deactivating|reloading) echo changing; exit 0 ;;
+      *) exit 1 ;;
+    esac
+  done
+fi
+echo "$have"
+')" || {
   code=$?
   stop_if_away
-  exit "$code"
+  say_exit "Could not check the running Aico release on $MACHINE." "$code"
 }
+if [ "$have" = changing ]; then
+  say_exit "Aico services are changing on $MACHINE. The next run checks the release." 0
+fi
 
 is_complete_collab_cache() {
   local dir="$1" hook_id
@@ -479,7 +515,11 @@ if [ "$have" != "$want" ]; then
       exit "$code"
     }
   fi
-  release="now runs ${want:0:8} (was ${have:0:8})"
+  if [ "$have" = incomplete ]; then
+    release="repaired an incomplete install of ${want:0:8}"
+  else
+    release="now runs ${want:0:8} (was ${have:0:8})"
+  fi
 fi
 
 # Even a successful deployment can reactivate a previous install of this
