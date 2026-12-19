@@ -481,34 +481,29 @@ function qualifyWorkProject(
   return nested.sort()
 }
 
-/** Legacy windows only; a newest copy for every enabled source is held regardless of age. */
+/** A disabled source may never get another copy. Keep each source's newest point regardless of age. */
 function legacyRetentionIds(
   snapshots: { id: string; time: string; tags?: string[] }[],
-  enabled: string[],
-  owned: ReadonlySet<string>,
-  days: number,
+  daysByTag: ReadonlyMap<string, number>,
   now: number,
 ): string[] {
-  const latest = new Map<string, { id: string; time: number }>()
-  for (const s of snapshots)
-    for (const source of enabled) {
-      if (!s.tags?.includes(`source:${source}`)) continue
-      const time = Date.parse(s.time)
-      if (!Number.isFinite(time)) continue
-      if (time > (latest.get(source)?.time ?? 0)) latest.set(source, { id: s.id, time })
-    }
-  const keep = new Set([...latest.values()].map((s) => s.id))
+  const latest = new Map<string, number>()
+  for (const snapshot of snapshots) {
+    const at = Date.parse(snapshot.time)
+    for (const tag of snapshot.tags ?? [])
+      if (daysByTag.has(tag) && at > (latest.get(tag) ?? -Infinity)) latest.set(tag, at)
+  }
   return snapshots
-    .filter(
-      (s) =>
-        !s.tags?.includes('offsite') &&
-        s.tags?.some((t) => t.startsWith('source:')) &&
-        s.tags
-          .filter((t) => t.startsWith('source:'))
-          .every((t) => owned.has(t.slice('source:'.length))) &&
-        Date.parse(s.time) < now - days * 86400000 &&
-        !keep.has(s.id),
-    )
+    .filter(({ tags, time }) => {
+      if (!tags || tags.includes('offsite')) return false
+      const sources = tags.filter((tag) => tag.startsWith('source:'))
+      if (!sources.length) return false
+      const at = Date.parse(time)
+      return sources.every((tag) => {
+        const days = daysByTag.get(tag)
+        return days !== undefined && at < now - days * 86400000 && at < (latest.get(tag) ?? at)
+      })
+    })
     .map((s) => s.id)
     .sort()
 }
@@ -539,18 +534,12 @@ export async function retainDrive(rt: Runtime, state: BackupState, machine: stri
       time: string
       tags?: string[]
     }[]
-    const ids = legacyRetentionIds(
-      snapshots,
-      enabled,
-      new Set([
-        ...ownJobs,
-        ...migrated.sources
-          .filter((s) => driveSourceOwner(rt.cfg, s.id) === machine)
-          .map((s) => s.id),
-      ]),
-      rt.cfg.retention.drive.legacyDays,
-      rt.now().getTime(),
-    )
+    const { legacyDays } = rt.cfg.retention.drive
+    const daysByTag = new Map(ownJobs.map((id) => [`source:${id}`, legacyDays]))
+    for (const source of migrated.sources)
+      if (driveSourceOwner(rt.cfg, source.id) === machine)
+        daysByTag.set(`source:${source.id}`, Math.max(legacyDays, source.retention_days))
+    const ids = legacyRetentionIds(snapshots, daysByTag, rt.now().getTime())
     if (ids.length) {
       const legacy = resticArgs(rt.cfg, 'drive', [
         '-o',

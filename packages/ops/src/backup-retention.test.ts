@@ -108,8 +108,24 @@ it.each(['davion-sidarli', 'aico'])(
     expect(command[command.indexOf('--keep-daily') + 1]).toBe(String(rt.cfg.retention.drive.daily))
   },
 )
-it('the legacy sweep never deletes moved or mixed-owner source history', async () => {
+
+async function legacyForgets(snapshots: { id: string; time: string; tags: string[] }[]) {
   const { rt } = runtime(() => false)
+  const run = vi.fn(async (argv: string[]) => ({
+    code: 0,
+    out: JSON.stringify(argv.includes('snapshots') ? snapshots : []),
+    err: '',
+  }))
+  rt.run = run
+  const state = emptyState()
+  state.goodDriveRuns = rt.cfg.retention.drive.legacyAfterGoodRuns
+  await retainDrive(rt, state, rt.cfg.workstation)
+  const forgets = run.mock.calls.map(([argv]) => argv).filter((argv) => argv.includes('forget'))
+  expect(forgets[0]).toContain('--keep-daily')
+  return forgets.slice(1).flatMap((argv) => argv.slice(argv.indexOf('forget') + 1))
+}
+
+it('the legacy sweep never deletes moved or mixed-owner source history', async () => {
   const ownOld = 'a'.repeat(64),
     ownNew = 'b'.repeat(64),
     movedOld = 'c'.repeat(64),
@@ -126,17 +142,30 @@ it('the legacy sweep never deletes moved or mixed-owner source history', async (
       tags: ['source:blackbox-vault-archive', 'source:pve-vm-180-app-recovery'],
     },
   ]
-  const run = vi.fn(async (argv: string[]) => ({
-    code: 0,
-    out: JSON.stringify(argv.includes('snapshots') ? snapshots : []),
-    err: '',
-  }))
-  rt.run = run
-  const state = emptyState()
-  state.goodDriveRuns = rt.cfg.retention.drive.legacyAfterGoodRuns
-  await retainDrive(rt, state, rt.cfg.workstation)
-  const forgets = run.mock.calls.map(([argv]) => argv).filter((argv) => argv.includes('forget'))
-  expect(forgets).toHaveLength(2)
-  expect(forgets[1]?.slice((forgets[1]?.indexOf('forget') ?? 0) + 1)).toEqual([ownOld])
-  expect(forgets.flat()).not.toEqual(expect.arrayContaining([movedOld, movedNew, mixed, ownNew]))
+  expect(await legacyForgets(snapshots)).toEqual([ownOld])
+})
+
+it('the legacy sweep holds the last copy of each disabled source even after its window', async () => {
+  const expired = 'a'.repeat(64)
+  const snapshots = [
+    { id: 'b'.repeat(64), time: '2026-01-01T00:00:00Z', tags: ['source:a-term'] },
+    { id: expired, time: '2025-01-01T00:00:00Z', tags: ['source:a-term'] },
+    { id: 'c'.repeat(64), time: '2010-01-01T00:00:00Z', tags: ['source:fydor'] },
+  ]
+  expect(await legacyForgets(snapshots)).toEqual([expired])
+})
+
+it('the legacy sweep respects both the Drive minimum and every tagged source’s window', async () => {
+  const archive = 'source:aico-pre-tether-archive'
+  const short = 'source:aico'
+  const expired = 'a'.repeat(64)
+  const snapshots = [
+    // The imported archive window starts 3,650 days before the fixed run time.
+    { id: expired, time: '2016-11-10T11:59:59Z', tags: [archive] },
+    { id: 'b'.repeat(64), time: '2016-11-10T12:00:00Z', tags: [short, archive] },
+    { id: 'c'.repeat(64), time: '2026-01-01T00:00:00Z', tags: [archive] },
+    { id: 'd'.repeat(64), time: '2026-10-15T00:00:00Z', tags: [short] },
+    { id: 'e'.repeat(64), time: '2026-11-01T00:00:00Z', tags: [short] },
+  ]
+  expect(await legacyForgets(snapshots)).toEqual([expired])
 })
