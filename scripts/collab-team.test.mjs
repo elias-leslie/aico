@@ -138,6 +138,8 @@ it('packs only reviewed committed text, installs privately and restores the prio
   expect(packed.status, packed.stderr).toBe(0)
   const file = join(team, 'primer.json')
   expect(statSync(file).mode & 0o777).toBe(0o600)
+  // The receiving VM has only the signed release, without a project checkout.
+  rmSync(join(root, 'projects'), { recursive: true })
   expect(run('--preflight').status).toBe(0)
   expect(existsSync(path)).toBe(false)
   expect(run('--apply').status).toBe(0)
@@ -173,10 +175,16 @@ it('never exports a different project, stale approval or edited payload', () => 
   const file = join(team, 'primer.json')
   const bytes = readFileSync(file, 'utf8')
   writeFileSync(file, bytes.replace('Reviewed', 'changed'))
-  expect(run('--preflight').status).not.toBe(0)
+  const damaged = run('--preflight')
+  expect(damaged.status).not.toBe(0)
+  expect(damaged.stderr).toContain('team/primer.json')
+  expect(damaged.stderr).not.toContain('checkout')
   writeFileSync(file, bytes)
   symlinkSync(join(root, 'projects'), join(root, '.config'))
-  expect(run('--apply').status).not.toBe(0)
+  const redirected = run('--apply')
+  expect(redirected.status).not.toBe(0)
+  expect(redirected.stderr).toContain('guest')
+  expect(redirected.stderr).not.toContain('checkout')
   expect(existsSync(join(root, 'projects/aico/team-primers'))).toBe(false)
   rmSync(team, { recursive: true })
   const site = join(root, 'projects/site')
@@ -191,7 +199,9 @@ it('never exports a different project, stale approval or edited payload', () => 
     '-qam',
     'new',
   ])
-  expect(run('--pack', env).status).not.toBe(0)
+  const stale = run('--pack', env)
+  expect(stale.status).not.toBe(0)
+  expect(stale.stderr).toContain('project checkout')
   expect(existsSync(team)).toBe(false)
 })
 

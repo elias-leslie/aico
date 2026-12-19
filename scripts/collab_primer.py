@@ -113,8 +113,7 @@ def replace(path, data):
         new.replace(path)
 
 
-def guest(action, team, project, markers):
-    data = json.loads(verified(team / "primer.json", project))["text"].encode()
+def guest(action, data, project, markers):
     undo = markers / "primer"
     if action == "--check" or (action == "--rollback" and not undo.exists()):
         return
@@ -167,14 +166,19 @@ def guest(action, team, project, markers):
 
 
 if __name__ == "__main__":
+    problem = "Check the project in team/context.json."
     try:
         action, location, root, *options = sys.argv[1:]
         team = Path(location)
         project = json.loads((team / "context.json").read_bytes())["project"]
         if action == "--pack":
+            problem = "Check the project checkout and the approved Team primer revision."
             pack(team, project, Path(root), *options)
         else:
             require(action in ("--check", "--preflight", "--apply", "--rollback"))
-            guest(action, team, project, Path(root))
+            problem = "Check team/primer.json in the signed release for project, integrity, ownership and permissions."
+            data = json.loads(verified(team / "primer.json", project))["text"].encode()
+            problem = "Check the guest's Aico configuration and state directories for links, mounts and permissions."
+            guest(action, data, project, Path(root))
     except (KeyError, TypeError, AttributeError, OSError, ValueError, subprocess.CalledProcessError):
-        sys.exit("Check the approved Team primer, project checkout and private guest directory.")
+        sys.exit(problem)
