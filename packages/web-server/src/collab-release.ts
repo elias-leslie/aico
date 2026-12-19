@@ -1234,7 +1234,7 @@ async function defaultIsUnitActive(unit: string): Promise<boolean> {
       { timeout: 4_000 },
     )
     const state = stdout.trim()
-    return state === 'active' || state === 'activating'
+    return state !== 'inactive' && state !== 'failed'
   } catch (error) {
     const stdout = String((error as { stdout?: unknown }).stdout ?? '').trim()
     // Only treat as definitely dead when systemd itself answered inactive/failed.
@@ -1252,19 +1252,19 @@ export async function collabReleaseStatusWithLiveOp(
   const isUnitActive = options.isUnitActive ?? defaultIsUnitActive
   if (
     op?.status !== 'running' ||
-    (op.action !== 'install-when-idle' && op.action !== 'cancel-install') ||
     startingOps.has(op.id) ||
     (await isUnitActive(`aico-collab-op-${op.id}.service`))
   )
     return status
   const latest = collabReleaseStatus(home, options)
   if (latest.activeOp?.id !== op.id || latest.activeOp.status !== 'running') return latest
+  const scheduled = latest.queuedInstall && op.action === 'install-when-idle'
   return {
     ...latest,
     activeOp: {
       ...op,
-      status: latest.queuedInstall && op.action === 'install-when-idle' ? 'done' : 'failed',
-      detail: 'The scheduled install operation was interrupted.',
+      status: scheduled ? 'done' : 'failed',
+      detail: scheduled ? 'Installation scheduled.' : 'The Aico release operation was interrupted.',
     },
   }
 }
@@ -1324,7 +1324,8 @@ export async function dispatchCollabReleaseOp(
     const checkActive = options.isUnitActive ?? defaultIsUnitActive
     const stillRunning =
       startingOps.has(existingOp.id) ||
-      (await checkActive(`aico-collab-op-${existingOp.id}.service`))
+      (await checkActive(`aico-collab-op-${existingOp.id}.service`)) ||
+      readActiveOp(home)?.id !== existingOp.id
     if (stillRunning) {
       throw new HttpError(409, 'Another release operation is already running')
     }
@@ -1662,12 +1663,7 @@ function resolveLinkedPeers(
       drift = 'checking'
       detail = 'Waiting for the next version report.'
     }
-    const canRemoteUpdate =
-      managedByOwner &&
-      online &&
-      !isPinned &&
-      activeOp?.status !== 'running' &&
-      drift !== 'checking'
+    const canRemoteUpdate = canUpdatePeer({ managedByOwner, online, drift, activeOp })
 
     results.push({
       view: {
@@ -1715,6 +1711,48 @@ export function listLinkedPeerReleases(
   }
 }
 
+function canUpdatePeer(
+  peer: Pick<LinkedPeerRelease, 'managedByOwner' | 'online' | 'drift' | 'activeOp'>,
+) {
+  return (
+    peer.managedByOwner &&
+    peer.online &&
+    peer.drift !== 'pinned' &&
+    peer.drift !== 'checking' &&
+    peer.activeOp?.status !== 'running'
+  )
+}
+
+// A reboot can remove a transient unit before it writes a terminal receipt.
+// Re-read the operation after checking the unit so a completion wins the race.
+export async function checkPeerOperations(
+  peers: LinkedPeerRelease[],
+  home: string,
+  active = defaultIsUnitActive,
+) {
+  await Promise.all(
+    peers.map(async (peer) => {
+      const op = peer.activeOp
+      if (
+        op?.status !== 'running' ||
+        startingOps.has(op.id) ||
+        (await active(`aico-collab-peer-op-${op.id}.service`))
+      )
+        return
+      const latest = readPeerOp(home, peer.name)
+      peer.activeOp =
+        latest?.id === op.id && latest.status === 'running'
+          ? {
+              ...latest,
+              status: 'failed',
+              detail: 'The update was interrupted. Check the installed version.',
+            }
+          : latest
+      peer.canRemoteUpdate = canUpdatePeer(peer)
+    }),
+  )
+}
+
 export async function dispatchPeerReleaseUpdate(
   rawHost: string,
   localStatus: AicoReleaseStatus,
@@ -1741,8 +1779,11 @@ export async function dispatchPeerReleaseUpdate(
   const existing = readPeerOp(home, host)
   if (existing?.status === 'running') {
     const checkActive = options.isUnitActive ?? defaultIsUnitActive
-    const stillRunning = await checkActive(`aico-collab-peer-op-${existing.id}.service`)
-    if (stillRunning) {
+    if (
+      startingOps.has(existing.id) ||
+      (await checkActive(`aico-collab-peer-op-${existing.id}.service`)) ||
+      readPeerOp(home, host)?.id !== existing.id
+    ) {
       throw new HttpError(409, `An update is already running for ${host}`)
     }
   }
@@ -1778,6 +1819,7 @@ export async function dispatchPeerReleaseUpdate(
   ] as const
 
   const runner = options.runSystemd ?? defaultSystemdRunner
+  startingOps.add(id)
   try {
     await runner('systemd-run', argv)
   } catch {
@@ -1792,6 +1834,8 @@ export async function dispatchPeerReleaseUpdate(
       0o600,
     )
     throw new HttpError(503, 'Detached systemd user manager is unavailable')
+  } finally {
+    startingOps.delete(id)
   }
   return { id, host, status: 'running', detail }
 }

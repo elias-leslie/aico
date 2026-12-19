@@ -2770,6 +2770,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     const relUsers = new UserDirectory(loadUsersConfig(relUsersFile))
     const systemdCalls: { cmd: string; argv: readonly string[] }[] = []
     let failSystemd = false
+    let peerActive = true
     let busyCount = 0
     let actor = 'eliasleslie@gmail.com'
     const relRouter = new Router()
@@ -2790,6 +2791,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }))
     registerCollabRoutes(relRouter, {
       readGuestSnapshot: guestSnapshot,
+      isUnitActive: async (unit) => unit.startsWith('aico-collab-peer-op-') && peerActive,
       store: relStore,
       users: relUsers,
       usersFile: relUsersFile,
@@ -2994,6 +2996,20 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(await guestUpd.json()).toMatchObject({ host: 'collab-kasadis-gem', status: 'running' })
       expect(systemdCalls.at(-1)?.argv).toContain('--collab-build')
       expect(systemdCalls.at(-1)?.argv).toContain('collab-kasadis-gem')
+      const hosted = async () => {
+        const response = await call('/api/collab/releases/peers')
+        const data = (await response.json()) as typeof peersBody
+        return data.peers.find((p) => p.name === 'collab-kasadis-gem')
+      }
+      expect(await hosted()).toMatchObject({
+        activeOp: { status: 'running' },
+        canRemoteUpdate: false,
+      })
+      peerActive = false
+      expect(await hosted()).toMatchObject({
+        activeOp: { status: 'failed' },
+        canRemoteUpdate: true,
+      })
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
       relStore.close()

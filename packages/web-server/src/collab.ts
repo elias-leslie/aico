@@ -22,6 +22,7 @@ import { collabGuest } from '@aico/fleet/trust'
 import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
 import {
+  checkPeerOperations,
   collabReleaseStatus,
   collabReleaseStatusWithLiveOp,
   dispatchCollabReleaseOp,
@@ -1177,6 +1178,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         tetherHosts,
         syncPeers: options.syncLoop?.status() ?? [],
       })
+      await checkPeerOperations(linked.peers, home, options.isUnitActive)
       options.addReports?.(linked)
       return linked
     },

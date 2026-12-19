@@ -318,7 +318,30 @@ it('dispatches detached systemd-run with exact trusted argv, never falls back on
     }),
   ).rejects.toMatchObject({ status: 409 })
 
-  // Simulate detached updater completing after aico-web restarts -> fresh read sees done op.json.
+  // A reboot can remove the unit without writing a final receipt.
+  const afterRestart = await collabReleaseStatusWithLiveOp(home, {
+    hostName: 'collab-nate-mbp',
+    isUnitActive: async (unit) => {
+      expect(unit).toBe(`aico-collab-op-${op.id}.service`)
+      return false
+    },
+  })
+  expect(afterRestart.activeOp).toMatchObject({ id: op.id, status: 'failed' })
+  // Another request can have replaced the interrupted operation during the probe.
+  const runAfterRace = vi.fn()
+  await expect(
+    dispatchCollabReleaseOp('check', {
+      home,
+      hostName: 'collab-nate-mbp',
+      isUnitActive: async () => {
+        writeFileSync(join(stateDir, 'op.json'), JSON.stringify({ ...op, id: '1122334455667788' }))
+        return false
+      },
+      runSystemd: runAfterRace,
+    }),
+  ).rejects.toMatchObject({ status: 409 })
+  expect(runAfterRace).not.toHaveBeenCalled()
+  // A genuine final receipt still takes precedence.
   writeFileSync(
     join(stateDir, 'op.json'),
     JSON.stringify({
