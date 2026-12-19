@@ -743,34 +743,46 @@ describe('ProjectsSection', () => {
     expect(screen.queryByRole('menuitem', { name: 'Allow Join' })).toBeNull()
   })
 
-  it('can copy a reference without an open draft or sharing access', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    vi.stubGlobal('navigator', { clipboard: { writeText } })
-    const onSelect = vi.fn()
-    render(
-      <ProjectsSection
-        slots={[
-          slot('deadbeef', 'Research', 'aico', {
-            inputAccess: 'watch',
-            doing: 'Private activity',
-          }),
-        ]}
-        onSelect={onSelect}
-      />,
-    )
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Actions for Research' }),
-    )
-    expect(screen.queryByRole('menuitem', { name: /Mention/ })).toBeNull()
-    fireEvent.click(
-      screen.getByRole('menuitem', { name: 'Copy session reference' }),
-    )
-    expect(await screen.findByText('Session name and ID copied.')).toBeVisible()
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(
-      'Aico session deadbeef Research',
-    )
-    expect(onSelect).not.toHaveBeenCalled()
-  })
+  it.each([undefined, 'Ripley'])(
+    'copies the session reference with agent name %s without an open draft or sharing access',
+    async (agentName) => {
+      const writeText = vi.fn().mockResolvedValue(undefined)
+      vi.stubGlobal('navigator', { clipboard: { writeText } })
+      const onSelect = vi.fn()
+      render(
+        <ProjectsSection
+          slots={[
+            slot('deadbeef', 'Research', 'aico', {
+              agentName,
+              inputAccess: 'watch',
+              doing: 'Private activity',
+            }),
+          ]}
+          onSelect={onSelect}
+        />,
+      )
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Actions for Research' }),
+      )
+      expect(screen.queryByRole('menuitem', { name: /Mention/ })).toBeNull()
+      fireEvent.click(
+        screen.getByRole('menuitem', { name: 'Copy session reference' }),
+      )
+      expect(
+        await screen.findByText('Session name and ID copied.'),
+      ).toBeVisible()
+      if (agentName)
+        expect(screen.getByTestId('project-session')).toHaveTextContent(
+          'Ripley · Research',
+        )
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(
+        agentName
+          ? 'Ripley · Aico session deadbeef Research'
+          : 'Aico session deadbeef Research',
+      )
+      expect(onSelect).not.toHaveBeenCalled()
+    },
+  )
 
   it('offers Open in Workbench in a session row action menu when wired', () => {
     setAttention({ a: state('working') })

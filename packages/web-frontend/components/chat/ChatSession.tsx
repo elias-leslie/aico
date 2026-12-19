@@ -51,6 +51,7 @@ interface ChatOptions {
   joinSession?: JoinTarget
   temporaryJoin?: boolean
   project?: string | null
+  agentName?: string | null
   onBack?: () => void
   onFind?: () => void
   findBar?: ReactNode
@@ -70,6 +71,7 @@ function ChatSessionBody({
   joinSession,
   temporaryJoin,
   project,
+  agentName,
   onBack,
   onFind,
   findBar,
@@ -282,6 +284,7 @@ function ChatSessionBody({
         joinSession={shared || ended ? undefined : joinSession}
         shared={shared}
         onFind={onFind}
+        agentName={agentName}
         project={project}
         onImages={shared ? undefined : onImages}
         reviewing={reviewing}

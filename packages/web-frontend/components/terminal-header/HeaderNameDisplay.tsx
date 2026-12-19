@@ -117,6 +117,7 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
         }}
       >
         <SessionTitle
+          agentName={session.agentName}
           name={name}
           task={session.task}
           project={

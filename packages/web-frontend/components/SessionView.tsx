@@ -637,6 +637,7 @@ export function SessionView({
             temporaryJoin={session.temporaryJoin === true}
             onFind={conversation ? openFind : undefined}
             findBar={conversation ? findBar : undefined}
+            agentName={session.agentName}
             project={session.projectLabel}
             onBack={onChatBack}
             onImages={openImages && (images.resume ?? openImages)}

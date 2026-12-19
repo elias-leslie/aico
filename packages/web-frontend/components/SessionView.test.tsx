@@ -593,6 +593,7 @@ describe('SessionView', () => {
     const onSelect = vi.fn()
     const source = fromSession(
       session('deadbeef', {
+        agent_name: 'Jet',
         host: 'team-mac',
         name: 'Fairfax\r\nreview\x1b[201~',
       }),
@@ -627,7 +628,7 @@ describe('SessionView', () => {
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
     expect(sizeHolderHooks.paste).toHaveBeenCalledExactlyOnceWith(
       'agent',
-      ' Aico session deadbeef@team-mac "Fairfax review [201~" ',
+      ' Jet · Aico session deadbeef@team-mac "Fairfax review [201~" ',
     )
     open()
     rerender(page('run-2'))

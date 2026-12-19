@@ -48,6 +48,7 @@ export interface SessionCompanion {
 
 /** Shared display and metadata fields carried by every session in the UI. */
 interface SessionMetadata {
+  agentName?: string | null
   /** The active run, which may be the shell beside a different paneAgent. */
   liveGeneration?: string
   inputAccess?: TerminalSession['input_access']
@@ -214,6 +215,7 @@ function sessionMetadata(
       : {}),
     ...(session.temporary_join ? { temporaryJoin: true } : {}),
     ...(session.input_access ? { inputAccess: session.input_access } : {}),
+    agentName: session.agent_name,
     task: session.task,
     projectLabel: session.project_name ?? null,
     projectKey: session.project_id ?? null,

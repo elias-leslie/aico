@@ -391,7 +391,13 @@ export function SessionRow({
       // A collaborator can name a session. Keep it a single line of plain
       // text even when copied outside Aico or pasted into an agent.
       const address = slot.host ? `${sessionId}@${slot.host}` : sessionId
-      const reference = ['Aico', 'session', address, label].map((part) =>
+      const reference = [
+        ...(slot.agentName ? [slot.agentName, '·'] : []),
+        'Aico',
+        'session',
+        address,
+        label,
+      ].map((part) =>
         part.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]+/gu, ' ').trim(),
       )
       if (draft && draft.id !== sessionId) {
@@ -568,11 +574,17 @@ export function SessionRow({
             />
             <span
               className="session-title"
-              title={[name, detail, alsoRunningTip(slot)]
+              title={[slot.agentName, name, detail, alsoRunningTip(slot)]
                 .filter(Boolean)
                 .join(' · ')}
             >
               <span className="name">
+                {slot.agentName && (
+                  <span className="agent-name">
+                    {slot.agentName}
+                    {' · '}
+                  </span>
+                )}
                 {prefix && (
                   <>
                     <b style={{ fontWeight: 600 }}>{prefix}</b>
@@ -671,7 +683,7 @@ export function SessionRow({
         open={menuAnchor !== null}
         anchor={menuAnchor}
         label={`Actions for ${name}`}
-        title={name}
+        title={slot.agentName ? `${slot.agentName} · ${name}` : name}
         items={menuItems}
         feedback={feedback}
         subview={

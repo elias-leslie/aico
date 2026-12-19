@@ -136,6 +136,19 @@ describe('buildGlobalSearchResults', () => {
     expect(byPrompt[0]?.items[0]?.label).toBe('checkout-flow')
   })
 
+  it('finds the agent by name and retains the task and exact target', () => {
+    const result = buildGlobalSearchResults({
+      ...base,
+      query: 'kiKi',
+      liveSessions: [{ ...base.liveSessions[0]!, agentName: 'Kiki' }],
+    })
+    expect(result[0]?.items[0]).toMatchObject({
+      id: 'session:s1',
+      label: 'sidebar-search',
+      detail: expect.stringContaining('Kiki'),
+    })
+  })
+
   it('searches recent sessions without duplicating live conversations', () => {
     const res = buildGlobalSearchResults({ ...base, query: 'sidebar' })
     expect(res.find((g) => g.id === 'recent')).toBeUndefined()

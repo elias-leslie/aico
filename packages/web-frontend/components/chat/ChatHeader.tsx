@@ -14,6 +14,7 @@ export function ChatHeader({
   shared,
   joinSession,
   project,
+  agentName,
   disconnected,
   busy,
   working,
@@ -31,6 +32,7 @@ export function ChatHeader({
   shared: boolean
   joinSession?: JoinTarget
   project?: string | null
+  agentName?: string | null
   disconnected: boolean
   busy: boolean
   working: boolean
@@ -60,6 +62,7 @@ export function ChatHeader({
       </span>
       <h1>
         <SessionTitle
+          agentName={agentName}
           name={chat.title}
           project={
             project || chat.cwd.split('/').filter(Boolean).pop() || chat.cwd

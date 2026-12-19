@@ -555,6 +555,7 @@ export function GlobalSearch({
           id,
           sessionId: getSlotSessionId(slot),
           name: getSlotName(slot),
+          agentName: slot.agentName,
           project:
             slot.projectLabel ??
             (slot.type === 'project' ? slot.projectName : slot.projectKey),

@@ -21,6 +21,7 @@ export interface SearchLiveSession {
   id: string
   sessionId?: string | null
   name: string
+  agentName?: string | null
   project?: string | null
   branch?: string | null
   firstPrompt?: string | null
@@ -192,6 +193,7 @@ export function buildGlobalSearchResults(
     input.liveSessions,
     (session) =>
       scoreCandidate(tokens, session.name, [
+        session.agentName,
         session.project,
         session.branch,
         session.firstPrompt,
@@ -202,7 +204,7 @@ export function buildGlobalSearchResults(
     kind: 'session',
     id: `session:${session.id}`,
     label: session.name,
-    detail: [session.project, session.branch, session.host]
+    detail: [session.agentName, session.project, session.branch, session.host]
       .filter(Boolean)
       .join(' · '),
     state: session.state,
