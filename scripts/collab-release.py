@@ -715,7 +715,7 @@ def verified_asset(asset, release):
             and digest(asset) == release["sha256"], "Downloaded release failed its size or SHA-256 check.")
 
 
-def follow(action, active, temp, selected_digest=None):
+def follow(action, active, temp, selected_digest=None, interrupted=None):
     current = active.get("current")
     installed = current and current["id"]
     if action == "rollback":
@@ -759,6 +759,14 @@ def follow(action, active, temp, selected_digest=None):
                 and candidate == active.get("id")), "Stale or conflicting release sequence.")
     available = {"available": candidate, "availableCommit": commit}
     pin_state = read_pin_state()
+    if interrupted is not None:
+        # Only finish the build already switched into place. The selected digest
+        # and the freshly verified channel manifest must still name that build.
+        root = CURRENT.resolve(strict=True)
+        require(sequence > active.get("sequence", 0) and CURRENT.is_symlink()
+                and root.parent == BASE / "releases" and root.name.startswith(candidate + "-")
+                and read(root / MANIFEST) == envelope,
+                "The interrupted installation does not match the selected signed release.")
     if installed == candidate:
         require(CURRENT.resolve() == BASE / "releases" / current["folder"] and CURRENT.is_dir(),
                 "The installed release pointer has changed.")
@@ -808,22 +816,23 @@ def follow(action, active, temp, selected_digest=None):
     if busy(allow_tmux=live_update):
         return "Deferred", available, ("Aico could not confirm every terminal can reconnect safely."
                                        if live_update else "Waiting for live Tether sessions to finish.")
-    asset = QUEUED_ASSET if resume else temp / "payload"
-    if not resume:
-        fetch(f"{sha}.tar.gz", asset)
-    verified_asset(asset, release)
-    releases = BASE / "releases"
-    releases.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(dir=releases, prefix=candidate + "-"))
-    try:
-        extract(asset, root)
-        build(root, release, guest=True)
-        write(root / MANIFEST, envelope)
-    except ERRORS:
-        if resume:
-            clear_queued_install()
-        shutil.rmtree(root)
-        raise
+    if interrupted is None:
+        asset = QUEUED_ASSET if resume else temp / "payload"
+        if not resume:
+            fetch(f"{sha}.tar.gz", asset)
+        verified_asset(asset, release)
+        releases = BASE / "releases"
+        releases.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(dir=releases, prefix=candidate + "-"))
+        try:
+            extract(asset, root)
+            build(root, release, guest=True)
+            write(root / MANIFEST, envelope)
+        except ERRORS:
+            if resume:
+                clear_queued_install()
+            shutil.rmtree(root)
+            raise
     try:
         if busy(allow_tmux=live_update):
             return "Deferred", available, "A session started during the build. Update deferred."
@@ -842,6 +851,8 @@ def follow(action, active, temp, selected_digest=None):
             "sha256": sha,
             "id": candidate,
         }
+        require(interrupted is None or interrupted == updated,
+                "The interrupted activation receipt does not match this update.")
         try:
             activate(active, updated)
         except ERRORS:
@@ -851,7 +862,7 @@ def follow(action, active, temp, selected_digest=None):
         if resume:
             clear_queued_install()
     finally:
-        if root != CURRENT.resolve() and not (STATE / "pending.json").exists():
+        if interrupted is None and root != CURRENT.resolve() and not (STATE / "pending.json").exists():
             shutil.rmtree(root)
     del available["availableDigest"]
     return "Current", available, "Installed and verified Aico, Tether and the native guard."
@@ -1158,8 +1169,16 @@ def execute(args):
                     return result
                 port()
                 pending = STATE / "pending.json"
+                interrupted = None
                 if pending.exists():
-                    if read(pending) != active:
+                    recorded = read(pending)
+                    if recorded == active:
+                        pending.unlink()
+                    elif (args.action == "update" and selected_digest and active.get("current")
+                          and "held" not in recorded and not queued_install()
+                          and CURRENT.resolve().name == recorded["current"].get("folder")):
+                        interrupted = recorded
+                    else:
                         require(effective_action != "check" or args.action == "timer",
                                 "Interrupted activation. Run the updater to recover.")
                         # An interrupted switch may have left Tether down. If it
@@ -1167,13 +1186,12 @@ def execute(args):
                         service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
                         if service not in (b"inactive", b"failed"):
                             require(not busy(), "Recovery deferred until live Tether sessions finish.")
-                        restore(active, read(pending))
+                        restore(active, recorded)
                         pending.unlink()
                         raise Fault("Recovered the previous installation after an interrupted update.")
-                    pending.unlink()
                 checked_source = source_info()
                 with tempfile.TemporaryDirectory(dir=STATE) as work:
-                    state, available, detail = follow(effective_action, active, Path(work), selected_digest)
+                    state, available, detail = follow(effective_action, active, Path(work), selected_digest, interrupted)
             except Offline:
                 state, available, detail = (
                     "Offline", {}, "Release source offline. Keeping the local installation."
@@ -1210,7 +1228,28 @@ def execute(args):
             write_op_state(op_path, op_record)
 
 
-def main():
+def cli_action(args, cgroup):
+    if args.action == "pack":
+        return pack(args)
+    # Fleet exec is a child of Tether. An activation would kill its own
+    # updater on restart. A transient user service survives the disconnect.
+    if args.action in ("update", "rollback", "install-when-idle"):
+        groups = cgroup.read_text().splitlines()
+        if any(unit in line.split("/") for line in groups for unit in SERVICES):
+            command = ["/usr/bin/python3", Path(__file__).resolve(), args.action]
+            if args.op_file:
+                command.extend(["--op-file", resolve_op_file(args.op_file)])
+            selected = getattr(args, "digest", None)
+            if selected is not None:
+                require(re.fullmatch("[0-9a-f]{64}", selected), "Choose a verified signed release.")
+                command.extend(["--digest", selected])
+            run("systemd-run", "--user", "--no-ask-password", "--collect", "--service-type=exec",
+                "--", *command, error="Could not start a separate Aico update service.")
+            return {"state": "Started", "detail": "Check st collab-release status after Aico reconnects."}
+    return execute(args)
+
+
+def main(cgroup=Path("/proc/self/cgroup")):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -1236,7 +1275,7 @@ def main():
             sub.add_argument("--digest", help="Fingerprint of the selected signed manifest.")
     args = parser.parse_args()
     try:
-        result = pack(args) if args.action == "pack" else execute(args)
+        result = cli_action(args, cgroup)
     except ERRORS as exc:
         detail = str(exc) if isinstance(exc, Fault) else "Cannot read release inputs or local state."
         result = {"state": "Fault", "detail": detail}

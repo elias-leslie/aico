@@ -68,6 +68,7 @@ if [[ "$3" == is-active && "$5" == aico-jobs.service && -f "$HOME/inactive-jobs"
 fi`,
   )
   stub('gitleaks', '[[ "$1" == dir ]]')
+  stub('systemd-run', 'exit 1')
   stub('go', 'echo go1.26.1')
   stub(
     'curl',
@@ -511,32 +512,34 @@ it('defers both before and after building and recovers on failed health without 
   expect(run('update')).toMatchObject({ state: 'Offline', installed: first })
 }, 15000)
 
+function pane(home, scopeUnit) {
+  put(
+    join(home, 'pane'),
+    JSON.stringify({
+      ownership: { launchState: 'dispatched', scopeUnit },
+      tmux: {
+        session: '$1',
+        state: 'present',
+        server: {
+          id: 'unit',
+          kind: 'managed',
+          runtimeState: 'reachable',
+          scopeUnit: 'aico-tmux-server-unit.service',
+        },
+      },
+    }),
+  )
+}
+
 it('updates over independent tmux panes, rechecks before switching and respects explicit idle installs', () => {
   const { run, pack, enable, home, log } = fixture()
   pack(1)
   const first = enable().installed
   pack(2)
   const { availableDigest } = run('check')
-  const pane = (scopeUnit) =>
-    put(
-      join(home, 'pane'),
-      JSON.stringify({
-        ownership: { launchState: 'dispatched', scopeUnit },
-        tmux: {
-          session: '$1',
-          state: 'present',
-          server: {
-            id: 'unit',
-            kind: 'managed',
-            runtimeState: 'reachable',
-            scopeUnit: 'aico-tmux-server-unit.service',
-          },
-        },
-      }),
-    )
-  pane('tether@default.service')
+  pane(home, 'tether@default.service')
   expect(run('update')).toMatchObject({ state: 'Deferred', installed: first })
-  pane('tmux-spawn-example.scope')
+  pane(home, 'tmux-spawn-example.scope')
   put(join(home, 'race'), '')
   expect(run('update').detail).toContain('during the build')
   rmSync(join(home, 'race'))
@@ -550,6 +553,87 @@ it('updates over independent tmux panes, rechecks before switching and respects 
   expect(read(log)).not.toContain('stop ')
   expect(run('rollback').state).toBe('Deferred')
 }, 15000)
+
+it('finishes only the selected signed switch after interruption with independent tmux panes', () => {
+  const { run, pack, enable, home, state, log, current } = fixture()
+  pack(1)
+  const first = enable().installed
+  const active = join(state, 'active.json')
+  const previous = read(active)
+  pack(2)
+  const { availableDigest } = run('check')
+  const next = run('update').installed
+  // The CLI died after switching the current link but before recording activation.
+  const pending = join(state, 'pending.json')
+  put(pending, read(active))
+  put(active, previous)
+  const before = read(log)
+  pane(home, 'tmux-spawn-example.scope')
+  expect(run('timer').detail).toContain('deferred')
+  expect(run('update', '--digest', '0'.repeat(64)).state).toBe('Fault')
+  const manifest = join(current, 'collab-release.json')
+  const original = read(manifest)
+  put(manifest, '{}')
+  expect(run('update', '--digest', availableDigest).state).toBe('Fault')
+  put(manifest, original)
+  pane(home, 'tether@default.service')
+  expect(run('update', '--digest', availableDigest)).toMatchObject({
+    state: 'Deferred',
+    installed: first,
+  })
+  expect(read(log).slice(before.length)).not.toContain('restart')
+  expect(existsSync(pending)).toBe(true)
+  pane(home, 'tmux-spawn-example.scope')
+  expect(run('update', '--digest', availableDigest)).toMatchObject({
+    state: 'Current',
+    installed: next,
+  })
+  expect(existsSync(pending)).toBe(false)
+  expect(read(log).slice(before.length)).toContain('restart tether@default.service')
+  expect(read(log).slice(before.length)).toContain('--apply')
+  expect(read(log).slice(before.length)).not.toContain('--rollback')
+}, 15000)
+
+it('runs a Fleet CLI update outside the Tether service it restarts, with no inline fallback', () => {
+  const { home, repo, env, stub, log } = fixture()
+  const cgroup = join(home, 'cgroup')
+  const digest = 'd'.repeat(64)
+  const invoke = () =>
+    spawnSync(
+      'python3',
+      [
+        '-c',
+        'from pathlib import Path; import runpy, sys; main = runpy.run_path(sys.argv.pop(1))["main"]; sys.exit(main(Path(sys.argv.pop(1))))',
+        updater,
+        cgroup,
+        'update',
+        '--digest',
+        digest,
+      ],
+      { cwd: repo, env, encoding: 'utf8' },
+    )
+  put(cgroup, '0::/user.slice/app.slice/tether@default.service\n')
+  stub('systemd-run', 'printf "%s\\n" "$@" > "$HOME/calls"')
+  const started = invoke()
+  expect(started.status, started.stderr).toBe(0)
+  expect(JSON.parse(started.stdout).state).toBe('Started')
+  expect(read(log).trim().split('\n')).toEqual([
+    '--user',
+    '--no-ask-password',
+    '--collect',
+    '--service-type=exec',
+    '--',
+    '/usr/bin/python3',
+    realpathSync(updater),
+    'update',
+    '--digest',
+    digest,
+  ])
+  stub('systemd-run', 'exit 1')
+  expect(JSON.parse(invoke().stdout).state).toBe('Fault')
+  put(cgroup, '0::/user.slice/app.slice/run-example.service\n')
+  expect(JSON.parse(invoke().stdout).state).toBe('Disabled')
+})
 
 it('names the inactive unit after healthy web and Tether checks and restores the original install', () => {
   const { pack, enableDefault, run, home, current, original, state, log } = fixture()
