@@ -1,7 +1,7 @@
 import { createPublicKey, randomUUID, sign, verify } from 'node:crypto'
 import { Duplex } from 'node:stream'
 import type { TLSSocket } from 'node:tls'
-import { type ChannelKind, Decoder, encodeFrame, type Frame } from './frames'
+import { type ChannelKind, Decoder, encodeFrame, type Frame, MAX_WINDOW_BYTES } from './frames'
 import { certificateKey, type Identity } from './identity'
 import type { Pin } from './trust'
 
@@ -25,6 +25,23 @@ export interface ConnectionOptions {
   log(message: string): void
 }
 
+const DEFAULT_BUFFER_BYTES = 256 * 1024
+// Fits a 64 KiB stream chunk plus exec's 5-byte packet header in one frame, well under MAX_FRAME_BYTES.
+const CHUNK_BYTES = 65541
+export const FLOW_CONTROL_ID = 'flow-control'
+
+interface ChannelEntry {
+  type: ChannelKind
+  stream: Duplex
+  sentBytes: number
+  creditedBytes: number
+  receivedBytes: number
+  ackedBytes: number
+  ended: boolean
+  remoteClosed: boolean
+  resumeWrite?: (error?: Error | null) => void
+}
+
 /** TLS proves possession of the pinned certificate key. Auth additionally binds
  * names, direction and protocol version to this exact TLS session (no replay). */
 export class Connection {
@@ -32,16 +49,25 @@ export class Connection {
   lastSeen = Date.now()
   authenticated = false
   private hello = false
+  private readonly bufferBytes: number
+  private readonly windowThreshold: number
+  private peerWindowBytes: number | null = null
   private readonly blocked = new Set<string>()
   private readonly approvedPin: Pin
   private expires?: NodeJS.Timeout
   private readonly decoder = new Decoder()
-  private readonly channels = new Map<string, { type: ChannelKind; stream: Duplex }>()
+  private readonly channels = new Map<string, ChannelEntry>()
 
   constructor(
     readonly socket: TLSSocket,
     private readonly options: ConnectionOptions,
   ) {
+    const requestedBuffer = options.bufferBytes ?? DEFAULT_BUFFER_BYTES
+    this.bufferBytes =
+      Number.isSafeInteger(requestedBuffer) && requestedBuffer > 0
+        ? Math.min(requestedBuffer, MAX_WINDOW_BYTES)
+        : DEFAULT_BUFFER_BYTES
+    this.windowThreshold = Math.max(1, Math.floor(this.bufferBytes / 2))
     const raw = socket.getPeerCertificate().raw
     const key = raw ? certificateKey(raw) : ''
     const pin = options.pins().find((candidate) => candidate.publicKey === key)
@@ -75,6 +101,7 @@ export class Connection {
     socket.once('close', () => {
       clearInterval(silence)
       clearTimeout(this.expires)
+      this.blocked.clear()
       for (const { stream } of this.channels.values())
         stream.destroy(new Error('Fleet link closed'))
       this.channels.clear()
@@ -157,6 +184,14 @@ export class Connection {
           this.options.identity.key,
         ).toString('base64'),
       })
+      // Valid v1 frame ignored by older peers (unknown channel id) so both sides keep legacy
+      // compatibility while new peers negotiate per-channel credit flow control.
+      this.send({
+        type: 'control',
+        id: FLOW_CONTROL_ID,
+        op: 'data',
+        data: Buffer.from(JSON.stringify({ window: this.bufferBytes })).toString('base64'),
+      })
       return
     }
     if (frame.type === 'auth') {
@@ -183,6 +218,7 @@ export class Connection {
     }
     if (!this.authenticated) throw new Error('Fleet peer has not authenticated')
     if (frame.op === 'open') {
+      if (frame.id === FLOW_CONTROL_ID) throw new Error('Reserved fleet channel id')
       if (this.channels.has(frame.id)) throw new Error('Duplicate fleet channel')
       if (this.channels.size >= (this.options.maxChannels ?? 128)) {
         this.send({ type: frame.type, id: frame.id, op: 'close' })
@@ -201,41 +237,162 @@ export class Connection {
       )
       return
     }
+    if (frame.id === FLOW_CONTROL_ID) {
+      if (frame.type !== 'control' || frame.op !== 'data' || this.peerWindowBytes !== null)
+        throw new Error('Invalid fleet flow control')
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(Buffer.from(frame.data, 'base64').toString('utf8'))
+      } catch {
+        throw new Error('Invalid fleet flow control')
+      }
+      const window =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as { window?: unknown }).window
+          : undefined
+      if (
+        typeof window !== 'number' ||
+        !Number.isSafeInteger(window) ||
+        window < 1 ||
+        window > MAX_WINDOW_BYTES
+      )
+        throw new Error('Invalid fleet flow control')
+      this.peerWindowBytes = window
+      return
+    }
+    if (frame.op === 'window' && this.peerWindowBytes === null)
+      throw new Error('Unexpected fleet window')
     const entry = this.channels.get(frame.id)
     if (!entry) return // A local caller may already have closed it.
     if (entry.type !== frame.type) throw new Error('Fleet channel kind changed')
     if (frame.op === 'data') {
-      if (!entry.stream.push(Buffer.from(frame.data, 'base64'))) {
-        this.blocked.add(frame.id)
-        this.socket.pause()
+      const data = Buffer.from(frame.data, 'base64')
+      if (!data.length) return
+      entry.receivedBytes += data.length
+      const ok = entry.stream.push(data)
+      if (this.peerWindowBytes === null) {
+        if (!ok && this.channels.get(frame.id) === entry) {
+          this.blocked.add(frame.id)
+          this.socket.pause()
+        }
+      } else {
+        this.grantWindow(frame.id)
+      }
+    } else if (frame.op === 'window') {
+      entry.creditedBytes += frame.bytes
+      if (
+        entry.resumeWrite &&
+        this.peerWindowBytes !== null &&
+        this.peerWindowBytes + entry.creditedBytes - entry.sentBytes > 0
+      ) {
+        const resume = entry.resumeWrite
+        entry.resumeWrite = undefined
+        resume()
       }
     } else if (frame.op === 'end') {
       // EOF can share a TLS read with a full final buffer. No more _read calls
       // will release this channel's pause, even while its response stays open.
-      entry.stream.push(null)
+      if (!entry.ended) {
+        entry.ended = true
+        entry.stream.push(null)
+      }
       this.unblock(frame.id)
-    } else entry.stream.destroy()
+    } else {
+      entry.remoteClosed = true
+      this.channels.delete(frame.id)
+      this.unblock(frame.id)
+      const resume = entry.resumeWrite
+      entry.resumeWrite = undefined
+      resume?.(new Error('Fleet channel closed'))
+      if (entry.ended && !entry.stream.readableEnded && !entry.stream.destroyed) {
+        // Peer already sent clean EOF before auto-destroying its Duplex; let local readers
+        // drain the remaining buffered bytes and EOF before destroying the stream.
+        entry.stream.once('end', () => entry.stream.destroy())
+      } else {
+        entry.stream.destroy()
+      }
+    }
+  }
+
+  private grantWindow(id: string): void {
+    if (this.peerWindowBytes === null || this.socket.destroyed) return
+    const entry = this.channels.get(id)
+    if (!entry || entry.ended || entry.stream.destroyed) return
+    const consumed = entry.receivedBytes - entry.stream.readableLength
+    let unacked = consumed - entry.ackedBytes
+    if (unacked < this.windowThreshold) return
+    while (unacked > 0 && !this.socket.destroyed) {
+      const bytes = Math.min(unacked, MAX_WINDOW_BYTES)
+      entry.ackedBytes += bytes
+      unacked -= bytes
+      this.send({ type: entry.type, id, op: 'window', bytes })
+    }
   }
 
   private channel(id: string, type: ChannelKind): Duplex {
     const connection = this
+    const entry: ChannelEntry = {
+      type,
+      stream: null as unknown as Duplex,
+      sentBytes: 0,
+      creditedBytes: 0,
+      receivedBytes: 0,
+      ackedBytes: 0,
+      ended: false,
+      remoteClosed: false,
+    }
     const stream = new Duplex({
-      highWaterMark: this.options.bufferBytes ?? 256 * 1024,
+      highWaterMark: this.bufferBytes,
       read() {
-        connection.unblock(id)
+        if (connection.peerWindowBytes === null) connection.unblock(id)
+        else connection.grantWindow(id)
       },
       write(chunk: Buffer, _encoding, callback) {
         try {
           let offset = 0
-          const next = (error?: Error | null) => {
-            if (error || offset >= chunk.length) {
-              callback(error)
+          let settled = false
+          const finish = (error?: Error | null) => {
+            if (settled) return
+            settled = true
+            if (entry.resumeWrite === resume) entry.resumeWrite = undefined
+            callback(error)
+          }
+          const resume = (error?: Error | null) => {
+            if (settled) return
+            if (error) {
+              finish(error)
               return
             }
-            const end = Math.min(chunk.length, offset + 65536)
-            const data = chunk.subarray(offset, end).toString('base64')
+            if (entry.remoteClosed || entry.stream.destroyed || connection.socket.destroyed) {
+              finish(new Error('Fleet link is disconnected'))
+              return
+            }
+            next()
+          }
+          const next = (error?: Error | null) => {
+            if (settled) return
+            if (error || offset >= chunk.length) {
+              finish(error)
+              return
+            }
+            if (entry.remoteClosed || entry.stream.destroyed || connection.socket.destroyed) {
+              finish(new Error('Fleet link is disconnected'))
+              return
+            }
+            let limit = CHUNK_BYTES
+            if (connection.peerWindowBytes !== null) {
+              const remaining = connection.peerWindowBytes + entry.creditedBytes - entry.sentBytes
+              if (remaining <= 0) {
+                entry.resumeWrite = resume
+                return
+              }
+              limit = Math.min(CHUNK_BYTES, remaining)
+            }
+            const end = Math.min(chunk.length, offset + limit)
+            const slice = chunk.subarray(offset, end)
             offset = end
-            connection.send({ type, id, op: 'data', data }, next)
+            entry.sentBytes += slice.length
+            connection.send({ type, id, op: 'data', data: slice.toString('base64') }, next)
           }
           next()
         } catch (error) {
@@ -243,17 +400,31 @@ export class Connection {
         }
       },
       final(callback) {
+        if (entry.remoteClosed) {
+          callback()
+          return
+        }
         connection.send({ type, id, op: 'end' }, callback)
       },
       destroy(error, callback) {
-        connection.channels.delete(id)
+        if (connection.channels.get(id) === entry) connection.channels.delete(id)
         connection.unblock(id)
-        connection.send({ type, id, op: 'close' })
+        const resume = entry.resumeWrite
+        entry.resumeWrite = undefined
+        resume?.(error ?? new Error('Fleet channel closed'))
+        if (!entry.remoteClosed) connection.send({ type, id, op: 'close' })
         callback(error)
       },
     })
+    const originalRead = stream.read.bind(stream)
+    stream.read = ((size?: number) => {
+      const chunk = originalRead(size)
+      connection.grantWindow(id)
+      return chunk
+    }) as typeof stream.read
+    entry.stream = stream
     stream.on('error', () => {})
-    this.channels.set(id, { type, stream })
+    this.channels.set(id, entry)
     return stream
   }
 

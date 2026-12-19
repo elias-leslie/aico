@@ -745,7 +745,7 @@ it('caps incoming channels without dropping the peer connection', async () => {
   b.destroy()
 })
 
-it('pauses TLS for a full channel buffer and resumes without losing bytes', async () => {
+it('backpressures a full channel buffer without pausing TLS and delivers all bytes losslessly', async () => {
   const p = await pair()
   await echo(p.sb.controlSocket)
   await p.fb.start()
@@ -754,10 +754,12 @@ it('pauses TLS for a full channel buffer and resumes without losing bytes', asyn
   const stream = client.open({ type: 'control', target: 'control' })
   const payload = Buffer.alloc(512 * 1024, 0x61)
   stream.end(payload)
-  await vi.waitFor(() => expect(pause).toHaveBeenCalled())
+  await vi.waitFor(() => expect(stream.readableLength).toBeGreaterThanOrEqual(128))
+  expect(pause).not.toHaveBeenCalled()
   const chunks: Buffer[] = []
   for await (const chunk of stream) chunks.push(chunk as Buffer)
   expect(Buffer.concat(chunks)).toEqual(payload)
+  expect(pause).not.toHaveBeenCalled()
 })
 
 it('releases the link when the last full buffer and its EOF arrive together', async () => {
@@ -1530,5 +1532,582 @@ describe('collaborator fleet role isolation & authenticated sync forwarding', ()
       Buffer.alloc(0),
     )
     expect(execRes).toMatchObject({ ended: false, stdout: '' })
+  })
+})
+
+describe('per-channel credit flow control and legacy peer compatibility', () => {
+  async function directConnections(
+    p: Awaited<ReturnType<typeof pair>>,
+    aOpts: Partial<import('./connection').ConnectionOptions> = {},
+    bOpts: Partial<import('./connection').ConnectionOptions> = {},
+  ) {
+    const tls = await import('node:tls')
+    const { Connection } = await import('./connection')
+    const pins: Pin[] = [
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'full' },
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+    ]
+    let serverConn!: InstanceType<typeof Connection>
+    let clientConn!: InstanceType<typeof Connection>
+    let serverResolve!: (c: InstanceType<typeof Connection>) => void
+    let clientResolve!: (c: InstanceType<typeof Connection>) => void
+    const serverReady = new Promise<InstanceType<typeof Connection>>((r) => {
+      serverResolve = r
+    })
+    const clientReady = new Promise<InstanceType<typeof Connection>>((r) => {
+      clientResolve = r
+    })
+    const server = tls.createServer(
+      {
+        key: p.b.key.export({ format: 'pem', type: 'pkcs8' }),
+        cert: p.b.cert,
+        requestCert: true,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.3',
+      },
+      (socket) => {
+        serverConn = new Connection(socket, {
+          identity: p.b,
+          pins: () => pins,
+          deadMs: 5000,
+          open: () => {},
+          closed: () => {},
+          log: () => {},
+          ...bOpts,
+          ready: (conn) => {
+            bOpts.ready?.(conn)
+            serverResolve(conn)
+          },
+        })
+      },
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    const clientSocket = tls.connect({
+      host: '127.0.0.1',
+      port,
+      key: p.a.key.export({ format: 'pem', type: 'pkcs8' }),
+      cert: p.a.cert,
+      rejectUnauthorized: false,
+      minVersion: 'TLSv1.3',
+    })
+    clientSocket.once('secureConnect', () => {
+      clientConn = new Connection(clientSocket, {
+        identity: p.a,
+        pins: () => pins,
+        expected: p.b.name,
+        deadMs: 5000,
+        open: () => {},
+        closed: () => {},
+        log: () => {},
+        ...aOpts,
+        ready: (conn) => {
+          aOpts.ready?.(conn)
+          clientResolve(conn)
+        },
+      })
+    })
+    cleanup.push(async () => {
+      clientConn?.socket.destroy()
+      serverConn?.socket.destroy()
+      clientSocket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const [a, b] = await Promise.all([clientReady, serverReady])
+    return { a, b }
+  }
+
+  function readAll(stream: import('node:stream').Duplex): Promise<Buffer> {
+    // Use data/end events rather than `for await` so finishing the readable half of a full-duplex
+    // channel does not destroy the still-active writable half.
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = []
+      let ended = false
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk))
+      stream.once('end', () => {
+        ended = true
+        resolve(Buffer.concat(chunks))
+      })
+      stream.once('error', reject)
+      stream.once('close', () => {
+        if (!ended) reject(new Error('Premature close'))
+      })
+    })
+  }
+
+  it('completes simultaneous full-duplex transfers (>4x bufferBytes) on one channel and across channels without TLS pause', async () => {
+    const p = await pair()
+    const bufferBytes = 1024
+    const size = 16 * bufferBytes // 16 KiB (> 4 * bufferBytes)
+    const aToB1 = Buffer.alloc(size, 0x41)
+    const bToA1 = Buffer.alloc(size, 0x42)
+    const aToB2 = Buffer.alloc(size, 0x43)
+    const bToA2 = Buffer.alloc(size, 0x44)
+    const bReceived: Promise<Buffer>[] = []
+    const aReceived: Promise<Buffer>[] = []
+    let readyStream: import('node:stream').Duplex | undefined
+    const readyPayload = Buffer.alloc(6 * bufferBytes, 0x45)
+    const readyReply = Buffer.alloc(6 * bufferBytes, 0x46)
+    let readyChannelHandled = false
+    const { a, b } = await directConnections(
+      p,
+      {
+        bufferBytes,
+        open: (stream) => {
+          // Channel opened from B -> A: simultaneously receive bToA2 while sending aToB2
+          aReceived.push(readAll(stream))
+          stream.end(aToB2)
+        },
+        ready: (conn) => {
+          // Exercise opening + writing immediately inside ready() before peer flow-control frame arrives.
+          readyStream = conn.open({ type: 'sync', target: 'sync' })
+          readyStream.end(readyPayload)
+        },
+      },
+      {
+        bufferBytes,
+        open: (stream, req) => {
+          if (req.type === 'sync' && !readyChannelHandled) {
+            readyChannelHandled = true
+            bReceived.push(readAll(stream))
+            stream.end(readyReply)
+            return
+          }
+          bReceived.push(readAll(stream))
+          stream.end(bToA1)
+        },
+      },
+    )
+    const pauseA = vi.spyOn(a.socket, 'pause')
+    const pauseB = vi.spyOn(b.socket, 'pause')
+    const ch1 = a.open({ type: 'control', target: 'control' })
+    const ch2 = b.open({ type: 'control', target: 'control' })
+    try {
+      const [gotReadyReply, gotBToA1, gotAToB2] = await Promise.all([
+        readAll(readyStream as import('node:stream').Duplex),
+        readAll(ch1),
+        readAll(ch2),
+        new Promise<void>((resolve, reject) =>
+          ch1.end(aToB1, (e?: Error | null) => (e ? reject(e) : resolve())),
+        ),
+        new Promise<void>((resolve, reject) =>
+          ch2.end(bToA2, (e?: Error | null) => (e ? reject(e) : resolve())),
+        ),
+      ])
+      const [gotReadyPayload, gotAToB1] = await Promise.all(bReceived)
+      const [gotBToA2] = await Promise.all(aReceived)
+      expect(gotReadyPayload).toEqual(readyPayload)
+      expect(gotReadyReply).toEqual(readyReply)
+      expect(gotAToB1).toEqual(aToB1)
+      expect(gotBToA1).toEqual(bToA1)
+      expect(gotAToB2).toEqual(aToB2)
+      expect(gotBToA2).toEqual(bToA2)
+      expect(pauseA).not.toHaveBeenCalled()
+      expect(pauseB).not.toHaveBeenCalled()
+    } finally {
+      await Promise.allSettled([...aReceived, ...bReceived])
+    }
+  })
+
+  it('isolates a stalled consumer without pausing TLS, keeps another channel responsive past deadMs, and delivers all bytes on resume', async () => {
+    const p = await pair()
+    const bufferBytes = 1024
+    const deadMs = 240
+    const bulkPayload = Buffer.alloc(16 * bufferBytes, 0x5a)
+    let stalledStream: import('node:stream').Duplex | undefined
+    const { a, b } = await directConnections(
+      p,
+      { bufferBytes, deadMs },
+      {
+        bufferBytes,
+        deadMs,
+        open: (stream, req) => {
+          if (req.type === 'sync') {
+            // Deliberately do not read from this channel yet.
+            stalledStream = stream
+            return
+          }
+          if (req.target === 'exec' && req.argv) {
+            void import('./exec').then(({ serveExec }) => serveExec(stream, req.argv as string[]))
+            return
+          }
+          stream.on('data', (chunk: Buffer) => stream.write(chunk))
+          stream.once('end', () => stream.end())
+        },
+      },
+    )
+    const pauseA = vi.spyOn(a.socket, 'pause')
+    const pauseB = vi.spyOn(b.socket, 'pause')
+
+    // Saturate channel A well past bufferBytes while receiver is stalled.
+    const chA = a.open({ type: 'sync', target: 'sync' })
+    const writeDone = new Promise<void>((resolve, reject) => {
+      chA.end(bulkPayload, (err?: Error | null) => (err ? reject(err) : resolve()))
+    })
+    await vi.waitFor(() => {
+      expect(stalledStream).toBeDefined()
+      expect(stalledStream?.readableLength).toBeGreaterThanOrEqual(bufferBytes)
+    })
+    expect(pauseA).not.toHaveBeenCalled()
+    expect(pauseB).not.toHaveBeenCalled()
+    expect(a.socket.isPaused()).toBe(false)
+    expect(b.socket.isPaused()).toBe(false)
+
+    // Exercise channel B (control echo + exec) repeatedly past deadMs while channel A stays stalled.
+    const chB = a.open({ type: 'control', target: 'control' })
+    const started = Date.now()
+    let pings = 0
+    while (Date.now() - started < deadMs + 160) {
+      const msg = `ping-${pings++}`
+      const reply = new Promise<string>((resolve) =>
+        chB.once('data', (d: Buffer) => resolve(d.toString())),
+      )
+      chB.write(msg)
+      expect(await reply).toBe(msg)
+      await new Promise((r) => setTimeout(r, 35))
+    }
+    // Also verify an exec channel runs cleanly alongside stalled channel A.
+    const execCh = a.open({
+      type: 'terminal-view',
+      target: 'exec',
+      argv: [process.execPath, '-e', "process.stdout.write('alive')"],
+    })
+    const execRaw = await readAll(execCh)
+    expect(execRaw.toString()).toContain('alive')
+    expect(a.socket.destroyed).toBe(false)
+    expect(b.socket.destroyed).toBe(false)
+    expect(pauseA).not.toHaveBeenCalled()
+    expect(pauseB).not.toHaveBeenCalled()
+    chB.destroy()
+
+    // Resume channel A and verify lossless delivery of all bytes.
+    const received = await readAll(stalledStream as import('node:stream').Duplex)
+    await writeDone
+    expect(received).toEqual(bulkPayload)
+    expect(pauseA).not.toHaveBeenCalled()
+    expect(pauseB).not.toHaveBeenCalled()
+  })
+
+  it('unblocks a credit-stalled write cleanly on local destroy and remote close without leaking state', async () => {
+    const p = await pair()
+    const bufferBytes = 512
+    const stalled: import('node:stream').Duplex[] = []
+    const { a, b } = await directConnections(
+      p,
+      { bufferBytes },
+      {
+        bufferBytes,
+        open: (stream, req) => {
+          if (req.type === 'sync') {
+            stalled.push(stream)
+            return
+          }
+          stream.on('data', (d: Buffer) => stream.write(d))
+        },
+      },
+    )
+    // 1. Local destroy mid-blocked-write.
+    const ch1 = a.open({ type: 'sync', target: 'sync' })
+    const err1 = new Promise<Error | null | undefined>((resolve) => {
+      ch1.write(Buffer.alloc(16 * bufferBytes, 0x31), resolve)
+    })
+    await vi.waitFor(() => expect(stalled[0]?.readableLength).toBeGreaterThanOrEqual(bufferBytes))
+    ch1.destroy()
+    expect(await err1).toBeInstanceOf(Error)
+    await vi.waitFor(() => expect(stalled[0]?.destroyed).toBe(true))
+
+    // 2. Remote op:'close' mid-blocked-write.
+    const ch2 = a.open({ type: 'sync', target: 'sync' })
+    const err2 = new Promise<Error | null | undefined>((resolve) => {
+      ch2.write(Buffer.alloc(16 * bufferBytes, 0x32), resolve)
+    })
+    await vi.waitFor(() => expect(stalled[1]?.readableLength).toBeGreaterThanOrEqual(bufferBytes))
+    stalled[1]?.destroy()
+    expect(await err2).toBeInstanceOf(Error)
+    await vi.waitFor(() => expect(ch2.destroyed).toBe(true))
+
+    // Link stays completely healthy and map has no leaked channels.
+    expect(a['channels'].size).toBe(0)
+    expect(b['channels'].size).toBe(0)
+    const probe = a.open({ type: 'control', target: 'control' })
+    const pong = new Promise<string>((resolve) =>
+      probe.once('data', (d: Buffer) => resolve(d.toString())),
+    )
+    probe.write('ok')
+    expect(await pong).toBe('ok')
+    probe.destroy()
+  })
+
+  it('unblocks blocked writes on socket close and reconnects cleanly', async () => {
+    const p = await pair()
+    p.sa.bufferBytes = 512
+    p.sb.bufferBytes = 512
+    // Upstream server accepts a connection and deliberately never reads so peer-b's channel stalls
+    // once the kernel Unix socket buffer fills.
+    const upstreamSockets: Socket[] = []
+    const stalledServer = createServer((socket) => {
+      upstreamSockets.push(socket)
+      socket.pause()
+      socket.on('error', () => {})
+    })
+    let serverClosed = false
+    const closeStalledServer = async () => {
+      if (serverClosed) return
+      serverClosed = true
+      for (const s of upstreamSockets) s.destroy()
+      await new Promise<void>((resolve) => stalledServer.close(() => resolve()))
+    }
+    cleanup.push(closeStalledServer)
+    await new Promise<void>((resolve) => stalledServer.listen(p.sb.controlSocket, resolve))
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+
+    const linkA = p.fa['connections'].get(p.b.name)
+    if (!linkA) throw new Error('missing linkA')
+    const ch = linkA.open({ type: 'control', target: 'control' })
+    let blockedWrite: Promise<Error | null | undefined> | undefined
+    const isParked = () =>
+      [...linkA['channels'].values()].some((entry) => entry.resumeWrite !== undefined)
+    // Pump chunks until peer-b's channel buffer stops draining and linkA parks on zero credit.
+    const chunk = Buffer.alloc(64 * 1024, 0x77)
+    for (let i = 0; i < 64 && !isParked(); i++) {
+      blockedWrite = new Promise<Error | null | undefined>((resolve) => {
+        ch.write(chunk, resolve)
+      })
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    await vi.waitFor(() => expect(isParked()).toBe(true))
+    // Drop peer-b while channel write is parked waiting for window credit.
+    await p.fb.close()
+    expect(await blockedWrite).toBeInstanceOf(Error)
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(false))
+
+    // Restart peer-b with an active echo service and confirm clean reconnect and data transfer.
+    await closeStalledServer()
+    rmSync(p.sb.controlSocket, { force: true })
+    await echo(p.sb.controlSocket)
+    await p.replaceB().start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    expect(await exchange(join(p.sa.peerRoot, 'peer-b/control.sock'), 'reconnected')).toBe(
+      'reconnected',
+    )
+  })
+
+  it('falls back cleanly to legacy whole-socket pause against an old peer without sending window frames', async () => {
+    const p = await pair()
+    const tls = await import('node:tls')
+    const { createPublicKey, sign, verify } = await import('node:crypto')
+    const { Connection, FLOW_CONTROL_ID } = await import('./connection')
+    const { Decoder, encodeFrame } = await import('./frames')
+    const { certificateKey } = await import('./identity')
+    const pins: Pin[] = [
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'full' },
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+    ]
+    const seenFromNewPeer: import('./frames').Frame[] = []
+    let oldPeerSocket!: import('node:tls').TLSSocket
+    let oldAuthenticated = false
+    const oldChannels = new Map<
+      string,
+      { type: import('./frames').ChannelKind; chunks: Buffer[] }
+    >()
+    const oldServer = tls.createServer(
+      {
+        key: p.b.key.export({ format: 'pem', type: 'pkcs8' }),
+        cert: p.b.cert,
+        requestCert: true,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.3',
+      },
+      (socket) => {
+        oldPeerSocket = socket
+        const decoder = new Decoder()
+        const transcript = (from: string, to: string) =>
+          Buffer.concat([
+            Buffer.from(`aico-fleet-v1\n${from}\n${to}\n`),
+            socket.exportKeyingMaterial(32, 'aico-fleet-v1', Buffer.alloc(0)),
+          ])
+        socket.write(
+          encodeFrame({
+            type: 'hello',
+            version: 1,
+            machine: p.b.name,
+            publicKey: p.b.publicKey,
+          }),
+        )
+        socket.on('data', (chunk: Buffer) => {
+          for (const frame of decoder.push(chunk)) {
+            seenFromNewPeer.push(frame)
+            if (frame.type === 'hello') {
+              expect(frame.version).toBe(1)
+              expect(frame.machine).toBe(p.a.name)
+              expect(frame.publicKey).toBe(certificateKey(socket.getPeerCertificate().raw))
+              socket.write(
+                encodeFrame({
+                  type: 'auth',
+                  signature: sign(null, transcript(p.b.name, p.a.name), p.b.key).toString('base64'),
+                }),
+              )
+              // Old peer NEVER sends flow-control!
+              continue
+            }
+            if (frame.type === 'auth') {
+              const key = createPublicKey({
+                key: Buffer.from(p.a.publicKey, 'base64'),
+                format: 'der',
+                type: 'spki',
+              })
+              expect(
+                verify(
+                  null,
+                  transcript(p.a.name, p.b.name),
+                  key,
+                  Buffer.from(frame.signature, 'base64'),
+                ),
+              ).toBe(true)
+              oldAuthenticated = true
+              continue
+            }
+            expect(oldAuthenticated).toBe(true)
+            // Deployed old peers reject unknown ops like 'window'.
+            if (frame.op === 'window') throw new Error('Old peer received unsupported window op!')
+            if (frame.op === 'open') {
+              oldChannels.set(frame.id, { type: frame.type, chunks: [] })
+              continue
+            }
+            const entry = oldChannels.get(frame.id)
+            if (!entry) continue // Exact old-peer behavior: silently ignore unknown id (e.g. 'flow-control').
+            if (frame.op === 'data') {
+              entry.chunks.push(Buffer.from(frame.data, 'base64'))
+              // Echo back directly like an old peer.
+              socket.write(
+                encodeFrame({ type: entry.type, id: frame.id, op: 'data', data: frame.data }),
+              )
+            } else if (frame.op === 'end') {
+              socket.write(encodeFrame({ type: entry.type, id: frame.id, op: 'end' }))
+            } else if (frame.op === 'close') {
+              oldChannels.delete(frame.id)
+            }
+          }
+        })
+      },
+    )
+    await new Promise<void>((resolve) => oldServer.listen(0, '127.0.0.1', resolve))
+    const port = (oldServer.address() as { port: number }).port
+    const incoming: import('node:stream').Duplex[] = []
+    const client = await new Promise<InstanceType<typeof Connection>>((resolve, reject) => {
+      const socket = tls.connect({
+        host: '127.0.0.1',
+        port,
+        key: p.a.key.export({ format: 'pem', type: 'pkcs8' }),
+        cert: p.a.cert,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.3',
+      })
+      cleanup.push(async () => {
+        socket.destroy()
+        oldPeerSocket?.destroy()
+        await new Promise<void>((r) => oldServer.close(() => r()))
+      })
+      socket.on('error', reject)
+      socket.once('secureConnect', () => {
+        new Connection(socket, {
+          identity: p.a,
+          pins: () => pins,
+          expected: p.b.name,
+          deadMs: 5000,
+          bufferBytes: 128,
+          open: (stream) => incoming.push(stream),
+          ready: resolve,
+          closed: () => {},
+          log: () => {},
+        })
+      })
+    })
+    // Confirm the new peer sent the negotiation probe and old peer ignored it cleanly.
+    await vi.waitFor(() =>
+      expect(
+        seenFromNewPeer.some((f) => 'id' in f && f.id === FLOW_CONTROL_ID && f.op === 'data'),
+      ).toBe(true),
+    )
+
+    // 1. Legacy whole-socket pause/resume delivers lossless bytes with zero 'window' frames.
+    const pause = vi.spyOn(client.socket, 'pause')
+    const stream = client.open({ type: 'control', target: 'control' })
+    const payload = Buffer.alloc(64 * 1024, 0x6b)
+    stream.end(payload)
+    await vi.waitFor(() => expect(pause).toHaveBeenCalled())
+    const received = await readAll(stream)
+    expect(received).toEqual(payload)
+
+    // 2. Legacy EOF-with-full-buffer release in a single TLS read.
+    const finalBuf = Buffer.alloc(128, 0x6c)
+    const ch = { type: 'control', id: 'legacy-eof' } as const
+    oldPeerSocket.write(
+      Buffer.concat([
+        encodeFrame({ ...ch, op: 'open', target: 'control' }),
+        encodeFrame({ ...ch, op: 'data', data: finalBuf.toString('base64') }),
+        encodeFrame({ ...ch, op: 'end' }),
+      ]),
+    )
+    await vi.waitFor(() => expect(incoming.length).toBe(1))
+    expect(client.socket.isPaused()).toBe(false)
+    // Link remains unpaused so a new channel exchanges data immediately.
+    const ping = client.open({ type: 'control', target: 'control' })
+    const pong = new Promise<string>((resolve) =>
+      ping.once('data', (d: Buffer) => resolve(d.toString())),
+    )
+    ping.write('still-open')
+    expect(await pong).toBe('still-open')
+    ping.destroy()
+    expect(await readAll(incoming[0] as import('node:stream').Duplex)).toEqual(finalBuf)
+
+    // Zero op:'window' frames were ever emitted to the old peer!
+    expect(seenFromNewPeer.filter((f) => 'op' in f && f.op === 'window')).toEqual([])
+  })
+
+  it('rejects opening the reserved flow-control id and unexpected window frames without negotiation', async () => {
+    const p = await pair()
+    const { FLOW_CONTROL_ID } = await import('./connection')
+    const { encodeFrame } = await import('./frames')
+
+    // Reject op:'open' on FLOW_CONTROL_ID.
+    {
+      const { a } = await directConnections(p)
+      a.socket.emit(
+        'data',
+        encodeFrame({ type: 'control', id: FLOW_CONTROL_ID, op: 'open', target: 'control' }),
+      )
+      await vi.waitFor(() => expect(a.socket.destroyed).toBe(true))
+    }
+
+    // Reject duplicate/invalid flow-control frame.
+    {
+      const { a } = await directConnections(p)
+      // Wait for initial negotiation to complete, then send a duplicate flow-control frame.
+      await vi.waitFor(() => expect(a['peerWindowBytes']).not.toBeNull())
+      a.socket.emit(
+        'data',
+        encodeFrame({
+          type: 'control',
+          id: FLOW_CONTROL_ID,
+          op: 'data',
+          data: Buffer.from(JSON.stringify({ window: 1024 })).toString('base64'),
+        }),
+      )
+      await vi.waitFor(() => expect(a.socket.destroyed).toBe(true))
+    }
+
+    // Reject op:'window' before flow-control negotiation.
+    {
+      const { a } = await directConnections(p)
+      a['peerWindowBytes'] = null
+      a.socket.emit(
+        'data',
+        encodeFrame({ type: 'control', id: 'unnegotiated', op: 'window', bytes: 128 }),
+      )
+      await vi.waitFor(() => expect(a.socket.destroyed).toBe(true))
+    }
   })
 })

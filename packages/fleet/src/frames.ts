@@ -1,6 +1,7 @@
 // Versioned, length-prefixed JSON. Payload bytes are base64, never shell text.
 export const VERSION = 1
 export const MAX_FRAME_BYTES = 1024 * 1024
+export const MAX_WINDOW_BYTES = 64 * 1024 * 1024
 export const CHANNEL_KINDS = ['control', 'event', 'sync', 'terminal-view'] as const
 export type ChannelKind = (typeof CHANNEL_KINDS)[number]
 export type Frame =
@@ -8,6 +9,7 @@ export type Frame =
   | { type: 'auth'; signature: string }
   | { type: ChannelKind; id: string; op: 'open'; target: string; argv?: string[]; port?: number }
   | { type: ChannelKind; id: string; op: 'data'; data: string }
+  | { type: ChannelKind; id: string; op: 'window'; bytes: number }
   | { type: ChannelKind; id: string; op: 'end' | 'close' }
 
 export function parseFrame(value: unknown): Frame {
@@ -57,6 +59,15 @@ export function parseFrame(value: unknown): Frame {
       fields = ['type', 'id', 'op', 'data']
       if (typeof f.data !== 'string' || f.data.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(f.data))
         throw new Error('Invalid channel data')
+    } else if (f.op === 'window') {
+      fields = ['type', 'id', 'op', 'bytes']
+      if (
+        typeof f.bytes !== 'number' ||
+        !Number.isSafeInteger(f.bytes) ||
+        f.bytes < 1 ||
+        f.bytes > MAX_WINDOW_BYTES
+      )
+        throw new Error('Invalid channel window')
     } else if (f.op === 'end' || f.op === 'close') fields = ['type', 'id', 'op']
     else throw new Error('Invalid channel operation')
   } else throw new Error('Unknown fleet frame')

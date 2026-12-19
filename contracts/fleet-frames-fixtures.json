@@ -184,5 +184,95 @@
       "target": "control",
       "port": 3017
     }
+  },
+  {
+    "name": "window",
+    "valid": true,
+    "frame": {
+      "type": "sync",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 65536
+    }
+  },
+  {
+    "name": "window min",
+    "valid": true,
+    "frame": {
+      "type": "terminal-view",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 1
+    }
+  },
+  {
+    "name": "window max",
+    "valid": true,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 67108864
+    }
+  },
+  {
+    "name": "window missing bytes",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window"
+    }
+  },
+  {
+    "name": "window zero bytes",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 0
+    }
+  },
+  {
+    "name": "window negative bytes",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": -1
+    }
+  },
+  {
+    "name": "window fractional bytes",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 1.5
+    }
+  },
+  {
+    "name": "window oversize bytes",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 67108865
+    }
+  },
+  {
+    "name": "window extra field",
+    "valid": false,
+    "frame": {
+      "type": "control",
+      "id": "c-1",
+      "op": "window",
+      "bytes": 1024,
+      "extra": true
+    }
   }
 ]

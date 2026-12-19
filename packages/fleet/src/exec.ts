@@ -40,13 +40,16 @@ export function serveExec(channel: Duplex, argv: string[]): void {
   }
   child.stdin.on('error', discardInput)
   child.stdin.once('close', discardInput)
+  let outputPaused = false
   const resumeOutput = () => {
+    outputPaused = false
     child.stdout.resume()
-    child.stderr.resume()
+    if (!outputPaused) child.stderr.resume()
   }
   const send = (fd: number, data: Buffer) => {
-    if (channel.destroyed) return
-    if (!channel.write(packet(fd, data))) {
+    if (channel.destroyed || channel.writableEnded) return
+    if (!channel.write(packet(fd, data)) && !outputPaused) {
+      outputPaused = true
       child.stdout.pause()
       child.stderr.pause()
       channel.once('drain', resumeOutput)
@@ -56,14 +59,20 @@ export function serveExec(channel: Duplex, argv: string[]): void {
   child.stderr.on('data', (data: Buffer) => send(2, data))
   child.once('error', (error) => send(2, Buffer.from(error.message)))
   child.once('close', (code) => {
-    if (!channel.destroyed) channel.end(packet(3, Buffer.from(String(code ?? 1))))
+    channel.off('drain', resumeOutput)
+    outputPaused = false
+    const exitCode = code === null ? 1 : code < 0 ? 127 : code
+    if (!channel.destroyed && !channel.writableEnded)
+      channel.end(packet(3, Buffer.from(String(exitCode))))
   })
   // A broken view does not kill work. stdin closes; the command owns its lifetime.
   channel.once('close', () => {
     child.stdin.end()
     // A closed channel will never drain. Discard remaining output so the child can finish.
     channel.off('drain', resumeOutput)
-    resumeOutput()
+    outputPaused = false
+    child.stdout.resume()
+    child.stderr.resume()
   })
 }
 
@@ -78,33 +87,42 @@ export async function runExec(
     let code = 255
     let failed = false
     let closed = false
+    let finishing = false
     let pending = 0
     const fail = () => {
       failed = true
       socket.destroy()
     }
     const finish = () => {
-      if (!closed || pending) return
-      for (const stream of [stdin, stdout, stderr]) stream.off('error', fail)
-      resolve(failed ? 1 : code)
+      if (finishing || !closed || pending) return
+      finishing = true
+      const done = () => {
+        for (const stream of [stdin, stdout, stderr]) stream.off('error', fail)
+        resolve(failed ? 1 : code)
+      }
+      // Node emits a stream write error (e.g. EPIPE) after its callback, and socket close can
+      // arrive before that deferred error event. Keep error listeners attached until next turn.
+      if (failed) setImmediate(done)
+      else done()
     }
     for (const stream of [stdin, stdout, stderr]) stream.on('error', fail)
     const written = (error?: Error | null) => {
       pending--
       if (error) fail()
       if (!pending) {
-        // Node emits a write error after its callback.
-        if (closed) setImmediate(finish)
+        if (closed) finish()
         else if (!failed) socket.resume()
       }
     }
     socket.once('connect', () => {
+      if (failed) return
       socket.write(`${JSON.stringify(argv)}\n`)
       stdin.pipe(socket)
     })
     socket.on('data', (chunk: Buffer) => {
+      if (failed) return
       buffer = Buffer.concat([buffer, chunk])
-      while (buffer.length >= 5) {
+      while (!failed && buffer.length >= 5) {
         const size = buffer.readUInt32BE(1)
         if (size > 1024 * 1024) {
           socket.destroy(new Error('Invalid fleet exec packet'))
@@ -113,12 +131,12 @@ export async function runExec(
         if (buffer.length < size + 5) break
         const fd = buffer[0]
         const data = buffer.subarray(5, size + 5)
+        buffer = buffer.subarray(size + 5)
         if (fd === 1 || fd === 2) {
           // Finish parsing this chunk, but pull no more until both sinks catch up.
           pending++
           if (!(fd === 1 ? stdout : stderr).write(data, written)) socket.pause()
         } else if (fd === 3) code = Number(data.toString())
-        buffer = buffer.subarray(size + 5)
       }
     })
     socket.on('error', (error) => console.error(`Fleet command: ${error.message}`))
