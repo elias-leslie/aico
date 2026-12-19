@@ -760,6 +760,37 @@ it('pauses TLS for a full channel buffer and resumes without losing bytes', asyn
   expect(Buffer.concat(chunks)).toEqual(payload)
 })
 
+it('releases the link when the last full buffer and its EOF arrive together', async () => {
+  const p = await pair()
+  await echo(p.sb.controlSocket)
+  await p.fb.start()
+  const { encodeFrame } = await import('./frames')
+  const incoming: import('node:stream').Duplex[] = []
+  const client = await authenticatedClient(p, {
+    bufferBytes: 128,
+    open: (stream: import('node:stream').Duplex) => incoming.push(stream),
+  })
+  const payload = Buffer.alloc(128, 0x61)
+  const channel = { type: 'control', id: 'bulk' } as const
+  // A single TLS read delivers both frames even when the first pauses the socket.
+  client.socket.emit(
+    'data',
+    Buffer.concat([
+      encodeFrame({ ...channel, op: 'open', target: 'control' }),
+      encodeFrame({ ...channel, op: 'data', data: payload.toString('base64') }),
+      encodeFrame({ ...channel, op: 'end' }),
+    ]),
+  )
+  expect(client.socket.isPaused()).toBe(false)
+  const next = client.open({ type: 'control', target: 'control' })
+  const reply = new Promise<Buffer>((resolve) => next.once('data', resolve))
+  next.write('ping')
+  expect((await reply).toString()).toBe('ping')
+  expect(incoming[0]?.read()).toEqual(payload)
+  incoming[0]?.end()
+  next.destroy()
+})
+
 it('flushes a final response before closing the local proxy socket', async () => {
   const p = await pair()
   const response = Buffer.from('m11a-buffered-response')

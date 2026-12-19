@@ -209,8 +209,12 @@ export class Connection {
         this.blocked.add(frame.id)
         this.socket.pause()
       }
-    } else if (frame.op === 'end') entry.stream.push(null)
-    else entry.stream.destroy()
+    } else if (frame.op === 'end') {
+      // EOF can share a TLS read with a full final buffer. No more _read calls
+      // will release this channel's pause, even while its response stays open.
+      entry.stream.push(null)
+      this.unblock(frame.id)
+    } else entry.stream.destroy()
   }
 
   private channel(id: string, type: ChannelKind): Duplex {
