@@ -489,7 +489,7 @@ it('keeps a complete private daily backup, ignores powered-off tunnels and strip
   await h.check()
   expect(h.history()).toEqual([`${day}.json`, '2026-12-13.json'])
   const info = JSON.parse((await h.invoke('status', '--json')).output)
-  expect(info.lastGood).toMatchObject({ dns: 29, apps: 15, tunnels: 10 })
+  expect(info.lastGood).toMatchObject({ dns: 28, apps: 14, tunnels: 10 })
   expect(info.checks).toEqual(settings.checks)
   expect(h.notices()).toHaveLength(0)
   expect(h.text()).not.toContain(stripped)
@@ -537,11 +537,11 @@ it('backs up TXT, null MX, CAA, SRV and NS quietly and reports only record label
   }
 })
 
-it('keeps the 27-record no-mail baseline quiet and TXT values private', async () => {
+it('keeps the no-mail baseline quiet and TXT values private', async () => {
   const h = harness()
   await h.check()
   const latest = JSON.parse(h.file('latest.json'))
-  expect(latest.data.dns).toHaveLength(27)
+  expect(latest.data.dns).toHaveLength(26)
   expect(latest.data.dns).toContainEqual(
     expect.objectContaining({
       type: 'MX',
@@ -562,10 +562,21 @@ it('keeps the 27-record no-mail baseline quiet and TXT values private', async ()
 })
 
 const launcher = 'summitflow.cloudflareaccess.com'
-it('accepts the 15 apps and 19 policy links with the owner-only launcher and PVE', async () => {
+it('keeps the shared site and machine transport without a personal guest browser app', () => {
+  const browser = 'collab-nate-mbp.summitflow.dev'
+  const fleet = 'fleet-nate-mbp.summitflow.dev'
+  expect(settings.tls.hosts).not.toContain(browser)
+  expect(baseline.apps.flatMap((a) => a.domains)).not.toContain(browser)
+  expect(Object.keys(baseline.proxiedCnames)).not.toContain(browser)
+  expect(settings.fleetTcp).toContain(fleet)
+  expect(baseline.proxiedCnames[fleet]).toMatch(/\.cfargotunnel\.com$/)
+  expect(settings.tls.hosts).toContain('aico.summitflow.dev')
+})
+
+it('accepts the Access apps and policy links with the owner-only launcher and PVE', async () => {
   const h = harness()
-  expect(h.data.apps).toHaveLength(15)
-  expect(h.data.apps.flatMap((a) => a.policies)).toHaveLength(19)
+  expect(h.data.apps).toHaveLength(14)
+  expect(h.data.apps.flatMap((a) => a.policies)).toHaveLength(18)
   const owner = [{ id: '684f0454-c12f-46b4-89fa-719162ac034f' }]
   expect(h.data.apps.find((a) => a.type === 'app_launcher')).toMatchObject({
     id: '30faf930-4a04-4520-bde5-98094c45ca38',

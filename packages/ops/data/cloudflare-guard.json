@@ -16,7 +16,6 @@
       "app.summitflow.dev",
       "bb.summitflow.dev",
       "browser.summitflow.dev",
-      "collab-nate-mbp.summitflow.dev",
       "dadbot.summitflow.dev",
       "jobs.summitflow.dev",
       "mf.summitflow.dev",
@@ -60,7 +59,6 @@
       "app.summitflow.dev": "b7a55015-173e-4abf-b0f7-88c5a2089d35.cfargotunnel.com",
       "bb.summitflow.dev": "8b7883cc-bf75-456b-873a-95e6ff956ef8.cfargotunnel.com",
       "browser.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
-      "collab-nate-mbp.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
       "dadbot.summitflow.dev": "ba77aeda-6130-4b38-b095-53adb4c9fe00.cfargotunnel.com",
       "fleet-kasadis-gem.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
       "fleet-nate-mbp.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
@@ -113,12 +111,6 @@
           "sys-n2.summitflow.dev",
           "sys-n3.summitflow.dev"
         ],
-        "policies": ["c33817a9-046a-4062-8e7d-a5d6551b9185"]
-      },
-      {
-        "id": "70f52b69-496c-44c5-8821-87a23a88a64d",
-        "type": "self_hosted",
-        "domains": ["collab-nate-mbp.summitflow.dev"],
         "policies": ["c33817a9-046a-4062-8e7d-a5d6551b9185"]
       },
       {
