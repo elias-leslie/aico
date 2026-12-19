@@ -799,7 +799,7 @@ export function AicoReleaseView({
               </div>
             )}
             {linked.peers.length > 0 && (
-              <ul className={styles.peerList} aria-label="Linked installs">
+              <ul className={styles.peerList} aria-label="Linked machines">
                 {linked.peers.map((peer) => (
                   <LinkedMachine key={peer.name} peer={peer} linked={linked} />
                 ))}
@@ -840,7 +840,7 @@ function LinkedMachine({
       data-testid={`linked-peer-update-${peer.name}`}
       onClick={() => void linked.triggerPeerUpdate(peer.name)}
     >
-      {update.label === 'Update' ? 'Update Aico' : update.label}
+      {update.label}
     </button>
   )
   const lastMode =
@@ -887,6 +887,11 @@ function LinkedMachine({
             data-testid={`linked-peer-note-${peer.name}`}
           >
             Update from this machine’s own Aico.
+          </p>
+        )}
+        {update.show && !maintenance && !update.updating && !update.reason && (
+          <p className={styles.peerNote}>
+            Includes hub tools. Aico may restart.
           </p>
         )}
         {update.show && update.reason && (
@@ -958,7 +963,10 @@ function LinkedMachine({
           {maintenance && action && (
             <div className={styles.peerRight}>
               {action}
-              <span>Sync Team settings and tools from this hub.</span>
+              <span>
+                Applies the hub’s Aico build and tools. The machine’s Aico
+                services may restart.
+              </span>
             </div>
           )}
         </div>

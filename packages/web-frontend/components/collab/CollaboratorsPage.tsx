@@ -618,7 +618,11 @@ export function CollaboratorsPage() {
                     chipText={drift.label}
                     chipTitle={drift.title}
                   >
-                    {peer.detail && <Quiet>{peer.detail}</Quiet>}
+                    {update.show && !update.updating && !update.reason && (
+                      <Quiet>
+                        Sync includes Aico and hub tools. Aico may restart.
+                      </Quiet>
+                    )}
                     {update.updating && (
                       <span role="status">{update.progress}</span>
                     )}
@@ -635,7 +639,10 @@ export function CollaboratorsPage() {
                               ? 'primary'
                               : ''
                           }`}
-                          disabled={update.updating || Boolean(update.reason)}
+                          disabled={
+                            update.updating ||
+                            Boolean(update.reason || linked.error)
+                          }
                           title={update.reason}
                           data-testid={`collab-peer-update-${peer.name}`}
                           onClick={() =>

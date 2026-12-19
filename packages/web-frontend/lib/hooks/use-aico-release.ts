@@ -552,6 +552,13 @@ export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
   }, [])
 
   const triggerPeerUpdate = useCallback(async (host: string) => {
+    if (
+      peersState.busyHost ||
+      peersState.peers.some(
+        (p) => p.name === host && p.activeOp?.status === 'running',
+      )
+    )
+      return false
     const nextErrors = { ...peersState.peerErrors }
     delete nextErrors[host]
     setPeersState({ busyHost: host, peerErrors: nextErrors })
@@ -576,6 +583,7 @@ export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
         ),
       })
       syncPeersPoll()
+      if (res.status !== 'running') void refreshLinkedPeers(true)
       return true
     } catch (failure) {
       const message =

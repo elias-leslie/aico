@@ -417,14 +417,15 @@ export function peerUpdateState(
   let reason: string | undefined
   if (!updating) {
     if (busyHost) reason = 'Another update is starting.'
-    else if (peer.drift === 'ahead') reason = 'Ahead of this machine.'
+    else if (peer.drift === 'ahead')
+      reason = 'This machine has a newer release.'
     else if (peer.drift === 'deferred')
       reason = peer.detail || 'Waiting for active sessions.'
   }
-  let label = 'Update'
+  let label = 'Update Aico'
   if (updating) label = 'Updating…'
   else if (error && !reason) label = 'Retry'
-  else if (peer.drift === 'current') label = 'Sync tools'
+  else if (peer.drift === 'current') label = 'Sync with hub'
   return {
     show:
       peer.managedByOwner &&
@@ -450,7 +451,7 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
       label: 'Updating',
       compactLabel: 'Aico updating',
       tone: 'running',
-      title: peer.activeOp.detail || 'Updating Aico on this machine…',
+      title: 'Updating Aico on this machine…',
       drift: peer.drift,
     }
   }

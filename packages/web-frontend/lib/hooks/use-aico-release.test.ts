@@ -348,8 +348,10 @@ describe('useAicoRelease and useLinkedReleases', () => {
     await waitFor(() => expect(result.current.peers).toHaveLength(2))
 
     await act(async () => {
-      const ok = await result.current.triggerPeerUpdate('aico')
-      expect(ok).toBe(true)
+      const first = result.current.triggerPeerUpdate('aico')
+      expect(await result.current.triggerPeerUpdate('aico')).toBe(false)
+      expect(await first).toBe(true)
+      expect(await result.current.triggerPeerUpdate('aico')).toBe(false)
     })
     expect(result.current.peers[0]?.activeOp?.status).toBe('running')
 

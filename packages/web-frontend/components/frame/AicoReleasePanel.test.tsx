@@ -783,7 +783,7 @@ describe('AicoReleasePanel', () => {
     ).not.toBeVisible()
     fireEvent.click(within(gemRow).getByText('Details'))
     expect(
-      within(gemRow).getByRole('button', { name: 'Sync tools' }),
+      within(gemRow).getByRole('button', { name: 'Sync with hub' }),
     ).toBeEnabled()
 
     // Peer refresh error renders visibly with Try again
