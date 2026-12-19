@@ -472,6 +472,7 @@ const titles = {
   bypass: 'A policy bypasses Cloudflare Access',
   empty: 'A Cloudflare Access app has no policies',
   app: 'An unapproved Cloudflare Access app was found',
+  'app-scope': 'A Cloudflare Access app covers an unapproved destination',
   'policy-link': 'An Access app has an unapproved policy',
   'origin-tls': 'Tunnel origin certificate verification changed',
   'phone-route': 'The Aico phone route changed',
@@ -503,8 +504,17 @@ function drift(data: Data, now: number) {
     if (!approved) add('app', a.name)
     else if (a.policies.some((p) => !approved.policies.includes(p.id))) add('policy-link', a.name)
     if (a.type !== 'self_hosted') continue
-    const destinations = a.destinations?.filter((d) => d.type === 'public').map((d) => d.uri)
-    for (const uri of destinations ?? a.self_hosted_domains ?? (a.domain ? [a.domain] : [])) {
+    const destinations =
+      a.destinations ??
+      (a.self_hosted_domains ?? (a.domain ? [a.domain] : [])).map((uri) => ({
+        type: 'public',
+        uri,
+      }))
+    for (const { type, uri } of destinations) {
+      // An existing app can override another app on a more specific path.
+      if (approved && (type !== 'public' || !approved.domains.includes(uri)))
+        add('app-scope', a.name)
+      if (type !== 'public') continue
       // A rule limited to a path does not cover the rest of the hostname.
       covered.add(host(uri.replace(/^https?:\/\//i, '').replace(/\/$/, '')))
     }

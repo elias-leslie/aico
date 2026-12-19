@@ -640,6 +640,16 @@ it('flags an unknown Access app ID even when the name and policies match an appr
   ])
 })
 
+it('flags an existing service app extended to a path on an already protected host', async () => {
+  const h = harness()
+  const app = h.data.apps.find((a) => a.domain === baseline.phoneRoute.hostname)
+  if (!app) throw new Error('Missing phone app')
+  app.destinations.push({ type: 'public', uri: splitHost + '/api' })
+  expect(JSON.parse((await h.check('--dry-run')).output).findings).toEqual([
+    { category: 'app-scope', detail: app.name, critical: true },
+  ])
+})
+
 it.each([launcher, pve.hostname])('flags an extra policy linked to %s', async (domain) => {
   const h = harness()
   const app = h.data.apps.find((a) => a.domain === domain)
