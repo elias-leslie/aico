@@ -1,6 +1,6 @@
 'use client'
 
-import { useQuery } from '@tanstack/react-query'
+import { agentName } from '@aico/shared/agent-name'
 import {
   AtSign,
   Bot,
@@ -28,13 +28,12 @@ import {
   type TeamFile,
   type TeamMember,
   type TeamMessage,
-  teamAgents,
   uploadTeamFile,
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
 import { toolName } from '@/lib/history'
 import styles from './TeamComposer.module.css'
-import { agentByline, senderName } from './TeamConversation'
+import { agentByline, senderName, useTeamAgents } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
 import { driveText, hasPrivateDriveLink } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
@@ -218,11 +217,7 @@ export function AgentPicker({
   choose: (target: TeamAgentTarget | undefined) => void
   onReady: (ready: boolean) => void
 }) {
-  const query = useQuery({
-    queryKey: ['team-agents', project, roomId],
-    queryFn: ({ signal }) => teamAgents(project, roomId, signal),
-    retry: false,
-  })
+  const query = useTeamAgents(project, roomId)
   const choices = query.data
   const contextId = useId()
   const selected =
@@ -324,6 +319,7 @@ export function AgentPicker({
             ({ id, name, agent, agentRole, host, requestOnly }) => (
               <option key={id} value={id}>
                 {host && host + ' · '}
+                {agentName(id) && agentName(id) + ' · '}
                 {agent && `${agentByline(agent, agentRole).label} — `}
                 {name}
                 {requestOnly && ' · Request only'}

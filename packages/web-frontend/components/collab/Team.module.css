@@ -797,7 +797,7 @@
 .agentRequest {
   color: color-mix(in srgb, var(--helm) 70%, var(--bone));
 }
-.agentName span {
+.agentTag {
   color: var(--quiet);
   font: 12px / 1.4 var(--font-mono);
   white-space: nowrap;

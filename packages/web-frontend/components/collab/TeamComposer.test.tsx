@@ -160,10 +160,10 @@ it('offers a project agent alongside people and asks only after target selection
   enter()
   expect(input).toHaveValue('')
   expect(screen.getByText(/earlier messages in this discussion/i)).toBeVisible()
-  await screen.findByRole('option', { name: 'Release helper' })
+  await screen.findByRole('option', { name: 'Finn · Release helper' })
   expect(
     screen.getByRole('option', {
-      name: 'Coordinator · Codex #D98BB9 — Research',
+      name: 'Felix · Coordinator · Codex #D98BB9 — Research',
     }),
   ).toBeInTheDocument()
   const picker = screen.getByRole('combobox', { name: 'Agent' })
@@ -249,7 +249,7 @@ it('keeps @agent literal on dismissal and retains the toolbar shortcut', async (
     screen.getByRole('button', { name: 'Choose a project agent' }),
   )
   expect(
-    await screen.findByRole('option', { name: 'Release helper' }),
+    await screen.findByRole('option', { name: 'Finn · Release helper' }),
   ).toBeVisible()
 })
 
@@ -704,7 +704,7 @@ it('keeps the draft and blocks stale VM requests when a refresh finds no availab
     )
   type('Test @agent')
   enter()
-  await screen.findByRole('option', { name: 'collab-app · Design' })
+  await screen.findByRole('option', { name: 'collab-app · Nitro · Design' })
   fireEvent.change(screen.getByRole('combobox', { name: 'Agent' }), {
     target: { value: 'aabb1133' },
   })

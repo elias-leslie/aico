@@ -1,8 +1,21 @@
+import { isAgentName } from '@aico/shared/agent-name'
+import { useQuery } from '@tanstack/react-query'
 import { Bot, Check, Copy, Ellipsis, ListPlus, Reply } from 'lucide-react'
 import { Fragment, useEffect, useState } from 'react'
-import type { TeamMessage } from '@/lib/api/project-team'
+import { AgentName } from '@/components/AgentName'
+import { type TeamMessage, teamAgents } from '@/lib/api/project-team'
 import styles from './Team.module.css'
 import { teamReference } from './TeamTopics'
+
+export function useTeamAgents(project: string, roomId: string, enabled = true) {
+  return useQuery({
+    queryKey: ['team-agents', project, roomId],
+    queryFn: ({ signal }) => teamAgents(project, roomId, signal),
+    retry: false,
+    enabled,
+    refetchOnWindowFocus: false,
+  })
+}
 
 // The room's signed agent label outlives the session. Older messages may
 // have a tool and discriminator but no role, or just a free-form label.
@@ -91,28 +104,38 @@ export function SentAt({ at }: { at: number }) {
 function Inline({ text }: { text: string }) {
   return (
     <>
-      {text.split(/(https?:\/\/[^\s<>"`]+|`[^`\n]+`)/gi).map((part, index) => {
-        if (!part) return null
-        const key = index + part.slice(0, 12)
-        if (part.startsWith('`'))
-          return <code key={key}>{part.slice(1, -1)}</code>
-        if (/^https?:\/\//i.test(part)) {
-          const href = part.replace(/[.,;:!?\])]+$/, '')
-          if (URL.canParse(href)) {
-            const url = new URL(href)
-            if (!url.username && !url.password)
-              return (
-                <Fragment key={key}>
-                  <a target="_blank" rel="noopener noreferrer" href={url.href}>
-                    {href}
-                  </a>
-                  {part.slice(href.length)}
-                </Fragment>
-              )
+      {text
+        .split(
+          /(https?:\/\/[^\s<>"`]+|`[^`\n]+`|(?<![\p{L}\p{N}._+@-])@[a-z]+(?![\p{L}\p{N}_-]|\.[\p{L}\p{N}]))/giu,
+        )
+        .map((part, index) => {
+          if (!part) return null
+          const key = index + part.slice(0, 12)
+          if (part.startsWith('@') && isAgentName(part.slice(1)))
+            return <AgentName key={key} name={part.slice(1)} mention />
+          if (part.startsWith('`'))
+            return <code key={key}>{part.slice(1, -1)}</code>
+          if (/^https?:\/\//i.test(part)) {
+            const href = part.replace(/[.,;:!?\])]+$/, '')
+            if (URL.canParse(href)) {
+              const url = new URL(href)
+              if (!url.username && !url.password)
+                return (
+                  <Fragment key={key}>
+                    <a
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      href={url.href}
+                    >
+                      {href}
+                    </a>
+                    {part.slice(href.length)}
+                  </Fragment>
+                )
+            }
           }
-        }
-        return part
-      })}
+          return part
+        })}
     </>
   )
 }

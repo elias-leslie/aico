@@ -24,6 +24,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { AgentPrefix } from '@/components/AgentName'
 import { apiFetch } from '@/lib/api-fetch'
 import { CHAT_STATE } from '@/lib/chat'
 import { useLiveSessions } from '@/lib/frame/live'
@@ -579,12 +580,7 @@ export function SessionRow({
                 .join(' · ')}
             >
               <span className="name">
-                {slot.agentName && (
-                  <span className="agent-name">
-                    {slot.agentName}
-                    {' · '}
-                  </span>
-                )}
+                <AgentPrefix name={slot.agentName} />
                 {prefix && (
                   <>
                     <b style={{ fontWeight: 600 }}>{prefix}</b>

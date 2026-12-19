@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import Link from 'next/link'
 import { type MouseEvent, useCallback, useMemo, useState } from 'react'
+import { AgentName } from '@/components/AgentName'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { usePinnedSessions } from '@/lib/frame/pinned-sessions'
 import { openProjectWindow } from '@/lib/frame/project-window'
@@ -219,7 +220,8 @@ function ProjectBlock({
           >
             <Eye size={14} aria-hidden="true" />
             <span className={styles.name}>
-              {people} · {slot.agentName || label}
+              {people} ·{' '}
+              {slot.agentName ? <AgentName name={slot.agentName} /> : label}
             </span>
           </button>
         )

@@ -121,6 +121,18 @@ function fixture(sessionProject = 'app', viewing?: string) {
   const respond = (arg: unknown, status = 200) =>
     new Response(JSON.stringify(arg), { status })
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes('/team/agents?'))
+      return respond({
+        sessions: [
+          {
+            id: '00000037',
+            agent: 'Codex D98BB9',
+            generation: 'generation',
+            name: 'Local task',
+          },
+        ],
+        canStart: false,
+      })
     if (url === '/api/team/unread') return respond({ projects })
     if (url.endsWith('/records') && !init?.body) return respond(records)
     if (url.includes('/history?'))
@@ -1096,4 +1108,32 @@ it('refreshes once more after a burst while the current Team snapshot loads', as
   })
   expect(refresh).toHaveBeenCalledTimes(6)
   expect(refresh).toHaveBeenCalledWith({ queryKey: ['project-records', 'app'] })
+})
+
+it('colors only matching agent bylines from the permitted picker and keeps signed tags', async () => {
+  const { team, open } = fixture()
+  team.canAskAgent = true
+  team.messages.push(
+    {
+      ...team.messages[0],
+      id: 'one',
+      agent: 'Codex D98BB9',
+      text: 'Active report',
+    },
+    {
+      ...team.messages[0],
+      id: 'two',
+      agent: 'Codex 1234AB',
+      text: 'Past report',
+    },
+  )
+  await open()
+  const name = await screen.findByText('Rey')
+  expect(name).toHaveStyle({ color: '#85dbff' })
+  expect(name.closest('strong')).toHaveTextContent(
+    'Rey · Community agent · Codex #D98BB9',
+  )
+  expect(
+    screen.getByText('Past report').closest('article'),
+  ).not.toHaveTextContent('Rey')
 })

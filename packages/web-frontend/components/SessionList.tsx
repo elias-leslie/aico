@@ -3,6 +3,7 @@
 import { clsx } from 'clsx'
 import { ChevronRight } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
+import { AgentPrefix } from '@/components/AgentName'
 import { CHAT_STATE } from '@/lib/chat'
 import { useLiveSessions } from '@/lib/frame/live'
 import {
@@ -251,6 +252,7 @@ export function SessionList({
             color={getAgentColor(mode, tool?.color)}
           />
           <span className="name" title={chat?.last}>
+            <AgentPrefix name={slot?.agentName} />
             {name}
           </span>
           <span className="when">{state?.age ?? ''}</span>

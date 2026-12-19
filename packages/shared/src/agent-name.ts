@@ -44,9 +44,14 @@ export function agentName(id: string, tool = 'agent'): string | undefined {
 
 export const agentNameCount = names.length
 
+const indexes = new Map(names.map((name, index) => [name.toLowerCase(), index]))
+
+export function agentNameIndex(input: string) {
+  return indexes.get(input.toLowerCase())
+}
+
 export function isAgentName(input: string) {
-  const lower = input.toLowerCase()
-  return names.some((name) => name.toLowerCase() === lower)
+  return agentNameIndex(input) !== undefined
 }
 
 export function agentGuide(id: string) {

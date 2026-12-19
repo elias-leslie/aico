@@ -19,6 +19,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { AgentName } from '@/components/AgentName'
 import { Marked } from '@/components/history/Marked'
 import { fetchNotes, noteHref } from '@/lib/api/notes'
 import { apiFetch } from '@/lib/api-fetch'
@@ -470,7 +471,16 @@ function SearchResultsList({
                       )}
                     </span>
                     {hit.detail && (
-                      <span className={styles.hitDetail}>{hit.detail}</span>
+                      <span className={styles.hitDetail}>
+                        {hit.kind === 'session' && hit.session.agentName ? (
+                          <>
+                            <AgentName name={hit.session.agentName} />
+                            {hit.detail.slice(hit.session.agentName.length)}
+                          </>
+                        ) : (
+                          hit.detail
+                        )}
+                      </span>
                     )}
                   </>
                 )}

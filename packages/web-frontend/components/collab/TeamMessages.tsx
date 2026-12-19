@@ -1,5 +1,6 @@
 'use client'
 
+import { agentName } from '@aico/shared/agent-name'
 import type { TeamThread } from '@aico/shared/team-threads'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
@@ -15,6 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { AgentName } from '@/components/AgentName'
 import {
   openTeamFileInApp,
   type Team,
@@ -36,6 +38,7 @@ import {
   senderName,
   TeamAvatar,
   teamDayLabel,
+  useTeamAgents,
 } from './TeamConversation'
 import { TeamDrive } from './TeamDrive'
 import { driveLinks, driveText } from './TeamDriveLinks'
@@ -63,7 +66,9 @@ const delivery = {
 function AgentDelivery({
   message,
   recipient,
+  nickname,
 }: {
+  nickname?: string
   message: TeamMessage
   recipient?: string
 }) {
@@ -93,7 +98,15 @@ function AgentDelivery({
     <div className={styles.agentRequest}>
       <Bot size={17} aria-hidden />
       <div>
-        <strong>To {recipient || 'agent'}</strong>
+        <strong>
+          To{' '}
+          {nickname && (
+            <>
+              <AgentName name={nickname} /> ·{' '}
+            </>
+          )}
+          {recipient || 'agent'}
+        </strong>
         <small
           className={styles.agentDelivery}
           data-state={state}
@@ -109,7 +122,9 @@ function AgentDelivery({
 function AgentAuthor({
   message,
   projectName,
+  nickname,
 }: {
+  nickname?: string
   message: TeamMessage
   projectName?: string
 }) {
@@ -122,8 +137,13 @@ function AgentAuthor({
   return (
     <>
       <strong className={styles.agentName}>
+        {nickname && (
+          <>
+            <AgentName name={nickname} /> ·{' '}
+          </>
+        )}
         {title}
-        {suffix && <span> {suffix}</span>}
+        {suffix && <span className={styles.agentTag}> {suffix}</span>}
       </strong>
       <small>via {message.name}</small>
     </>
@@ -546,6 +566,25 @@ export function TeamMessages({
       })
     } else setScrollback((previous) => (previous.length ? [] : previous))
   }, [pages.data, team.messages, local])
+  // Resolve signed aliases only through the viewer’s own room picker.
+  // Archived and inaccessible agents keep their original bylines.
+  const showNames = !!(
+    visible &&
+    !local &&
+    team.canAskAgent &&
+    messages.some((m) => m.agent || m.recipient)
+  )
+  const agents = useTeamAgents(project, team.roomId, showNames)
+  const nicknames = useMemo(() => {
+    const names = new Map<string, string | undefined>()
+    if (showNames) {
+      for (const { agent, id } of agents.data?.sessions ?? []) {
+        if (agent)
+          names.set(agent, names.has(agent) ? undefined : agentName(id))
+      }
+    }
+    return names
+  }, [showNames, agents.data])
   const reviews = useMemo(() => {
     const versions = new Map<string, SharedReview[]>()
     const notes = new Map<string, SharedPin[]>()
@@ -923,6 +962,7 @@ export function TeamMessages({
                     <header>
                       {message.agent ? (
                         <AgentAuthor
+                          nickname={nicknames.get(message.agent)}
                           message={message}
                           projectName={projectName}
                         />
@@ -956,6 +996,11 @@ export function TeamMessages({
                     {mine && message.agentDelivery && (
                       <AgentDelivery
                         message={message}
+                        nickname={
+                          message.recipient && message.agentTarget
+                            ? nicknames.get(message.agentTarget.agent)
+                            : undefined
+                        }
                         recipient={message.recipient}
                       />
                     )}
