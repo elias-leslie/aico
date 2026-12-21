@@ -116,6 +116,8 @@ function mockHub(
     stage?: boolean
     changed?: boolean
     reviewTip?: string
+    inspection?: Record<string, unknown>
+    waiting?: boolean
   } = {},
 ) {
   const calls: Record<string, string>[] = []
@@ -166,6 +168,7 @@ function mockHub(
               ? [prior, record]
               : [prior]
             : (options.versions ?? [record, prior]),
+          ...options.inspection,
         }
         artifact = execFileSync(
           'python3',
@@ -202,7 +205,7 @@ function mockHub(
           event: 'workflow_dispatch',
           run_attempt: 1,
           head_branch: 'main',
-          status: 'completed',
+          status: options.waiting ? 'in_progress' : 'completed',
           conclusion: 'success',
           path: '.github/workflows/deploy.yml',
         })
@@ -419,6 +422,70 @@ it('restricts backend and database deployments to a dedicated guest and the veri
     'verification failed',
   )
   expect(calls).toHaveLength(3)
+})
+
+it('collects one verified, aggregate-only directory inspection for the opted-in guest', async () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const peer = 'collab-dedicated'
+  const { project, source } = policy
+  const directoryWorker = 'example-directory'
+  const installed = {
+    ...executor,
+    reviewPeers: { [peer]: 'builder', 'collab-standard': 'other' },
+    reviewMembers: { builder: 'builder@example.org' },
+    reviewSources: { [peer]: { checkout: '/guest', guestBase: revision, sourceBase: revision } },
+    reviewInspections: { builder: directoryWorker, other: directoryWorker },
+    sourceTokenFile: executor.githubTokenFile,
+  }
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({ projects: { [project]: { actor: 'elias', executor: installed } } }),
+    { mode: 0o600 },
+  )
+  const request = { op: 'review-preview', project, source, action: 'status' } as const
+  const read = () => reviewDelivery(request, peer, root, () => 'builder', home)
+  const observedAt = '2026-12-21T01:02:03.000Z'
+  const inspection = {
+    state: 'inspected',
+    directoryWorker,
+    observedAt,
+    accounts: { accounts: 0, details: 'private' },
+    national: { listings: 9, counties: 2, editionTotal: 10 },
+  }
+  const options = { reviewTip: revision, waiting: true, inspection }
+  const calls = mockHub(options)
+  expect(
+    await reviewDelivery(request, 'collab-standard', root, () => 'other', home),
+  ).not.toHaveProperty('inspection')
+  expect(calls).toHaveLength(0)
+  const pending = await Promise.all([read(), read()])
+  for (const status of pending)
+    expect(status).toMatchObject({ inspection: { state: 'pending', run: 1 } })
+  options.waiting = false
+  const result = await read()
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ action: 'directory-inspect', actor: 'builder', revision })
+  expect(result).toHaveProperty('inspection', {
+    state: 'verified',
+    run: 1,
+    worker: directoryWorker,
+    version,
+    observedAt,
+    listings: 9,
+    counties: 2,
+    editionTotal: 10,
+    accounts: 0,
+  })
+  inspection.national.listings = -1
+  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  inspection.national.listings = 9
+  inspection.directoryWorker = 'another-worker'
+  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  mockHub({ reviewTip: revision, inspection: { ...inspection, directoryWorker }, corrupt: true })
+  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
 })
 
 it('matches the current dedicated guest, collaborator and Review project on every request', () => {

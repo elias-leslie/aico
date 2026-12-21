@@ -104,7 +104,15 @@ Use this route when a project editor has an authenticated Fleet connection to th
    For a dedicated collaborator VM without Team membership, also set `reviewMembers` on the hub executor. Map the author slug to the exact email in the hub’s dedicated host assignment. The authenticated collaborator peer needs interactive access to that machine and project. This grant covers Review delivery only. It grants no access to Team, project history or the source repository.
 3. In each guest’s project entry, set `actor` to the editor and add `"reviewHub": {"source": "SeeYouSundayOrg/seeyousunday"}`. Preserve the personal preview executor if present. For a separate approved Review clone, add its absolute path as `reviewHub.checkout`. Otherwise use the registered project or a linked worktree.
 
-Run `st -P seeyousunday delivery status --target review` on the guest to read the published branch tip. Run `st -P seeyousunday delivery preview --target review --dry-run` in the checked Review worktree to verify the exact accepted commit against that tip. Neither command starts Actions or verifies live traffic. A standard guest needs a separately published branch. Only omit `--dry-run` on an explicit request to deploy. If the response is lost, check the private executor before submitting again.
+Run `st -P seeyousunday delivery status --target review` on the guest to read the published branch tip. Run `st -P seeyousunday delivery preview --target review --dry-run` in the checked Review worktree to verify the exact accepted commit against that tip without starting Actions. A standard guest needs a separately published branch. Only omit `--dry-run` on an explicit request to deploy. If the response is lost, check the private executor before submitting again.
+
+#### Live Review directory counts
+
+For a dedicated Review workspace with `reviewSources` and `reviewMembers`, the hub executor can opt in the actor by mapping their slug to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
+
+On an opted-in guest, `st -P seeyousunday delivery status --target review` starts a private Actions inspection. While `inspection.state` is `pending`, repeat that command on the same VM to collect the run. Once collected, a new request starts a fresh inspection. Use the dry run for routine source checks.
+
+Only `verified` supplies live counts. Report `inspection.listings` with `observedAt`. Compare it with `editionTotal`, the release manifest count. `counties` and `accounts` are separate totals. A filtered search may show fewer listings. The Worker version belongs to the directory service. The website deployment remains independently unverified. For `unavailable`, check the private run with the maintainer. No caller SQL, customer rows or Cloudflare keys pass to the guest.
 
 #### Dedicated Review workspace
 

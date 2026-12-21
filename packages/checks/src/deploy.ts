@@ -43,6 +43,8 @@ interface DispatchExecutor {
   /** Dedicated Review guests also pin their actor to an active collaborator. */
   reviewMembers?: Record<string, string>
   reviewSources?: Record<string, ReviewProjection>
+  /** Opt in a dedicated actor to live, aggregate-only Review status. */
+  reviewInspections?: Record<string, string>
   targets: Record<string, DeployTarget>
 }
 
@@ -285,6 +287,21 @@ export async function hubPreview(
     ...(component && { component }),
   }
   recheck()
+  const directory = executor.reviewInspections?.[actor]
+  if (
+    call.action === 'status' &&
+    projection &&
+    own(executor.reviewSources, peer) &&
+    own(executor.reviewInspections, actor) &&
+    own(executor.reviewMembers, actor) &&
+    executor.reviewPeers?.[peer] === actor &&
+    directory &&
+    slug.test(directory)
+  ) {
+    const inspection = await directoryStatus(executor, transport.key, inputs, peer, directory)
+    recheck()
+    return { ...receipt, state: 'source_verified', deployment: 'unverified', inspection }
+  }
   if (call.action !== 'preview')
     return {
       ...receipt,
@@ -322,8 +339,13 @@ async function requireReviewer(executor: DispatchExecutor, key: string) {
 
 // Only read the receipt of a separate inspection job. No source checkout or
 // build step ever runs in that workflow invocation.
-async function inspect(executor: DispatchExecutor, key: string, inputs: Record<string, string>) {
-  const { id, url } = await dispatch(executor, key, inputs)
+async function inspectionReceipt(
+  executor: DispatchExecutor,
+  key: string,
+  inputs: Record<string, string>,
+  { id, url }: Awaited<ReturnType<typeof dispatch>>,
+  wait: boolean,
+) {
   const base = `/repos/${executor.repository}/actions`
   const path = `${base}/runs/${id}`
   for (;;) {
@@ -343,6 +365,7 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
     }
     if (!['queued', 'in_progress', 'requested', 'pending'].includes(String(run.status)))
       throw new DeploymentError(`The Worker inspection could not complete. ${url}`)
+    if (!wait) return null
     await delay(config.observeIntervalMs)
   }
   const { artifacts } = await github(key, `${path}/artifacts`)
@@ -388,11 +411,98 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
     data.project !== inputs.project ||
     data.branch !== inputs.branch ||
     data.source !== executor.source ||
-    !Array.isArray(data.versions) ||
     typeof data.active !== 'string' ||
     !versionId.test(data.active)
   )
     throw new DeploymentError('Worker evidence does not match the requested deployment.')
+  return data
+}
+
+// A private Actions run can outlast the Fleet request. Keep only its public
+// handle between calls. Reauthorize the peer and resolve the tip on every read.
+const pendingInspections = new Map<
+  string,
+  { revision: string; task: ReturnType<typeof dispatch> }
+>()
+
+async function directoryStatus(
+  executor: DispatchExecutor,
+  key: string,
+  target: Record<string, string>,
+  peer: string,
+  worker: string,
+) {
+  const inputs = { ...target, action: 'directory-inspect', version: '' }
+  const route = JSON.stringify([
+    executor.repository,
+    executor.workflow,
+    executor.ref,
+    peer,
+    worker,
+    target.project,
+    target.actor,
+    target.source,
+    target.hostname,
+    target.worker,
+  ])
+  let current = pendingInspections.get(route)
+  if (!current || current.revision !== target.revision) {
+    current = { revision: target.revision, task: dispatch(executor, key, inputs) }
+    pendingInspections.set(route, current)
+  }
+  let pending = false
+  let id: number | undefined
+  try {
+    const run = await current.task
+    id = run.id
+    const data = await inspectionReceipt(executor, key, inputs, run, false)
+    if (!data) {
+      pending = true
+      return {
+        state: 'pending',
+        run: run.id,
+        next: 'Repeat delivery status to collect this inspection.',
+      }
+    }
+    if (
+      data.state !== 'inspected' ||
+      data.directoryWorker !== worker ||
+      typeof data.observedAt !== 'string' ||
+      !Number.isFinite(Date.parse(data.observedAt))
+    )
+      throw new DeploymentError('Invalid Review inspection.')
+    const count = (value: unknown) => {
+      if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)
+        throw new DeploymentError('Invalid Review count.')
+      return value
+    }
+    const national = row(data.national)
+    return {
+      state: 'verified',
+      run: run.id,
+      worker,
+      version: data.active,
+      observedAt: new Date(data.observedAt).toISOString(),
+      listings: count(national.listings),
+      counties: count(national.counties),
+      editionTotal: count(national.editionTotal),
+      accounts: count(row(data.accounts).accounts),
+    }
+  } catch {
+    return {
+      state: 'unavailable',
+      run: id,
+      next: 'Check the private Review inspection with the maintainer.',
+    }
+  } finally {
+    if (!pending && pendingInspections.get(route) === current) pendingInspections.delete(route)
+  }
+}
+
+async function inspect(executor: DispatchExecutor, key: string, inputs: Record<string, string>) {
+  const run = await dispatch(executor, key, inputs)
+  const data = await inspectionReceipt(executor, key, inputs, run, true)
+  if (!data || !Array.isArray(data.versions)) throw new DeploymentError('Missing Worker versions.')
   const versions = data.versions.map((entry: unknown) => {
     const { version, revision, sha256, created } = row(entry)
     if (
@@ -409,7 +519,7 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
   const active = versions.find((item) => item.version === data.active)
   if (!active || new Set(versions.map((item) => item.version)).size !== versions.length)
     throw new DeploymentError('Active Worker version is missing or ambiguous.')
-  return { active, versions, url }
+  return { active, versions, url: run.url }
 }
 
 async function deploy(argv: string[], ctx: DeployContext) {
