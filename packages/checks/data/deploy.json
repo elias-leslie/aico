@@ -6,6 +6,22 @@
     "darwin": ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"],
     "default": ["/usr/local/bin", "/usr/bin", "/bin"]
   },
+  "reviewProjections": [
+    {
+      "source": "SeeYouSundayOrg/seeyousunday",
+      "directories": [
+        "coming-soon/public/assets",
+        "web/preview",
+        "web/public",
+        "web/src/components",
+        "web/src/lib",
+        "web/tests"
+      ],
+      "files": ["web/src/app/globals.css"],
+      "guestOnly": ["web/preview/service/wrangler.jsonc"],
+      "retained": ["web/tests/preview.test.mjs"]
+    }
+  ],
   "builds": [
     {
       "source": "SeeYouSundayOrg/seeyousunday",

@@ -19,6 +19,10 @@ import { fileURLToPath } from 'node:url'
 import config from '../data/deploy.json' with { type: 'json' }
 import { git } from './git'
 import { localCheck } from './local-check'
+export interface ReviewSourceRepo {
+  git(args: string[], input?: string | Buffer): string
+  push(candidate: string, parent: string, dryRun: boolean): void | Promise<void>
+}
 
 export class DeploymentError extends Error {}
 
@@ -251,13 +255,12 @@ export function previewSourceStatus(target: DeployTarget, source: string, login:
   }
 }
 
-export function pushPreview(
+function openPreviewRepo(
   root: string,
   target: DeployTarget,
-  sha: string,
   source: string,
   credential: string | { login: string },
-): void {
+) {
   const env = typeof credential === 'string' ? environment() : githubCliEnvironment()
   const objects = realpathSync(
     git(
@@ -319,6 +322,23 @@ export function pushPreview(
         '!credential() { if test "$1" = get; then gh auth git-credential get; fi; }; credential',
       )
     }
+    return { bare, run, env, url, ref, hook }
+  } catch (error) {
+    rmSync(bare, { recursive: true, force: true })
+    if (error instanceof DeploymentError) throw error
+    throw new DeploymentError('Could not prepare the isolated preview repository.')
+  }
+}
+
+export function pushPreview(
+  root: string,
+  target: DeployTarget,
+  sha: string,
+  source: string,
+  credential: string | { login: string },
+): void {
+  const { bare, run, url, ref } = openPreviewRepo(root, target, source, credential)
+  try {
     const old = run('ls-remote', '--refs', url, ref).trim()
     if (old) {
       const [before, name] = old.split('\t')
@@ -343,6 +363,81 @@ export function pushPreview(
     throw new DeploymentError(
       'Could not verify or fast-forward the private preview. Check project access and the outgoing history scan.',
     )
+  } finally {
+    rmSync(bare, { recursive: true, force: true })
+  }
+}
+
+// The privileged side selects the repository and the ref. The guest supplies
+// file contents only, never a Git configuration, repository path or push URL.
+export async function withReviewRepo<T>(
+  root: string,
+  source: string,
+  credential: string,
+  upstream: string,
+  dryRun: boolean,
+  recheck: () => void,
+  use: (repo: ReviewSourceRepo) => Promise<T>,
+): Promise<T> {
+  const target = { branch: 'preview/review', hostname: '', worker: '' }
+  const { bare, run, env, url, ref, hook } = openPreviewRepo(root, target, source, credential)
+  try {
+    const verify = (sha: string) => {
+      if (run('ls-remote', '--refs', url, ref).trim() !== `${sha}\t${ref}`)
+        throw new DeploymentError('Review changed. Check the published revision before continuing.')
+    }
+    verify(upstream)
+    for (const key of ['user.name', 'user.email']) {
+      const value = git(root, ['config', '--get', key]).trim()
+      if (!value || /[\r\n]/.test(value)) throw new DeploymentError('Check the hub Git identity.')
+      run('config', key, value)
+    }
+    run('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', url, ref)
+    if (run('rev-parse', 'FETCH_HEAD').trim() !== upstream)
+      throw new DeploymentError('The remote Review branch changed during fetch.')
+    let submitted = false
+    const repo: ReviewSourceRepo = {
+      git(args, input) {
+        return git(bare, args, input, env)
+      },
+      push(candidate, parent, rehearsal) {
+        if (
+          rehearsal !== dryRun ||
+          submitted ||
+          !/^[a-f0-9]{40}$/.test(candidate) ||
+          parent !== upstream ||
+          run('show', '-s', '--format=%P', candidate).trim() !== parent
+        )
+          throw new DeploymentError('Expected a single new Review commit on the verified tip.')
+        recheck()
+        verify(parent)
+        submitted = true
+        // The same outgoing policy must pass even for a rehearsal.
+        if (dryRun) {
+          const result = spawnSync(hook, [url, url], {
+            cwd: bare,
+            env,
+            input: `${ref} ${candidate} ${ref} ${parent}\n`,
+            stdio: ['pipe', 'ignore', 'ignore'],
+          })
+          if (result.status !== 0) throw new DeploymentError('Review outgoing history scan failed.')
+          return
+        }
+        run(
+          'push',
+          '--porcelain',
+          '--no-follow-tags',
+          '--recurse-submodules=no',
+          url,
+          `${candidate}:${ref}`,
+        )
+        verify(candidate)
+      },
+    }
+    return await use(repo)
+  } catch (error) {
+    if (error instanceof DeploymentError) throw error
+    throw new DeploymentError('Could not verify the Review source, outgoing scan or remote tip.')
   } finally {
     rmSync(bare, { recursive: true, force: true })
   }

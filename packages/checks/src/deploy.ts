@@ -13,12 +13,19 @@ import {
   type DeployTarget,
   previewSourceStatus,
   pushPreview,
+  withReviewRepo,
 } from './deploy-source'
+import { publishReviewSource, type ReviewProjection } from './review-source'
+
+export type ReviewComponent = 'directory' | 'schema' | 'data'
 export type ReviewRequest = {
   op: 'review-preview'
   project: string
   source: string
-} & ({ action: 'status' } | { action: 'check' | 'preview'; revision: string })
+} & (
+  | { action: 'status' }
+  | { action: 'check' | 'preview'; revision: string; component?: ReviewComponent }
+)
 
 interface DispatchExecutor {
   sourceGithubCli?: false
@@ -35,6 +42,7 @@ interface DispatchExecutor {
   reviewPeers?: Record<string, string>
   /** Dedicated Review guests also pin their actor to an active collaborator. */
   reviewMembers?: Record<string, string>
+  reviewSources?: Record<string, ReviewProjection>
   targets: Record<string, DeployTarget>
 }
 
@@ -182,12 +190,14 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
 
 export class ReviewTipChanged extends DeploymentError {}
 
-/** A guest can select only the published tip. No source, token or build crosses Fleet. */
+/** A standard guest selects a published tip. A dedicated checkout can contribute
+ * the approved Review files. The executor only receives the verified upstream revision. */
 export async function hubPreview(
   ctx: DeployContext & { executor: DispatchExecutor },
   actor: string,
   call: ReviewRequest,
   recheck: () => void,
+  peer: string,
 ) {
   const { executor, project, root } = ctx
   const { branch, hostname, worker, workflowSha256 } = targetFor(ctx, 'review')
@@ -225,8 +235,40 @@ export async function hubPreview(
     !commit.test(sha)
   )
     throw new DeploymentError('Could not verify the published Review branch.')
-  if (call.action !== 'status' && call.revision !== sha)
-    throw new ReviewTipChanged('Review tip changed.')
+  const projection = executor.reviewSources?.[peer]
+  const component = call.action === 'status' ? undefined : call.component
+  const file = executor.sourceTokenFile
+  let revision = sha
+  let guestRevision: string | undefined
+  if (call.action !== 'status') {
+    if (projection) {
+      if (
+        !Object.hasOwn(executor.reviewSources ?? {}, peer) ||
+        !Object.hasOwn(executor.reviewMembers ?? {}, actor) ||
+        executor.reviewPeers?.[peer] !== actor ||
+        !executor.reviewMembers?.[actor]
+      )
+        throw new DeploymentError('Dedicated Review source unavailable.')
+      const dryRun = call.action === 'check'
+      recheck()
+      const output = await publishReviewSource({
+        root,
+        peer,
+        source: executor.source,
+        upstream: sha,
+        revision: call.revision,
+        projection,
+        dryRun,
+        recheck,
+        withSourceRepo: (use) =>
+          withReviewRepo(root, executor.source, file, sha, dryRun, recheck, use),
+      })
+      if (output.guestRevision !== call.revision || !commit.test(output.revision))
+        throw new DeploymentError('Review source verification failed.')
+      revision = output.revision
+      guestRevision = output.guestRevision
+    } else if (component || call.revision !== sha) throw new ReviewTipChanged('Review tip changed.')
+  }
   const inputs = {
     project,
     actor,
@@ -235,17 +277,28 @@ export async function hubPreview(
     worker,
     hostname,
     target: 'review',
-    revision: sha,
+    revision,
+  }
+  const receipt = {
+    ...inputs,
+    ...(guestRevision && { guestRevision }),
+    ...(component && { component }),
   }
   recheck()
   if (call.action !== 'preview')
     return {
-      ...inputs,
+      ...receipt,
       state: call.action === 'check' ? 'dry_run' : 'source_verified',
       deployment: 'unverified',
     }
-  const run = await dispatch(executor, transport.key, { ...inputs, action: 'preview', version: '' })
-  return { ...inputs, state: 'submitted', run }
+  const action =
+    component === 'directory'
+      ? 'directory-preview'
+      : component
+        ? 'directory-' + component
+        : 'preview'
+  const run = await dispatch(executor, transport.key, { ...inputs, action, version: '' })
+  return { ...receipt, state: 'submitted', run }
 }
 
 async function requireReviewer(executor: DispatchExecutor, key: string) {

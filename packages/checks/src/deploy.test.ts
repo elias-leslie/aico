@@ -21,6 +21,7 @@ import { pushPreview } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
 import { dedicatedReviewActor, guestReview, reviewDelivery, reviewRequest } from './review'
+import * as dedicated from './review-source'
 
 // Never let a fixture reach the developer's active GitHub CLI or transport.
 const gh = vi.hoisted(() => vi.fn())
@@ -315,6 +316,76 @@ it('checks the guest checkout and exact published Review tip before using the hu
       ...targets.review,
     },
   ])
+})
+
+it('restricts backend and database deployments to a dedicated guest and the verified Review projection', async () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const peer = 'collab-dedicated'
+  const member = 'builder@example.org'
+  const { project, source } = policy
+  const installed = {
+    ...executor,
+    sourceTokenFile: executor.githubTokenFile,
+    reviewPeers: { [peer]: 'builder', 'collab-standard': 'other' },
+    reviewMembers: { builder: member },
+    reviewSources: {
+      [peer]: { checkout: '/guest', guestBase: revision, sourceBase: prior.revision },
+    },
+  }
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({ projects: { [project]: { actor: 'elias', executor: installed } } }),
+    { mode: 0o600 },
+  )
+  const calls = mockHub({ reviewTip: prior.revision })
+  const projectSource = vi
+    .spyOn(dedicated, 'publishReviewSource')
+    .mockResolvedValue({ revision: prior.revision, guestRevision: revision })
+  const base = { op: 'review-preview', project, source, revision, action: 'preview' } as const
+  expect(reviewRequest({ ...base, component: 'production' })).toBeUndefined()
+  expect(
+    reviewRequest({ op: 'review-preview', project, source, component: 'data', action: 'status' }),
+  ).toBeUndefined()
+  for (const component of ['directory', 'schema', 'data'] as const) {
+    const request = reviewRequest({ ...base, component })!
+    await expect(
+      reviewDelivery(request, 'collab-standard', root, () => 'other', home),
+    ).rejects.toThrow()
+    const count = calls.length
+    await expect(
+      reviewDelivery({ ...base, component, action: 'check' }, peer, root, () => 'builder', home),
+    ).resolves.toMatchObject({
+      component,
+      state: 'dry_run',
+      guestRevision: revision,
+      revision: prior.revision,
+    })
+    expect(calls).toHaveLength(count)
+    expect(projectSource).toHaveBeenLastCalledWith(
+      expect.objectContaining({ peer, dryRun: true, upstream: prior.revision, revision }),
+    )
+    await expect(reviewDelivery(request, peer, root, () => 'builder', home)).resolves.toMatchObject(
+      { component, state: 'submitted' },
+    )
+    expect(calls.at(-1)).toEqual({
+      actor: 'builder',
+      project,
+      source,
+      target: 'review',
+      revision: prior.revision,
+      action: component === 'directory' ? 'directory-preview' : 'directory-' + component,
+      version: '',
+      ...targets.review,
+    })
+  }
+  projectSource.mockResolvedValueOnce({ revision: prior.revision, guestRevision: prior.revision })
+  await expect(reviewDelivery(base, peer, root, () => 'builder', home)).rejects.toThrow(
+    'verification failed',
+  )
+  expect(calls).toHaveLength(3)
 })
 
 it('matches the current dedicated guest, collaborator and Review project on every request', () => {

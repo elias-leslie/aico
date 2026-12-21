@@ -58,7 +58,7 @@ export function dedicatedReviewActor(
 // Reparse on the hub. Nothing in the call selects the actor, workflow, Worker or host.
 export function reviewRequest(input: unknown): ReviewRequest | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return
-  const { op, project, source, action, revision } = input as Record<string, unknown>
+  const { op, project, source, action, revision, component } = input as Record<string, unknown>
   if (
     op !== 'review-preview' ||
     typeof project !== 'string' ||
@@ -66,17 +66,25 @@ export function reviewRequest(input: unknown): ReviewRequest | undefined {
     typeof source !== 'string' ||
     !/^[\w-]+\/[\w.-]+$/.test(source) ||
     Object.keys(input).some(
-      (key) => !['op', 'project', 'source', 'action', 'revision'].includes(key),
+      (key) => !['op', 'project', 'source', 'action', 'revision', 'component'].includes(key),
     )
   )
     return
-  if (action === 'status' && revision === undefined) return { op, project, source, action }
+  if (
+    component !== undefined &&
+    component !== 'directory' &&
+    component !== 'schema' &&
+    component !== 'data'
+  )
+    return
+  if (action === 'status' && revision === undefined && component === undefined)
+    return { op, project, source, action }
   if (
     (action === 'check' || action === 'preview') &&
     typeof revision === 'string' &&
     /^[0-9a-f]{40}$/.test(revision)
   )
-    return { op, project, source, action, revision }
+    return { op, project, source, action, revision, ...(component && { component }) }
 }
 
 export async function guestReview(
@@ -92,6 +100,7 @@ export async function guestReview(
     tokens: true,
     options: {
       target: { type: 'string' },
+      component: { type: 'string' },
       json: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
     },
@@ -100,7 +109,9 @@ export async function guestReview(
   if (
     !origin ||
     Object.keys(values).length !== tokens.length ||
-    (action === 'status' && values['dry-run']) ||
+    (action === 'status' && (values['dry-run'] || values.component !== undefined)) ||
+    (values.component !== undefined &&
+      !['directory', 'schema', 'data'].includes(values.component)) ||
     (hub.checkout !== undefined && !isAbsolute(hub.checkout))
   )
     throw new DeploymentError('Check the Review command and the local hub settings.')
@@ -132,7 +143,8 @@ export async function guestReview(
         : request.action === 'check'
           ? 'dry_run'
           : 'source_verified') ||
-    ('revision' in request && data.revision !== request.revision)
+    data.component !== values.component ||
+    ('revision' in request && (data.guestRevision ?? data.revision) !== request.revision)
   )
     throw new DeploymentError(
       response?.status === 409
@@ -166,10 +178,16 @@ export async function reviewDelivery(
     return { project: call.project, actor: owner, root, executor }
   }
   const ctx = policy()
-  return hubPreview(ctx, actor, call, () => {
-    if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
-      throw new DeploymentError('Review access changed.')
-  })
+  return hubPreview(
+    ctx,
+    actor,
+    call,
+    () => {
+      if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
+        throw new DeploymentError('Review access changed.')
+    },
+    peer,
+  )
 }
 
 export { type ReviewRequest, ReviewTipChanged } from './deploy'

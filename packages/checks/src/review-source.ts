@@ -1,0 +1,275 @@
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { isAbsolute, join, normalize } from 'node:path'
+import config from '../data/deploy.json' with { type: 'json' }
+import { DeploymentError, type ReviewSourceRepo } from './deploy-source'
+
+export type { ReviewSourceRepo } from './deploy-source'
+
+export interface ReviewProjection {
+  checkout: string
+  guestBase: string
+  sourceBase: string
+}
+
+type ReviewSource = {
+  root: string
+  peer: string
+  source: string
+  upstream: string
+  revision: string
+  projection: ReviewProjection
+  dryRun: boolean
+  recheck(): void
+  withSourceRepo<T>(use: (repo: ReviewSourceRepo) => Promise<T>): Promise<T>
+}
+
+const sha = /^[0-9a-f]{40}$/
+const guest = /^collab-[a-z0-9][a-z0-9-]{0,24}$/
+const branch = 'refs/heads/preview/review'
+const pathSegment = /^[A-Za-z0-9_()[\]@-][A-Za-z0-9_.()[\]@-]*$/
+const assetExtension =
+  /\.(?:avif|css|gif|html|ico|jpe?g|js|json|jsx|md|mjs|mts|png|svg|ts|tsx|txt|webp|woff2?)$/i
+const fixedConfig =
+  /(?:^|[.-])(?:config|lock)(?:[.-]|$)|^(?:package\.json|tsconfig(?:\.|$)|wrangler(?:\.|$))/i
+const utf8 = new TextDecoder('utf-8', { fatal: true })
+
+function invalid() {
+  return new DeploymentError(
+    'The dedicated guest Review revision does not match its approved projection.',
+  )
+}
+
+function stale() {
+  return new DeploymentError(
+    'The guest and current Review tip have different shared files. Refresh the guest checkout before publishing.',
+  )
+}
+
+type Entry = { mode: string; hash: string }
+type Manifest = Map<string, Entry>
+
+function tree(output: string | Buffer): Manifest {
+  const manifest: Manifest = new Map()
+  const raw = typeof output === 'string' ? output : utf8.decode(output)
+  if (raw && !raw.endsWith('\0')) throw invalid()
+  for (const entry of raw.split('\0').slice(0, -1)) {
+    const match = /^([0-7]{6}) (?:blob|commit) ([0-9a-f]{40})\t([^\r\n\t]+)$/.exec(entry)
+    if (!match || manifest.has(match[3])) throw invalid()
+    manifest.set(match[3], { mode: match[1], hash: match[2] })
+  }
+  return manifest
+}
+
+const same = (one?: Entry, two?: Entry) => one?.mode === two?.mode && one?.hash === two?.hash
+const regular = (entry: Entry) => entry.mode === '100644' || entry.mode === '100755'
+const paths = (...trees: Manifest[]) => new Set(trees.flatMap((input) => [...input.keys()]))
+
+function guestGit(root: string, peer: string, checkout: string, args: string[], input?: string) {
+  return new Promise<Buffer>((resolve, reject) => {
+    const child = execFile(
+      join(homedir(), '.local/bin/st'),
+      [
+        'aico',
+        'remote',
+        'exec',
+        peer,
+        '--',
+        '/usr/bin/env',
+        '-i',
+        'PATH=/usr/bin:/bin',
+        'HOME=/nonexistent',
+        'GIT_CONFIG_NOSYSTEM=1',
+        'GIT_CONFIG_GLOBAL=/dev/null',
+        'GIT_NO_LAZY_FETCH=1',
+        'GIT_NO_REPLACE_OBJECTS=1',
+        '/usr/bin/git',
+        '-C',
+        checkout,
+        ...args,
+      ],
+      { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 },
+      (error, out) => {
+        if (error) reject(invalid())
+        else resolve(out)
+      },
+    )
+    child.stdin?.on('error', () => {})
+    child.stdin?.end(input)
+  })
+}
+
+function message(peer: string, baseline: ReviewProjection, revision: string) {
+  return [
+    'Import dedicated guest Review source',
+    '',
+    `Aico-Review-Peer: ${peer}`,
+    `Aico-Review-Guest-Base: ${baseline.guestBase}`,
+    `Aico-Review-Source-Base: ${baseline.sourceBase}`,
+    `Aico-Review-Guest-Revision: ${revision}`,
+  ].join('\n')
+}
+
+function previousGuest(
+  repo: ReviewSourceRepo,
+  peer: string,
+  projection: ReviewProjection,
+  upstream: string,
+) {
+  const { guestBase, sourceBase } = projection
+  const previous = repo
+    .git([
+      'log',
+      '-1',
+      '--first-parent',
+      '--fixed-strings',
+      `--grep=Aico-Review-Peer: ${peer}`,
+      '--format=%B',
+      `${sourceBase}..${upstream}`,
+    ])
+    .trimEnd()
+  if (!previous) return guestBase
+  const revision = /\nAico-Review-Guest-Revision: ([0-9a-f]{40})$/.exec(previous)?.[1]
+  if (!revision || message(peer, projection, revision) !== previous) throw stale()
+  return revision
+}
+
+async function readBlobs(
+  fetch: (ids: string) => Promise<Buffer>,
+  hashes: string[],
+  repo: ReviewSourceRepo,
+) {
+  if (!hashes.length) return
+  const data = await fetch(hashes.join('\n') + '\n')
+  let offset = 0
+  for (const hash of hashes) {
+    const line = data.indexOf(10, offset)
+    const header =
+      line < 0
+        ? undefined
+        : /^([0-9a-f]{40}) blob (\d+)$/.exec(data.toString('ascii', offset, line))
+    const length = Number(header?.[2])
+    const end = line + 1 + length
+    if (header?.[1] !== hash || !Number.isSafeInteger(length) || data[end] !== 10) throw invalid()
+    const contents = data.subarray(line + 1, end)
+    if (repo.git(['hash-object', '-w', '--no-filters', '--stdin'], contents).trim() !== hash)
+      throw invalid()
+    offset = end + 1
+  }
+  if (offset !== data.length) throw invalid()
+}
+
+export async function publishReviewSource(options: ReviewSource) {
+  const { root, peer, source, upstream, revision, projection, dryRun, recheck, withSourceRepo } =
+    options
+  const { checkout, guestBase, sourceBase } = projection
+  const policy = config.reviewProjections.find((row) => row.source === source)
+  if (
+    !policy ||
+    !guest.test(peer) ||
+    ![upstream, revision, guestBase, sourceBase].every((oid) => sha.test(oid)) ||
+    !isAbsolute(checkout) ||
+    normalize(checkout) !== checkout ||
+    /[\p{C}]/u.test(checkout)
+  )
+    throw invalid()
+
+  const remote = (...args: string[]) => guestGit(root, peer, checkout, args)
+  const listGuest = async (oid: string) => tree(await remote('ls-tree', '-rz', '--full-tree', oid))
+  const [guestTip, toplevel, baseIdentity, baseline] = await Promise.all([
+    remote('rev-parse', '--verify', branch),
+    remote('rev-parse', '--show-toplevel'),
+    remote('rev-parse', '--verify', guestBase + '^{commit}'),
+    listGuest(guestBase),
+  ])
+  if (
+    guestTip.toString('ascii').trim() !== revision ||
+    toplevel.toString('utf8').trimEnd() !== checkout ||
+    baseIdentity.toString('ascii').trim() !== guestBase
+  )
+    throw invalid()
+
+  return withSourceRepo(async (repo) => {
+    const listSource = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
+    repo.git(['merge-base', '--is-ancestor', sourceBase, upstream])
+    const original = listSource(sourceBase)
+    const current = listSource(upstream)
+    for (const [path, entry] of baseline) {
+      if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
+    }
+    const previous = previousGuest(repo, peer, projection, upstream)
+    await remote('merge-base', '--is-ancestor', guestBase, previous)
+    await remote('merge-base', '--is-ancestor', previous, revision)
+    const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
+    const retained = new Set(policy.retained)
+    const local = new Set(policy.guestOnly)
+    const wanted = new Map(current)
+    const changes = new Map<string, Entry | undefined>()
+    for (const path of retained) {
+      const entry = after.get(path)
+      if (
+        !entry ||
+        !regular(entry) ||
+        !same(entry, original.get(path)) ||
+        !same(entry, current.get(path))
+      )
+        throw stale()
+    }
+
+    for (const path of paths(current, before, after)) {
+      if (local.has(path) || retained.has(path)) continue
+      const old = before.get(path)
+      const next = after.get(path)
+      const upstreamEntry = current.get(path)
+      const editable =
+        (policy.files.includes(path) ||
+          policy.directories.some((folder) => path.startsWith(`${folder}/`))) &&
+        path
+          .split('/')
+          .every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
+        assetExtension.test(path) &&
+        (!original.has(path) || baseline.has(path))
+      if ((editable || baseline.has(path)) && !same(old, upstreamEntry)) throw stale()
+      if (!editable && !same(next, baseline.get(path))) throw invalid()
+      if (same(old, next)) continue
+      if (!editable || (old && !regular(old)) || (next && next.mode !== '100644')) throw invalid()
+      changes.set(path, next)
+      if (next) wanted.set(path, next)
+      else wanted.delete(path)
+    }
+
+    if (!changes.size) {
+      recheck()
+      return { revision: upstream, guestRevision: revision }
+    }
+    const hashes = [
+      ...new Set([...changes.values()].flatMap((entry) => (entry ? [entry.hash] : []))),
+    ]
+    await readBlobs(
+      (ids) => guestGit(root, peer, checkout, ['cat-file', '--batch'], ids),
+      hashes,
+      repo,
+    )
+
+    repo.git(['read-tree', upstream])
+    const index = [...changes].map(([path, entry]) =>
+      entry ? `${entry.mode} ${entry.hash}\t${path}\0` : `0 ${'0'.repeat(40)}\t${path}\0`,
+    )
+    repo.git(['update-index', '-z', '--index-info'], index.join(''))
+    const staged = repo.git(['write-tree']).trim()
+    if (!sha.test(staged)) throw invalid()
+    const final = listSource(staged)
+    if ([...paths(wanted, final)].some((path) => !same(wanted.get(path), final.get(path))))
+      throw invalid()
+
+    const candidate = repo
+      .git(['commit-tree', staged, '-p', upstream, '-m', message(peer, projection, revision)])
+      .trim()
+    if (!sha.test(candidate)) throw invalid()
+    if ((await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision)
+      throw stale()
+    recheck()
+    await repo.push(candidate, upstream, dryRun)
+    return { revision: candidate, guestRevision: revision }
+  })
+}
