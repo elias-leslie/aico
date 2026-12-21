@@ -20,7 +20,7 @@ import { approved, authorize, staticDigest } from './deploy-executor'
 import { pushPreview } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
-import { guestReview, reviewDelivery, reviewRequest } from './review'
+import { dedicatedReviewActor, guestReview, reviewDelivery, reviewRequest } from './review'
 
 // Never let a fixture reach the developer's active GitHub CLI or transport.
 const gh = vi.hoisted(() => vi.fn())
@@ -317,6 +317,36 @@ it('checks the guest checkout and exact published Review tip before using the hu
   ])
 })
 
+it('matches the current dedicated guest, collaborator and Review project on every request', () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const peer = 'collab-guest'
+  const member = 'editor@example.org'
+  const resolve = () => dedicatedReviewActor(policy.project, peer, member, home)
+  const save = (actor: string, email: string) => {
+    const route = { ...executor, reviewPeers: { [peer]: actor }, reviewMembers: { [actor]: email } }
+    const project = { actor: 'elias', executor: route }
+    writeFileSync(
+      join(dir, 'delivery.json'),
+      JSON.stringify({ projects: { [policy.project]: project } }),
+      {
+        mode: 0o600,
+      },
+    )
+  }
+  expect(resolve()).toBeUndefined()
+  save('guest', member)
+  expect(resolve()).toBe('guest')
+  expect(dedicatedReviewActor(policy.project, 'other', member, home)).toBeUndefined()
+  expect(dedicatedReviewActor('other', peer, member, home)).toBeUndefined()
+  save('guest', 'other@example.org')
+  expect(resolve()).toBeUndefined()
+  save('elias', member)
+  expect(resolve()).toBeUndefined()
+})
+
 it('allows only a named Review preview through the project hub transport', () => {
   const trusted = { ...policy, reviewHub: { [login]: 'nate' } }
   const req = {
@@ -331,6 +361,12 @@ it('allows only a named Review preview through the project hub transport', () =>
   }
   expect(() => authorize(policy, req, login)).toThrow()
   expect(authorize(trusted, req, login)).toBe('preview-review')
+  const shared = { ...policy, reviewHub: { [login]: ['nate', 'hunt'] } }
+  const added = { ...req, actor: 'hunt' }
+  expect(authorize(shared, req, login)).toBe('preview-review')
+  expect(authorize(shared, added, login)).toBe('preview-review')
+  expect(() => authorize(trusted, added, login)).toThrow()
+  expect(() => authorize(shared, added, 'other')).toThrow()
   for (const change of [
     { actor: 'other' },
     { project: 'other' },
@@ -338,8 +374,10 @@ it('allows only a named Review preview through the project hub transport', () =>
     { action: 'inspect', revision: '' },
     { target: 'nate', ...targets.nate },
     { target: 'production', action: 'production', version, ...targets.production },
-  ])
+  ]) {
     expect(() => authorize(trusted, { ...req, ...change }, login)).toThrow()
+    expect(() => authorize(shared, { ...added, ...change }, login)).toThrow()
+  }
 })
 
 it('requires an explicit target, clean matching branch, correct project, exact whole-tree proof and an unchanged workflow', async () => {

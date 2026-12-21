@@ -26,6 +26,35 @@ export function deliveryPolicy(project: string, home = homedir()) {
   }
 }
 
+// Resolve the guest's current dedicated owner independently of Team history.
+// The user and machine permissions are checked by the hub on every call.
+export function dedicatedReviewActor(
+  project: string,
+  peer: string,
+  email: string,
+  home = homedir(),
+): string | undefined {
+  try {
+    const { executor, actor: owner } = deliveryPolicy(project, home)
+    if (!executor || executor.sourceGithubCli || !email) return
+    const { reviewPeers, reviewMembers } = executor
+    if (!reviewPeers || !Object.hasOwn(reviewPeers, peer)) return
+    const actor = reviewPeers[peer]
+    if (
+      typeof actor !== 'string' ||
+      !actor ||
+      actor === owner ||
+      !reviewMembers ||
+      !Object.hasOwn(reviewMembers, actor) ||
+      reviewMembers[actor] !== email
+    )
+      return
+    return actor
+  } catch {
+    return
+  }
+}
+
 // Reparse on the hub. Nothing in the call selects the actor, workflow, Worker or host.
 export function reviewRequest(input: unknown): ReviewRequest | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return

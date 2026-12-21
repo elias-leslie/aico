@@ -93,6 +93,7 @@ function fixture(alphaMachine = 'alpha') {
       agentTether?: TeamAgentTether
       guestClient?: Parameters<typeof registerProjectTeam>[1]['guestClient']
       reviewDelivery?: Parameters<typeof registerProjectTeam>[1]['reviewDelivery']
+      dedicatedReviewActor?: Parameters<typeof registerProjectTeam>[1]['dedicatedReviewActor']
       agentCaller?: typeof teamAgentCaller
       project?: {
         id: string
@@ -194,6 +195,7 @@ function fixture(alphaMachine = 'alpha') {
       agentTether: options.agentTether,
       guestClient: options.guestClient,
       reviewDelivery: options.reviewDelivery,
+      dedicatedReviewActor: options.dedicatedReviewActor,
       agentCaller: options.agentCaller,
     })
     let caller: RequestUser | undefined = localOwner
@@ -2607,7 +2609,12 @@ it('binds shared Review to the dedicated editor or named editor device and reche
   const reviewDelivery = vi.fn(async (_req, _peer, _root, getActor: () => string) => ({
     actor: getActor(),
   }))
-  const alpha = await hub('alpha', { project, users, reviewDelivery })
+  const alpha = await hub('alpha', {
+    project,
+    users,
+    reviewDelivery,
+    dedicatedReviewActor: () => undefined,
+  })
   const input = { op: 'review-preview', action: 'status', source: 'org/project', project: 'app' }
   const call = (name: string, role: 'worker' | 'collaborator', data: object = input) =>
     alpha.team.guestTeam(name, role, data)
@@ -2632,6 +2639,96 @@ it('binds shared Review to the dedicated editor or named editor device and reche
   })
   alpha.configure({ members: { 'editor@example.com': { role: 'reader', author: 'ali' } } })
   await expect(call(worker, 'worker')).rejects.toMatchObject({ status: 403 })
+})
+
+it('allows Review from a dedicated collaborator without a Team grant', async () => {
+  const { hub } = fixture()
+  const peer = 'collab-review'
+  const project = { id: 'app', name: 'App', root_path: '/project' }
+  const member = {
+    ...stranger,
+    email: stranger.email!,
+    permissions: resolvePermissions('collaborator', {
+      projects: ['app'],
+      hosts: [peer],
+      interactiveTerminals: true,
+    }),
+  }
+  const users = new UserDirectory({
+    users: [{ ...owner, email: owner.email! }, member],
+    dedicatedHosts: { [peer]: member.email },
+  })
+  const dedicatedReviewActor = vi.fn(() => 'reviewer')
+  const reviewDelivery = vi.fn(async (_req, _peer, _root, actor: () => string) => actor())
+  const alpha = await hub('alpha', { project, users, dedicatedReviewActor, reviewDelivery })
+  const review = { op: 'review-preview', project: 'app', action: 'status', source: 'org/project' }
+  expect(await alpha.team.guestTeam(peer, 'collaborator', review)).toBe('reviewer')
+  expect(dedicatedReviewActor).toHaveBeenCalledWith('app', peer, member.email)
+  for (const role of ['worker', 'full'] as const) {
+    await expect(alpha.team.guestTeam(peer, role, review)).rejects.toMatchObject({ status: 403 })
+  }
+  for (const op of ['read', 'threads', 'requests', 'plan-list', 'work-list', 'work-check']) {
+    await expect(
+      alpha.team.guestTeam(peer, 'collaborator', { project: 'app', op }),
+    ).rejects.toMatchObject({ status: 403 })
+  }
+  await expect(
+    alpha.team.guestTeam(peer, 'collaborator', { ...review, actor: 'alex' }),
+  ).rejects.toMatchObject({ status: 403 })
+  expect(dedicatedReviewActor).toHaveBeenCalledTimes(1)
+})
+
+it('rechecks dedicated Review access and rejects fallback to the owner guest', async () => {
+  const { hub } = fixture()
+  const peer = 'collab-review'
+  const project = { id: 'app', name: 'App', root_path: '/project' }
+  const ownerRecord = { ...owner, email: owner.email! }
+  const member = {
+    ...stranger,
+    email: stranger.email!,
+    permissions: { ...stranger.permissions, hosts: [peer], interactiveTerminals: true },
+  }
+  const dedicatedHosts = { [peer]: member.email }
+  const current = { users: [ownerRecord, member], dedicatedHosts }
+  const users = new UserDirectory(current)
+  const dedicatedReviewActor = vi.fn((): string | undefined => 'reviewer')
+  const reviewDelivery = vi.fn(async (_req, _peer, _root, actor: () => string) => actor())
+  const alpha = await hub('alpha', { project, users, dedicatedReviewActor, reviewDelivery })
+  alpha.configure({ ownerGuest: peer })
+  const call = () =>
+    alpha.team.guestTeam(peer, 'collaborator', {
+      op: 'review-preview',
+      project: 'app',
+      action: 'status',
+      source: 'org/project',
+    })
+
+  for (const change of [{ interactiveTerminals: false }, { hosts: [] }, { projects: [] }]) {
+    users.replace({
+      ...current,
+      users: [ownerRecord, { ...member, permissions: { ...member.permissions, ...change } }],
+    })
+    await expect(call()).rejects.toMatchObject({ status: 403 })
+  }
+  expect(dedicatedReviewActor).not.toHaveBeenCalled()
+
+  for (const revoke of [
+    () => users.replace({ users: [ownerRecord], dedicatedHosts }),
+    () => users.replace({ users: current.users }),
+    () => {
+      project.root_path = '/different'
+    },
+    () => dedicatedReviewActor.mockReturnValueOnce(undefined),
+  ]) {
+    users.replace(current)
+    project.root_path = '/project'
+    reviewDelivery.mockImplementationOnce(async (_req, _peer, _root, actor) => {
+      expect(actor()).toBe('reviewer')
+      revoke()
+      return actor()
+    })
+    await expect(call()).rejects.toMatchObject({ status: 403 })
+  }
 })
 
 it('limits the project owner guest to shared reads and separately authorized Review', async () => {

@@ -33,6 +33,8 @@ interface DispatchExecutor {
   githubTokenFile: string
   sourceTokenFile?: string
   reviewPeers?: Record<string, string>
+  /** Dedicated Review guests also pin their actor to an active collaborator. */
+  reviewMembers?: Record<string, string>
   targets: Record<string, DeployTarget>
 }
 

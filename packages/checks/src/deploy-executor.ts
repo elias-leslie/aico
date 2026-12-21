@@ -17,8 +17,8 @@ interface Policy {
   project: string
   source: string
   actors: Record<string, string>
-  /** The authenticated hub may relay only this member's shared Review preview. */
-  reviewHub?: Record<string, string>
+  /** The authenticated hub may relay only these members' shared Review previews. */
+  reviewHub?: Record<string, string | string[]>
   ownerLogin: string
   compatibilityDate: string
   accessOrigin: string
@@ -38,12 +38,12 @@ export function authorize(policy: Policy, inputs: Record<string, string>, login:
   const { target, actor, action, revision, version } = inputs
   const live = target === 'production'
   const route = policy.targets[target]
+  const members =
+    policy.reviewHub && Object.hasOwn(policy.reviewHub, login) ? policy.reviewHub[login] : undefined
   const delegated =
     target === 'review' &&
     action === 'preview' &&
-    policy.reviewHub &&
-    Object.hasOwn(policy.reviewHub, login) &&
-    policy.reviewHub[login] === actor
+    (Array.isArray(members) ? members.includes(actor) : members === actor)
   requireProof(
     Object.hasOwn(policy.actors, login) &&
       (policy.actors[login] === actor || delegated) &&

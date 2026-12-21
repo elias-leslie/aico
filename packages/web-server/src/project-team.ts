@@ -4,6 +4,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import {
   DeploymentError,
+  dedicatedReviewActor,
   ReviewTipChanged,
   reviewDelivery,
   reviewRequest,
@@ -91,6 +92,7 @@ interface Deps {
   sessionControl?: Parameters<typeof teamAgents>[4]
   guestClient?: GuestTeamClient
   reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
+  dedicatedReviewActor?: typeof dedicatedReviewActor
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
   reports?: MachineReports
@@ -1345,10 +1347,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (team.config?.ownerGuest !== peer || team.me !== team.owner) throw denied()
       return { team, user: local.user }
     }
-    const dedicatedMember = () => {
-      const directory = users()
-      const email = directory.dedicatedHosts[peer]
-      if (!email || role !== 'worker' || !collabGuest.test(peer)) throw denied()
+    function dedicatedUser(directory: UserDirectory, email: string) {
       const resolved = directory.resolve({ viaCloudflare: true, email })
       if (!resolved.ok || resolved.user.role !== 'collaborator') throw denied()
       const user = resolved.user
@@ -1359,6 +1358,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         !canAccessProject(user, id)
       )
         throw denied()
+      return user
+    }
+    const dedicatedMember = () => {
+      const directory = users()
+      const email = directory.dedicatedHosts[peer]
+      if (!email || role !== 'worker' || !collabGuest.test(peer)) throw denied()
+      const user = dedicatedUser(directory, email)
       const team = room(id, user)
       if (!team.config) throw denied()
       return { user, team }
@@ -1367,6 +1373,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const request = reviewRequest(call)
       const root = registry.get(id)?.root_path
       if (!root || !request || !collabGuest.test(peer)) throw denied()
+      const dedicatedEmail = role === 'collaborator' ? users().dedicatedHosts[peer] : undefined
       const actor = () => {
         if (registry.get(id)?.root_path !== root) throw denied()
         if (role === 'worker') {
@@ -1375,6 +1382,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           return team.me
         }
         if (role !== 'collaborator') throw denied()
+        const directory = users()
+        const email = directory.dedicatedHosts[peer]
+        // A reservation change cannot switch an in-flight Review to a Team identity.
+        if (email !== dedicatedEmail) throw denied()
+        if (email !== undefined) {
+          dedicatedUser(directory, email)
+          const reviewActor = (deps.dedicatedReviewActor ?? dedicatedReviewActor)(id, peer, email)
+          if (!reviewActor) throw denied()
+          return reviewActor
+        }
         const team = room(id)
         if (team.config?.ownerGuest === peer) {
           const current = ownerReader().team
@@ -1385,9 +1402,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
           throw denied()
         const author = device.authors[0]
-        const email = [...team.emails].find(([, name]) => name === author)?.[0]
-        if (!email) throw denied()
-        const member = users().resolve({ viaCloudflare: true, email })
+        const authorEmail = [...team.emails].find(([, name]) => name === author)?.[0]
+        if (!authorEmail) throw denied()
+        const member = directory.resolve({ viaCloudflare: true, email: authorEmail })
         if (!member.ok || member.user.role !== 'collaborator') throw denied()
         const current = room(id, member.user)
         if (current.me !== author || !current.canSend) throw denied()
