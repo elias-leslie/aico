@@ -65,8 +65,15 @@ describe('Allow Join in the session menu', () => {
       expect(allow).toBeDisabled()
       const stop = await screen.findByRole('button', { name: 'Stop sharing' })
       expect(screen.getByRole('status')).toHaveTextContent(helper.email)
-      expect(screen.queryByRole('combobox')).toBeNull()
+      expect(
+        screen.getByRole('combobox', { name: 'Collaborator' }),
+      ).toHaveValue('')
+      expect(
+        screen.getByRole('option', { name: /other@example.org/ }),
+      ).toBeVisible()
+      expect(screen.queryByRole('option', { name: /helper/ })).toBeNull()
       fireEvent.click(stop)
+      await screen.findByRole('option', { name: /helper/ })
       expect(
         await screen.findByRole('combobox', { name: 'Collaborator' }),
       ).toHaveValue('')

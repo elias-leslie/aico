@@ -99,11 +99,11 @@ export function terminalViewInput(
   session: { host: string | null; project_id?: string | null; owner_email?: string | null },
   hostAllowsInteractive: boolean,
   temporary: boolean,
-  unassigned = false,
+  requireJoin = false,
 ) {
   const input = terminalInputAccess(user, session, hostAllowsInteractive, temporary)
   const ownerlessRemote = user?.role === 'owner' && session.host && !session.owner_email
-  return input === 'type' && (unassigned || ownerlessRemote) ? 'join' : input
+  return input === 'type' && (requireJoin || ownerlessRemote) ? 'join' : input
 }
 
 /** What a socket uses of its control client (ControlTerminal fits; tests pass a fake). */
@@ -593,13 +593,6 @@ export class TerminalHub {
       return
     }
     const sessionHost = typeof descriptor.host === 'string' ? descriptor.host : null
-    if (!canAccessHost(user, sessionHost, this.deps.localHostName)) {
-      ws.close(
-        ACCESS_DENIED_CODE,
-        JSON.stringify({ error: 'session_dead', message: 'Access to this host is not granted' }),
-      )
-      return
-    }
     const isCollab = Boolean(user?.multiUser && user.role !== 'owner')
     const sharedTarget = {
       id: sessionId,
@@ -613,7 +606,16 @@ export class TerminalHub {
       is_external: !isCollab || !this.deps.sessionLinked?.(sessionId),
       peer: descriptor.peer ?? null,
     }
-    const temporary = this.deps.sessionControl?.allows(user, sharedTarget) === true
+    const temporary =
+      !sharedTarget.peer && this.deps.sessionControl?.allows(user, sharedTarget) === true
+    const hostAccess = canAccessHost(user, sessionHost, this.deps.localHostName)
+    if (!hostAccess && !temporary) {
+      ws.close(
+        ACCESS_DENIED_CODE,
+        JSON.stringify({ error: 'session_dead', message: 'Access to this host is not granted' }),
+      )
+      return
+    }
     const validRun = (run: string) => {
       if (!validSocket()) return false
       if (
@@ -665,7 +667,13 @@ export class TerminalHub {
       )
       return
     }
-    const input = terminalViewInput(user, sharedTarget, hostAllowsInteractive, temporary)
+    const input = terminalViewInput(
+      user,
+      sharedTarget,
+      hostAllowsInteractive,
+      temporary,
+      !hostAccess,
+    )
     const canInteract = input !== 'watch'
     // Ctrl+V makes these programs read the clipboard where they run. The
     // browser must be on that desktop as its owner, even after a reconnect.

@@ -1486,7 +1486,58 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }
   })
 
-  it('lets only the owner share live runs within the assigned project and hosts', async () => {
+  it('allows Join on another collaborator’s dedicated VM only for the selected run', async () => {
+    const { call, signIn, close, tether, store, users, share, connect, typed } = await scopedHub()
+    const host = 'collab-other'
+    const id = 'remote01'
+    const email = 'watcher@example.com'
+    const path = '/api/sessions/' + id
+    try {
+      users.replace({ users: users.list(), dedicatedHosts: { [host]: email } })
+      for (const run of [id, 'remote02']) {
+        tether.sessions.set(
+          run,
+          descriptor({ id: run, host, projectId: 'seeyousunday', tool: 'codex' }),
+        )
+        store.setSessionOwner(run, email, 'Watcher')
+      }
+      signIn('guest@example.com')
+      expect((await call(path)).status).toBe(403)
+      signIn('owner@example.com')
+      expect((await share(true, id)).status).toBe(200)
+      signIn('guest@example.com')
+      expect(await (await call('/api/sessions')).json()).toMatchObject({
+        items: [{ id, temporary_join: true, input_access: 'join' }],
+      })
+      expect(await (await call(path)).json()).toMatchObject({
+        can_end: false,
+        can_respawn: false,
+        can_rename: false,
+      })
+      expect((await call('/api/sessions/remote02')).status).toBe(403)
+      expect((await call(path + '/reset', { method: 'POST' })).status).toBe(403)
+      const socket = connect(id)
+      expect(await nextControl(socket)).toMatchObject({ access_mode: 'watch', can_join: true })
+      const joined = nextControl(socket)
+      socket.send(JSON.stringify({ __ctrl: true, interactive: true }))
+      expect(await joined).toMatchObject({ access_mode: 'interactive' })
+      const pong = nextControl(socket, 'pong')
+      socket.send('joined run')
+      socket.send(JSON.stringify({ __ctrl: true, probe: true }))
+      await pong
+      expect(typed).toEqual(['joined run'])
+      const revoked = once(socket, 'close')
+      signIn('owner@example.com')
+      expect((await share(false, id)).status).toBe(200)
+      expect((await revoked)[0]).toBe(4003)
+      signIn('guest@example.com')
+      expect((await call(path)).status).toBe(403)
+    } finally {
+      await close()
+    }
+  })
+
+  it('lets only the owner offer a specific live run across hosts within the assigned project', async () => {
     const { call, signIn, close, tether, store, control, share } = await scopedHub()
     try {
       signIn('guest@example.com')
@@ -1511,13 +1562,16 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect(await (await call(control)).json()).toMatchObject({
         sessions: [
           { ...choice, granted: false },
+          { ...choice, id: 'personal', host: 'aico', granted: false },
+          { ...choice, id: 'other', host: 'collab-other', granted: false },
+          { ...choice, id: 'theirs', granted: false },
           { ...choice, id: 'unlinked', granted: false },
         ],
       })
-      expect(await (await call(control.replace('guest', 'scoped'))).json()).toEqual({
-        sessions: [],
+      expect(await (await call(control.replace('guest', 'scoped'))).json()).toMatchObject({
+        sessions: [{ id: 'personal' }, { id: 'other' }],
       })
-      for (const id of ['bbbb2222', 'cccc3333', 'personal', 'other', 'theirs']) {
+      for (const id of ['bbbb2222', 'cccc3333']) {
         expect((await share(true, id)).status).toBe(409)
       }
       expect((await share(true, 'aaaa1111', 'old')).status).toBe(409)
@@ -2191,7 +2245,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       const refresh = once(watching, 'close')
       expect((await allow(true, 15)).status).toBe(200)
       expect((await refresh)[0]).toBe(4003)
+      expect((await share(true)).status).toBe(200)
       expect((await share(true)).status).toBe(409)
+      expect((await share(false)).status).toBe(200)
       expect((await share(false)).status).toBe(409)
       expect(await (await call(picker)).json()).toMatchObject({
         collaborators: expect.arrayContaining([

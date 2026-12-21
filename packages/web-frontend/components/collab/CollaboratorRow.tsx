@@ -129,14 +129,7 @@ export function CollaboratorRow({
       : data.projects.filter((p) => user.permissions.projects.includes(p.id))
   const canShareOne =
     current &&
-    currentHosts.length > 0 &&
-    (user.permissions.projects === 'all' ||
-      grantedProjectList.some(
-        ({ id }) =>
-          (personalHost && currentHosts.includes(hubName.toLowerCase())) ||
-          !user.permissions.interactiveTerminals ||
-          (byProject[id.toLowerCase()] ?? defaultVis) !== 'join',
-      ))
+    (user.permissions.projects === 'all' || grantedProjectList.length > 0)
 
   const updateProjectVisibility = (
     projectId: string,

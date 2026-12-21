@@ -201,11 +201,21 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
-  const canSeeSession = (user: RequestUser | undefined, session: WebSession): boolean =>
-    canAccessProject(user, session.project_id) &&
-    canAccessHost(user, session.host, localHostName) &&
-    (canViewSession(user, session.project_id, session.owner_email, session.machine_scoped) ||
-      deps.sessionControl?.allows(user, session) === true)
+  const canSeeSession = (
+    user: RequestUser | undefined,
+    session: WebSession,
+    includeGrantedTerminal = false,
+  ): boolean => {
+    if (!canAccessProject(user, session.project_id)) return false
+    const hostAccess = canAccessHost(user, session.host, localHostName)
+    return (
+      (hostAccess &&
+        canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) ||
+      ((hostAccess || includeGrantedTerminal) &&
+        !session.peer &&
+        deps.sessionControl?.allows(user, session) === true)
+    )
+  }
 
   // A temporary Join authorizes the terminal alone. Don't advertise lifecycle
   // actions or include the owner's pending decisions in the recipient's sidebar.
@@ -217,7 +227,7 @@ export function buildApi(deps: ApiDeps): Router {
       session,
       canCollaboratorInteractOnHost(user, session.host, interactiveBoundary),
       temporary,
-      inbox === 'unassigned',
+      inbox === 'unassigned' || (temporary && !canAccessHost(user, session.host, localHostName)),
     )
     const asks =
       inbox && inbox !== 'personal'
@@ -259,7 +269,7 @@ export function buildApi(deps: ApiDeps): Router {
   // The sidebar requests panes and sessions together. Share only the pending
   // Tether read for that viewer. Lifecycle and access checks keep their own reads.
   const displayReads = new Map<string | null, ReturnType<typeof tether.listSessions>>()
-  async function displaySessions(user?: RequestUser) {
+  async function displaySessions(user?: RequestUser, includeGrantedTerminal = false) {
     const viewer = user?.email ?? null
     const sessions = await listSessions(seenEmail(user), () => {
       const pending = displayReads.get(viewer)
@@ -268,7 +278,9 @@ export function buildApi(deps: ApiDeps): Router {
       displayReads.set(viewer, read)
       return read
     })
-    const visible = sessions.filter((session) => canSeeSession(user, session))
+    const visible = sessions.filter((session) =>
+      canSeeSession(user, session, includeGrantedTerminal),
+    )
     const viewers = deps.sessionViewers?.(user, visible)
     if (!viewers?.size) return visible
     return visible.map((session) => {
@@ -747,7 +759,7 @@ export function buildApi(deps: ApiDeps): Router {
       // Tabs are never detached any more, so include_detached changes nothing.
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
-      const items: unknown[] = (await displaySessions(ctx.user)).map((session) =>
+      const items: unknown[] = (await displaySessions(ctx.user, true)).map((session) =>
         sessionForViewer(ctx.user, session),
       )
       if (deps.chats && isCollaborator(ctx.user)) {
@@ -800,7 +812,7 @@ export function buildApi(deps: ApiDeps): Router {
         )
       }
       const session = await getSession(ctx.params.sessionId, email)
-      if (!canSeeSession(ctx.user, session)) requireSessionView(ctx.user, session)
+      if (!canSeeSession(ctx.user, session, true)) requireSessionView(ctx.user, session)
       return sessionForViewer(ctx.user, session)
     },
     { collaborator: true },

@@ -329,7 +329,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     { yourSessions: 'join' },
     { yourSessionsByProject: { seeyousunday: 'join' } },
   ])(
-    'does not offer one-session access without an eligible project and VM (%j)',
+    'offers Join across hosts for an eligible project (%j)',
     async (permissions) => {
       const guest = {
         ...overviewMock.invites[0],
@@ -348,7 +348,9 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       render(<CollaboratorsPage />)
       fireEvent.click(await screen.findByText(guest.name))
       expect(screen.getByText('Shell and agent sessions')).toBeVisible()
-      expect(screen.queryByText('Join one session')).toBeNull()
+      if ('projects' in permissions)
+        expect(screen.queryByText('Join one session')).toBeNull()
+      else expect(screen.getByText('Join one session')).toBeVisible()
     },
   )
 

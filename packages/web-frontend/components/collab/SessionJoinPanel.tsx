@@ -51,8 +51,12 @@ export function SessionJoinPanel({
   const [minutes, setMinutes] = useState<JoinDuration>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const shared = people?.find((person) => person.granted)
-  const choice = people?.find((person) => person.email === email)
+  const shared = people?.filter((person) => person.granted)
+  const available = people?.filter((person) => !person.granted)
+  const nextExpiry = Math.min(
+    ...(shared ?? []).map((person) => person.expiresAt ?? Infinity),
+  )
+  const choice = available?.find((person) => person.email === email)
   const loading = !people && !error
 
   useEffect(() => {
@@ -80,12 +84,12 @@ export function SessionJoinPanel({
   }, [loading, session.id, session.generation])
 
   useEffect(() => {
-    if (!shared?.expiresAt) return
-    const remaining = shared.expiresAt - Date.now()
+    if (!Number.isFinite(nextExpiry)) return
+    const remaining = nextExpiry - Date.now()
     if (remaining <= 0) return
     const timer = window.setTimeout(() => setPeople(undefined), remaining)
     return () => window.clearTimeout(timer)
-  }, [shared])
+  }, [nextExpiry])
 
   async function change(person: SessionCollaborator) {
     setSaving(true)
@@ -143,37 +147,44 @@ export function SessionJoinPanel({
         )}
         {people?.length === 0 && (
           <p role="status">
-            No eligible collaborators. Check project and machine access in
-            Settings → Collaborators.
+            No eligible collaborators. Check project access in Settings →
+            Collaborators.
           </p>
         )}
-        {shared ? (
-          <>
+        {shared?.map((person) => (
+          <div className="grid gap-2" key={person.email}>
             <p role="status">
-              <strong>{shared.name}</strong> ({shared.email}) can choose Join
+              <strong>{person.name}</strong> ({person.email}) can choose Join
               and type in this session{' '}
-              {shared.expiresAt
-                ? `until ${new Date(shared.expiresAt).toLocaleTimeString([], {
+              {person.expiresAt
+                ? `until ${new Date(person.expiresAt).toLocaleTimeString([], {
                     hour: 'numeric',
                     minute: '2-digit',
                   })}`
                 : 'until it ends'}
               .
             </p>
-            <p style={{ color: 'var(--mist)' }}>
-              Stopping sharing removes this permission. Commands already started
-              may keep running.
-            </p>
             <button
               type="button"
               className="lantern-btn min-h-11"
               disabled={saving}
-              onClick={() => void change(shared)}
+              aria-label={
+                shared.length > 1
+                  ? 'Stop sharing with ' + person.email
+                  : undefined
+              }
+              onClick={() => void change(person)}
             >
               {saving ? 'Stopping…' : 'Stop sharing'}
             </button>
-          </>
-        ) : people?.length ? (
+          </div>
+        ))}
+        {!!shared?.length && (
+          <p style={{ color: 'var(--mist)' }}>
+            Commands already running may continue after you stop sharing.
+          </p>
+        )}
+        {available?.length ? (
           <>
             <label className="grid min-w-0 gap-1">
               Collaborator
@@ -184,7 +195,7 @@ export function SessionJoinPanel({
                 onChange={(event) => setEmail(event.target.value)}
               >
                 <option value="">Choose a collaborator</option>
-                {people.map((person) => (
+                {available.map((person) => (
                   <option key={person.email} value={person.email}>
                     {person.name} · {person.email}
                   </option>

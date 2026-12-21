@@ -29,6 +29,7 @@ type Share = {
 }
 
 type Grant = Share & { email: string; expiresAt: number | null }
+const grantKey = (id: string, email: string) => JSON.stringify([id, email.toLowerCase()])
 type Change = (email: string, id: string) => void
 
 export type ControlDescriptor = Partial<Omit<SessionDescriptor, 'status'>> & {
@@ -135,14 +136,14 @@ export class SessionControl {
     clearTimeout(this.timer)
     const now = this.now()
     let next = Infinity
-    for (const [id, grant] of this.grants) {
+    for (const [key, grant] of this.grants) {
       if (grant.expiresAt === null) continue
       if (grant.expiresAt > now) {
         next = Math.min(next, grant.expiresAt)
         continue
       }
-      this.grants.delete(id)
-      this.changed(grant.email, id)
+      this.grants.delete(key)
+      this.changed(grant.email, grant.id)
     }
     if (Number.isFinite(next))
       this.timer = setTimeout(() => this.expire(), Math.min(next - now, 0x7fff_ffff)).unref()
@@ -197,18 +198,22 @@ export class SessionControl {
       user.multiUser &&
       user.role === 'collaborator' &&
       canAccessProject(user, row.project) &&
-      canAccessHost(user, row.host, this.boundary.localHostName) &&
-      (row.generation.startsWith('chat:') ||
-        !canCollaboratorInteractOnHost(user, row.host, this.boundary) ||
-        !user.permissions.interactiveTerminals ||
-        sessionVisibilityFor(user, row.project) !== 'join')
+      row.owner !== user.email?.toLowerCase() &&
+      // A terminal exception is valid for this live run only. The recipient
+      // never becomes a member of the host. Chat keeps its own host policy.
+      (row.generation.startsWith('chat:')
+        ? canAccessHost(user, row.host, this.boundary.localHostName)
+        : !canAccessHost(user, row.host, this.boundary.localHostName) ||
+          !canCollaboratorInteractOnHost(user, row.host, this.boundary) ||
+          !user.permissions.interactiveTerminals ||
+          sessionVisibilityFor(user, row.project) !== 'join')
     )
   }
 
   allows(user: RequestUser | undefined, session: Target): boolean {
     if (!user?.email) return false
     const email = user.email.toLowerCase()
-    const grant = this.grants.get(session.id)
+    const grant = this.grants.get(grantKey(session.id, email))
     const host = session.host || this.boundary.localHostName
     const owner = session.owner_email?.toLowerCase()
     if (
@@ -244,34 +249,36 @@ export class SessionControl {
 
   clearUser(email: string) {
     const key = email.toLowerCase()
-    for (const [id, grant] of this.grants) {
-      if (grant.email === key) this.end(id)
+    for (const grant of this.grants.values()) {
+      if (grant.email === key) this.end(grant.id, key)
     }
     this.machines?.clearUser(key)
     this.revisions.set(key, (this.revisions.get(key) ?? 0) + 1)
   }
 
-  end(id: string) {
-    const grant = this.grants.get(id)
-    if (!grant) return
-    this.grants.delete(id)
-    this.changed(grant.email, id)
+  end(id: string, email?: string) {
+    for (const [key, grant] of this.grants) {
+      if (grant.id !== id || (email && grant.email !== email)) continue
+      this.grants.delete(key)
+      this.changed(grant.email, id)
+    }
   }
 
   // A replacement can reuse the same id without an intervening end event.
   observe(session: Partial<ControlDescriptor>) {
     const { id, generation } = session
     if (!id || !generation || session.peer) return
-    const grant = this.grants.get(id)
-    if (
-      grant &&
-      (grant.generation !== generation ||
-        (session.projectId !== undefined && grant.project !== session.projectId) ||
-        (session.host !== undefined &&
-          grant.host !== (session.host || this.boundary.localHostName)) ||
-        (session.status !== undefined && session.status !== 'running'))
-    )
-      this.end(id)
+    for (const grant of this.grants.values()) {
+      if (
+        grant.id === id &&
+        (grant.generation !== generation ||
+          (session.projectId !== undefined && grant.project !== session.projectId) ||
+          (session.host !== undefined &&
+            grant.host !== (session.host || this.boundary.localHostName)) ||
+          (session.status !== undefined && session.status !== 'running'))
+      )
+        return this.end(id)
+    }
   }
 
   register(
@@ -294,7 +301,7 @@ export class SessionControl {
         throw new HttpError(404, 'Choose a current collaborator')
       return result.user
     }
-    const live = async (caller: RequestUser | undefined) => {
+    const live = async () => {
       const [sessions, chats] = await Promise.all([
         tetherCall(() => tether.listSessions()),
         this.listChats?.() ?? [],
@@ -323,7 +330,9 @@ export class SessionControl {
         )
           continue
         const owner = owners.get(id)?.email?.toLowerCase() ?? null
-        if (owner && owner !== caller?.email?.toLowerCase()) continue
+        for (const grant of this.grants.values()) {
+          if (grant.id === id && grant.owner !== owner) this.end(id)
+        }
         rows.set(id, {
           id,
           generation,
@@ -341,13 +350,13 @@ export class SessionControl {
       '/api/sessions/:sessionId/session-control',
       async (ctx) => {
         const id = ctx.params.sessionId
-        const rows = await live(ctx.user)
-        const grant = this.grants.get(id)
+        const rows = await live()
         const row = rows.get(id)
         if (!row) throw new HttpError(409, 'This session is no longer available to share.')
         const collaborators = users.list().flatMap(({ role, email, name }) => {
           if (role !== 'collaborator' || !this.canOffer(collaborator(email), row)) return []
-          const granted = grant?.email === email
+          const grant = this.grants.get(grantKey(id, email))
+          const granted = !!grant
           return [{ email, name, granted, expiresAt: granted ? grant.expiresAt : null }]
         })
         return { generation: row.generation, collaborators }
@@ -360,11 +369,11 @@ export class SessionControl {
       path,
       async (ctx) => {
         const email = ctx.params.email.trim().toLowerCase()
-        const current = await live(ctx.user).catch(() => null)
+        const current = await live().catch(() => null)
         const user = collaborator(email)
         const rows = new Map<string, Share>()
         for (const [id, row] of current ?? []) {
-          if (!this.grants.has(id) && this.canOffer(user, row)) rows.set(id, row)
+          if (!this.grants.has(grantKey(id, email)) && this.canOffer(user, row)) rows.set(id, row)
         }
         // Stop sharing must still work if the machine is disconnected.
         for (const grant of this.grants.values()) {
@@ -378,7 +387,7 @@ export class SessionControl {
             name,
             project: project ?? '',
             host,
-            granted: this.grants.get(id)?.email === email,
+            granted: this.grants.has(grantKey(id, email)),
           })),
         }
       },
@@ -397,14 +406,14 @@ export class SessionControl {
         if (typeof body.grant !== 'boolean')
           throw new HttpError(422, 'Choose Allow or Stop sharing')
         if (body.grant) {
-          const row = (await live(ctx.user)).get(id)
+          const row = (await live()).get(id)
           if (revision !== this.revisions.get(email))
             throw new HttpError(409, 'Permissions changed. Refresh before sharing.')
           if (
             !row ||
             row.generation !== generation ||
             !this.canOffer(collaborator(email), row) ||
-            this.grants.has(id)
+            this.grants.has(grantKey(id, email))
           )
             throw new HttpError(409, 'Sharing has changed. Refresh the list.')
           const minutes = body.minutes ?? null
@@ -417,14 +426,14 @@ export class SessionControl {
               !Number.isSafeInteger(expiresAt))
           )
             throw new HttpError(422, 'Choose whole minutes or until this session ends.')
-          this.grants.set(id, { ...row, email, expiresAt })
+          this.grants.set(grantKey(id, email), { ...row, email, expiresAt })
           this.changed(email, id)
           this.expire()
         } else {
-          const grant = this.grants.get(id)
+          const grant = this.grants.get(grantKey(id, email))
           if (grant?.email !== email || grant.generation !== generation)
             throw new HttpError(409, 'Sharing has changed. Refresh the list.')
-          this.end(id)
+          this.end(id, email)
         }
         return { updated: true }
       },

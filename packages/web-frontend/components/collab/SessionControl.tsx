@@ -116,8 +116,7 @@ function SessionPicker({ email, disabled }: SessionControlProps) {
       )}
       {!unavailable && sessions?.length === 0 && (
         <Quiet role="status">
-          No active sessions to share. Check their project and machine access,
-          then refresh.
+          No active sessions to share. Check their project access, then refresh.
         </Quiet>
       )}
       {!!sessions?.length && (
