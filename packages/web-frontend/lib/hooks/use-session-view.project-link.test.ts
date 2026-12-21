@@ -65,6 +65,32 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
+it('switches sessions in browser history without refetching the home route', () => {
+  const original = window.location.href
+  try {
+    window.history.replaceState(null, '', '/?project=shared&session=old')
+    sessions.push({
+      ...SESSION_BASE,
+      id: 'next',
+      name: 'Shared',
+      project_id: project.id,
+      mode: 'codex',
+      working_dir: '/remote/project',
+      is_alive: true,
+    })
+    const { result } = renderHook(() => useSessionView({}))
+    const length = window.history.length
+    act(() =>
+      result.current.handleSwitchSession(result.current.activeSessions[0]),
+    )
+    expect(window.location.search).toBe('?project=shared&session=next')
+    expect(window.history.length).toBe(length + 1)
+    expect(router.push).not.toHaveBeenCalled()
+  } finally {
+    window.history.replaceState(null, '', original)
+  }
+})
+
 it.each(['session_dead', 'access_denied'] as const)(
   'refreshes the session list and panes on %s without routing to another host',
   (status) => {

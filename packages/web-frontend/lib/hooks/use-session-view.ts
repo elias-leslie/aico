@@ -349,12 +349,16 @@ export function useSessionView({
     setPersistedSessionId(chosenSessionId)
   }, [chosenSessionId, sessions.length, setPersistedSessionId])
 
+  // Only the session changes. Next syncs the History API into useSearchParams
+  // without fetching the home route. Closing the picker also sees the new URL.
   const switchToSession = useCallback(
     (sessionId: string) => {
       if (!onHome) return setPersistedSessionId(sessionId)
       const params = latestParams()
       params.set('session', sessionId)
-      router.push(`?${params.toString()}`, { scroll: false })
+      if (typeof window !== 'undefined')
+        window.history.pushState(null, '', `?${params.toString()}`)
+      else router.push(`?${params.toString()}`, { scroll: false })
     },
     [onHome, latestParams, router, setPersistedSessionId],
   )
@@ -366,21 +370,6 @@ export function useSessionView({
     const query = params.toString()
     router.push(query ? `?${query}` : '?', { scroll: false })
   }, [onHome, latestParams, router, setPersistedSessionId])
-
-  // The History API, not router.push: it updates the URL at once (Next syncs
-  // it into useSearchParams), so the New session dialog closing right after,
-  // which rewrites the URL from window.location, keeps it.
-  const openNewSession = useCallback(
-    (sessionId: string) => {
-      if (!onHome) return setPersistedSessionId(sessionId)
-      const params = latestParams()
-      params.set('session', sessionId)
-      if (typeof window !== 'undefined')
-        window.history.pushState(null, '', `?${params.toString()}`)
-      else router.push(`?${params.toString()}`, { scroll: false })
-    },
-    [onHome, latestParams, router, setPersistedSessionId],
-  )
 
   // --- Starting sessions ---------------------------------------------------
   const createDetachedPane = useCallback(
@@ -504,7 +493,7 @@ export function useSessionView({
           console.error('New pane missing session for mode:', targetMode)
           return
         }
-        openNewSession(target.id)
+        switchToSession(target.id)
         if (targetMode !== 'shell' && !target.temporary_join) {
           await delay(TMUX_INIT_DELAY_MS)
           await startAgent(target.id)
@@ -514,7 +503,7 @@ export function useSessionView({
         console.error('Failed to create project pane:', error)
       }
     },
-    [projects, panes, createDetachedPane, openNewSession, startAgent],
+    [projects, panes, createDetachedPane, switchToSession, startAgent],
   )
 
   // --- The open session's terminal ----------------------------------------

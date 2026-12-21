@@ -90,6 +90,8 @@ export class Connection {
     )
     silence.unref()
     socket.setKeepAlive(true)
+    // A channel open and its first keystroke or request can be separate tiny writes.
+    socket.setNoDelay(true)
     socket.on('data', (chunk: Buffer) => {
       try {
         this.lastSeen = Date.now()

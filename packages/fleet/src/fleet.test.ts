@@ -1694,6 +1694,24 @@ describe('per-channel credit flow control and legacy peer compatibility', () => 
     })
   }
 
+  it('sends small interactive frames promptly from both ends of a Fleet connection', async () => {
+    const { TLSSocket } = await import('node:tls')
+    const p = await pair()
+    const noDelay = vi.spyOn(TLSSocket.prototype, 'setNoDelay')
+    try {
+      const { a, b } = await directConnections(p)
+      for (const { socket } of [a, b]) {
+        expect(
+          noDelay.mock.calls.some(
+            ([enabled], i) => noDelay.mock.contexts[i] === socket && enabled === true,
+          ),
+        ).toBe(true)
+      }
+    } finally {
+      noDelay.mockRestore()
+    }
+  })
+
   it('completes simultaneous full-duplex transfers (>4x bufferBytes) on one channel and across channels without TLS pause', async () => {
     const p = await pair()
     const bufferBytes = 1024
