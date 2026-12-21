@@ -104,7 +104,21 @@ Use this route when a project editor has an authenticated Fleet connection to th
    For a dedicated collaborator VM without Team membership, also set `reviewMembers` on the hub executor. Map the author slug to the exact email in the hub’s dedicated host assignment. The authenticated collaborator peer needs interactive access to that machine and project. This grant covers Review delivery only. It grants no access to Team, project history or the source repository.
 3. In each guest’s project entry, set `actor` to the editor and add `"reviewHub": {"source": "SeeYouSundayOrg/seeyousunday"}`. Preserve the personal preview executor if present. For a separate approved Review clone, add its absolute path as `reviewHub.checkout`. Otherwise use the registered project or a linked worktree.
 
-Run `st -P seeyousunday delivery status --target review` on the guest to read the published branch tip. Run `st -P seeyousunday delivery preview --target review --dry-run` in the checked Review worktree to verify the exact accepted commit against that tip. Neither command starts Actions or verifies live traffic. Publishing the branch is separate. Only omit `--dry-run` on an explicit request to deploy. If the response is lost, check the private executor before submitting again.
+Run `st -P seeyousunday delivery status --target review` on the guest to read the published branch tip. Run `st -P seeyousunday delivery preview --target review --dry-run` in the checked Review worktree to verify the exact accepted commit against that tip. Neither command starts Actions or verifies live traffic. A standard guest needs a separately published branch. Only omit `--dry-run` on an explicit request to deploy. If the response is lost, check the private executor before submitting again.
+
+#### Dedicated Review workspace
+
+For a filtered checkout, configure the hub executor's `reviewSources` entry for each dedicated VM. Set `checkout` to the absolute guest project path, `guestBase` to its verified starting commit and `sourceBase` to the full Review commit it came from. The hub compares the approved files and published tip, checks the proposed commit and sends eligible changes to `preview/review` when publishing. A guest needs no repository token. If another editor changed shared files, reconcile the checkout before submitting. A backup VM has its own working copy.
+
+Commit the edits and run `st check --acceptance` on the guest. Use the preview command above for each component you intend to deploy. With no component it targets the site. The private executor's directory policy must separately authorize the editor for the remaining operations.
+
+| Option | Operation |
+| --- | --- |
+| `--component directory` | Deploy the Review backend Worker |
+| `--component schema` | Apply `web/preview/service/review-schema.json` |
+| `--component data` | Apply `web/preview/service/review-data.json` |
+
+Each database plan names a unique lowercase `id`, a `database` (`DB` for accounts or `NATIONAL` for search), and an array of `statements` with `sql` and `params`. Use one statement per entry. Schema plans support creating tables and indexes if absent and adding columns. Data plans support inserts and updates with a WHERE clause. Use a separate data copy for testing and back up before changing the shared database. The dry run checks the source and routing. It does not execute SQL or validate the resulting application.
 
 ## Run and verify
 
