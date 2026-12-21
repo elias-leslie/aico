@@ -35,6 +35,7 @@ import type { SessionControl } from './session-control'
 import { registerSessionHostRoutes, sessionHosts } from './session-hosts'
 import { byText, SHELL_MODE, type WebSession } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
+import { terminalViewInput } from './terminal'
 import { findSession, HttpError, listTools, type SessionAuthScope } from './tether'
 import { registerTimeRoutes, type TimeRoutesDeps } from './time'
 import { registerUploadRoutes, uploadTargets } from './uploads'
@@ -47,7 +48,6 @@ import {
   type RequestUser,
   resolvePermissions,
   sessionVisibilityFor,
-  terminalInputAccess,
   type UserDirectory,
 } from './users'
 
@@ -211,13 +211,14 @@ export function buildApi(deps: ApiDeps): Router {
   // actions or include the owner's pending decisions in the recipient's sidebar.
   const sessionForViewer = (user: RequestUser | undefined, session: WebSession): WebSession => {
     const temporary = deps.sessionControl?.allows(user, session) === true
-    let input_access = terminalInputAccess(
+    const inbox = deps.needsYou?.session(user, session)
+    const input_access = terminalViewInput(
       user,
       session,
       canCollaboratorInteractOnHost(user, session.host, interactiveBoundary),
       temporary,
+      inbox === 'unassigned',
     )
-    const inbox = deps.needsYou?.session(user, session)
     const asks =
       inbox && inbox !== 'personal'
         ? []
@@ -227,7 +228,6 @@ export function buildApi(deps: ApiDeps): Router {
       (inbox === 'personal' && session.asks.length > 0 && asks.length === 0)
         ? ('hidden' as const)
         : inbox
-    if (input_access === 'type' && inbox === 'unassigned') input_access = 'join'
     const recipient =
       user?.role === 'owner' && session.owner_email
         ? deps

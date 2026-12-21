@@ -94,6 +94,18 @@ export interface Size {
   rows: number
 }
 
+export function terminalViewInput(
+  user: RequestUser | undefined,
+  session: { host: string | null; project_id?: string | null; owner_email?: string | null },
+  hostAllowsInteractive: boolean,
+  temporary: boolean,
+  unassigned = false,
+) {
+  const input = terminalInputAccess(user, session, hostAllowsInteractive, temporary)
+  const ownerlessRemote = user?.role === 'owner' && session.host && !session.owner_email
+  return input === 'type' && (unassigned || ownerlessRemote) ? 'join' : input
+}
+
 /** What a socket uses of its control client (ControlTerminal fits; tests pass a fake). */
 export type TerminalLink = Pick<
   ControlTerminal,
@@ -653,7 +665,7 @@ export class TerminalHub {
       )
       return
     }
-    const input = terminalInputAccess(user, sharedTarget, hostAllowsInteractive, temporary)
+    const input = terminalViewInput(user, sharedTarget, hostAllowsInteractive, temporary)
     const canInteract = input !== 'watch'
     // Ctrl+V makes these programs read the clipboard where they run. The
     // browser must be on that desktop as its owner, even after a reconnect.

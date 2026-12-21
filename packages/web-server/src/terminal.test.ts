@@ -1213,9 +1213,29 @@ describe('a session on another host', () => {
     view.ws.close()
   })
 
+  it('starts ownerless remote sessions in Watch and sends input after the owner joins', async () => {
+    const session = tether.add({ host: 'collab-guest', tool: 'codex' })
+    const view = open(session.id)
+    await start(view)
+    expect(await view.next((f) => 'access_mode' in f)).toMatchObject({
+      access_mode: 'watch',
+      can_join: true,
+    })
+    await view.next((f) => 'host_state' in f)
+    view.ws.send('before join')
+    view.ws.send(ctrl({ paste: 'before join' }))
+    view.ws.send(ctrl({ interactive: true }))
+    await view.next((f) => f.access_mode === 'interactive')
+    view.ws.send('after join')
+    view.ws.send(ctrl({ probe: true }))
+    await view.next((f) => f.pong === true)
+    expect(links[0].written).toEqual(['after join'])
+    expect(links[0].pasted).toEqual([])
+  })
+
   it('waits for an offline host with no link, then attaches when the hub resyncs', async () => {
     const session = tether.add({ host: HOST, peer: peer('offline') })
-    const view = open(session.id)
+    const view = open(`${session.id}?mode=join`)
     await start(view)
     await view.next((f) => 'host_state' in f)
     expect(hostStates(view)).toEqual(['offline'])
@@ -1250,7 +1270,7 @@ describe('a session on another host', () => {
 
   it('a dropped link retries a bounded number of times, then waits for Reconnect', async () => {
     const session = tether.add({ host: HOST })
-    const view = open(session.id)
+    const view = open(`${session.id}?mode=join`)
     await start(view)
     await until(() => links.length === 1)
     await until(() => hostStates(view).at(-1) === 'live')
