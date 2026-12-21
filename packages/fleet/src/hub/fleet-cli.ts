@@ -233,6 +233,9 @@ export async function runFleet(
       'On the guest: tether fleet enroll PUBLIC_FILE --prepare-manager stages a receive-only peer and asks for approval. Load the new peer at the next Tether start.',
     )
     io.out(
+      'On your own hardware: stage with enroll PUBLIC_FILE --stage-manager on the VM. Add --hosted-guest GUEST to enroll and approve on the owner hub with a staged copy of the VM allowlist.',
+    )
+    io.out(
       'Also: push-logins MACHINE [TOOL] | login-status | tool TOOL -- COMMAND [ARGS] | sign-update RELEASE | push-update MACHINE RELEASE [INSTANCE]',
     )
     return command ? 0 : 2
@@ -298,17 +301,37 @@ export async function runFleet(
     }
     const [pin] = parsePins([enrollment])
     if (!pin) throw new Error('Missing public enrollment identity')
+    const local = machineName(hostname())
+    const flags = rest.slice(command === 'enroll' ? 1 : 3)
+    // An administrator of both machines can prepare the VM's public allowlist
+    // on the owning hub. No guest socket, remote write or reverse link is involved.
+    const hosted = flags[0] === '--hosted-guest'
+    if (
+      hosted &&
+      (flags.length !== 2 ||
+        !pin.manage ||
+        pin.name !== local ||
+        pin.manage.guest !== flags[1] ||
+        (command === 'enroll' && loadIdentity(aicoDataDir(), local).publicKey !== pin.publicKey))
+    )
+      throw new Error('Use this hub’s management identity for the named hosted VM.')
     if (
       pin.manage &&
-      (pin.manage.guest !== machineName(hostname()) ||
+      ((!hosted && pin.manage.guest !== local) ||
         (pin.manage.expiresAt !== null && pin.manage.expiresAt <= Date.now()))
     )
       throw new Error('This management request expired or belongs to a different guest.')
     if (command === 'enroll') {
-      if (rest.length > 1) {
-        if (rest.length !== 2 || rest[1] !== '--prepare-manager')
-          throw new Error('Usage: tether fleet enroll PUBLIC_FILE [--prepare-manager]')
+      if (flags.length && !hosted) {
+        if (flags.length !== 1 || !['--prepare-manager', '--stage-manager'].includes(flags[0]))
+          throw new Error(
+            'Usage: tether fleet enroll PUBLIC_FILE [--prepare-manager | --stage-manager | --hosted-guest GUEST]',
+          )
         prepareManager(pin, paths.socket)
+        if (flags[0] === '--stage-manager') {
+          io.out('Manager route staged. Approval and root installation are still required.')
+          return 0
+        }
       }
       const answer = await ports.callSocket('POST', '/v1/asks', {
         question: enrollmentQuestion(pin),
@@ -316,18 +339,22 @@ export async function runFleet(
         recommended: 0,
         body: enrollmentBody(pin),
         requester: 'fleet-enrollment',
+        ...(hosted && { blocking: true }),
       })
       io.out(JSON.stringify(answer.body))
       return answer.status === 201 || answer.status === 200 ? 0 : 1
     }
     const askId = rest[1]
     const allowlist = rest[2]
-    if (!askId || !allowlist)
-      throw new Error('Usage: tether fleet approve PUBLIC_FILE ASK_ID ALLOWLIST')
+    if (!askId || !allowlist || (flags.length && !hosted))
+      throw new Error(
+        'Usage: tether fleet approve PUBLIC_FILE ASK_ID ALLOWLIST [--hosted-guest GUEST]',
+      )
     const answer = await ports.callSocket('GET', `/v1/asks/${encodeURIComponent(askId)}`)
     if (
       answer.status !== 200 ||
       (answer.body as { id?: string })?.id !== askId ||
+      (hosted && (answer.body as { requester?: string })?.requester !== 'fleet-enrollment') ||
       !approvedEnrollment(pin, answer.body)
     )
       throw new Error('The owner has not approved this exact machine, role and key')
