@@ -451,7 +451,9 @@ it('reads only Cloudflare metadata, never origins, and a dry run does not create
   expect(h.posts).toEqual([])
   expect(existsSync(h.directory)).toBe(false)
   expect(h.connect.mock.calls.map(([options]) => options.servername)).toEqual(tls.hosts)
-  expect(h.run.mock.calls.filter(([a]) => a[4]?.endsWith('/configurations'))).toHaveLength(10)
+  expect(h.run.mock.calls.filter(([a]) => a[4]?.endsWith('/configurations'))).toHaveLength(
+    baseline.tunnels.length,
+  )
   for (const [args] of h.run.mock.calls) {
     expect(args.slice(0, 2)).toEqual(['st', 'cloudflare'])
     if (!['status', 'zones'].includes(args[2])) expect(args.slice(2, 4)).toEqual(['api', 'GET'])
@@ -505,7 +507,11 @@ it('keeps a complete private daily backup, ignores powered-off tunnels and strip
   await h.check()
   expect(h.history()).toEqual([`${day}.json`, '2026-12-13.json'])
   const info = JSON.parse((await h.invoke('status', '--json')).output)
-  expect(info.lastGood).toMatchObject({ dns: 28, apps: 15, tunnels: 10 })
+  expect(info.lastGood).toMatchObject({
+    dns: Object.keys(baseline.proxiedCnames).length + 6,
+    apps: 15,
+    tunnels: baseline.tunnels.length,
+  })
   expect(info.checks).toEqual(settings.checks)
   expect(h.notices()).toHaveLength(0)
   expect(h.text()).not.toContain(stripped)
@@ -557,7 +563,7 @@ it('keeps the no-mail baseline quiet and TXT values private', async () => {
   const h = harness()
   await h.check()
   const latest = JSON.parse(h.file('latest.json'))
-  expect(latest.data.dns).toHaveLength(26)
+  expect(latest.data.dns).toHaveLength(Object.keys(baseline.proxiedCnames).length + 4)
   expect(latest.data.dns).toContainEqual(
     expect.objectContaining({
       type: 'MX',
@@ -581,6 +587,9 @@ const launcher = 'summitflow.cloudflareaccess.com'
 it('keeps the shared site and machine transport without a personal guest browser app', () => {
   const browser = 'collab-nate-mbp.summitflow.dev'
   const fleet = 'fleet-nate-mbp.summitflow.dev'
+  const hunt = 'fleet-hunt-mac.summitflow.dev'
+  expect(settings.fleetTcp).toContain(hunt)
+  expect(baseline.tunnels).toContain(baseline.proxiedCnames[hunt].split('.')[0])
   expect(settings.tls.hosts).not.toContain(browser)
   expect(baseline.apps.flatMap((a) => a.domains)).not.toContain(browser)
   expect(Object.keys(baseline.proxiedCnames)).not.toContain(browser)

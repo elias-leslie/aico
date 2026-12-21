@@ -41,7 +41,11 @@
   },
   "webTypes": ["A", "AAAA", "CNAME"],
   "publicPages": ["93d7829b261395b2.summitflow.dev"],
-  "fleetTcp": ["fleet-kasadis-gem.summitflow.dev", "fleet-nate-mbp.summitflow.dev"],
+  "fleetTcp": [
+    "fleet-kasadis-gem.summitflow.dev",
+    "fleet-nate-mbp.summitflow.dev",
+    "fleet-hunt-mac.summitflow.dev"
+  ],
   "broadRules": ["everyone", "email_domain", "any_valid_service_token", "geo"],
   "broadPrefixMax": {
     "ipv4": 24,
@@ -62,6 +66,7 @@
       "browser.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
       "dadbot.summitflow.dev": "ba77aeda-6130-4b38-b095-53adb4c9fe00.cfargotunnel.com",
       "fleet-kasadis-gem.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "fleet-hunt-mac.summitflow.dev": "d51bacc5-7d4b-453d-8f96-88d783a809d3.cfargotunnel.com",
       "fleet-nate-mbp.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
       "jobs.summitflow.dev": "4377e69f-fc47-432c-a282-580ed54f1b79.cfargotunnel.com",
       "mf.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
@@ -415,7 +420,8 @@
       "9483e71c-897d-42d3-8049-9fbcf516a917",
       "b7a55015-173e-4abf-b0f7-88c5a2089d35",
       "ba77aeda-6130-4b38-b095-53adb4c9fe00",
-      "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6"
+      "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6",
+      "d51bacc5-7d4b-453d-8f96-88d783a809d3"
     ],
     "fleetRoute": {
       "hostname": "aico.summitflow.dev",

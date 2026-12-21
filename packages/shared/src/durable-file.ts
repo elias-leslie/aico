@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  fchmodSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -71,13 +72,15 @@ export function syncDir(dir: string): void {
 export function writeFileDurable(
   path: string,
   data: string | Uint8Array,
-  options: { mode?: number } = {},
+  options: { mode?: number; exactMode?: boolean } = {},
 ): void {
   const temporary = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
   try {
     const fd = openSync(temporary, 'wx', options.mode ?? 0o666)
     try {
       writeFileSync(fd, data)
+      // Set an explicitly shared file's final mode before the atomic rename.
+      if (options.exactMode && options.mode !== undefined) fchmodSync(fd, options.mode)
       fsyncSync(fd)
     } finally {
       closeSync(fd)

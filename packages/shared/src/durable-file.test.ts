@@ -13,6 +13,8 @@ vi.mock('node:fs', async (original) => {
     ...fs,
     openSync: (...args: Parameters<typeof fs.openSync>) => {
       const fd = fs.openSync(...args)
+      if (String(args[0]).includes('restrictive-umask') && !fs.fstatSync(fd).isDirectory())
+        fs.fchmodSync(fd, 0o600)
       kinds.set(fd, fs.statSync(args[0]).isDirectory() ? 'dir' : 'file')
       return fd
     },
@@ -85,6 +87,21 @@ describe('writeFileDurable', () => {
     expect(calls).toEqual(['fsync file', 'rename', 'fsync dir'])
     expect(readFileSync(path, 'utf8')).toBe('new')
     expect(readdirSync(dir)).toEqual(['phones.json'])
+  })
+
+  it('restores explicitly shared read permissions before publishing under a restrictive umask', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'restrictive-umask-'))
+    const path = join(dir, 'peers.json')
+    try {
+      writeFileDurable(path, 'private', { mode: 0o644 })
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+      writeFileDurable(path, 'public identities', { mode: 0o644, exactMode: true })
+      expect(statSync(path).mode & 0o777).toBe(0o644)
+      writeFileDurable(path, 'private identities', { mode: 0o600, exactMode: true })
+      expect(statSync(path).mode & 0o777).toBe(0o600)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('keeps the mode it was given, and leaves the old file and no temp when it fails', () => {

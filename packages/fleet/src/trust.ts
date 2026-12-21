@@ -165,5 +165,7 @@ export function approvePin(path: string, pin: Pin, code: string, askId: string):
   if (enrollmentCode(pin.name, pin.publicKey) !== code)
     throw new Error('Enrollment code does not match')
   const next = addApprovedPin(readAllowlist(path), pin, askId)
-  writeFileDurable(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o644 })
+  // Root's umask must not lock the running Tether user out of all peers.
+  const mode = checkedStat(path).mode & 0o644
+  writeFileDurable(path, `${JSON.stringify(next, null, 2)}\n`, { mode, exactMode: true })
 }
