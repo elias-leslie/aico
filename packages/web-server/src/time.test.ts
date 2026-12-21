@@ -143,6 +143,45 @@ async function readyWork(router: Router, ids?: string[]) {
 }
 
 describe('TimeActivityRecorder & time routes', () => {
+  it('refreshes Time using the current sync configuration without probing logins', async () => {
+    const dir = makeTempDir('aico-time-refresh-')
+    const store = new WebStore(':memory:', { hostName: 'test' })
+    try {
+      store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
+      const hasSecret = vi.fn(() => false)
+      const sync = new CollabStateSync({
+        dataDir: dir,
+        configPath: join(dir, 'config.json'),
+        hostName: 'test',
+        store,
+        secrets: { hasSecret, readSecret: () => null },
+        allowLocalRepo: true,
+      })
+      const entries = vi.spyOn(sync, 'readTimeEntries')
+      const router = new Router()
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'test',
+        collabStateSync: sync,
+      })
+      const refresh = () => invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      expect((await refresh()).status).toBe(200)
+      expect(entries).not.toHaveBeenCalled()
+      expect(hasSecret).not.toHaveBeenCalled()
+
+      const status = sync.updateConfig({ repoUrl: join(dir, 'state.git') })
+      expect(status.configured).toBe(true)
+      expect(hasSecret).toHaveBeenCalled()
+      hasSecret.mockClear()
+      expect((await refresh()).status).toBe(200)
+      expect(entries).toHaveBeenCalledWith({ projectId: 'seeyousunday' })
+      expect(hasSecret).not.toHaveBeenCalled()
+    } finally {
+      store.close()
+    }
+  })
+
   it('audits visible time and local evidence without writes or model calls, and only edits a current ordinary note', async () => {
     const at = Date.parse('2026-12-08T10:00:00.000Z')
     const store = new WebStore(':memory:', { hostName: 'example', now: () => at })
@@ -212,7 +251,7 @@ describe('TimeActivityRecorder & time routes', () => {
       const git = vi.fn()
       const tether = { history: vi.fn(), historyEvents: vi.fn() }
       const sync = {
-        status: () => ({ configured: true }),
+        configured: true,
         readInvoices: () => [
           {
             id: 'private-invoice',
@@ -396,7 +435,7 @@ describe('TimeActivityRecorder & time routes', () => {
           hostName: store.hostName,
           now: () => now,
           collabStateSync: {
-            status: () => ({ configured: true }),
+            configured: true,
             readInvoices: () => [],
             appendTimeEntry,
           } as unknown as CollabStateSync,

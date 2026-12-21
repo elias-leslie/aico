@@ -728,9 +728,14 @@ export class CollabStateSync {
     return this.status()
   }
 
+  /** Whether a state repository is set, independent of sync health and credentials. */
+  get configured(): boolean {
+    return Boolean(this.config.repoUrl)
+  }
+
   /** Secret-free status snapshot safe to return over owner-only API routes. */
   status(): CollabStateSyncStatus {
-    const configured = Boolean(this.config.repoUrl)
+    const configured = this.configured
     const patConfigured = this.secrets.hasSecret(this.config.patLoginName)
     const ageKeyConfigured = this.secrets.hasSecret(this.config.ageKeyLoginName)
     const watermarks: Record<string, string> = {}

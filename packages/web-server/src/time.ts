@@ -312,7 +312,7 @@ export interface TimeRoutesDeps {
   users?: () => UserDirectory
   collabStateSync?: Pick<
     CollabStateSync,
-    | 'status'
+    | 'configured'
     | 'appendTimeEntry'
     | 'readTimeEntries'
     | 'appendExpense'
@@ -1040,19 +1040,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     )
   }
 
-  const isStateSyncConfigured = (): boolean => {
-    try {
-      return Boolean(deps.collabStateSync?.status().configured)
-    } catch {
-      return false
-    }
-  }
-
   const mirrorEntryToStateRepo = async (
     entry: TimeEntryRow,
     options: { deleted?: boolean } = {},
   ): Promise<void> => {
-    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    if (!deps.collabStateSync?.configured) return
     const personId = personIdForEmail(entry.user_email)
     const minutes = effectiveMinutes(entry)
     const payload: SyncedTimeEntry = {
@@ -1084,7 +1076,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     expense: ProjectExpenseRow,
     options: { deleted?: boolean } = {},
   ): Promise<void> => {
-    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    if (!deps.collabStateSync?.configured) return
     const personId = personIdForEmail(expense.user_email)
     const payload: SyncedProjectExpense = {
       id: expense.id,
@@ -1109,7 +1101,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   }
 
   const ingestStateRepoExpenses = (projectId: string): void => {
-    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    if (!deps.collabStateSync?.configured) return
     let synced: SyncedProjectExpense[]
     try {
       synced = deps.collabStateSync.readExpenses({ projectId })
@@ -1241,7 +1233,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   }
 
   const ingestStateRepoEntries = (projectId: string, roundMin: number): void => {
-    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    if (!deps.collabStateSync?.configured) return
     let synced: SyncedTimeEntry[]
     try {
       synced = deps.collabStateSync.readTimeEntries({ projectId })
@@ -1748,8 +1740,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
   const ensurePrivateInvoices = (projectId?: string) => {
     if (
-      deps.collabStateSync &&
-      isStateSyncConfigured() &&
+      deps.collabStateSync?.configured &&
       deps.collabStateSync
         .readInvoices(projectId)
         .some(
@@ -1765,7 +1756,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     for (const row of deps.store.listInvoices(projectId)) {
       byId.set(row.id, parseInvoiceRow(row, projectName ?? row.project_id, deps.hostName))
     }
-    if (deps.collabStateSync && isStateSyncConfigured()) {
+    if (deps.collabStateSync?.configured) {
       for (const remote of deps.collabStateSync.readInvoices(projectId)) {
         if (byId.has(remote.id)) continue
         const parsed = parseSyncedInvoice(remote, projectName ?? remote.project_id, deps.hostName)
@@ -3504,7 +3495,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(422, 'synced_at cannot be in the future')
       }
       const personKey = personIdForEmail(me.email)
-      if (!deps.collabStateSync || !isStateSyncConfigured()) {
+      if (!deps.collabStateSync?.configured) {
         return { configured: false, person_id: personKey, email: me.email, synced_at: syncedAt }
       }
       const wm = await deps.collabStateSync.writeWatermark(personKey, syncedAt, {
@@ -3842,7 +3833,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         const name = deps.registry.get(local.project_id)?.name ?? local.project_id
         return { invoice: parseInvoiceRow(local, name, deps.hostName) }
       }
-      if (deps.collabStateSync && isStateSyncConfigured()) {
+      if (deps.collabStateSync?.configured) {
         const remote = deps.collabStateSync.readInvoices().find((inv) => inv.id === invoiceId)
         if (remote) {
           if (remote.owner_invoice_sync_required === true)
@@ -5539,7 +5530,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
 
       // Mirror frozen invoice snapshot to Option 2 `aico-collab-state` when configured.
-      if (deps.collabStateSync && isStateSyncConfigured()) {
+      if (deps.collabStateSync?.configured) {
         await deps.collabStateSync
           .writeInvoice(invoice.project_id, invoice.id, {
             ...invoice,
