@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer as createSocketServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -10,6 +11,19 @@ import { WebStore } from './db'
 import { Router } from './http'
 import { registerSetupAssist, wakeSetupSupport } from './setup-assist'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
+
+// Keep sockets in the test's temporary directory even on hosts without /run/user.
+const socketPaths = vi.hoisted(() => new Map<string, string>())
+vi.mock('node:path', async (original) => {
+  const path = await original<typeof import('node:path')>()
+  return {
+    ...path,
+    join(...parts: string[]) {
+      const joined = path.join(...parts)
+      return socketPaths.get(joined) ?? joined
+    },
+  }
+})
 
 function user(
   name: string,
@@ -28,6 +42,16 @@ function user(
 const alice = user('alice')
 const bob = user('bob')
 const owner = user('owner', 'owner')
+const fleetGuest = 'collab-mac'
+const fleetUser = {
+  ...alice,
+  permissions: resolvePermissions('collaborator', {
+    projects: ['app'],
+    hosts: [fleetGuest],
+    interactiveTerminals: true,
+  }),
+}
+const dedicatedHosts = { [fleetGuest]: alice.email }
 const start = { action: 'start', project: 'app' }
 const failure = () => ({
   id: randomUUID(),
@@ -45,15 +69,21 @@ function fixture(connector?: Parameters<typeof registerSetupAssist>[1]['connecto
   const config = join(dir, 'setup-assist.json')
   const kit = { file, sha256: createHash('sha256').update('kit').digest('hex') }
   writeFileSync(file, 'kit')
-  writeFileSync(
-    config,
-    JSON.stringify({
-      projects: {
-        app: { supportProject: 'aico', members: { 'alice@example.com': { kit, connect: kit } } },
-      },
-    }),
-    { mode: 0o600 },
-  )
+  function setPolicy(guest?: string) {
+    writeFileSync(
+      config,
+      JSON.stringify({
+        projects: {
+          app: {
+            supportProject: 'aico',
+            members: { [alice.email]: { kit, connect: kit, fleetGuest: guest } },
+          },
+        },
+      }),
+      { mode: 0o600 },
+    )
+  }
+  setPolicy()
   onTestFinished(() => {
     store.close()
     rmSync(dir, { recursive: true, force: true })
@@ -98,7 +128,7 @@ function fixture(connector?: Parameters<typeof registerSetupAssist>[1]['connecto
     }
   }
   const router = new Router()
-  return { req: boot(router), boot, wake, config, file, router, users }
+  return { req: boot(router), boot, wake, config, dir, file, router, users, setPolicy }
 }
 it('rechecks the live grant when a claim finishes after revocation', async () => {
   const connector = vi.fn(async () => {
@@ -146,6 +176,119 @@ it('keeps a connector exchange out of reports and restricts it to the current au
   writeFileSync(config, '{}')
   await req(recipient, { ...payload, id: next.thread.id }, 403, '/connector')
   expect(connector).toHaveBeenCalledTimes(1)
+})
+
+it('requires current dedicated ownership and named grants for a fleet claim', async () => {
+  const connector = vi.fn(async () => {
+    users.replace({ users: [owner, fleetUser] })
+    return { sealed: 'opaque' }
+  })
+  const { req, setPolicy, users } = fixture(connector)
+  const live = { users: [owner, fleetUser, bob], dedicatedHosts }
+  users.replace(live)
+  const {
+    thread: { id },
+  } = await req(fleetUser, start)
+  const { viewer } = await req(fleetUser)
+  const request = { purpose: 'fleet', stage: 'claim', guest: fleetGuest }
+  const payload = { id, viewer, project: 'app', request }
+  await req(fleetUser, payload, 403, '/connector')
+  setPolicy(fleetGuest)
+  await req(
+    fleetUser,
+    { ...payload, request: { ...request, guest: 'collab-other' } },
+    403,
+    '/connector',
+  )
+  await req(
+    fleetUser,
+    { ...payload, request: { ...request, purpose: undefined } },
+    403,
+    '/connector',
+  )
+  for (const caller of [owner, bob, { ...fleetUser, mode: 'local' } as const])
+    await req(caller, payload, 403, '/connector')
+  for (const change of [{ projects: [] }, { hosts: [] }, { interactiveTerminals: false }]) {
+    const revoked = { ...fleetUser, permissions: { ...fleetUser.permissions, ...change } }
+    await req(revoked, payload, 403, '/connector')
+    users.replace({ ...live, users: [owner, revoked] })
+    await req(fleetUser, payload, 403, '/connector')
+    users.replace(live)
+  }
+  users.replace({ ...live, dedicatedHosts: { [fleetGuest]: bob.email } })
+  await req(fleetUser, payload, 403, '/connector')
+  expect(connector).not.toHaveBeenCalled()
+  users.replace(live)
+  expect(await req(fleetUser, payload, 403, '/connector')).not.toHaveProperty('sealed')
+  expect(connector).toHaveBeenCalledOnce()
+})
+
+it('relays only fleet inspect and claim fields through a private thread socket', async () => {
+  const { req, dir, setPolicy, users } = fixture()
+  setPolicy(fleetGuest)
+  users.replace({ users: [owner, fleetUser], dedicatedHosts })
+  const {
+    thread: { id },
+  } = await req(fleetUser, start)
+  const { viewer } = await req(fleetUser)
+  const path = join(dir, 'fleet.sock')
+  const runtimePath = `/run/user/${process.getuid?.()}/aico-fleet-${id.replaceAll('-', '')}.sock`
+  socketPaths.set(runtimePath, path)
+  const frames: unknown[] = []
+  const socketServer = createSocketServer({ allowHalfOpen: true }, (socket) => {
+    let body = ''
+    socket.setEncoding('utf8').on('data', (part) => (body += part))
+    socket.on('end', () => {
+      const frame = JSON.parse(body)
+      frames.push(frame)
+      const reply = frame.stage === 'inspect' ? { offer: 'offer' } : { sealed: 'sealed' }
+      socket.end(JSON.stringify({ ...reply, ignored: true }))
+    })
+  })
+  socketServer.listen(path)
+  onTestFinished(async () => {
+    socketPaths.delete(runtimePath)
+    await new Promise<void>((resolve) => socketServer.close(() => resolve()))
+  })
+  await once(socketServer, 'listening')
+  const signer = generateKeyPairSync('ed25519')
+    .publicKey.export({ type: 'spki', format: 'der' })
+    .toString('base64')
+  const uid = 501
+  const request = { purpose: 'fleet', stage: 'inspect', guest: fleetGuest, signer, uid }
+  const payload = { id, viewer, project: 'app', request }
+  await req(fleetUser, { ...payload, request: { ...request, uid: 0 } }, 422, '/connector')
+  await req(
+    fleetUser,
+    { ...payload, request: { ...request, signer: 'A'.repeat(59) + '=' } },
+    422,
+    '/connector',
+  )
+  await req(fleetUser, { ...payload, request: { ...request, stage: 'other' } }, 422, '/connector')
+  chmodSync(path, 0o666)
+  await req(fleetUser, payload, 409, '/connector')
+  expect(frames).toEqual([])
+  chmodSync(path, 0o600)
+  expect(await req(fleetUser, payload, 200, '/connector')).toEqual({ offer: 'offer' })
+  const proof = {
+    approval: 'a'.repeat(64),
+    recipient: 'b'.repeat(59),
+    signature: 'c'.repeat(86),
+  }
+  expect(
+    await req(
+      fleetUser,
+      { ...payload, request: { ...request, ...proof, stage: 'claim', ignored: true } },
+      200,
+      '/connector',
+    ),
+  ).toEqual({ sealed: 'sealed' })
+  const frame = { id, project: 'app', owner: viewer, guest: fleetGuest, signer, uid }
+  expect(frames).toEqual([
+    { ...frame, stage: 'inspect' },
+    { ...frame, stage: 'claim', ...proof },
+  ])
+  expect((await req(fleetUser)).threads[0].events).toEqual([])
 })
 
 it('keeps the conversation private, resumes after reboot, and applies current project grants', async () => {
@@ -561,6 +704,7 @@ it('keeps support agents in owner-only projects and verifies a running launch be
   expect(new Set(roots).size).toBe(1)
   expect(prompts.at(-1)).toContain(`reply ${id} --for-report ${event}`)
   expect(prompts.at(-1)).toContain('tether ask create')
+  expect(prompts.at(-1)).toContain('acknowledge it in Setup Assist')
   expect(prompts.at(-1)).toContain('Do not publish')
   expect(prompts.at(-1)).toContain('Never request credentials')
   retained = true
@@ -572,5 +716,6 @@ it('keeps support agents in owner-only projects and verifies a running launch be
   expect(queued).toEqual([])
   expect(await launch(['app'], next)).toBe('queued')
   expect(queued).toEqual([expect.stringContaining(`reply ${id} --for-report ${next}`)])
+  expect(queued[0]).toContain('tether ask create')
   expect(roots).toHaveLength(created)
 })

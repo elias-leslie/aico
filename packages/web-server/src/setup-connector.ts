@@ -1,9 +1,11 @@
 // Only the signed-in participant can carry a live offer. Aico forwards a
 // device proof and an encrypted response, never the tunnel credential.
+import { createPublicKey } from 'node:crypto'
 import { lstatSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
-import { objectBody, requiredString } from './http'
+import { publicKeyOf } from '@aico/fleet/identity'
+import { objectBody, optionalInt, requiredString } from './http'
 import { GUEST } from './maintenance-link'
 import { active, recordConfigPath, recordProjects } from './project-record-config'
 import { HttpError } from './tether'
@@ -36,6 +38,20 @@ function exchange(path: string, input: string): Promise<unknown> {
   })
 }
 
+function fleetProof(request: Record<string, unknown>) {
+  const uid = optionalInt(request, 'uid')
+  if (uid === undefined || !Number.isSafeInteger(uid) || uid < 1)
+    throw new HttpError(422, 'uid must be a positive integer.')
+  const signer = requiredString(request, 'signer', { pattern: /^[A-Za-z0-9+/]{59}=$/ })
+  try {
+    const key = createPublicKey({ key: Buffer.from(signer, 'base64'), type: 'spki', format: 'der' })
+    if (publicKeyOf(key) !== signer) throw new Error()
+  } catch {
+    throw new HttpError(422, 'signer must be an Ed25519 public key.')
+  }
+  return { signer, uid }
+}
+
 export async function requestConnector({
   id,
   email,
@@ -46,6 +62,7 @@ export async function requestConnector({
   const guest = requiredString(request, 'guest', { pattern: GUEST })
   const inspect = request.stage === 'inspect'
   if (!inspect && request.stage !== 'claim') throw new HttpError(422, 'Invalid connection step.')
+  const fleet = request.purpose === 'fleet' ? fleetProof(request) : undefined
   const proof = inspect
     ? {}
     : {
@@ -69,22 +86,24 @@ export async function requestConnector({
     return device.id
   }
   try {
-    const device = enrolled()
-    const folder = process.env.XDG_RUNTIME_DIR || '/run/user/' + process.getuid?.()
-    const path = join(folder, 'aico-' + id.replaceAll('-', '') + '.sock')
+    const identity = fleet ?? { device: enrolled() }
+    const runtime = '/run/user/' + process.getuid?.()
+    const folder = fleet ? runtime : process.env.XDG_RUNTIME_DIR || runtime
+    const prefix = fleet ? 'aico-fleet-' : 'aico-'
+    const path = join(folder, prefix + id.replaceAll('-', '') + '.sock')
     const stat = lstatSync(path)
     if (!stat.isSocket() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw new Error()
     const body = JSON.stringify({
       id,
       project,
-      guest,
       owner: participant,
-      device,
+      guest,
       stage: request.stage,
+      ...identity,
       ...proof,
     })
     const result = objectBody(await exchange(path, body))
-    if (enrolled() !== device) throw new Error()
+    if ('device' in identity && enrolled() !== identity.device) throw new Error()
     if (inspect)
       return { offer: requiredString(result, 'offer', { pattern: /^[a-zA-Z0-9_-]{1,4096}$/ }) }
     return { sealed: requiredString(result, 'sealed', { pattern: /^[a-zA-Z0-9_-]{1,4096}$/ }) }
