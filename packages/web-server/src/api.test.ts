@@ -366,6 +366,7 @@ describe('sessions', () => {
       }),
     ])
     expect(list).toHaveBeenCalledTimes(2)
+    expect(list.mock.calls).toEqual([[{ display: true }], []])
     expect(panes.body.items[0].sessions[0]).toMatchObject({ id: session.id, seen_at: null })
     expect(sessions.body.items[0]).toMatchObject({ id: session.id, seen_at: 123 })
     expect(guest).toMatchObject({ status: 200, body: { items: [] } })

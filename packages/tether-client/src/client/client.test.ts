@@ -145,6 +145,22 @@ describe('NDJSON and event cursor', () => {
 })
 
 describe('Tether requests', () => {
+  it('requests a display snapshot only for explicit sidebar reads', async () => {
+    const urls: (string | undefined)[] = []
+    const { client } = await fakeTether((req, res) => {
+      urls.push(req.url)
+      json(res, 200, { items: [] })
+    })
+    await client.listSessions({ display: true })
+    await client.listSessions()
+    await client.listSessions({ localProject: 'aico' })
+    expect(urls).toEqual([
+      '/v1/sessions?display=1',
+      '/v1/sessions',
+      '/v1/sessions?local=1&project=aico',
+    ])
+  })
+
   it('requests machine identities only for the internal sharing roster', async () => {
     const urls: (string | undefined)[] = []
     const { client } = await fakeTether((req, res) => {

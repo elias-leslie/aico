@@ -690,12 +690,12 @@ export class Hub {
     if (!peer.trust()) throw new HttpError(409, 'identity_unchanged', { host: name })
   }
 
-  /** Every peer's sessions, queried in parallel (bounded by a short timeout
-   * and each peer's circuit breaker); a peer that cannot answer contributes
-   * its last-known descriptors, marked. */
-  async sessions(): Promise<Descriptor[]> {
+  /** For display, use the descriptors synced at link-up and updated by the
+   * session stream. Other callers still query every peer in parallel, with
+   * marked last-known descriptors for peers that cannot answer. */
+  async sessions(options?: { display: true }): Promise<Descriptor[]> {
     const lists = await Promise.all(
-      [...this.peers.values()].map((peer) => peer.list(LIST_TIMEOUT_MS)),
+      [...this.peers.values()].map((peer) => peer.list(LIST_TIMEOUT_MS, options)),
     )
     return lists.flat()
   }

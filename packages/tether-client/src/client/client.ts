@@ -168,8 +168,14 @@ export class TetherClient {
     return this.json('GET', '/v1/version')
   }
 
-  async listSessions(options?: { localProject: string }): Promise<SessionDescriptor[]> {
-    const query = options ? '?local=1&project=' + encodeURIComponent(options.localProject) : ''
+  async listSessions(
+    options?: { localProject: string } | { display: true },
+  ): Promise<SessionDescriptor[]> {
+    const query = !options
+      ? ''
+      : 'localProject' in options
+        ? '?local=1&project=' + encodeURIComponent(options.localProject)
+        : '?display=1'
     return (await this.json<{ items: SessionDescriptor[] }>('GET', '/v1/sessions' + query)).items
   }
 

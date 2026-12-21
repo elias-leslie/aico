@@ -274,7 +274,10 @@ export function buildApi(deps: ApiDeps): Router {
     const sessions = await listSessions(seenEmail(user), () => {
       const pending = displayReads.get(viewer)
       if (pending) return pending
-      const read = tether.listSessions().finally(() => displayReads.delete(viewer))
+      // Keep collaborator visibility decisions on fresh peer reads.
+      const read = (
+        isCollaborator(user) ? tether.listSessions() : tether.listSessions({ display: true })
+      ).finally(() => displayReads.delete(viewer))
       displayReads.set(viewer, read)
       return read
     })

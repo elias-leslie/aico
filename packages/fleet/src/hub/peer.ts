@@ -148,6 +148,9 @@ export class Peer {
   /** The last update of its Tether to this hub's API, if one was needed. */
   update: PeerUpdate | null = null
   private readonly sessions = new Map<string, Descriptor>()
+  private streamHasDescriptors = true
+  /** IDs changed by the stream during each pending list request. */
+  private readonly listing = new Set<Set<string>>()
   private readonly roots = new Set<string>()
   /** The last root list per query, kept for while the link is down. */
   private readonly rootLists = new Map<string, Record<string, unknown>[]>()
@@ -375,13 +378,16 @@ export class Peer {
 
   /** A fresh list, through the circuit breaker; the cache when the peer is
    * down, the circuit is open, or this read failed. */
-  async list(timeoutMs: number): Promise<Descriptor[]> {
+  async list(timeoutMs: number, options?: { display: true }): Promise<Descriptor[]> {
+    if (options?.display && this.streamHasDescriptors) return this.descriptors()
     const link = this.link
     if (!this.live || !link || link.aborted || this.deps.now() < this.openUntil)
       return this.descriptors()
+    const changed = new Set<string>()
+    this.listing.add(changed)
     try {
       const items = await this.readSessions(timeoutMs)
-      if (!link.aborted) this.replace(items)
+      if (!link.aborted) this.replace(items, changed)
     } catch (error) {
       // Callers that were already in flight when the circuit opened fail too;
       // the window is open and logged, so they neither count nor log again.
@@ -399,6 +405,8 @@ export class Peer {
           )
         }
       }
+    } finally {
+      this.listing.delete(changed)
     }
     return this.descriptors()
   }
@@ -411,10 +419,13 @@ export class Peer {
     return items
   }
 
-  private replace(items: unknown[]): void {
-    this.sessions.clear()
+  private replace(items: unknown[], changed?: Set<string>): void {
+    // A list sent before a stream event must not undo a rename or bring an
+    // ended session back into the sidebar. Keep the newer rows and deletions.
+    if (!changed?.size) this.sessions.clear()
+    else for (const id of this.sessions.keys()) if (!changed.has(id)) this.sessions.delete(id)
     for (const item of items) {
-      if (!isDescriptor(item)) continue
+      if (!isDescriptor(item) || changed?.has(item.id)) continue
       // No transitive federation: a peer's own peers are not ours.
       if (item.host !== undefined && item.host !== null) continue
       if (this.deps.isLocal(item.id)) {
@@ -632,6 +643,7 @@ export class Peer {
     // flight. Only its own completed sync may replace sessions or announce it.
     if (signal.aborted) return
     const before = [...this.sessions.keys()]
+    this.streamHasDescriptors = true
     this.replace(items)
     this.setState('connected')
     // Ended while the link was down (or the host was rolled back): the host's
@@ -702,14 +714,19 @@ export class Peer {
     }
     const session = isDescriptor(data.session) ? (data.session as Descriptor) : null
     if (type === 'session.ended' && typeof data.id === 'string') {
+      for (const changed of this.listing) changed.add(data.id)
       // Once per session: the reconnect sweep may already have said it, and an
       // id this hub never had is nobody's lane here (lane reports).
       if (!this.sessions.delete(data.id)) return
       this.persist()
-    } else if (session && (type === 'session.created' || type === 'session.updated')) {
-      if (this.deps.isLocal(session.id)) return
-      this.upsert(session)
-      data.session = this.deps.present(this, session)
+    } else if (type === 'session.created' || type === 'session.updated') {
+      if (!session) this.streamHasDescriptors = false
+      else {
+        if (this.deps.isLocal(session.id)) return
+        for (const changed of this.listing) changed.add(session.id)
+        this.upsert(session)
+        data.session = this.deps.present(this, session)
+      }
     }
     if (typeof data.requestId === 'string') this.roots.add(data.requestId)
     this.deps.publish(type, { ...data, host: this.name })

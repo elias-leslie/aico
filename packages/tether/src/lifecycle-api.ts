@@ -1232,9 +1232,12 @@ function registerSessionCatalogRoutes(router: Router, context: LifecycleApiConte
         (origin === null || row.origin === origin) &&
         (tool === null || row.tool === tool)
       const rows = listSessions().filter(wanted)
-      // Remote hosts' sessions, asked in parallel with this computer's.
+      // Only display reads can use Fleet's event-updated list.
       const remote =
-        query.get('local') === '1' ? [] : (context.hub?.sessions() ?? Promise.resolve([]))
+        query.get('local') === '1'
+          ? []
+          : (context.hub?.sessions(query.get('display') === '1' ? { display: true } : undefined) ??
+            [])
       // A session whose current generation was never verified (a fresh root
       // or replacement) is verified here, so the list agrees with a GET.
       const items = await Promise.all(

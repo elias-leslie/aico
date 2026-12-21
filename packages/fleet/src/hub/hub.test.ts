@@ -319,6 +319,23 @@ describe('hub', () => {
     })
   })
 
+  it('uses the event stream for sidebar reads and keeps normal session reads fresh', async () => {
+    const reads = () => peer.requests.filter((req) => req.url === '/v1/sessions').length
+    const initial = reads()
+    peer.emit('session.updated', { id: 'aaaa0001', session: session('aaaa0001', { name: 'new' }) })
+    peer.emit('session.ended', { id: 'bbbb0002' })
+    await vi.waitFor(() => expect(events.at(-1)?.type).toBe('session.ended'))
+    expect(await hub.sessions({ display: true })).toMatchObject([
+      { id: 'aaaa0001', name: 'new', host: 'vm' },
+    ])
+    expect(reads()).toBe(initial)
+    expect(await hub.sessions()).toHaveLength(2)
+    expect(reads()).toBe(initial + 1)
+    await peer.stop()
+    await vi.waitFor(() => expect(state()).not.toBe('connected'))
+    expect((await hub.sessions({ display: true }))[0]?.peer).toBeDefined()
+  })
+
   it('lets the local copy of a duplicate id win', async () => {
     peer.sessions.push(session('eeee0005'))
     expect((await hub.sessions()).map((item) => item.id)).toEqual(['aaaa0001', 'bbbb0002'])
@@ -649,6 +666,38 @@ describe('hub', () => {
       }
     },
   )
+
+  it('keeps changes that arrived while an older session list was in flight', async () => {
+    let release = () => {}
+    const reads = vi.spyOn(transport, 'peerRequest').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ status: 200, body: { items: peer.sessions } })
+        }),
+    )
+    try {
+      const pending = hub.sessions()
+      peer.emit('session.updated', {
+        id: 'aaaa0001',
+        session: session('aaaa0001', { name: 'new' }),
+      })
+      peer.emit('session.ended', { id: 'bbbb0002' })
+      await vi.waitFor(() => expect(events.at(-1)?.type).toBe('session.ended'))
+      release()
+      await pending
+      expect(await hub.sessions({ display: true })).toMatchObject([{ id: 'aaaa0001', name: 'new' }])
+    } finally {
+      release()
+      reads.mockRestore()
+    }
+  })
+
+  it('reads the peer for display when its stream omits session descriptors', async () => {
+    peer.sessions.push(session('cccc0003'))
+    peer.emit('session.created', { id: 'cccc0003' })
+    await vi.waitFor(() => expect(events.at(-1)?.type).toBe('session.created'))
+    expect(await hub.sessions({ display: true })).toHaveLength(3)
+  })
 
   it('discards an old list response after a new stream has synced', async () => {
     let release = () => {}
