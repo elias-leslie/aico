@@ -318,6 +318,39 @@ it('checks the guest checkout and exact published Review tip before using the hu
   ])
 })
 
+it('sends the selected Review component from the guest for checks and deployments', async () => {
+  const { root } = fixture()
+  const { sha, check } = checkout(root, 'preview/review', undefined, true)
+  check('acceptance')
+  const { project, source } = policy
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const call = reviewRequest(JSON.parse(String(init.body)))
+    if (!call || call.action === 'status') throw new Error('invalid request')
+    return Response.json({
+      project,
+      source,
+      target: 'review',
+      branch: 'preview/review',
+      revision: sha,
+      component: call.component,
+      state: call.action === 'check' ? 'dry_run' : 'submitted',
+    })
+  })
+  for (const component of ['directory', 'schema', 'data']) {
+    for (const flags of [[], ['--dry-run']]) {
+      await expect(
+        guestReview(
+          ['preview', '--target', 'review', '--component', component, ...flags],
+          project,
+          { source },
+          () => root,
+          'http://localhost',
+        ),
+      ).resolves.toMatchObject({ component, state: flags.length ? 'dry_run' : 'submitted' })
+    }
+  }
+})
+
 it('restricts backend and database deployments to a dedicated guest and the verified Review projection', async () => {
   const { root, executor } = fixture()
   const home = dirname(root)

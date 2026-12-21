@@ -121,6 +121,7 @@ export async function guestReview(
     project,
     source: hub.source,
     action: action === 'status' ? action : values['dry-run'] ? 'check' : 'preview',
+    ...(values.component && { component: values.component }),
     ...(action === 'preview' && { revision: checkedPreview(checkout(), target, hub.source) }),
   })
   if (!request) throw new DeploymentError('Check this project’s Review settings.')
