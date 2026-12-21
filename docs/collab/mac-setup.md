@@ -42,7 +42,7 @@ Click **Connect** on the signed-in setup page and keep both windows open. In a s
 
 Only step names, states and brief descriptions belong in the thread. Keep accounts, raw logs, private paths, codes, device identity and join files private. Browser interruptions leave unacknowledged reports on the Mac. Reopen the helper link and reconnect. Check status for rejected reports. Close the thread when finished and run `node setup-assist.mjs stop`. This does not pair peers or end the VM.
 
-### Connect an existing Mac guest
+### Connect shared records on an existing Mac guest
 
 If Setup Assist is connected and the owner has offered a package for this Mac, a local agent can run `node setup-assist.mjs download-connect` in the kit folder or use `setup_download_connect` over MCP. The signed-in Aico tab fetches the package for this project. The helper checks the ZIP against the account’s current download, saves it in a private folder and returns its path and SHA-256. It never opens a second browser, uses the browser’s Downloads folder or starts an installation. A support reply cannot trigger a download.
 
@@ -89,12 +89,12 @@ To provide an installer and automated help, add `setup-assist.json` beside the h
 
 A blocked or failed step requests an agent through the hub's default tool. The agent checks the thread with ST. A reply allows the next failure to request help. Only the signed-in participant can retry an interrupted request. Replacing a kit requires updating its digest. Removing the member from this file stops new downloads and automated launches. Revoke project access to stop all access. Browser reports remain on the original hub.
 
-## Optional local Ubuntu VM
+## Set up a managed Ubuntu VM
 
-Use this when the collaborator wants an independent Linux workspace on the Mac. Browser viewing and review work without a VM, subscription or downloaded bundle.
+Use a managed Ubuntu VM for development and collaboration from the shared workspace. The guest owner and their agents work alongside the hub owner and their agents. The hub owner can help maintain the dedicated VM after enrollment. Browser viewing and review remain available without a VM, subscription or downloaded bundle.
 
 - Use an Aico checkout with the current join script and a saved **Connect my computer** setup. Check which revision you have on the Mac. The script exports committed files from that checkout. A local commit on the owner’s computer does not update the collaborator’s clone.
-- For the managed domain option, download the private join bundle on the Mac. Keep it out of source control, messages and agent prompts. A bundle with no provisioned tunnel supports local use only. Custom domains need separate tunnel and Access configuration.
+- For the shared workspace option, download the private join bundle on the Mac. Keep it out of source control, messages and agent prompts. The base install runs Aico locally while the hub owner prepares the Fleet offer. Custom domains need separate tunnel and Access configuration.
 - The Lima template uses an Ubuntu guest with four CPUs, 8 GiB RAM and a 60 GiB virtual disk. It has no Mac home mount or SSH agent forwarding. The first run downloads and builds dependencies. Use a dedicated guest name. Keep personal accounts and existing development machines separate.
 
 From the Aico repository root **on the Mac**, with Git, Node 22.19+ and Lima installed, use the command copied from the setup page. For example, for a device named `nate-mbp` run
@@ -107,11 +107,23 @@ Wait for **Verified Aico and Tether**, then open [local Aico](http://localhost:3
 
 The installer adds Git, GitHub CLI, ripgrep, Node, Aico, ST and Tether to Ubuntu. Use `limactl shell --workdir / collab-nate-mbp` to work in the guest. Use your own GitHub and agent accounts there. Follow the project README for the checkout, development database and any additional tools.
 
+### Finish Fleet enrollment
+
+Use the same enrollment steps for a fresh guest and a working Aico VM. For a working guest, start here. If the hub owner has yet to offer a Fleet kit, report **Fleet enrollment pending** in Setup Assist. You can work in local Aico while waiting.
+
+1. When support says your `NAME-Fleet.zip` is ready, open the signed-in project's Setup Assist page and choose **Download Mac kit**. Extract the ZIP and read `START-HERE.md`. If an agent is helping on your Mac, it can extract the ZIP and run the commands with your permission.
+2. From the extracted folder on the Mac, run `bash setup-assist-fleet.sh prepare`. Keep the terminal open and click **Connect** in the helper tab.
+3. In local Aico, open **Needs you**. Check that the request names the manager and your Ubuntu guest. Fleet management lets that manager run commands and control sessions as the guest user, including access to its files and signed-in tools across projects. The guest owner chooses **Approve** or **Reject**.
+4. After approval, run `bash setup-assist-fleet.sh finish` from the same folder in a second Mac terminal. If it reports active sessions, save your work, close those sessions in local Aico and run the command again.
+5. The hub owner verifies and approves the guest identity, then confirms the connection. Open the shared workspace and choose **New session → Runs on** and your Ubuntu VM. Launch with your own account so the session shows you as its owner. Use **Watch** or **Join** to share it and approve agent coordination when you want help.
+
+For an explicitly local workspace, add `--standalone` to the join command. Use the shared workspace in the browser for collaboration.
+
 ### Another VM on the same Mac
 
 Use a fresh Ubuntu guest, its own setup file and a unique name. Keep the first VM running. For a guest without Mac ports, replace the template’s entire `portForwards` list with just its final ignore rule before creation. Keep the isolation and provisioning settings. Set the Linux hostname to the new guest name and verify it inside Ubuntu.
 
-On the Mac, run `./scripts/collab-join.sh --existing-vm NAME --bundle FILE` from the verified installer checkout. The named guest must already be running. Aico checks the setup file, guest hostname and existing owner before installing. It verifies Aico and Tether inside Ubuntu and leaves the Mac menu, dashboard and port forwards alone. A private remote connection needs separate enrollment. The Mac administrator can still access the guest.
+If the new guest still needs Aico, run `./scripts/collab-join.sh --existing-vm NAME --bundle FILE` on the Mac from the verified installer checkout. The named guest must already be running. Aico checks the setup file, guest hostname and existing owner before installing. It verifies Aico and Tether inside Ubuntu. Follow the Fleet enrollment steps for that guest once it is ready.
 
 ### Optional Mac menu
 
@@ -134,7 +146,7 @@ The second command verifies the signed app, login item and guest status. For cus
 
 ## Separate hubs
 
-A personal workstation is a browser host for shared sessions. Keep it out of fleet pairing. A standalone VM created from its bundle has no automatic link back. Continue to use the original workspace in the browser.
+A personal workstation is a browser host for shared sessions. Keep Fleet management scoped to the dedicated Ubuntu guest.
 
 For two isolated collaboration hubs, submit the pairing string if the script prints one. Approval records the peer configuration. Check the pinned identities, forwarder on the dialing side, both host registries and the actual connection before relying on sync. Verify each feature separately. A saved pairing does not establish live session sharing, a preview route or an asynchronous review repository.
 

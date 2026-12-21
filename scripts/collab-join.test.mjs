@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -201,11 +202,19 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
   writeFileSync(join(repo, 'scripts/untracked'), 'private')
   const run = (extra = {}, flags = []) => {
     writeFileSync(bundleFile, JSON.stringify(bundle))
-    const result = spawnSync('bash', ['scripts/collab-join.sh', '--bundle', bundleFile, ...flags], {
-      env: { ...env, ...extra },
-      cwd: repo,
-      encoding: 'utf8',
-    })
+    const result = spawnSync(
+      'bash',
+      [
+        '-c',
+        'umask 002; exec bash "$@"',
+        'bash',
+        'scripts/collab-join.sh',
+        '--bundle',
+        bundleFile,
+        ...flags,
+      ],
+      { env: { ...env, ...extra }, cwd: repo, encoding: 'utf8' },
+    )
     if (bundle.cloudflare.tunnelToken)
       expect(result.stdout + result.stderr).not.toContain(bundle.cloudflare.tunnelToken)
     return result
@@ -220,6 +229,45 @@ it('refuses an overlong Fleet name before starting guest setup', () => {
   expect(result.status).not.toBe(0)
   expect(result.stderr).toContain('up to 25')
   expect(existsSync(join(config, 'users.json'))).toBe(false)
+})
+
+it('reports managed enrollment pending on fresh and existing guests without granting access', () => {
+  const { run, root, bundle, config, pins, release } = fixture()
+  // Current managed bundles contain no credentials, even when the invite has a historical peer.
+  bundle.fleetMode = 'managed'
+  const fresh = run()
+  expect(fresh.status, fresh.stderr).toBe(0)
+  expect(fresh.stdout).toContain('Fleet enrollment pending for collab-mac')
+  expect(fresh.stdout).toContain('Download Mac kit')
+  expect(fresh.stdout).not.toContain('aico-peer:')
+  expect(read(join(root, 'guest-tools')).trim()).toBe('local')
+  expect(statSync(join(release, 'scripts/committed')).mode & 0o077).toBe(0)
+  expect(existsSync(join(config, 'fleet.json'))).toBe(false)
+  expect(existsSync(pins)).toBe(false)
+  expect(existsSync(join(root, 'token-input'))).toBe(false)
+
+  // Older shared-workspace bundles have no mode or peer identity.
+  delete bundle.fleetMode
+  bundle.remoteHub = { url: 'https://aico.example.org' }
+  bundle.cloudflare = {}
+  const existing = run({ NO_START: 'yes' }, ['--existing-vm', 'collab-mac'])
+  expect(existing.status, existing.stderr).toBe(0)
+  expect(existing.stdout).toContain('Verified Aico and Tether inside collab-mac')
+  expect(existing.stdout).toContain('Fleet enrollment pending for collab-mac')
+  expect(existsSync(pins)).toBe(false)
+})
+
+it('honors an explicit standalone install without starting an invited peer tunnel', () => {
+  const { run, root, config, pins } = fixture()
+  const result = run({}, ['--standalone'])
+  expect(result.status, result.stderr).toBe(0)
+  expect(result.stdout).toContain('Standalone Aico setup complete')
+  expect(result.stdout).not.toContain('Fleet enrollment pending')
+  expect(result.stdout).not.toContain('aico-peer:')
+  expect(read(join(root, 'guest-tools')).trim()).toBe('local')
+  expect(existsSync(join(config, 'fleet.json'))).toBe(false)
+  expect(existsSync(pins)).toBe(false)
+  expect(existsSync(join(root, 'token-input'))).toBe(false)
 })
 
 it('joins from an unmounted Mac directory and produces settings readable by Fleet and Tether', () => {

@@ -4,16 +4,17 @@
 #   ./scripts/collab-join.sh --bundle ~/Downloads/aico-join-nate-mbp.json
 #
 # Add --existing-vm NAME on macOS to use a running guest without touching the Mac dashboard or ports.
+# Managed Fleet enrollment is the next step after a shared-workspace install. Use --standalone for local-only work.
 # On macOS: creates/starts an isolated Lima VM (`collab-<deviceSlug>`) and runs the
 # Linux phase inside it (zero host home mounts, forwardAgent: false).
 # On Linux (or inside Lima/WSL2): installs Aico, applies identity/users/Caddy/cloudflared
-# config from the bundle, pins the inviting hub's Ed25519 key, and prints the single-line
-# `aico-peer:...` pairing string to paste back into the invite page.
+# config from the bundle. A separate peer-hub bundle can also configure its inviting hub.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUNDLE=""
 EXISTING_VM=""
+STANDALONE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -26,6 +27,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || { echo "collab-join: --existing-vm requires a name" >&2; exit 2; }
       EXISTING_VM="$2"
       shift 2
+      ;;
+    --standalone)
+      STANDALONE=--standalone
+      shift
       ;;
     -h | --help)
       sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
@@ -45,7 +50,7 @@ done
 command -v node >/dev/null 2>&1 || { echo "collab-join: Node.js 22+ is required" >&2; exit 1; }
 
 # Keep parser errors from printing fragments of a malformed bundle.
-TARGET="$(node - "$BUNDLE" <<'NODE'
+TARGET="$(node - "$BUNDLE" "$STANDALONE" <<'NODE'
 let b
 try {
   b = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))
@@ -56,15 +61,20 @@ if (b?.schemaVersion !== 1 || typeof b.peerName !== 'string' || !/^collab-[a-z0-
     !Number.isInteger(b.identity?.runtime?.backend_port) || !b.users?.users?.some(u => u.role === 'owner' && u.email))
   throw new Error('Expected a Collab Aico join bundle')
 const hub = b.remoteHub
-const pair = hub?.name?.startsWith('collab-') && hub.publicKey && hub.fleetHostname
-if (pair && b.peerName.length > 32)
+const legacyPeer = hub?.name?.startsWith('collab-') && hub.publicKey && hub.fleetHostname
+const mode = process.argv[3] === '--standalone' ? 'standalone' :
+  b.fleetMode ?? (legacyPeer || b.cloudflare?.tunnelToken ? 'peer' : 'managed')
+if (!['standalone', 'managed', 'peer'].includes(mode)) throw new Error('Invalid Fleet setup mode')
+const pair = mode === 'peer' && legacyPeer
+if ((mode === 'managed' || pair) && b.peerName.length > 32)
   throw new Error('Choose a device name of up to 25 letters, digits or hyphens for Fleet pairing.')
+const tunnel = mode === 'peer' && (b.cloudflare?.tunnelToken || pair)
 const owner = b.users.users.find(u => u.role === 'owner').email.toLowerCase()
 const ownerHash = require('node:crypto').createHash('sha256').update(owner).digest('hex')
-console.log(b.peerName, b.identity.runtime.backend_port, b.cloudflare?.tunnelToken || pair ? 'tunnel' : 'local', pair ? 'peer' : 'standalone', ownerHash)
+console.log(b.peerName, b.identity.runtime.backend_port, tunnel ? 'tunnel' : 'local', mode, pair ? 'peer' : 'none', ownerHash)
 NODE
 )"
-read -r PEER_NAME PORT NETWORK PAIR OWNER_HASH <<< "$TARGET"
+read -r PEER_NAME PORT NETWORK FLEET_MODE PAIR OWNER_HASH <<< "$TARGET"
 
 # Check both direct Linux joins and resumed guests before changing anything in
 # them. Do not copy the private bundle or disclose its owner to a different VM.
@@ -97,6 +107,15 @@ finish_join() {
     identity="$("$@" fleet identity collaborator)"
     echo "==> Paste this pairing string into your invite page:"
     node -e 'console.log("aico-peer:" + Buffer.from(JSON.stringify({ ...JSON.parse(process.argv[1]), dial: true })).toString("base64url"))' "$identity"
+  elif [ "$FLEET_MODE" = managed ]; then
+    echo "==> Fleet enrollment pending for $PEER_NAME."
+    if [ "$(uname -s)" = Darwin ]; then
+      echo 'In signed-in Setup Assist, use Download Mac kit when your Fleet offer is ready.'
+    else
+      echo 'Use the managed Ubuntu guest enrollment procedure with the hub owner.'
+    fi
+  elif [ "$FLEET_MODE" = standalone ]; then
+    echo '==> Standalone Aico setup complete.'
   fi
 }
 
@@ -172,7 +191,7 @@ NODE
     fi
   ' bash "$PEER_NAME" "$check_owner" "$OWNER_HASH" "$EXISTING_VM"
   # Export this commit only. Never stream the working tree, Git history or local state.
-  git -C "$REPO" archive --format=tar "$SOURCE_SHA" -- . \
+  git -C "$REPO" -c tar.umask=0077 archive --format=tar "$SOURCE_SHA" -- . \
     ':(exclude)docs' ':(exclude)evidence' ':(exclude)native/lima-host' ':(exclude).env*' ':(exclude)**/.env*' \
     ':(exclude)*.pem' ':(exclude)*.key' ':(exclude)*.db' ':(exclude)*.sqlite*' \
     ':(exclude)*.age' ':(exclude)aico-join-*.json' \
@@ -189,8 +208,10 @@ NODE
     trap "rm -f -- \"\$bundle\"" EXIT
     cat > "$bundle"
     export AICO_INSTALL_SOURCE_SHA="$1" AICO_LIMA_JOIN=1
-    bash "$HOME/.local/lib/aico/releases/$1/scripts/collab-join.sh" --bundle "$bundle"
-  ' bash "$SOURCE_SHA" < "$BUNDLE"
+    args=(--bundle "$bundle")
+    if [ -n "$2" ]; then args+=("$2"); fi
+    bash "$HOME/.local/lib/aico/releases/$1/scripts/collab-join.sh" "${args[@]}"
+  ' bash "$SOURCE_SHA" "$STANDALONE" < "$BUNDLE"
   if [ -z "$EXISTING_VM" ]; then
     check_aico || {
       echo "collab-join: Ubuntu is ready but Mac port $PORT is not reaching Aico. Check port conflicts and Lima forwarding." >&2
@@ -223,10 +244,10 @@ mkdir -p ~/.config/aico ~/.config/systemd/user/aico-web.service.d ~/.local/state
 chmod 700 ~/.config/aico
 
 # Only isolated collaborator hubs with a public identity can join this fleet.
-REMOTE="$(node - "$BUNDLE" "$(hostname)" <<'NODE'
+REMOTE="$(node - "$BUNDLE" "$(hostname)" "$PAIR" <<'NODE'
 const bundle = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))
 const hub = bundle.remoteHub
-if (!hub?.name?.startsWith('collab-') || !hub.publicKey || !hub.fleetHostname) process.exit(0)
+if (process.argv[4] !== 'peer') process.exit(0)
 if (process.argv[3].toLowerCase().split('.')[0] !== bundle.peerName)
   throw new Error('The guest hostname must match the join bundle peerName')
 if (!/^collab-[a-z0-9][a-z0-9-]{0,24}$/.test(hub.name) || hub.name === bundle.peerName ||
@@ -280,8 +301,6 @@ const next = file + '.tmp-' + process.pid
 fs.writeFileSync(next, JSON.stringify(current, null, 2) + '\n', { mode: 0o644, flag: 'wx' })
 fs.renameSync(next, file)
 NODE
-else
-  echo "==> Fleet link off. Pairing requires an isolated collab-* hub with a public key and fleet hostname."
 fi
 
 # The guest phase runs for direct Ubuntu installs and for Lima. Set up
@@ -310,7 +329,7 @@ if [[ -d $REPO/team || ${AICO_LIMA_JOIN:-} == 1 ]]; then
 fi
 
 # Write identity.json, users.json, previews.caddy and the peer config without echoing secrets.
-node - "$BUNDLE" "$REMOTE_FLEET_HOST" "$REPO/team" <<'NODE'
+node - "$BUNDLE" "$REMOTE_FLEET_HOST" "$REPO/team" "$FLEET_MODE" <<'NODE'
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -325,6 +344,11 @@ const writeJson = (file, value) => {
   fs.renameSync(next, file)
 }
 
+const separatePeerHub = process.argv[5] === 'peer'
+if (!separatePeerHub) {
+  if (bundle.identity.hosts) delete bundle.identity.hosts.browser_frontend
+  delete bundle.identity.access
+}
 writeJson(path.join(home, '.config/aico/identity.json'), bundle.identity)
 const usersPath = path.join(home, '.config/aico/users.json')
 if (!fs.existsSync(usersPath)) writeJson(usersPath, bundle.users)
@@ -354,7 +378,7 @@ fs.writeFileSync(
 const tetherDropIn = path.join(home, '.config/systemd/user/tether@default.service.d')
 fs.mkdirSync(tetherDropIn, { recursive: true })
 const publicHost = bundle.identity.hosts?.browser_frontend
-const origin = bundle.cloudflare?.tunnelToken && /^[a-z0-9][a-z0-9.-]+$/.test(publicHost ?? '')
+const origin = separatePeerHub && bundle.cloudflare?.tunnelToken && /^[a-z0-9][a-z0-9.-]+$/.test(publicHost ?? '')
   ? 'Environment=TETHER_AICO_URL=https://' + publicHost
   : 'UnsetEnvironment=TETHER_AICO_URL'
 fs.writeFileSync(path.join(tetherDropIn, '10-collab.conf'), ['[Service]', ...browserEnv, origin, ''].join('\n'))
@@ -461,7 +485,7 @@ fi
 
 # Install Cloudflare Tunnel token if included in the bundle (never echoed).
 HAS_TOKEN="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.cloudflare?.tunnelToken ? "yes" : "no")' "$BUNDLE")"
-if [ "$HAS_TOKEN" = "yes" ] && command -v cloudflared >/dev/null 2>&1; then
+if [ "$FLEET_MODE" = peer ] && [ "$HAS_TOKEN" = "yes" ] && command -v cloudflared >/dev/null 2>&1; then
   sudo install -d -m 755 /etc/cloudflared
   node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(b.cloudflare.tunnelToken).trim())' "$BUNDLE" \
     | sudo install -m 600 /dev/stdin /etc/cloudflared/collab-token

@@ -366,7 +366,8 @@ function assignedDevice(row: CollabInviteRow) {
 function joinCommand(os: OnboardingOs, vmMode: OnboardingVmMode, deviceSlug: string) {
   const existing =
     os === 'macos' && vmMode === 'existing_vm' ? ` --existing-vm collab-${deviceSlug}` : ''
-  return `./scripts/collab-join.sh${existing} --bundle ~/Downloads/aico-join-${deviceSlug}.json`
+  const standalone = vmMode === 'direct' ? ' --standalone' : ''
+  return `./scripts/collab-join.sh${existing}${standalone} --bundle ~/Downloads/aico-join-${deviceSlug}.json`
 }
 
 /** Build a tailored, copy-paste-ready setup prompt for the collaborator's own coding agent. */
@@ -410,12 +411,34 @@ function buildAgentSetupPrompt(input: {
       : '- Ask me which project repos to clone into ~/workspaces/projects/'
 
   if (input.domainMode === 'host') {
+    const join = joinCommand(input.os, input.vmMode, input.deviceSlug)
+    const install =
+      input.vmMode === 'existing_vm'
+        ? `If Aico and Tether are already healthy in this VM, go straight to enrollment. Otherwise run ${join} from the checkout.`
+        : `Run ${join} from the checkout to install Aico.`
+    if (input.vmMode === 'direct')
+      return [
+        `Install standalone Aico for local work on this Linux host and use the shared workspace at ${input.hubUrl} in the browser.`,
+        vmPlan,
+        install,
+        'Use an isolated VM if you later choose to enable Fleet management.',
+      ].join('\n')
     return [
-      `Prepare "${peerName}" for the shared workspace at ${input.hubUrl}.`,
+      `Set up "${peerName}" as a managed Fleet guest for the shared workspace at ${input.hubUrl}.`,
       vmPlan,
       `Use the agreed Aico checkout ${input.os === 'macos' ? 'on the Mac, outside the VM' : 'inside Linux'}. Keep other VMs, sessions and credentials separate.`,
-      `Run ${joinCommand(input.os, input.vmMode, input.deviceSlug)} from the checkout to install Aico locally.`,
-      'Keep the guest on loopback. Use Setup Assist to verify the guest identity and connect it to the shared site. Do not create a separate site or copy personal logins.',
+      install,
+      'Use signed-in Setup Assist for the Fleet offer. Report Fleet enrollment pending until the offer is ready. Keep local Aico on loopback and keep personal logins inside the guest.',
+      ...(input.os === 'macos'
+        ? [
+            'When support says your Fleet ZIP is ready, click Download Mac kit. Extract the ZIP, read START-HERE.md, and run bash setup-assist-fleet.sh prepare on the Mac. Keep that terminal open and click Connect in the helper tab.',
+            'In local Aico, the guest owner reviews the exact manager and scope in Needs you. Wait for their explicit approval before running bash setup-assist-fleet.sh finish in a second terminal.',
+          ]
+        : [
+            'Use the managed Ubuntu guest enrollment procedure with the hub owner. Wait for the guest owner to approve the exact manager and scope in local Aico under Needs you.',
+          ]),
+      'The grant lets the named manager maintain the Ubuntu VM and use its shell, files, and signed-in tools as the guest user. The hub owner also verifies and approves the guest identity.',
+      `Verify the VM on the shared hub. Use New session → Runs on → ${peerName} to launch as the signed-in session owner and use Watch or Join when sharing a session.`,
       'Check these shared projects after enrollment.',
       projectLines,
     ].join('\n')
@@ -1820,6 +1843,11 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         deviceSlug,
         os: invite.enrolledOs || 'macos',
         vmMode: invite.enrolledVmMode || 'fresh_vm',
+        fleetMode: managed
+          ? invite.enrolledVmMode === 'direct'
+            ? 'standalone'
+            : 'managed'
+          : 'peer',
         domainMode: invite.domainMode,
         domain: invite.customDomain || defaultDomain,
         identity: {

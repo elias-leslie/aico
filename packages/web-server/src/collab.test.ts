@@ -262,6 +262,14 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(setup.agentPrompt).toContain('Lima')
     expect(setup.agentPrompt).toContain('on the Mac, outside the VM')
     expect(setup.agentPrompt).toContain('Setup Assist')
+    expect(setup.agentPrompt).toContain('managed Fleet guest')
+    expect(setup.agentPrompt).toContain('Fleet enrollment pending until the offer is ready')
+    expect(setup.agentPrompt).toContain('Download Mac kit')
+    expect(setup.agentPrompt).toContain('bash setup-assist-fleet.sh prepare')
+    expect(setup.agentPrompt).toContain(
+      'explicit approval before running bash setup-assist-fleet.sh finish',
+    )
+    expect(setup.agentPrompt).toContain('New session → Runs on → collab-nate-mbp')
     expect(setup.agentPrompt).toContain('SeeYouSunday')
     expect(setup.agentPrompt).not.toContain('collab-nate-mbp.summitflow.dev')
 
@@ -290,7 +298,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(bundle.peerName).toBe('collab-nate-mbp')
     expect(bundle.cloudflare).toEqual({})
     expect(bundle.remoteHub).toEqual({ url: 'https://collab-kasadis-gem.summitflow.dev' })
-    expect(bundle).toMatchObject({ identity: { hosts: {} } })
+    expect(bundle).toMatchObject({ fleetMode: 'managed', identity: { hosts: {} } })
     // Peer bundle writes explicit least-privilege collaborator permissions (never omitted/fail-open).
     const remoteOwnerEntry = bundle.users.users.find((u) => u.email === 'eliasleslie@gmail.com')
     expect(remoteOwnerEntry).toMatchObject({
@@ -465,6 +473,9 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(setup.agentPrompt).toContain('WSL2')
     expect(setup.agentPrompt).toContain('alexdev.org')
     expect(setup.agentPrompt).toContain('collab-join.sh')
+    const bundle = await req(`/api/invites/${invite.id}/bundle`)
+    expect(bundle.status).toBe(200)
+    expect(await bundle.json()).toMatchObject({ fleetMode: 'peer' })
   })
 
   it('enforces default-deny on unmarked /api/* routes, preview port bounds, and review change_key prefix', async () => {
@@ -698,11 +709,14 @@ describe('Collab invites, permissions & peer onboarding', () => {
     const command =
       './scripts/collab-join.sh --existing-vm collab-nate-box --bundle ~/Downloads/aico-join-nate-box.json'
     for (const response of [setupRes, await req(`/api/invites/${created.invite.id}`)]) {
-      expect(await response.json()).toMatchObject({
+      const setup = (await response.json()) as { agentPrompt: string }
+      expect(setup).toMatchObject({
         invite: { deviceSlug: 'nate-box' },
         manualCommand: command,
         agentPrompt: expect.stringContaining(command),
       })
+      expect(setup.agentPrompt).toContain('already healthy in this VM, go straight to enrollment')
+      expect(setup.agentPrompt).toContain('bash setup-assist-fleet.sh prepare')
     }
 
     // Enroll + approve, then attempting to re-enroll after paired returns 409.
