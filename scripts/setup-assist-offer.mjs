@@ -15,8 +15,8 @@ import {
   validProfile,
 } from './setup-assist-route.mjs'
 
-export function makeOffer(profile, token) {
-  validProfile(profile)
+export function makeOffer(profile, token, validate = validProfile) {
+  validate(profile)
   checkTunnel(token, profile.tunnel)
   const { publicKey, privateKey } = oneTimeKey()
   const offer = Buffer.from(JSON.stringify({ profile, publicKey })).toString('base64url')
@@ -58,10 +58,13 @@ export function makeOffer(profile, token) {
   return { approval, answer }
 }
 
-export function listen(folder, id, offer) {
+export function listen(folder, id, offer, purpose) {
   const dir = lstatSync(folder)
   check(dir.isDirectory() && dir.uid === process.getuid() && !(dir.mode & 0o077))
-  const path = join(folder, 'aico-' + id.replaceAll('-', '') + '.sock')
+  const path = join(
+    folder,
+    (purpose === 'fleet' ? 'aico-fleet-' : 'aico-') + id.replaceAll('-', '') + '.sock',
+  )
   const clients = new Set()
   const server = createServer({ allowHalfOpen: true }, (socket) => {
     clients.add(socket)

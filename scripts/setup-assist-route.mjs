@@ -93,10 +93,10 @@ export function exchangeKey(approval, privateKey, encoded) {
 export const proofBytes = (approval, recipient) =>
   Buffer.from(JSON.stringify([domain, approval, recipient]))
 
-export function claim(offer, approval, key) {
+export function claim(offer, approval, key, validate = validProfile) {
   check(digest(offer) === approval)
   const { profile, publicKey } = JSON.parse(Buffer.from(offer, 'base64url').toString())
-  validProfile(profile)
+  validate(profile)
   check(
     createPublicKey(key).export({ format: 'der', type: 'spki' }).toString('base64') ===
       profile.signer,
@@ -206,7 +206,7 @@ function root(args, input) {
 const service = (...args) => root(['/usr/bin/systemctl', '--no-ask-password', ...args])
 const web = () =>
   run('/usr/bin/systemctl', ['--user', '--no-ask-password', 'restart', 'aico-web.service'])
-function owned(path) {
+export function owned(path) {
   const meta = lstatSync(path)
   check(meta.isFile() && meta.uid === process.getuid() && !(meta.mode & 0o077))
   return readFileSync(path)
@@ -488,6 +488,19 @@ async function guestRequest(receive) {
   await install(p, path, original, next, response.open(sealed))
 }
 
+export async function relay(active, request) {
+  const r = await fetch('http://127.0.0.1:' + active.port + '/connector', {
+    method: 'POST',
+    redirect: 'error',
+    headers: { Authorization: 'Bearer ' + active.key, 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  if (r.status === 426 || r.status === 404)
+    console.error('Reload the signed-in Setup Assist page and reconnect the updated Mac helper.')
+  check(r.ok)
+  return r.json()
+}
+
 async function main() {
   const {
     values: { guest, approve, stop, resume },
@@ -501,23 +514,11 @@ async function main() {
   })
   check(guestName.test(guest) && [stop, resume, approve].filter(Boolean).length <= 1)
   let offer, active
-  const relay = async (request) => {
-    const r = await fetch('http://127.0.0.1:' + active.port + '/connector', {
-      method: 'POST',
-      redirect: 'error',
-      headers: { Authorization: 'Bearer ' + active.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    })
-    if (r.status === 426 || r.status === 404)
-      console.error('Reload the signed-in Setup Assist page and reconnect the updated Mac helper.')
-    check(r.ok)
-    return r.json()
-  }
   if (!stop && !resume) {
     const folder = process.env.AICO_SETUP_ASSIST_DIR ?? join(homedir(), '.aico-setup-assist')
     active = JSON.parse(owned(join(folder, 'active.json')))
     check(Number.isInteger(active.port) && active.key)
-    ;({ offer } = await relay({ stage: 'inspect', guest }))
+    ;({ offer } = await relay(active, { stage: 'inspect', guest }))
     const { profile: p } = JSON.parse(Buffer.from(offer, 'base64url').toString())
     validProfile(p)
     check(p.guest === guest && p.project === active.project)
@@ -590,7 +591,7 @@ async function main() {
             request.approval === digest(offer) &&
             request.guest === guest,
         )
-        const { sealed } = await relay(request)
+        const { sealed } = await relay(active, request)
         check(typeof sealed === 'string')
         child.stdin.write(JSON.stringify({ sealed }) + '\n')
       }
