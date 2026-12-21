@@ -154,6 +154,8 @@ export interface ReseedReport {
   historyLines: number
   /** History lines tmux holds for the pane (-1 when unreadable). */
   historySize: number
+  /** The screen's dimensions when a second capture will supply the history. */
+  historyGrid?: { cols: number; rows: number }
   /** Since the last input, or -1 when there was none. */
   sinceInputMs: number
 }
@@ -503,11 +505,16 @@ export class ControlTerminal implements TerminalLink {
         const seed = buildSeed(flags, mainBlock.lines, altBlock.error ? [] : altBlock.lines)
         const carried = seedHistoryLines(flags, mainBlock.lines)
         this.historyHidden = !!flags.alternate_on && flags.history_size > 0
-        this.goLive(seed + partial, carried, flags.history_size)
         // The screen is in: the history follows at once, unless tmux holds
         // none to show (or it is hidden under an alternate screen).
-        if (kind === 'screen' && flags.history_size > 0 && !flags.alternate_on)
-          this.read(false, 'history', 'seed')
+        const follows = kind === 'screen' && flags.history_size > 0 && !flags.alternate_on
+        this.goLive(
+          seed + partial,
+          carried,
+          flags.history_size,
+          follows ? { cols: flags.pane_width, rows: flags.pane_height } : undefined,
+        )
+        if (follows) this.read(false, 'history', 'seed')
       },
       resume.map((_, i) => i),
     )
@@ -529,7 +536,12 @@ export class ControlTerminal implements TerminalLink {
     }
   }
 
-  private goLive(seed: string, historyLines: number, historySize: number): void {
+  private goLive(
+    seed: string,
+    historyLines: number,
+    historySize: number,
+    historyGrid?: ReseedReport['historyGrid'],
+  ): void {
     if (this.phase === 'closed') return
     this.decoder = new TextDecoder('utf-8')
     this.flushOutput(true)
@@ -542,6 +554,7 @@ export class ControlTerminal implements TerminalLink {
       seedBytes: seed.length,
       historyLines,
       historySize,
+      ...(historyGrid ? { historyGrid } : {}),
       sinceInputMs: this.lastInputAt ? Date.now() - this.lastInputAt : -1,
     })
     this.phase = 'live'

@@ -182,10 +182,9 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     const [heldBy, setHeldBy] = useState<string | null>(null)
     const [holdsSize, setHoldsSize] = useState(false)
     const holdsSizeRef = useRef(false)
-    const [viewSize, setViewSize] = useState<{
-      cols: number
-      rows: number
-    } | null>(null)
+    const [holderSize, setHolderSize] = useState<ViewSize | null>(null)
+    const [historyGrid, setHistoryGrid] = useState<ViewSize | null>(null)
+    const viewSize = holderSize ?? historyGrid
     const lastReclaimRef = useRef(0)
     const reclaimRef = useRef<() => void>(() => {})
     // The owner's own other tab or window holds the size: the one they are
@@ -243,6 +242,11 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
           // A seed just came (the notice follows its data): it is laid out
           // at this view's size now.
           const term = terminalRef.current
+          // Fit the incoming scrollback to the first screen while the server
+          // looks up the holder. This neither claims nor requests a refresh.
+          // The confirmed size below still checks the actual layout at receipt.
+          if (frame.grid && !seedSizeRef.current && !heardHolderRef.current)
+            setHistoryGrid(frame.grid)
           if (term) seedSizeRef.current = { cols: term.cols, rows: term.rows }
           setHistory(frame)
           setLoadingEarlier(false)
@@ -259,6 +263,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
           enqueueWrite(data)
         },
         onSizeHolder: ({ here, viewer, size, sameBrowser }) => {
+          setHistoryGrid(null)
           const first = !heardHolderRef.current
           heardHolderRef.current = true
           holdsSizeRef.current = here
@@ -288,7 +293,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
           }
           setHoldsSize(here)
           setHeldBy(here ? null : sizeHolderName(viewer))
-          setViewSize(here ? null : size)
+          setHolderSize(here ? null : size)
         },
         onHostState: (frame) => {
           hostAwayRef.current = frame.state !== 'live'
@@ -492,7 +497,8 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // Claiming fits this view at once; the holder notice confirms it.
     const claimSize = useCallback(() => {
       if (inputBlocked() || isObserver) return
-      setViewSize(null)
+      setHistoryGrid(null)
+      setHolderSize(null)
       handleResize()
     }, [handleResize, inputBlocked, isObserver])
     reclaimRef.current = claimSize
@@ -500,8 +506,8 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     // Shown at another size than before: the visible screen is read again at
     // it (xterm reflowed the history itself), or the whole pane when the last
     // seed was laid out at this view's own size (see viewRefresh).
-    const viewCols = viewSize?.cols ?? 0
-    const viewRows = viewSize?.rows ?? 0
+    const viewCols = holderSize?.cols ?? 0
+    const viewRows = holderSize?.rows ?? 0
     // biome-ignore lint/correctness/useExhaustiveDependencies: refresh when the shown size changes
     useEffect(() => {
       const previous = shownSizeRef.current
@@ -582,6 +588,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       nativeImageSocket.current = null
       inputPeriod.current = {}
       setLoadingEarlier(false)
+      setHistoryGrid(null)
       heardHolderRef.current = false
       sameBrowserHolderRef.current = false
       holdsSizeRef.current = false

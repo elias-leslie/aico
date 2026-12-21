@@ -22,6 +22,7 @@ function flags(overrides: Partial<SeedFlags> = {}): SeedFlags {
   return {
     paneId: '%3',
     pane_height: 24,
+    pane_width: 80,
     alternate_on: 0,
     alternate_saved_x: 0,
     alternate_saved_y: 0,

@@ -342,6 +342,14 @@ describe('terminal history', () => {
       lines: 0,
       total: 3,
     })
+    const grid = { cols: 110, rows: 30 }
+    link.options.onReseed({ ...report('screen', 0, 900), historyGrid: grid })
+    await until(() => view.controls.filter((f) => 'history' in f).length === 3)
+    expect(view.controls.filter((f) => 'history' in f).at(-1)?.history).toEqual({
+      lines: 0,
+      total: 123,
+      grid,
+    })
   })
 
   it('a page that asks for nothing gets all the server carries', async () => {

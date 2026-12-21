@@ -270,6 +270,46 @@ describe('TerminalComponent', () => {
     expect(resizeHookOptions?.holdsSize).toBe(true)
   })
 
+  it.each([true, false])(
+    'prepares for history without claiming, with resize applied: %s',
+    (applied) => {
+      const send = vi.fn()
+      websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send }
+      render(<TerminalComponent sessionId="session-history" isVisible />)
+      const grid = { cols: 80, rows: 32 }
+      act(() =>
+        websocketState.options?.onHistory?.({ lines: 0, total: 4000, grid }),
+      )
+      expect(resizeHookOptions?.viewSize).toEqual(grid)
+      expect(resizeHandle).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+      if (applied) fakeTerminal.rows = grid.rows
+      act(() =>
+        websocketState.options?.onHistory?.({ lines: 4000, total: 4000 }),
+      )
+      act(() =>
+        websocketState.options?.onSizeHolder?.({
+          here: false,
+          viewer: null,
+          size: grid,
+          sameBrowser: false,
+        }),
+      )
+      expect(send).toHaveBeenCalledWith(
+        JSON.stringify({ __ctrl: true, refresh: applied ? 'screen' : true }),
+      )
+      act(() =>
+        websocketState.options?.onSizeHolder?.({
+          here: true,
+          viewer: null,
+          size: null,
+          sameBrowser: false,
+        }),
+      )
+      expect(resizeHookOptions?.viewSize).toBeNull()
+    },
+  )
+
   it('keeps the other grid and blocks input until the server confirms Join', async () => {
     const send = vi.fn()
     websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send }

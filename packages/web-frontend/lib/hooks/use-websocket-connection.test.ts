@@ -138,6 +138,29 @@ describe('dispatchControlMessage', () => {
     expect(onHistory).toHaveBeenCalledOnce()
   })
 
+  it('accepts only usable dimensions ahead of incoming scrollback', () => {
+    const onHistory = vi.fn()
+    const callbacks = { ...buildCallbacks(), onHistory }
+    for (const cols of [95, 0, '80']) {
+      dispatchControlMessage(
+        JSON.stringify({
+          __ctrl: true,
+          history: {
+            lines: 0,
+            total: 11,
+            grid: { cols, rows: 24 },
+          },
+        }),
+        callbacks,
+      )
+    }
+    expect(onHistory.mock.calls.map(([frame]) => frame.grid)).toEqual([
+      { cols: 95, rows: 24 },
+      undefined,
+      undefined,
+    ])
+  })
+
   it("reports a remote session's host state", () => {
     const onHostState = vi.fn()
     const callbacks = { ...buildCallbacks(), onHostState }

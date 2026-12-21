@@ -148,8 +148,14 @@ describe('ControlTerminal seed', () => {
     const reports: ReseedReport[] = []
     const { tmux, data } = link({ cols: 80, rows: 2 }, { onReseed: (r) => reports.push(r) })
     tmux.reply([])
-    tmux.reply([flagsLine({ pane_height: 2, history_size: 500 })], ['s1', 's2'], [], [])
+    tmux.reply(
+      [flagsLine({ pane_height: 2, pane_width: 96, history_size: 500 })],
+      ['s1', 's2'],
+      [],
+      [],
+    )
     await flush()
+    expect(reports[0].historyGrid).toEqual({ cols: 96, rows: 2 })
     expect(data).toHaveLength(1)
     expect(data[0].startsWith(`${ESC}cs1${ESC}[0m\r\ns2`)).toBe(true)
     expect(tmux.sent.at(-1)).toMatch(
@@ -162,6 +168,7 @@ describe('ControlTerminal seed', () => {
       ['attach', 'screen', 0, 500],
       ['history', 'seed', 2, 500],
     ])
+    expect(reports[1].historyGrid).toBeUndefined()
   })
 
   it('reads no history when tmux holds none, or when it hides under an alternate screen', async () => {

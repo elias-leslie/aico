@@ -866,6 +866,7 @@ export class TerminalHub {
               history: {
                 lines: report.historyLines,
                 total: Math.max(0, Math.min(report.historySize, this.deps.historyLines)),
+                ...(report.historyGrid ? { grid: report.historyGrid } : {}),
               },
             }),
           )

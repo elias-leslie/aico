@@ -49,6 +49,18 @@ export interface HostStateFrame {
 export interface HistoryFrame {
   lines: number
   total: number
+  grid?: { cols: number; rows: number }
+}
+
+function terminalGrid(value: unknown) {
+  const size = value as Record<string, unknown> | null | undefined
+  return size &&
+    Number.isSafeInteger(size.cols) &&
+    Number.isSafeInteger(size.rows) &&
+    (size.cols as number) > 0 &&
+    (size.rows as number) > 0
+    ? { cols: size.cols as number, rows: size.rows as number }
+    : null
 }
 
 /** Server-enforced watch/interactive mode for shared sessions (`access_mode`). */
@@ -397,7 +409,6 @@ export function dispatchControlMessage(
       typeof holder.here === 'boolean'
     ) {
       const viewer = holder.viewer as Record<string, unknown> | null | undefined
-      const size = holder.size as Record<string, unknown> | null | undefined
       callbacks.onSizeHolder?.({
         here: holder.here,
         viewer:
@@ -406,14 +417,7 @@ export function dispatchControlMessage(
           typeof viewer.device === 'string'
             ? { app: viewer.app, device: viewer.device }
             : null,
-        size:
-          size &&
-          Number.isSafeInteger(size.cols) &&
-          Number.isSafeInteger(size.rows) &&
-          (size.cols as number) > 0 &&
-          (size.rows as number) > 0
-            ? { cols: size.cols as number, rows: size.rows as number }
-            : null,
+        size: terminalGrid(holder.size),
         sameBrowser: holder.same_browser === true,
       })
       return true
@@ -426,9 +430,11 @@ export function dispatchControlMessage(
       Number.isSafeInteger(history.lines) &&
       Number.isSafeInteger(history.total)
     ) {
+      const grid = terminalGrid(history.grid)
       callbacks.onHistory?.({
         lines: history.lines as number,
         total: history.total as number,
+        ...(grid ? { grid } : {}),
       })
       return true
     }

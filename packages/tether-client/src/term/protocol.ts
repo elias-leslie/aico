@@ -18,6 +18,7 @@ export const SEED_FLAGS = [
   'pane_id',
   'pane_height',
   'alternate_on',
+  'pane_width',
   'alternate_saved_x',
   'alternate_saved_y',
   'cursor_x',
