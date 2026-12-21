@@ -16,6 +16,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { isLocalAddress } from '@aico/shared/project-environment'
 import { MAX_PROJECT_NAME } from '@aico/shared/project-name'
@@ -969,6 +970,7 @@ export class ProjectsService {
   private readonly git: Git
   private readonly now: () => number
   private readonly activity = new Map<string, { at: number; value: Promise<string | null> }>()
+  private activityTurn = Promise.resolve()
   private readonly roadmapLocks = new Map<string, Promise<unknown>>()
 
   constructor(private readonly deps: ProjectsDeps) {
@@ -980,7 +982,11 @@ export class ProjectsService {
     if (!root) return Promise.resolve(null)
     const cached = this.activity.get(root)
     if (cached && this.now() - cached.at < this.deps.activityMs) return cached.value
-    const value = this.git(root, ['log', '-1', '--format=%ct'])
+    // execFile starts the process synchronously. Yield to terminal sockets
+    // between launches, without waiting for the previous Git command to exit.
+    this.activityTurn = this.activityTurn.then(() => nextTurn())
+    const value = this.activityTurn
+      .then(() => this.git(root, ['log', '-1', '--format=%ct']))
       .then((out) => (out.trim() ? new Date(Number(out.trim()) * 1000).toISOString() : null))
       .catch(() => null)
     this.activity.set(root, { at: this.now(), value })
@@ -1148,6 +1154,7 @@ export class ProjectsService {
     const expectedOff = this.deps.places.expectedOffSnapshot?.()
     const settingsByProject = this.deps.store?.allProjectSettings()
     const sessionsPromise = this.listSessionsSafe()
+    const activity = projects.map((project) => this.lastActivity(project.root_path))
     const [agents, waiting] = await Promise.all([
       this.agents(user, sessionsPromise),
       this.waiting(
@@ -1157,7 +1164,7 @@ export class ProjectsService {
       ),
     ])
     const result = await Promise.all(
-      projects.map(async (project): Promise<OverviewRow> => {
+      projects.map(async (project, index): Promise<OverviewRow> => {
         const top =
           !project.retired_at && this.deps.plan?.enrolled(project.id)
             ? this.deps.plan.planTop(project.id, user)
@@ -1177,7 +1184,7 @@ export class ProjectsService {
             worst,
           })),
           agents: agents.get(project.id)?.length ?? 0,
-          lastActivity: await this.lastActivity(project.root_path),
+          lastActivity: await activity[index],
           billingEnabled: settings?.billing_enabled ?? false,
           ...(settings?.billing_enabled && (!user?.multiUser || user.role === 'owner')
             ? { billingRoundMin: settings.billing_round_min ?? DEFAULT_BILLING_ROUND_MIN }

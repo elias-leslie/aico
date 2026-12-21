@@ -472,6 +472,50 @@ describe('Places power', () => {
 // -- The service ----------------------------------------------------------------------------
 
 describe('ProjectsService', () => {
+  it('lets terminal I/O run between Git launches without waiting for earlier reads to finish', async () => {
+    const registry = new Registry(openTasksDb(':memory:'))
+    for (const id of ['one', 'two', 'three']) {
+      registry.register({ id, root: join(tmpdir(), 'activity-test', id), name: id })
+    }
+    const { p, status } = places(guests().source)
+    const starts: number[] = []
+    let turns = 0
+    let finish = () => {}
+    const first = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const service = new ProjectsService({
+      registry,
+      status,
+      places: p,
+      tether: { listSessions: async () => [] },
+      asks: { list: async () => [] },
+      git: async () => {
+        starts.push(turns)
+        setImmediate(() => {
+          turns++
+        })
+        if (starts.length === 1) await first
+        return String(T0 / 1000)
+      },
+      activityMs: 1000,
+      now: () => T0,
+    })
+    const results = Promise.all([service.overview(), service.overview()])
+    try {
+      await vi.waitFor(() => expect(starts).toHaveLength(3))
+      expect(starts).toEqual([0, 1, 2])
+    } finally {
+      finish()
+      await results
+      status.close()
+    }
+    for (const rows of await results) {
+      expect(rows).toHaveLength(3)
+      expect(rows.every((r) => r.lastActivity === new Date(T0).toISOString())).toBe(true)
+    }
+  })
+
   it('builds the overview from roadmap, status, sessions, asks and places', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'proj-'))
     writeFileSync(join(dir, 'ROADMAP.md'), '# One\nIt is one.\n## Now\n- Ship it (plan: a.md)\n')
