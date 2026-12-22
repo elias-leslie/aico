@@ -1,4 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -366,6 +375,83 @@ it('lets the owner’s local agent save a login without a read grant or Fleet tr
   expect(new LoginStore(env).value('records', owner).toString()).toBe(value)
   expect(log.join('')).not.toContain(value)
   expect(mocks.exec).not.toHaveBeenCalled()
+})
+
+it('saves a fresh public age recipient locally without revealing either key or changing access', async () => {
+  const env = environment(false)
+  const caller = {
+    role: 'agent',
+    machine: loginMachine(),
+    session: 'local',
+    personalOwnerAgent: true,
+  }
+  const path = join(env.HOME, 'recipient.txt')
+  const logs: string[] = []
+  const write = (message: string) => {
+    logs.push(message)
+  }
+  const io = { caller, localSession: () => true, out: write, err: write }
+  const args = ['recipient', 'recovery', '--to', path]
+  const identity = spawnSync('/usr/bin/age-keygen', [], { stdio: ['ignore', 'pipe', 'ignore'] })
+  expect(identity.status).toBe(0)
+  const store = new LoginStore(env)
+  store.deposit('recovery', Buffer.from(identity.stdout.toString().trim()), 'tool login', caller)
+  const expected = identity.stdout.toString().match(/public key: (age1[a-z0-9]+)/)?.[1]
+  const secret = identity.stdout
+    .toString()
+    .split('\n')
+    .find((s) => s.startsWith('AGE-SECRET-KEY-'))
+  if (!expected || !secret) throw new Error('Missing synthetic age fixture')
+  expect(await runLogins(args, env, { ...io, localSession: () => false })).toBe(1)
+  expect(await runLogins(['recipient', 'recovery', '--to', 'relative'], env, io)).toBe(1)
+  expect(await runLogins([...args, '--to', path], env, io)).toBe(1)
+  expect(await runLogins([...args, '--', 'another-program'], env, io)).toBe(1)
+  const worker = environment()
+  new LoginStore(worker).deposit('recovery', identity.stdout, 'tool login', caller)
+  expect(await runLogins(args, worker, io)).toBe(1)
+  expect(existsSync(path)).toBe(false)
+  expect(await runLogins(args, env, io)).toBe(0)
+  expect(readFileSync(path, 'utf8') === expected + '\n').toBe(true)
+  expect(lstatSync(path).mode & 0o777).toBe(0o600)
+  expect(await runLogins(args, env, io)).toBe(1)
+  expect(() => store.value('recovery', caller)).toThrow()
+  expect(store.show('recovery', owner)).toMatchObject({ roles: [], localOnly: true })
+  expect(store.audit(owner).filter((e) => e.action === 'age recipient')).toEqual([
+    expect.objectContaining({ name: 'recovery', actor: caller.session }),
+  ])
+  expect(store.snapshot('beta', true).entries).toEqual([])
+  const surfaced = logs.join('') + readFileSync(store.path, 'utf8')
+  expect(surfaced.includes(secret) || surfaced.includes(expected)).toBe(false)
+  expect(mocks.exec).not.toHaveBeenCalled()
+})
+
+it('rejects invalid age identities, exports through links and attempts to replace an existing file', async () => {
+  const env = environment(false)
+  const store = new LoginStore(env)
+  const log: string[] = []
+  const write = (s: string) => {
+    log.push(s)
+  }
+  const out = join(env.HOME, 'receiver')
+  const path = join(env.HOME, 'receiver.link')
+  const value = 'fixture-private-value'
+  store.deposit('recovery', Buffer.from(value), 'tool login', owner)
+  expect(
+    await runLogins(['recipient', 'recovery', '--to', out], env, {
+      caller: owner,
+      out: write,
+      err: write,
+    }),
+  ).toBe(1)
+  expect(log.join('')).not.toContain(value)
+  expect(existsSync(out)).toBe(false)
+  symlinkSync(out, path)
+  expect(() => store.writeRecipient('recovery', path, owner)).toThrow('symlinks')
+  expect(existsSync(out)).toBe(false)
+  writeFileSync(out, 'original')
+  expect(() => store.writeRecipient('recovery', out, owner)).toThrow('new file')
+  expect(readFileSync(out, 'utf8')).toBe('original')
+  expect(store.audit(owner).some((e) => e.action === 'age recipient')).toBe(false)
 })
 
 it('refuses agent writes from workers, unresolved or restricted sessions and unsafe options before accepting input', async () => {

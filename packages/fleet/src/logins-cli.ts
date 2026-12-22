@@ -62,6 +62,9 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   add NAME [--kind KIND]              save a new local login from a trusted issuer's stdout or hidden input.
                                       API key (default), password or tool login. No replacement, sharing
                                       or agent read access. Do not put values in commands or chat.
+  recipient NAME --to /absolute/new-file
+                                      save only the public age recipient of a local identity added
+                                      to Logins. Local owner or personal agent session. No secret access.
   set NAME [--kind KIND] [--notes TEXT] owner, hidden prompt; a tool's own grant, piped stdin. KIND: ${SETTABLE_KINDS}
   set NAME --account --username USER --login-url URL [--notes TEXT]
                                       account login (username, password, login page); the
@@ -617,12 +620,8 @@ async function showLogin({ rest, io, store, output }: LoginRun): Promise<number>
   return 0
 }
 
-// Keep the value entirely off Fleet RPC, even if a different peer normally handles writes.
-async function addLogin({ rest, env, io, store, output }: LoginRun): Promise<number> {
-  const name = loginName(rest[0])
-  const kind = one(flags(rest.slice(1), ['--kind']), '--kind') ?? 'API key'
-  if (kind !== 'API key' && kind !== 'password' && kind !== 'tool login')
-    throw new LoginError('Use API key, password or tool login for a new local login')
+// Neither deposits nor public recipients go through Fleet, even if another peer handles writes.
+function localOwner(io: LoginsIo, env: NodeJS.ProcessEnv) {
   const authority = loginPeers(env)
   const { caller } = io
   if (
@@ -635,7 +634,25 @@ async function addLogin({ rest, env, io, store, output }: LoginRun): Promise<num
         loginPolicy.restrictedRoles.includes(caller.role) ||
         !io.localSession?.(caller.session, env)))
   )
-    throw new LoginError('Add a login on your personal Aico hub from a local owner session.')
+    throw new LoginError('Use Logins on your personal Aico hub from a local owner session.')
+  return caller
+}
+
+async function saveRecipient({ rest, env, io, store, output }: LoginRun): Promise<number> {
+  const name = loginName(rest[0])
+  const path = one(flags(rest.slice(1), ['--to']), '--to')
+  if (!path || !isAbsolute(path)) throw new LoginError('Use --to with an absolute new file path')
+  store.local.writeRecipient(name, path, localOwner(io, env))
+  output({ name, saved: true })
+  return 0
+}
+
+async function addLogin({ rest, env, io, store, output }: LoginRun): Promise<number> {
+  const name = loginName(rest[0])
+  const kind = one(flags(rest.slice(1), ['--kind']), '--kind') ?? 'API key'
+  if (kind !== 'API key' && kind !== 'password' && kind !== 'tool login')
+    throw new LoginError('Use API key, password or tool login for a new local login')
+  const caller = localOwner(io, env)
   const value = Buffer.from(await io.input())
   try {
     store.local.deposit(name, value, kind, caller)
@@ -1082,6 +1099,7 @@ const COMMANDS = new Map<string, (run: LoginRun) => Promise<number>>([
   ['edit', editLogin],
   ['show', showLogin],
   ['add', addLogin],
+  ['recipient', saveRecipient],
   ['set', saveLogin],
   ['rotate', saveLogin],
   ['get', getLogin],

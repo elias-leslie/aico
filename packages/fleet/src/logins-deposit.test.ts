@@ -57,10 +57,24 @@ it('rejects unauthenticated, restricted, collaborator and remote callers', () =>
     { ...agent, machine: 'beta' },
     ...loginPolicy.restrictedRoles.map((role) => ({ ...agent, role })),
   ]
-  for (const caller of callers)
+  for (const caller of callers) {
     expect(() => store.deposit(name, value, 'password', caller)).toThrow()
+    expect(() => store.writeRecipient(name, join(home, 'recipient'), caller)).toThrow('local agent')
+  }
   expect(store.list()).toEqual([])
   expect(store.audit(owner)).toEqual([])
+})
+
+it('keeps the public age operation inside the local deposit and project scope', () => {
+  const dest = join(home, 'recipient')
+  store.deposit(name, value, 'tool login', agent)
+  store.setScope(name, owner, { projects: ['sample'] })
+  expect(() => store.writeRecipient(name, dest, agent)).toThrow('local age identity')
+  expect(() => store.writeRecipient(name, dest, { ...agent, project: 'sample' })).toThrow('derive')
+  store.setScope(name, owner, { localOnly: false })
+  expect(() => store.writeRecipient(name, dest, owner)).toThrow('local age identity')
+  store.deposit('other', value, 'API key', agent)
+  expect(() => store.writeRecipient('other', dest, owner)).toThrow('local age identity')
 })
 
 it('refuses reserved destinations, invalid kinds, oversized values and secrets in notes', () => {

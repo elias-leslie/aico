@@ -14,7 +14,7 @@ import {
   unlinkSync,
 } from 'node:fs'
 import { hostname } from 'node:os'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { syncDir } from '@aico/shared/durable-file'
 import policy from '../data/logins-policy.json' with { type: 'json' }
 import { machineName } from './identity'
@@ -706,6 +706,73 @@ export class LoginStore {
           ? 'In use'
           : 'Unused'
   }
+  private requireLocalOwner(caller: LoginCaller) {
+    if (
+      caller.machine !== this.node ||
+      caller.collaborator ||
+      (!caller.owner && (!caller.personalOwnerAgent || !caller.session || restrictedCaller(caller)))
+    )
+      throw new LoginError('This operation requires the owner or their local agent session')
+  }
+  /** Derive only the public recipient. Never give a caller the identity or a choice of program. */
+  writeRecipient(name: string, destination: string, caller: LoginCaller): void {
+    this.requireLocalOwner(caller)
+    loginName(name)
+    const dir = dirname(destination)
+    if (
+      !isAbsolute(destination) ||
+      resolve(destination) !== destination ||
+      realpathSync(dir) !== dir ||
+      dir === this.folder ||
+      dir.startsWith(this.folder + '/') ||
+      lstatSync(destination, { throwIfNoEntry: false })
+    )
+      throw new LoginError('Choose a new file outside the Logins folder without symlinks')
+    const stage = join(dir, `.recipient-${randomUUID()}`)
+    try {
+      this.change(
+        (index) => {
+          const entry = index.entries.find((candidate) => candidate.name === name)
+          if (
+            !entry?.localOnly ||
+            entry.file !== depositFile(name) ||
+            entry.replicaFrom ||
+            (entry.kind !== 'tool login' && entry.kind !== 'backup key') ||
+            entry.tool ||
+            entry.lab ||
+            entry.readerOnly ||
+            entry.verifierOnly ||
+            evaluateLoginScopeGaps(entry, caller).length
+          )
+            throw new LoginError('Use a local age identity added to Logins as a tool login')
+          const identity = privateFile(join(this.folder, entry.file))
+          try {
+            const result = spawnSync('/usr/bin/age-keygen', ['-y'], {
+              env: {},
+              input: identity,
+              stdio: ['pipe', 'pipe', 'ignore'],
+            })
+            if (
+              result.error ||
+              result.status !== 0 ||
+              !/^age1[ac-hj-np-z02-9]{58}\n$/.test(result.stdout.toString())
+            )
+              throw new LoginError('Could not derive a single public age recipient')
+            writePrivate(stage, result.stdout)
+            this.record(index, caller, 'age recipient', name)
+            entry.lastUsed = this.now()
+          } finally {
+            identity.fill(0)
+          }
+        },
+        () => true,
+        () => linkSync(stage, destination),
+      )
+    } finally {
+      if (existsSync(stage)) unlinkSync(stage)
+    }
+    syncDir(dir)
+  }
   /** Local, create-only handoff from an approved issuer. No caller-supplied grants or tool destinations. */
   deposit(
     name: string,
@@ -719,12 +786,7 @@ export class LoginStore {
     if (metadata && !reader) throw new LoginError('A combined approval needs a D1 reader')
     if (reader && (!caller.owner || !reader.d1 || reader.name !== name || kind === 'password'))
       throw new LoginError('Only the owner can bind a new D1 reader')
-    if (
-      caller.machine !== this.node ||
-      caller.collaborator ||
-      (!caller.owner && (!caller.personalOwnerAgent || !caller.session || restrictedCaller(caller)))
-    )
-      throw new LoginError('Saving a new login requires the owner or their local agent session')
+    this.requireLocalOwner(caller)
     loginName(name)
     if (
       name.startsWith('_') ||
