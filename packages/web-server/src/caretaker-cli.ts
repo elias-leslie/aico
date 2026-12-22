@@ -267,6 +267,7 @@ async function availableRoutes(
   role: string,
   project: string,
   run: Runner = io.run ?? ((argv) => runCommand(io, argv)),
+  route?: { tool: string; model: string },
 ): Promise<Map<string, Choice>> {
   const routed = await run([
     'st',
@@ -276,6 +277,7 @@ async function availableRoutes(
     role,
     '--project',
     project,
+    ...(route ? ['--tool', route.tool, '--model', route.model] : []),
     '--json',
   ])
   if (routed.code !== 0) throw new Error('Could not read the model policy')
@@ -310,6 +312,7 @@ async function availableRoutes(
       )
     )
       continue
+    if (route && (tool !== route.tool || row.model !== route.model)) continue
     choices.set(row.tool, {
       tool,
       model: row.model,
@@ -418,22 +421,32 @@ export async function wakeCaretakerFixAgent(
   if (!root)
     return { woken: false, reason: `project ${request.project} has no local root on this machine` }
 
-  let choices: Map<string, Choice>
-  try {
-    choices = await availableRoutes(io, request.workRole, request.project, run)
-  } catch {
-    return { woken: false, reason: 'Could not verify model routing and installed tools' }
-  }
-  const [picked] = repairChoices(
-    choices,
-    request.failedModels ?? (isModelRepair(request.row) ? [request.row.what] : []),
+  const policy = POLICY.fix_agent.project_repairs.find(
+    (entry) =>
+      entry.project === request.project &&
+      request.row.kind === 'job' &&
+      entry.jobs.some((job) => request.row.id === `jobs/${job}`),
   )
+  const failed = request.failedModels ?? (isModelRepair(request.row) ? [request.row.what] : [])
+  let picked: Choice | undefined
+  for (const route of policy?.routes ?? [undefined]) {
+    try {
+      const choices = await availableRoutes(io, request.workRole, request.project, run, route)
+      picked = repairChoices(choices, failed)[0]
+      if (picked) break
+    } catch {
+      if (!policy)
+        return { woken: false, reason: 'Could not verify model routing and installed tools' }
+    }
+  }
   if (!picked)
     return { woken: false, reason: 'No eligible repair tool with available subscription usage' }
   const { tool, model, effort } = picked
 
   if (!automaticAi(io.dataDir).repairs) return { woken: false, reason: 'Automatic repairs are off' }
-  const prompt = fixAgentPrompt(request)
+  const prompt = policy
+    ? `${policy.brief}\n${fixAgentPrompt({ ...request, logs: '' })}`
+    : fixAgentPrompt(request)
   const settle = beginModelActivity(io.dataDir, {
     source: 'repair-launch',
     provider: tool,

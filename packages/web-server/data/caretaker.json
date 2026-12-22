@@ -39,6 +39,30 @@
     "enabled": true,
     "tools": ["claude-code", "codex", "antigravity", "pi"],
     "routine_first": "antigravity",
+    "project_repairs": [
+      {
+        "project": "seeyousunday",
+        "jobs": [
+          "seeyousunday-coverage",
+          "seeyousunday-workspace",
+          "seeyousunday-workspaces",
+          "seeyousunday-private",
+          "seeyousunday-drive-proof",
+          "seeyousunday-disk-checkpoint",
+          "seeyousunday-git-recovery",
+          "seeyousunday-sites",
+          "seeyousunday-backup-receipts",
+          "seeyousunday-review-d1",
+          "seeyousunday-d1",
+          "seeyousunday-national-restore"
+        ],
+        "routes": [
+          { "tool": "agy", "model": "gemini-4-neon-xhigh" },
+          { "tool": "codex", "model": "gpt-6.3-astra" }
+        ],
+        "brief": "Read ops/backups.md. Compare current sources, ignored files, bindings, schema and releases with independent restore evidence. Fix safe coverage gaps within existing project access and test an isolated restore. Keep secrets and personal data out of output. Never prune, grant access, publish, spend or modify live data. Route owner decisions only to Elias."
+      }
+    ],
     "rows": ["deploy:*", "jobs/*", "*/aico-*", "*/notify-outbox", "*/service-*", "model-repair:*"],
     "never_rows": [
       "*/backup/*",

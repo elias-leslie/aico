@@ -515,3 +515,43 @@ it('rechecks the provider switch before contacting a second service in the same 
   expect(ask).toHaveBeenCalledTimes(1)
   expect(generate).not.toHaveBeenCalled()
 })
+
+it.each(['agy', 'codex'] as const)(
+  'uses an approved available recovery model on %s',
+  async (selected) => {
+    available(selected)
+    const project = 'seeyousunday'
+    const wake = {
+      ...baseReq,
+      project,
+      row: { ...baseReq.row, project, kind: 'job', id: 'jobs/seeyousunday-coverage' },
+    }
+    const launches: string[][] = []
+    const result = await wakeCaretakerFixAgent(
+      io,
+      wake,
+      async (argv) => {
+        if (argv[1] === 'models') {
+          const tool = argv[argv.indexOf('--tool') + 1]
+          const model = argv[argv.indexOf('--model') + 1]
+          return {
+            code: 0,
+            output: JSON.stringify({
+              rows: [choice(tool === 'agy' ? 'antigravity' : 'codex', model)],
+            }),
+          }
+        }
+        launches.push(argv)
+        return { code: 0, output: '{"hostIdentity":"synthetic"}' }
+      },
+      [{ id: project, root: '/tmp/seeyousunday' }],
+    )
+    expect(result).toMatchObject({
+      woken: true,
+      tool: selected,
+      model: selected === 'agy' ? 'gemini-4-neon-xhigh' : 'gpt-6.3-astra',
+    })
+    expect(launches[0]?.[4]).toContain('ops/backups.md')
+    expect(launches[0]?.[4]).not.toContain(baseReq.logs)
+  },
+)
