@@ -4622,7 +4622,7 @@ describe('Owner monthly billing', () => {
     const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
     const preview = async () => (await post('/invoices/preview', dates)).body
     let previousVersion: unknown
-    const submit = async () => {
+    const submit = async (status: 'sent' | 'unconfirmed' = 'sent') => {
       const view = await preview()
       const args = { ...dates, revision: view.revision }
       const draft = (await post('/mail-draft', { ...args, kind: 'request', action: 'open' })).body
@@ -4634,7 +4634,7 @@ describe('Owner monthly billing', () => {
           409,
         )
       previousVersion = draft.version
-      expect((await post('/requests', body)).body).toMatchObject({ status: 'sent' })
+      expect((await post('/requests', body)).body).toMatchObject({ status })
       expect((await post('/requests', body)).status).toBe(409)
       return send.mock.calls.at(-1)![1].message.split('id=')[1].split('\n')[0]
     }
@@ -4715,7 +4715,24 @@ describe('Owner monthly billing', () => {
       await tick(project, OWNER.email!)
       expect(asks.create).not.toHaveBeenCalled()
       // A manual refresh is available even with 23 hours left.
-      const first = await submit()
+      send.mockRejectedValueOnce(new Error('Delivery unknown'))
+      const first = await submit('unconfirmed')
+      const delivery = {
+        ...dates,
+        revision: (await preview()).revision,
+        id: first,
+        confirmed: true,
+      }
+      expect((await post('/refresh-delivery', delivery, NATE)).status).toBe(403)
+      expect((await post('/refresh-delivery', { ...delivery, confirmed: false })).status).toBe(422)
+      expect((await post('/refresh-delivery', { ...delivery, revision: 'stale' })).status).toBe(409)
+      expect((await post('/refresh-delivery', delivery)).body).toMatchObject({
+        id: first,
+        status: 'requested',
+        remainingMinutes: 1380,
+      })
+      expect((await post('/refresh-delivery', delivery)).status).toBe(409)
+      expect(send).toHaveBeenCalledTimes(1)
       expect((await preview()).invoice).toMatchObject({
         presentation: { update: { since: '2026-12-17', minutes: 0, work: [] } },
       })

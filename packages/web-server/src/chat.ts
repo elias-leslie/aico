@@ -26,6 +26,7 @@ type ChatActivityHook = (event: {
   cwd: string
   userEmail: string | null
   sessionId: string
+  submitted?: string
 }) => void
 const chatActivityHooks = new WeakMap<ChatSessions, ChatActivityHook>()
 
@@ -162,10 +163,11 @@ export function registerChatRoutes(
     handle(async () => {
       const body = objectBody(await ctx.body())
       const cwd = requiredString(body, 'cwd', { max: 4096 })
+      const submitted = message(body)
       const started = await chats.start({
         role: requiredString(body, 'role', { max: 100 }),
         cwd,
-        message: message(body),
+        message: submitted,
         attachments: chatAttachmentIds(body.attachments, captures),
         ...preferences(body),
         ...provenance(body),
@@ -175,6 +177,9 @@ export function registerChatRoutes(
         cwd,
         userEmail: ctx.user?.email ?? null,
         sessionId: started.id,
+        ...(started.startedBy === 'owner' && !started.testing && ctx.user?.role !== 'collaborator'
+          ? { submitted }
+          : {}),
       })
       return started
     }),
@@ -229,9 +234,10 @@ export function registerChatRoutes(
             throw new HttpError(403, 'This chat is not shared with you.')
         }
         const { model, effort } = preferences(body)
+        const submitted = message(body)
         const sent = chats.send(
           ctx.params.id,
-          message(body),
+          submitted,
           model,
           effort,
           chatAttachmentIds(body.attachments, captures),
@@ -246,6 +252,7 @@ export function registerChatRoutes(
           cwd: sent.cwd,
           userEmail: ctx.user?.email ?? null,
           sessionId: ctx.params.id,
+          ...(!allowed && sent.startedBy === 'owner' && !sent.testing ? { submitted } : {}),
         })
         return allowed ? sharedChatView(sent) : withQuestions(sent)
       }),

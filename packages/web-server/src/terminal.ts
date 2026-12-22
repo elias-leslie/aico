@@ -151,6 +151,8 @@ export interface TerminalDeps {
     userEmail: string | null
     kind: 'ws_input' | 'ws_visible' | 'attention'
     sessionId: string
+    /** Transient owner message for matching only. Never add this to activity metadata. */
+    submitted?: string
   }): void
   /** The most history lines a seed carries (and the page's scrollback holds). */
   historyLines: number
@@ -1081,13 +1083,18 @@ export class TerminalHub {
       }
       // Before the live-link check: what's dropped below is what most needs keeping.
       if (message.kind === 'data') {
-        for (const sent of line?.feed(message.text) ?? []) remember(sent, 'sent')
+        const lines = line?.feed(message.text) ?? []
+        for (const sent of lines) remember(sent, 'sent')
         if (!automated && message.text && !terminalReportsOnly(message.text)) {
+          const exact = lines.length === 1 && !lines[0].approx
           this.deps.onActivity?.({
             projectId: descriptor.projectId ?? null,
             userEmail: user?.email ?? null,
             kind: 'ws_input',
             sessionId,
+            ...(lines.length && !readOnly && user?.role !== 'collaborator'
+              ? { submitted: exact ? lines[0].text : '' }
+              : {}),
           })
         }
       } else if (typeof control?.paste === 'string' && control.paste) {

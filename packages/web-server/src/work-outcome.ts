@@ -1,7 +1,15 @@
+import type { Registry } from '@aico/tasks'
 import type { ActivityEventKind } from '@aico/time'
+import policy from '../data/invoice-work.json' with { type: 'json' }
 import { agreement } from './billing-cycle'
 import type { WebStore } from './db'
-import { fingerprint, type publicTextPolicy, validOutcome } from './invoice-work'
+import {
+  fingerprint,
+  mentions,
+  projectScope,
+  type publicTextPolicy,
+  validOutcome,
+} from './invoice-work'
 import { HttpError } from './tether'
 
 type Input = {
@@ -13,16 +21,42 @@ type Input = {
   source: string
   activity?: string
   until?: number
+  hint?: string
 }
 
-// The destination of a switch into untracked work stays in memory. Only a
-// positive attribution can put that input on a client clock. No transcript,
-// project name or foreign session link is copied to the beneficiary.
+// The source of cross-project work stays in memory. A hint can only open a
+// review. No transcript, source project or foreign session link is copied.
 export class WorkOutcomes {
   private readonly current = new Map<string, Input>()
   private readonly inputs = new Map<string, Input>()
 
-  constructor(private readonly store: WebStore) {}
+  constructor(
+    private readonly store: WebStore,
+    private readonly registry?: Pick<Registry, 'list'>,
+  ) {}
+
+  // A send can identify the beneficiary even if the working agent never files
+  // an outcome. Never inspect partial keystrokes or keep the submitted text.
+  private beneficiary(input: Input, submitted: string, previous?: string) {
+    const { source, userEmail, sessionId, at } = input
+    if (!this.registry || !source || !sessionId || !submitted.trim()) return
+    const { crossProject, excludeReport } = policy.journal
+    if (mentions(submitted, [...crossProject.skip, ...excludeReport])) return
+    const scope = projectScope(submitted)
+    const named = this.registry
+      .list()
+      .filter((p) => p.id !== source && mentions(scope, [p.id, p.name]))
+    if (named.length > 1) return
+    const project =
+      named[0]?.id ??
+      (previous && mentions(submitted, crossProject.followUp) ? previous : undefined)
+    if (!project || !this.store.billingEnabled(project)) return
+    const plan = agreement(this.store, project)
+    if (!plan || plan.owner !== userEmail || !(at >= plan.trackingFrom)) return
+    const creator = this.store.sessionOwner(sessionId, true)
+    if (creator && creator.email.toLowerCase() !== userEmail) return
+    return project
+  }
 
   switched(user: string, session: string | null | undefined, project: string) {
     const prior = this.current.get(user)
@@ -38,18 +72,39 @@ export class WorkOutcomes {
     this.store.recordTimeActivity({ projectId: '', userEmail, kind: 'clock_stop', at })
   }
 
-  observe(input: Input) {
+  observe(input: Input, submitted?: string) {
     const { userEmail, sessionId, at, kind } = input
     if (kind === 'git_commit' || kind === 'ws_visible') return
     const prior = this.current.get(userEmail)
     if (prior && at < prior.at) return
+    const sent = sessionId && (kind === 'ws_input' || kind === 'chat_send')
+    const previous = sent ? this.inputs.get(sessionId) : undefined
+    const hint =
+      previous?.userEmail === userEmail && previous.source === input.source
+        ? previous.hint
+        : undefined
+    if (sent && !input.project && submitted) {
+      input.hint = this.beneficiary(input, submitted, hint)
+      if (input.hint) {
+        input.project = input.hint
+        input.activity = this.store.recordTimeActivity({
+          projectId: input.project,
+          userEmail,
+          at,
+          kind,
+          metaJson: JSON.stringify({ beneficiaryHint: true }),
+        }).id
+      }
+    }
     if (prior) prior.until = at
     // On restart a clock may still be running from the preceding web process.
     if (!input.project && (prior ? prior.project : this.store.hasRunningClock(userEmail, at)))
       this.stop(userEmail, at)
     this.current.set(userEmail, input)
-    if (sessionId && (kind === 'ws_input' || kind === 'chat_send'))
-      this.inputs.set(sessionId, input)
+    // Typing stops the clock but an outcome still belongs to the preceding
+    // send. A new message (even an ambiguous edited line) replaces that send.
+    const typing = hint && kind === 'ws_input' && !input.project && submitted === undefined
+    if (sent && !typing) this.inputs.set(sessionId, input)
   }
 
   submit(
@@ -119,6 +174,7 @@ export class WorkOutcomes {
     })
     input.activity = activity
     input.project = project
+    if (input.source !== project && !uncertain) input.hint = project
     return { saved: true, duplicate: false }
   }
 }

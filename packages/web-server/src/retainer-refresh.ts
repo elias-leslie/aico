@@ -1,14 +1,14 @@
 import type { AskPort } from '@aico/notify'
 import type { InvoiceSnapshot } from '@aico/time'
-import { midnight } from './billing-cycle'
-import type { RequestRecord } from './billing-mail'
+import { midnight, ownerDay } from './billing-cycle'
+import { delivery, type RequestRecord } from './billing-mail'
 import { hours, money } from './billing-pdf'
 import type { WebStore } from './db'
 import { HttpError } from './tether'
 
 // The signed-in contact decides whether to proceed. Only the owner records cash.
 // Keep the receipt separate so a late mail/approval update cannot erase it.
-type Sent = RequestRecord & { at: number; status: string; project: string }
+type Sent = RequestRecord & { at: number; status: string; project: string; to: string }
 export type Refresh = {
   id: string
   cents: number
@@ -69,6 +69,68 @@ export function latestRefresh(store: WebStore, project: string): Refresh | undef
 }
 export function outstanding(r: Refresh | undefined) {
   return r?.status === 'requested' || r?.status === 'approved' || r?.status === 'unconfirmed'
+}
+
+// The owner verified the corrected update in Gmail. Keep the existing approval
+// link and receipt intact, and count only the work in that reviewed copy.
+export function confirmRefreshDelivery(
+  store: WebStore,
+  invoice: InvoiceSnapshot,
+  id: string,
+  at: number,
+): Refresh {
+  const project = invoice.project_id
+  const cycle = invoice.presentation?.cycle
+  const plan = invoice.retainer_summary
+  const key = refreshKey(project, id)
+  return store.syncHandle().transaction(() => {
+    const latest = latestRefresh(store, project)
+    const saved = JSON.parse(store.ownerBilling(key) ?? 'null') as Sent | null
+    if (
+      latest?.id !== id ||
+      latest.status !== 'unconfirmed' ||
+      saved?.project !== project ||
+      saved.request.id !== id ||
+      saved.status !== 'unconfirmed'
+    )
+      throw new HttpError(409, 'Check the latest refresh and its delivery status.')
+    const { request } = saved
+    const destination = delivery(store, project)
+    if (
+      !cycle?.refresh ||
+      !plan?.prepaid ||
+      saved.to !== destination.to ||
+      saved.approver !== destination.approver ||
+      saved.at > at ||
+      ownerDay(saved.at) < cycle.from ||
+      request.through !== cycle.to ||
+      request.rateCents !== plan.overage_rate_cents ||
+      request.includedMinutes !== plan.available_minutes ||
+      request.requestedCents !== cycle.refresh.cents ||
+      latest.cents !== cycle.refresh.cents ||
+      latest.minutes !== cycle.refresh.minutes
+    )
+      throw new HttpError(
+        409,
+        'The recipients or refresh terms changed. Check the original request.',
+      )
+    const { usedMinutes, remainingMinutes } = request
+    store.saveOwnerBilling(key, {
+      ...saved,
+      status: 'sent',
+      deliveryConfirmed: {
+        at,
+        previous: { usedMinutes, remainingMinutes, coverage: saved.coverage },
+      },
+      request: {
+        ...request,
+        usedMinutes: plan.used_minutes,
+        remainingMinutes: plan.remaining_minutes,
+      },
+      coverage: Object.fromEntries(invoice.line_items.map((line) => [line.entry_id, line.minutes])),
+    })
+    return { ...latest, status: 'requested', remainingMinutes: plan.remaining_minutes }
+  })
 }
 
 export function closedReceiptTime(invoice: InvoiceSnapshot, at: number): boolean {

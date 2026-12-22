@@ -15,7 +15,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { buildApi } from './api'
 import type { Ask, Asks } from './asks'
-import { chatStarter } from './chat'
+import { chatStarter, setChatActivityHook } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { WebStore } from './db'
 import { createWebServer } from './server'
@@ -453,12 +453,15 @@ describe('Aico chat routes', () => {
       expect(chatStarter({ startedBy })).toBeNull()
   })
   it('starts from role routing, stores two messages and pushes the session state and totals to Tether', async () => {
+    const sends: (string | undefined)[] = []
+    setChatActivityHook(chats, ({ submitted }) => sends.push(submitted))
     const id = await start()
     first.setResponses([fauxAssistantMessage('Second answer')])
     expect(
       (await call('POST', `/api/chat/${id}/send`, { message: 'Second question' })).status,
     ).toBe(200)
     await chats.settled(id)
+    expect(sends).toEqual(['First question', 'Second question'])
     const view = (await call('GET', `/api/chat/${id}`)).body
     expect(view.messages.map((m: { role: string }) => m.role)).toEqual([
       'user',
@@ -684,6 +687,8 @@ describe('Aico chat routes', () => {
     expect((await call('GET', `/api/sessions/${id}`)).body).toMatchObject({ seen_at: seen })
   })
   it('records agent test chat provenance and keeps it after End', async () => {
+    const sends: (string | undefined)[] = []
+    setChatActivityHook(chats, ({ submitted }) => sends.push(submitted))
     first.setResponses([fauxAssistantMessage('Test reply')])
     const { body, status } = await call('POST', '/api/chat', {
       role: 'implementation',
@@ -694,6 +699,7 @@ describe('Aico chat routes', () => {
     })
     expect(status).toBe(200)
     await chats.settled(body.id)
+    expect(sends).toEqual([undefined])
     expect(chats.summary(body.id)).toMatchObject({ startedBy: 'codex:test-session', testing: true })
     await call('DELETE', `/api/sessions/${body.id}`)
     expect(chats.summary(body.id)).toMatchObject({

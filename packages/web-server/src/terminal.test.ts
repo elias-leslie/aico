@@ -448,6 +448,22 @@ describe('what the owner sent to an agent session', () => {
     ])
   })
 
+  it('only offers complete, unambiguous human sends for beneficiary matching', async () => {
+    const sends: string[] = []
+    deps.onActivity = ({ submitted }) => {
+      if (submitted !== undefined) sends.push(submitted)
+    }
+    const { view, link } = await started('codex')
+    view.ws.send('Part')
+    view.ws.send(' two\r')
+    view.ws.send(ctrl({ paste: 'Pasted' }))
+    view.ws.send('\r')
+    view.ws.send('Edited\x1b[D\r')
+    view.ws.send('Multiple\rsubmissions\r')
+    await until(() => link.written.length === 5)
+    expect(sends).toEqual(['Part two', 'Pasted', '', ''])
+  })
+
   it('never records a shell session', async () => {
     const { view, link } = await started('shell')
     view.ws.send('hunter2\r')

@@ -75,9 +75,17 @@ const words = (text: string) =>
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim() +
   ' '
-const mentions = (text: string, terms: string[]) => {
+export const mentions = (text: string, terms: string[]) => {
   const normal = words(text)
   return terms.some((term) => term.trim() && normal.includes(words(term)))
+}
+
+// Tools can be named alongside the project receiving the work. Strip these
+// phrases only for attribution. Client copy still checks the original text.
+export function projectScope(text: string) {
+  let scope = words(text)
+  for (const phrase of policy.journal.toolPhrases) scope = scope.replaceAll(words(phrase), ' ')
+  return scope
 }
 
 // Prepare the vocabulary once per policy, keeping the same whole-word matching.
@@ -117,15 +125,11 @@ export function publicTextPolicy(
   const internal = matcher(policy.internalTerms)
   const technical = matcher(policy.journal.technicalTerms)
   const foreign = (text: string) => matchesClient(text) || matchesOther(text)
-  // "Manage [this project] in Aico" names the tool used for the change.
-  // Strip tool phrases for attribution only. Client copy still checks the original.
   const foreignCommit = (text: string) => {
     if (matchesClient(text)) return true
     if (!matchesOther(text)) return false
     if (!mentions(text, own ? [project, own.name] : [project])) return true
-    let scope = words(text)
-    for (const phrase of policy.journal.toolPhrases) scope = scope.replaceAll(words(phrase), ' ')
-    return matchesOther(scope)
+    return matchesOther(projectScope(text))
   }
   const safe = (text: string) =>
     Boolean(text.trim()) &&
@@ -344,7 +348,11 @@ export function reviewFor(
   const outcomes = activity.flatMap((event) => {
     if (!event.meta_json) return []
     try {
-      const rows = JSON.parse(event.meta_json)?.outcomes
+      const meta = JSON.parse(event.meta_json)
+      const rows = meta?.outcomes
+      // An owner mention can trigger review, never an invoice description.
+      // A confirmed outcome on the same input supersedes the hint.
+      if (meta?.beneficiaryHint === true && !rows?.length) uncertain = true
       if (!Array.isArray(rows)) return []
       outcomeCount += rows.length
       uncertain ||= rows.some((row) => row?.uncertain === true)

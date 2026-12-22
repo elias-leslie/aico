@@ -281,10 +281,10 @@ function serve(): void {
       readChatAttachments(ids, { store: notes, blobsDir, limits: config.captures }),
   })
   chatsRef = chats
-  setChatActivityHook(chats, ({ cwd, userEmail, sessionId }) => {
+  setChatActivityHook(chats, ({ cwd, userEmail, sessionId, submitted }) => {
     const projectId = timeRecorder.projectIdForPath(cwd)
     if (projectId) {
-      timeRecorder.record({ projectId, userEmail, kind: 'chat_send', sessionId })
+      timeRecorder.record({ projectId, userEmail, kind: 'chat_send', sessionId, submitted })
     }
   })
   const background = new Background({

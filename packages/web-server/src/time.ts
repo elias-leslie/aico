@@ -149,6 +149,7 @@ import {
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import {
   closedReceiptTime,
+  confirmRefreshDelivery,
   latestRefresh,
   outstanding,
   receiptNotice,
@@ -201,6 +202,8 @@ export interface TimeActivityInput {
   kind: ActivityEventKind
   at?: number
   sessionId?: string | null
+  /** Transient owner send. Never copied to the clock or the outcome. */
+  submitted?: string
   ref?: string | null
   meta?: Record<string, unknown>
 }
@@ -225,7 +228,7 @@ export class TimeActivityRecorder {
   private readonly now: () => number
 
   constructor(private readonly options: TimeActivityRecorderOptions) {
-    this.outcomes = new WorkOutcomes(options.store)
+    this.outcomes = new WorkOutcomes(options.store, options.registry)
     this.now = options.now ?? Date.now
     this.throttleMs = options.throttleMs ?? WS_THROTTLE_MS
   }
@@ -264,6 +267,10 @@ export class TimeActivityRecorder {
       if ((!projectId && !input.sessionId) || input.kind === 'ws_visible') return false
       const userEmail = this.resolveEmail(input.userEmail)
       const at = input.at ?? this.now()
+      const submitted =
+        input.submitted !== undefined && !this.options.store.billingEnabled(projectId)
+          ? input.submitted
+          : undefined
 
       let key: string | undefined
       if (input.kind === 'ws_input' || input.kind === 'attention') {
@@ -272,6 +279,7 @@ export class TimeActivityRecorder {
         if (
           prev !== undefined &&
           at - prev < this.throttleMs &&
+          submitted === undefined &&
           !this.outcomes.switched(userEmail, input.sessionId, projectId)
         ) {
           return false
@@ -292,15 +300,18 @@ export class TimeActivityRecorder {
             dedupeByRef: input.kind === 'git_commit',
           })
         : undefined
-      this.outcomes.observe({
-        userEmail,
-        at,
-        source: projectId,
-        project: tracked ? projectId : '',
-        sessionId: input.sessionId,
-        kind: input.kind,
-        activity: activity?.id,
-      })
+      this.outcomes.observe(
+        {
+          userEmail,
+          at,
+          source: projectId,
+          project: tracked ? projectId : '',
+          sessionId: input.sessionId,
+          kind: input.kind,
+          activity: activity?.id,
+        },
+        submitted,
+      )
       if (key) {
         this.lastRecorded.set(key, at)
         if (this.lastRecorded.size > 2000) {
@@ -4980,23 +4991,52 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     return sent
   }
 
+  async function reviewedRequest(
+    project: ReturnType<typeof requireBillingProject>,
+    body: Record<string, unknown>,
+    user: RequestUser | undefined,
+  ) {
+    const { result } = await prepareInvoiceInput(project, body, user, true)
+    if (
+      !result.ok ||
+      result.revision !== body.revision ||
+      result.workReview?.narrativePending ||
+      result.workReview?.pendingMinutes ||
+      result.workReview?.flaggedMinutes ||
+      result.blockingCount ||
+      result.behindPeers?.length
+    )
+      throw new HttpError(409, 'Refresh the work summary and check Activity before sending.')
+    return result
+  }
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/refresh-delivery',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const body = objectBody(await ctx.body())
+      if (body.confirmed !== true || body.monthly !== true)
+        throw new HttpError(422, 'Confirm the delivered work update first.')
+      const result = await reviewedRequest(project, body, ctx.user)
+      const plan = agreement(deps.store, project.id)
+      if (
+        plan?.mode !== 'replenishing' ||
+        result.invoice.presentation?.cycle?.from !== billingCycle(plan, ownerDay(now())).from
+      )
+        throw new HttpError(409, 'Check the current refresh period.')
+      return confirmRefreshDelivery(deps.store, result.invoice, requiredString(body, 'id'), now())
+    },
+    { ownerOnly: true },
+  )
+
   router.on(
     'POST',
     '/api/time/projects/:projectId/requests',
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
-      const { result } = await prepareInvoiceInput(project, body, ctx.user, true)
-      if (
-        !result.ok ||
-        result.revision !== body.revision ||
-        result.workReview?.narrativePending ||
-        result.workReview?.pendingMinutes ||
-        result.workReview?.flaggedMinutes ||
-        result.blockingCount ||
-        result.behindPeers?.length
-      )
-        throw new HttpError(409, 'Refresh the work summary and check Activity before sending.')
+      const result = await reviewedRequest(project, body, ctx.user)
       const status = await sendRequest(
         result.invoice,
         readyDraft(project.id, result.invoice, 'request', result.revision, body),
