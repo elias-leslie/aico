@@ -1363,10 +1363,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const dedicatedMember = () => {
       const directory = users()
       const email = directory.dedicatedHosts[peer]
-      if (!email || role !== 'worker' || !collabGuest.test(peer)) throw denied()
+      if (!email || (role !== 'worker' && role !== 'collaborator') || !collabGuest.test(peer))
+        throw denied()
       const user = dedicatedUser(directory, email)
       const team = room(id, user)
       if (!team.config) throw denied()
+      if (
+        role === 'collaborator' &&
+        !team.config.members.get(email.toLowerCase())?.guests?.includes(peer)
+      )
+        throw denied()
       return { user, team }
     }
     if (call.op === 'review-preview') {
@@ -1419,7 +1425,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw new HttpError(503, 'Review delivery unavailable.')
       }
     }
-    const reader = role === 'collaborator' ? ownerReader : dedicatedMember
+    const ownerGuest = role === 'collaborator' && !users().dedicatedHosts[peer]
+    const reader = ownerGuest ? ownerReader : dedicatedMember
     if (call.op === 'plan-list') return readPlan(id, reader().user)
     if (call.op === 'work-list' || call.op === 'work-check') {
       let { user } = reader()
@@ -1442,19 +1449,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const { user, team } = reader()
       if (call.op === 'threads') {
         const snapshot = remoteThreads(team, user).snapshot
-        return role === 'collaborator'
-          ? { ...snapshot, canSend: false, canAskAgent: false }
-          : snapshot
+        return ownerGuest ? { ...snapshot, canSend: false, canAskAgent: false } : snapshot
       }
       const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
       return readRoom({ params: { id }, user, query })
     }
     if (call.op === 'agent-plan' || call.op === 'agent-post' || call.op === 'agent-thread') {
-      if (
-        role === 'collaborator' &&
-        call.op === 'agent-plan' &&
-        objectBody(call.body).change === undefined
-      )
+      if (ownerGuest && call.op === 'agent-plan' && objectBody(call.body).change === undefined)
         return readPlan(id, ownerReader().user)
       if (!agents) throw denied()
       const body = objectBody(call.body)

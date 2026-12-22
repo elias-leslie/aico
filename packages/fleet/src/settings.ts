@@ -41,6 +41,8 @@ export interface FleetSettings {
    * guest names match fleet names. */
   proxmox?: boolean
   mode?: 'full' | 'worker'
+  /** Route a managed guest's Team tools to this Fleet manager instead of local records. */
+  teamHub?: string
   updatePins?: string
   controlSocket: string
   jobsSocket?: string
@@ -134,6 +136,11 @@ export function readSettings(env: NodeJS.ProcessEnv, controlSocket: string): Fle
     )
   if (value.proxmox !== undefined && typeof value.proxmox !== 'boolean')
     throw new Error('Fleet proxmox must be true or false')
+  if (
+    value.teamHub !== undefined &&
+    !value.peers.some((p) => p.name === value.teamHub && p.peerHub && p.wan)
+  )
+    throw new Error('Team hub must name a configured WAN peer hub')
   const peerRoot = join(
     env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`,
     'aico',

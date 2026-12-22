@@ -49,7 +49,8 @@ export function teamHub(settings: FleetSettings, pins: Pin[], now: number) {
         (grant.expiresAt === null || grant.expiresAt > now)
       )
     })
-    return managers.length === 1 ? managers[0].name : undefined
+    const manager = managers.length === 1 ? managers[0].name : undefined
+    return settings.teamHub === undefined || settings.teamHub === manager ? manager : undefined
   }
   // Worker configuration lists the primary before its standby. Never
   // redeliver a write to a second machine after an ambiguous response.
@@ -75,11 +76,13 @@ export function createGuestTeamClient(
   if (!initial || (!standby && initial.mode !== 'worker' && !collabGuest.test(initial.machine)))
     return
   const machine = initial.machine
-  // An outbound managed guest has no records identity of its own. Keep
+  // An inbound VM can also use its manager for Team. Independent signers
+  // stay local unless explicitly configured to use their hub. Keep
   // forwarding to its hub even during an outage, never use local owner state.
   const hosted =
     collabGuest.test(machine) &&
     (initial.mode === 'worker' ||
+      initial.teamHub !== undefined ||
       initial.peers.some(
         (p) => p.dial === true && p.peerHub && p.wan && !p.personal && p.databases?.length === 0,
       ))
@@ -88,7 +91,12 @@ export function createGuestTeamClient(
     async send(call) {
       try {
         const settings = readSettings(process.env, config.tetherSocket)
-        if (!settings || settings.machine !== machine || settings.mode !== initial.mode)
+        if (
+          !settings ||
+          settings.machine !== machine ||
+          settings.mode !== initial.mode ||
+          settings.teamHub !== initial.teamHub
+        )
           throw new Error()
         const hub = teamHub(settings, readPins(settings.allowlist), Date.now())
         if (!hub) throw new Error()

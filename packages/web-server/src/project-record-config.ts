@@ -16,6 +16,8 @@ interface Grant {
 }
 interface Member extends Grant {
   author: string
+  /** Dedicated managed VMs allowed to act through this hub, without their own signer. */
+  guests?: string[]
 }
 interface Device extends Grant {
   id: string
@@ -110,13 +112,28 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
   )
     throw invalid()
   const authors = new Set([owner])
+  const reserved = new Set(ownerGuest ? [ownerGuest] : [])
   for (const [email, raw] of Object.entries(objectBody(data.members))) {
     const entry = objectBody(raw)
     const author = requiredString(entry, 'author', { pattern: alias })
     if (!email.includes('@') || email !== email.toLowerCase() || authors.has(author))
       throw invalid()
     authors.add(author)
-    members.set(email, { ...grant(entry), author })
+    const guests = entry.guests
+    if (guests !== undefined) {
+      if (!Array.isArray(guests)) throw invalid()
+      for (const peer of guests) {
+        if (
+          typeof peer !== 'string' ||
+          !collabGuest.test(peer) ||
+          devices.has(peer) ||
+          reserved.has(peer)
+        )
+          throw invalid()
+        reserved.add(peer)
+      }
+    }
+    members.set(email, { ...grant(entry), author, ...(guests && { guests }) })
   }
   const github = data.githubCli === undefined ? undefined : objectBody(data.githubCli)
   if (

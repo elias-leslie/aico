@@ -18,6 +18,9 @@ it('uses a live grant for this particular independent guest, never its unrelated
     manage: { guest: machine, expiresAt: 25 },
   }
   expect(teamHub(settings, [grant], 24)).toBe('manager')
+  expect(teamHub({ ...settings, teamHub: 'manager' }, [grant], 24)).toBe('manager')
+  expect(teamHub({ ...settings, teamHub: 'alias' }, [grant], 24)).toBeUndefined()
+  expect(teamHub({ ...settings, teamHub: 'manager' }, [grant], 25)).toBeUndefined()
   const outbound = { ...settings, peers: settings.peers.map((p) => ({ ...p, dial: true })) }
   expect(teamHub(outbound, [grant], 24)).toBe('manager')
   expect(teamHub(outbound, [grant], 25)).toBeUndefined()

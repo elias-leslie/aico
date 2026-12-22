@@ -2250,11 +2250,19 @@ it('denies missing or replaced guest agent sessions without disclosing Tether de
   expect(guest.store.projectRecords('app:1234')).toEqual([])
 })
 
-it.each(['worker', 'collaborator'] as const)(
-  'binds %s agent Plan and Team to its own project editor, keeping an independent VM offline-capable',
-  async (role) => {
+it.each([
+  { role: 'worker', hosted: true },
+  { role: 'collaborator', hosted: false },
+  { role: 'collaborator', hosted: true },
+] as const)(
+  'binds $role agent Plan and Team to its own project editor (hosted=$hosted)',
+  async ({ role, hosted }) => {
     const { alpha, member, peer, remote, endpoint } = await teamAgentHub()
-    const hosted = role === 'worker'
+    if (hosted && role === 'collaborator') {
+      alpha.configure({
+        members: { [member.email]: { role: 'editor', author: 'ali', guests: [peer.name] } },
+      })
+    }
     const configure = (active: boolean) =>
       alpha.users.replace({
         users: [{ ...owner, email: owner.email! }, ...(active ? [member] : [])],
@@ -2379,6 +2387,16 @@ it.each(['worker', 'collaborator'] as const)(
       return
     }
     expect(request).not.toHaveBeenCalled()
+    if (role === 'collaborator') {
+      const roster = () => alpha.team.guestTeam(peer.name, role, { op: 'threads', project: 'app' })
+      expect(await roster()).toMatchObject({ me: 'ali', canSend: true })
+      alpha.configure()
+      await expect(roster()).rejects.toMatchObject({ status: 403 })
+      await write(403)
+      alpha.configure({
+        members: { [member.email]: { role: 'editor', author: 'ali', guests: [peer.name] } },
+      })
+    }
     configure(false)
     await guest.request(undefined, localOwner, 403, plan)
     await write(403)
