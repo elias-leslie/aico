@@ -82,9 +82,22 @@ function isWatched({ queryKey }: { queryKey: QueryKey }) {
 
 /** Refetch alone can reuse a stalled first request when there's no cached answer.
  * Abort our reachability reads first, keeping their last good data and all edits. */
-export async function retryServerReach(client: QueryClient) {
-  await client.cancelQueries({ type: 'active', predicate: isWatched })
-  await client.refetchQueries({ type: 'active' })
+export async function retryServerReach(
+  client: QueryClient,
+  source: 'manual' | 'wake' = 'manual',
+) {
+  if (
+    source === 'wake' &&
+    (!state.down || document.visibilityState !== 'visible')
+  )
+    return
+  const polls = { type: 'active' as const, predicate: isWatched }
+  await client.cancelQueries(polls)
+  // A wake only needs the hub reads. Share any request that the query
+  // client's own window-focus handler just started.
+  if (source === 'wake')
+    await client.refetchQueries(polls, { cancelRefetch: false })
+  else await client.refetchQueries({ type: 'active' })
 }
 
 /** Follow the watched polls in `client`; returns the stop function. */

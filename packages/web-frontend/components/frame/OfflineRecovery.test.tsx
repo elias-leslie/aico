@@ -5,7 +5,9 @@ import {
 } from '@tanstack/react-query'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { Providers } from '@/app/providers'
 import {
+  markFailed,
   resetServerReachForTest,
   watchServerReach,
 } from '@/lib/frame/server-reach'
@@ -87,6 +89,66 @@ it.each(['normal recovery', 'offline signal', 'stalled first read'])(
       page.unmount()
       stop()
       client.clear()
+    }
+  },
+)
+
+it.each(['window shown', 'app icon', 'window focused'])(
+  'recovers a stalled session list on %s without another click',
+  async (wake) => {
+    const setConsumer = vi.fn()
+    vi.stubGlobal('launchQueue', { setConsumer })
+    const network = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [{ id: 'cached' }] }))
+      .mockImplementationOnce(() => new Promise<Response>(() => {}))
+      .mockImplementation(async () =>
+        Response.json({ items: [{ id: 'cached' }, { id: 'new' }] }),
+      )
+    vi.stubGlobal('fetch', network)
+    const page = render(
+      <Providers>
+        <WindowWithSessions />
+      </Providers>,
+    )
+    try {
+      await screen.findByText('Sessions 1')
+      const launch = () =>
+        setConsumer.mock.calls[0][0]({ targetURL: location.origin + '/' })
+      act(() => {
+        launch()
+      })
+      expect(network).toHaveBeenCalledTimes(1)
+      act(() => markFailed())
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      })
+      expect(network).toHaveBeenCalledTimes(2)
+      const visibility = vi.spyOn(document, 'visibilityState', 'get')
+      if (wake === 'window shown') {
+        visibility.mockReturnValue('hidden')
+        act(() => {
+          document.dispatchEvent(
+            new Event('visibilitychange', { bubbles: true }),
+          )
+        })
+        expect(network).toHaveBeenCalledTimes(2)
+        visibility.mockReturnValue('visible')
+      }
+      await act(async () => {
+        if (wake === 'window shown')
+          document.dispatchEvent(
+            new Event('visibilitychange', { bubbles: true }),
+          )
+        else if (wake === 'app icon') launch()
+        else window.dispatchEvent(new Event('focus'))
+      })
+      expect(network).toHaveBeenCalledTimes(3)
+      expect(network.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+      await screen.findByText('Sessions 2')
+      expect(screen.queryByTestId('offline-strip')).toBeNull()
+    } finally {
+      page.unmount()
     }
   },
 )
