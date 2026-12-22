@@ -661,6 +661,7 @@ describe('Reviewing project time', () => {
     expect(progress).toHaveAttribute('max', '2880')
     expect(screen.getByText('Payment received')).toBeVisible()
     expect(screen.getByText(/23h 00m remaining/)).toBeVisible()
+    expect(screen.getByText(/Approved limits/)).toBeVisible()
     expect(button('Preview statement')).toBeVisible()
     expect(screen.queryByText('Record payment')).toBeNull()
     fireEvent.click(button('Statements'))
@@ -673,7 +674,7 @@ describe('Reviewing project time', () => {
       screen.getByLabelText('Hours left when Aico prepares the draft'),
     ).toHaveValue(2)
     fireEvent.click(button('Overview'))
-    fireEvent.click(button('Request refresh'))
+    fireEvent.click(button('Review refresh'))
     expect(
       await screen.findByRole('link', { name: 'Preview approval page' }),
     ).toHaveAttribute('href', '/approve-hours?project=orchard&id=test-300000')
@@ -717,7 +718,7 @@ describe('Reviewing project time', () => {
       await screen.findByRole('progressbar')
       expect(document.getElementById('billing-refresh')).toHaveFocus()
       expect(balanceMounted).toBe(true)
-      expect(screen.queryByText('Request refresh')).toBeNull()
+      expect(screen.queryByText('Review refresh')).toBeNull()
       fireEvent.click(button('Record payment'))
       expect(writes).not.toHaveBeenCalled()
       fireEvent.click(button('Cancel'))

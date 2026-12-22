@@ -94,7 +94,7 @@ export function ClientApprovals({
   return (
     <details className={css.panel} open={needsApproval || undefined}>
       <summary>
-        {isReplenishing(cycle) ? 'Additional charges' : 'Client approvals'} ·{' '}
+        {isReplenishing(cycle) ? 'Approved limits' : 'Client approvals'} ·{' '}
         {money(limit)} extra labor
         {approval.scope === 'monthly' ? ' monthly' : ''} · {money(expenses)}{' '}
         expenses
@@ -150,7 +150,7 @@ export function ClientApprovals({
             </select>
           </label>
           <label>
-            Expenses this period ($)
+            Expense limit this period ($)
             <input
               name="expenses"
               required

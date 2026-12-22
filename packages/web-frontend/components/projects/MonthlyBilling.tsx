@@ -908,7 +908,7 @@ export function MonthlyBilling({
           disabled={!ready?.revision || resolving}
           onClick={() => setEditor('request')}
         >
-          {replenishing ? 'Request refresh' : 'Request more hours'}
+          {replenishing ? 'Review refresh' : 'Request more hours'}
         </button>
         {(replenishing || !hasExtraApproval(cycle)) &&
           !requestDelivery &&
@@ -916,7 +916,7 @@ export function MonthlyBilling({
             <span>
               {plan.remaining_minutes <= mail.overage.remainingMinutes
                 ? 'The retainer is at the request threshold.'
-                : 'Aico will prepare the draft at ' +
+                : 'Aico prepares a draft at ' +
                   formatHoursDecimal(mail.overage.remainingMinutes) +
                   ' remaining.'}
             </span>
