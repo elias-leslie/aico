@@ -84,6 +84,8 @@ const entry: TimeEntryView = {
 type Presentation = NonNullable<InvoiceSnapshot['presentation']>
 interface Preview {
   gift?: NonNullable<InvoiceSnapshot['retainer_summary']>['gift']
+  minutes?: number
+  issuedBreakdown?: InvoiceSnapshot['workBreakdown']
   outcomes?: Presentation['outcomes']
   update?: Presentation['update']
   narrative?: Presentation['narrative']
@@ -192,8 +194,13 @@ function setup(
   })
   vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
     const { pathname, searchParams } = new URL(url, 'https://example.com')
-    if (pathname.endsWith('/invoices/preview') && cycle)
-      return Response.json({
+    const issued =
+      !options?.body &&
+      pathname.endsWith('/invoices') &&
+      preview?.issuedBreakdown
+    if ((pathname.endsWith('/invoices/preview') || issued) && cycle) {
+      const worked = preview?.minutes ?? 60
+      const result = {
         ok: true,
         revision,
         blockingCount: 0,
@@ -217,7 +224,7 @@ function setup(
               },
             ],
           },
-          total_minutes: 60,
+          total_minutes: worked,
           retainer_cents: cycle.mode === 'replenishing' ? 0 : 300000,
           expenses_cents: 40000,
           retainer_summary: {
@@ -229,17 +236,27 @@ function setup(
                 paid_cents: 600000,
                 received_cents: 300000,
               },
-              used_minutes: 60,
+              used_minutes: worked,
               included_minutes: 1440,
             }),
             available_minutes: 1440,
-            remaining_minutes: 1380 + (preview?.gift?.minutes ?? 0),
+            remaining_minutes: 1440 - worked + (preview?.gift?.minutes ?? 0),
             overage_minutes: 0,
             overage_rate_cents: 12500,
             overage_cents: 0,
           },
         },
-      })
+      }
+      return Response.json(
+        issued
+          ? {
+              invoices: [
+                { ...result.invoice, id: 'issued', workBreakdown: issued },
+              ],
+            }
+          : result,
+      )
+    }
     if (options?.body) return writes(pathname, JSON.parse(String(options.body)))
     if (pathname.endsWith('/invoices')) return Response.json({ invoices: [] })
     if (pathname !== '/api/time/projects/orchard')
@@ -278,6 +295,7 @@ function setupCycle(
   options: {
     mode?: BillingCycle['mode']
     refresh?: BillingCycle['refresh']
+    gift?: BillingCycle['gift']
     workReview?: InvoiceWorkReview
     preview?: Preview
     entries?: TimeEntryView[]
@@ -286,13 +304,14 @@ function setupCycle(
   } = {},
 ) {
   const first = '2027-12-12'
-  const { mode, refresh, ...changes } = options
+  const { mode, refresh, gift, ...changes } = options
   return setup({
     owner_today: '2028-01-01',
     ...changes,
     cycle: {
       mode,
       refresh,
+      gift,
       from: first,
       first,
       to: '2028-01-11',
@@ -398,6 +417,144 @@ describe('Reviewing project time', () => {
     fireEvent.click(button('This period'))
     expect(screen.getByText('Tested card payments.')).toBeVisible()
     expect(writes).not.toHaveBeenCalled()
+  })
+  it('keeps evidence private on an issued statement with merged outcomes and a partial update', async () => {
+    const outcome = {
+      title: 'Directory launch',
+      description: 'Launched the directory.',
+      minutes: 60,
+    }
+    const { writes } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        preview: {
+          issuedBreakdown: [
+            {
+              id: entry.id,
+              title: outcome.title,
+              minutes: 60,
+              recentMinutes: 15,
+              pending: false,
+            },
+          ],
+          outcomes: [outcome],
+          update: {
+            since: '2027-12-25',
+            minutes: 15,
+            work: [{ ...outcome, minutes: 15 }],
+          },
+        },
+      },
+    )
+    expect(await screen.findByText('Statement issued')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Gift time' })).toBeNull()
+    fireEvent.click(screen.getByText(outcome.title))
+    fireEvent.click(screen.getByText(/· 1h$/))
+    expect(screen.getByText('Private supporting fact')).toBeVisible()
+    expect(screen.getByText('Total worked')).toBeVisible()
+    fireEvent.click(button('Since last update'))
+    expect(
+      screen.getByText('Work since last update').parentElement,
+    ).toHaveTextContent('15m')
+    expect(screen.queryByText('Total worked')).toBeNull()
+    fireEvent.click(button('View statement'))
+    const client = screen.getByRole('article')
+    expect(client).toHaveTextContent('Launched the directory.')
+    expect(client).not.toHaveTextContent(
+      /Private supporting fact|Keep this note private|15m/,
+    )
+    expect(writes).not.toHaveBeenCalled()
+  })
+  it('shows the chosen gift beside the applied time after work decreases', async () => {
+    const { writes } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        gift: { minutes: 120, label: 'Thanks' },
+        preview: {
+          minutes: 45,
+          gift: {
+            minutes: 45,
+            label: 'Thanks',
+            value_cents: 9375,
+            before_overage_minutes: 0,
+          },
+        },
+      },
+    )
+    expect(
+      await screen.findByText('Thanks · 45m of 2h applied · $93.75'),
+    ).toBeVisible()
+    expect(
+      screen.getByText(/remaining 1h 15m will cover any new work/),
+    ).toBeVisible()
+    fireEvent.click(button('Edit gift'))
+    expect(screen.getByText('24h → 24h')).toBeVisible()
+    expect(button('Save gift')).toBeDisabled()
+    fireEvent.click(button('Remove 75 minutes'))
+    fireEvent.click(button('Save gift'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/gift',
+      {
+        revision: 'draft',
+        range_start: '2027-12-12',
+        minutes: 45,
+        label: 'Thanks',
+      },
+    )
+  })
+  it('allows removing the full gift when no time remains on the draft', async () => {
+    const { writes } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        gift: { minutes: 90, label: 'Thank you' },
+        preview: { minutes: 0 },
+      },
+    )
+    expect(
+      await screen.findByText('Thank you · 0h of 1h 30m applied · $0.00'),
+    ).toBeVisible()
+    fireEvent.click(button('Edit gift'))
+    expect(button('Save gift')).toBeDisabled()
+    fireEvent.click(button('Clear'))
+    fireEvent.click(button('Remove gift'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/gift',
+      {
+        revision: 'draft',
+        range_start: '2027-12-12',
+        minutes: 0,
+        label: '',
+      },
+    )
+  })
+  it('moves a gift saved under an earlier rounding rule to a valid step', async () => {
+    const gift = { minutes: 25, label: 'Welcome' }
+    const { writes } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        gift,
+        preview: {
+          gift: { ...gift, value_cents: 5208, before_overage_minutes: 0 },
+        },
+      },
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit gift' }))
+    expect(button('Save gift')).toBeDisabled()
+    fireEvent.click(button('Add 5 minutes'))
+    fireEvent.click(button('Save gift'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/gift',
+      {
+        revision: 'draft',
+        range_start: '2027-12-12',
+        minutes: 30,
+        label: 'Welcome',
+      },
+    )
   })
   it('saves one gift against the reviewed period in billing increments', async () => {
     const { writes } = setupCycle({}, { mode: 'replenishing' })

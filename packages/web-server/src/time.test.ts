@@ -3849,6 +3849,9 @@ describe('Owner monthly billing', () => {
         (await invoke(router, 'POST', base + '/gift', { body: gift, user: NATE })).status,
       ).toBe(403)
       expect((await post('/gift', gift)).status).toBe(200)
+      expect(await get(base + '?cycle=-1')).toMatchObject({
+        cycle: { gift: { minutes: 45, label: 'Holiday gift' } },
+      })
       expect((await post('/gift', gift)).status).toBe(409)
       const changed = (await post('/invoices/preview', first)).body
       expect(changed.invoice).toMatchObject({
@@ -3882,6 +3885,9 @@ describe('Owner monthly billing', () => {
       })
       const issue = () => post('/invoices', { ...first, revision: draft.revision })
       expect((await issue()).body).toMatchObject({ invoice: { total_cents: 0 } })
+      expect(await get(base + '/invoices')).toMatchObject({
+        invoices: [{ workBreakdown: [{ minutes: 60 }, { minutes: 60 }] }],
+      })
       expect((await post('/gift', gift)).status).toBe(409)
       expect((await issue()).status).toBe(409)
       await verify()
@@ -3892,6 +3898,80 @@ describe('Owner monthly billing', () => {
         totals: { received_cents: 300000 },
         invoices: [],
       })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('reserves earlier expense advances through each statement cutoff and carries only unspent funds', async () => {
+    const now = () => Date.parse('2027-01-18T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const project = 'seeyousunday'
+    const post = (path: string, body: Record<string, unknown>) =>
+      invoke(router, 'POST', base + path, { body, user: OWNER })
+    const first = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const second = { range_start: '2027-01-12', range_end: '2027-02-11', monthly: true }
+    try {
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingClient: 'Client',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingRoundMin: 15,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+      })
+      await post('/agreement', {
+        first: first.range_start,
+        mode: 'replenishing',
+        dueDays: 14,
+        openingPaid: 300000,
+        expenseLimit: 40000,
+      })
+      for (const [day, cost, paid] of [
+        ['2026-12-15', 39999, 40000],
+        ['2027-01-14', 3500, 1000],
+      ] as const) {
+        await post('/expenses', { incurred_on: day, amount_cents: cost, description: 'Hosting' })
+        store.saveOwnerBilling('expense-receipt:' + project + ':' + day, {
+          id: day,
+          project_id: project,
+          amount_cents: paid,
+          received_on: day,
+        })
+      }
+      const verify = async () =>
+        expect((await post('/invoices/preview', second)).body).toMatchObject({
+          invoice: {
+            expense_credit_cents: 1001,
+            total_cents: 2499,
+            presentation: {
+              cycle: {
+                expenseCreditBefore: 1,
+                expensePayments: [{ date: '2027-01-14', cents: 1000 }],
+              },
+            },
+          },
+        })
+      await verify()
+      const draft = (await post('/invoices/preview', first)).body
+      expect(draft).toMatchObject({
+        invoice: {
+          expense_credit_cents: 39999,
+          total_cents: 0,
+          presentation: { cycle: { expensePayments: [{ date: '2026-12-15', cents: 40000 }] } },
+        },
+      })
+      expect((await post('/invoices', { ...first, revision: draft.revision })).status).toBe(200)
+      await verify()
     } finally {
       store.close()
     }

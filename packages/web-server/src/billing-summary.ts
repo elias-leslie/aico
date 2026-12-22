@@ -4,18 +4,19 @@ import { effectiveMinutes, type InvoicePresentation } from '@aico/time'
 import { inAutomaticBilling } from './automatic-ai'
 import { runBillingBatch } from './billing-attempt'
 import { ownerDay } from './billing-cycle'
+import type { RequestRecord } from './billing-mail'
 import { billingPrompt } from './billing-prompt'
 import type { TimeEntryRow, WebStore } from './db'
 import { billingResponse, fingerprint, type publicTextPolicy, validWording } from './invoice-work'
 import type { monthlyReview } from './monthly-review'
+import { paymentKey } from './retainer-refresh'
 
 type Review = ReturnType<typeof monthlyReview>
 type Rules = ReturnType<typeof publicTextPolicy>
-type SentUpdate = {
+type SentUpdate = Partial<RequestRecord> & {
   at: number
   project: string
   status: string
-  coverage?: Record<string, number>
 }
 type Section = { title: string; description: string; recent: string; sources: number[] }
 
@@ -23,8 +24,38 @@ function lastUpdate(store: WebStore, project: string, start: number, end: number
   return store
     .listOwnerBilling('sent:' + project + ':refresh')
     .map(({ data }) => JSON.parse(data) as SentUpdate)
-    .filter((s) => s.project === project && s.status === 'sent' && s.at >= start && s.at <= end)
-    .sort((a, b) => b.at - a.at)[0]
+    .filter((s) => s.project === project && s.at >= start && s.at <= end)
+    .sort((a, b) => b.at - a.at)
+    .find(({ status, request }) => {
+      // A lost send response may have been followed by a client decision
+      // (including a decline) or a confirmed payment for this exact request.
+      if (status === 'sent' || request?.decision) return true
+      if (!request?.id) return false
+      return !!JSON.parse(store.ownerBilling(paymentKey(project, request.id)) ?? 'null')?.paidAt
+    })
+}
+
+function legacyCoverage(sent: SentUpdate, entries: readonly TimeEntryRow[], review: Review) {
+  // Older updates stored only a total. Cover completed work first, then
+  // any known part of an ongoing entry. Later postings were never included.
+  let remaining = sent.request?.usedMinutes
+  const coverage: Record<string, number> = {}
+  const prior = entries
+    .filter(
+      (e) =>
+        review.work[e.id] &&
+        Date.parse(e.started_at) <= sent.at &&
+        Date.parse(e.created_at) <= sent.at,
+    )
+    .sort((a, b) => Date.parse(a.ended_at) - Date.parse(b.ended_at) || a.id.localeCompare(b.id))
+  for (const entry of prior) {
+    if (remaining === undefined && Date.parse(entry.ended_at) > sent.at) continue
+    const minutes = effectiveMinutes(entry)
+    const covered = Math.min(minutes, remaining ?? minutes)
+    if (remaining !== undefined) remaining -= covered
+    coverage[entry.id] = covered
+  }
+  return coverage
 }
 
 export function prepaidWorkSummary(
@@ -36,18 +67,13 @@ export function prepaidWorkSummary(
   rules: Rules,
 ) {
   const sent = lastUpdate(store, project, period.fromMs, period.toMs)
+  const coverage = sent && (sent.coverage ?? legacyCoverage(sent, entries, review))
   const breakdown = entries.flatMap((entry) => {
     const { id } = entry
     const item = review.work[id]
     const minutes = effectiveMinutes(entry)
     if (!item || minutes <= 0) return []
-    // Older requests only kept the time of delivery. New ones also remember
-    // the work included, so a late entry isn't lost and extended work counts once.
-    const previous = sent?.coverage
-      ? (sent.coverage[id] ?? 0)
-      : sent && Date.parse(entry.started_at) <= sent.at
-        ? minutes
-        : 0
+    const previous = coverage?.[id] ?? 0
     return [
       {
         id,
@@ -75,9 +101,8 @@ export function prepaidWorkSummary(
   })
   const key = 'prepaid-summary:' + project + ':' + period.from
   const signature = fingerprint(topics)
-  const cached: { signature: string; sections: Section[] } | null = JSON.parse(
-    store.ownerBilling(key) ?? 'null',
-  )
+  const cached: { signature: string; instructions?: string; sections: Section[] } | null =
+    JSON.parse(store.ownerBilling(key) ?? 'null')
   const reviewed =
     cached?.signature === signature ? readSections(cached.sections, topics, rules) : undefined
   const sections =
@@ -107,6 +132,7 @@ export function prepaidWorkSummary(
   return {
     key,
     signature,
+    instructions: cached?.instructions,
     topics,
     breakdown: grouped,
     outcomes,
@@ -183,9 +209,11 @@ export async function reviewPrepaidSummary(
   summary: ReturnType<typeof prepaidWorkSummary>,
   rules: Rules,
 ) {
-  if (!summary.topics.length || summary.narrative) return
+  if (!summary.topics.length) return
   const { key, signature, topics } = summary
   const prompt = billingPrompt('billing-client-review')
+  const instructions = fingerprint(prompt)
+  if (summary.narrative && instructions === summary.instructions) return
   await runBillingBatch(
     store,
     [{ key, signature: fingerprint([signature, prompt]) }],
@@ -205,6 +233,7 @@ export async function reviewPrepaidSummary(
       if (store.billingEnabled(project.id))
         store.saveOwnerBilling(key, {
           signature,
+          instructions,
           sections: response.result,
           reviewer: response.model,
           at: Date.now(),

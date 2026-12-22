@@ -422,14 +422,23 @@ export async function editDraft(
     if (action === 'discuss' && !question)
       throw new HttpError(422, 'Enter a question about this draft.')
     const roadmap = cwd ? readRoadmap(cwd) : null
+    const { payments, expensePayments, expenseCreditBefore, ...period } = cycle
+    const { gift, prepaid, ...balance } = plan
     const input = {
       action: action === 'open' ? 'review' : action,
       kind,
       project: invoice.project_name,
       dates: milestoneDates(store, invoice.project_id),
       askAboutDates: action === 'refine' && body.askAboutDates === true,
-      period: cycle,
-      retainer: plan,
+      period: refresh ? period : cycle,
+      retainer: refresh
+        ? balance
+        : gift
+          ? {
+              ...plan,
+              gift: { minutes: gift.minutes, label: gift.label, value_cents: gift.value_cents },
+            }
+          : plan,
       approvedExtraLaborCents: approvedCents,
       invoiceTotalCents: invoice.total_cents,
       work:

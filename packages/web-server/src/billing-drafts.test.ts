@@ -57,6 +57,41 @@ function fixture() {
   })
 }
 
+it('keeps private shortfalls and statement receipts out of refresh copy', async () => {
+  const input = fixture()(20)
+  const invoice = input.invoice
+  const cycle = {
+    ...invoice.presentation!.cycle!,
+    refresh: { cents: 300000, minutes: 1440 },
+    payments: [{ date: '2026-12-15', cents: 300000, minutes: 1440 }],
+    expensePayments: [{ date: '2026-12-15', cents: 40000 }],
+    expenseCreditBefore: 10,
+  }
+  const gift = {
+    minutes: 120,
+    label: 'Holiday gift',
+    value_cents: 25000,
+    before_overage_minutes: 83,
+  }
+  const reviewer = vi.fn(input.reviewer)
+  const data = {
+    ...input,
+    reviewer,
+    invoice: {
+      ...invoice,
+      presentation: { ...invoice.presentation!, cycle },
+      retainer_summary: { ...invoice.retainer_summary!, gift },
+    },
+  }
+  await editDraft(data, { action: 'open' })
+  expect(JSON.stringify(reviewer.mock.calls[0][0])).not.toMatch(
+    /before_overage|Holiday gift|expenseCreditBefore|expensePayments|payments/,
+  )
+  await editDraft({ ...data, kind: 'invoice' }, { action: 'open' })
+  expect(reviewer.mock.calls[1][0]).toMatchObject({ retainer: { gift: { label: gift.label } } })
+  expect(JSON.stringify(reviewer.mock.calls[1][0])).not.toContain('before_overage')
+})
+
 it('opens and reuses a draft without AI when automatic review is disabled', async () => {
   const input = fixture()(20)
   const reviewer = vi.fn(input.reviewer)

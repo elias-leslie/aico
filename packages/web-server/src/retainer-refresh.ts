@@ -19,7 +19,7 @@ export type Refresh = {
   status: 'requested' | 'unconfirmed' | 'approved' | 'declined' | 'received' | 'withdrawn'
 }
 export const refreshKey = (project: string, id: string) => 'sent:' + project + ':refresh:' + id
-const paymentKey = (project: string, id: string) => 'refresh-payment:' + project + ':' + id
+export const paymentKey = (project: string, id: string) => 'refresh-payment:' + project + ':' + id
 const reminderKey = (project: string, id: string) => 'refresh-notice:' + project + ':' + id
 
 export function refreshReceipts(

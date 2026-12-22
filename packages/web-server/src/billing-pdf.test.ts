@@ -104,7 +104,9 @@ async function render(invoice: InvoiceSnapshot, kind: DocumentKind, provisional 
       .replace(/\s+/g, ' ')
     const pages = (await PDFDocument.load(pdf)).getPageCount()
     expect(text).not.toMatch(/private/i)
-    return { text, pages, pdf }
+    const sheets = new Map(draw.mock.calls.map(([s], i) => [s, draw.mock.contexts[i]]))
+    const sheetOf = (label: string) => sheets.get(label)
+    return { text, pages, pdf, sheetOf }
   } finally {
     draw.mockRestore()
   }
@@ -219,7 +221,7 @@ it('shows only new work and remaining prepaid time on refreshes, including the f
   ])
     expect(doc.text).toContain(phrase)
   expect(doc.text).not.toMatch(
-    /Holiday gift|Search|54h 45m|Published a signup|We opened|We launched|Pay by check|expense|399\.99/i,
+    /Holiday gift|Search|54h 45m|Published a signup|We opened|We launched|Pay by check|expense|399\.99|earlier extra time/i,
   )
   const first = await render(
     { ...invoice, presentation: { ...presentation, update: { ...update, since: undefined } } },
@@ -236,6 +238,19 @@ it('shows only new work and remaining prepaid time on refreshes, including the f
   expect(empty.text).not.toMatch(
     /Simplified signups|We launched|We opened|Published a signup|Search/,
   )
+})
+
+it('separates earlier extra time from a refresh without suggesting approval or a charge', async () => {
+  const base = snapshot(1455, false, true)
+  const { update, cycle } = statement().presentation
+  const doc = await render(
+    { ...base, presentation: { ...base.presentation, update, cycle } },
+    'progress',
+  )
+  expect(doc.text).toContain(
+    'This refresh covers future work only. Earlier extra time (15m) stays separate.',
+  )
+  expect(doc.text).not.toMatch(/approved|billed|\$31\.25|amount due/i)
 })
 
 it('lists full-period outcomes and payments once, keeping the gift and expense credit separate', async () => {
@@ -268,6 +283,21 @@ it('lists full-period outcomes and payments once, keeping the gift and expense c
       /Simplified signups|We launched|We opened|Published a signup|Pay by check|Due Jun 26|Extra time/,
     )
   }
+})
+
+it('keeps the projected total together with its charges after a longer work summary', async () => {
+  const base = statement()
+  const outcomes = base.presentation.outcomes.map((row) => ({
+    ...row,
+    description:
+      row.description +
+      ' Checked the updated screens with the team and verified the changes on phones and computers.',
+  }))
+  const doc = await render({ ...base, presentation: { ...base.presentation, outcomes } }, 'draft')
+  expect(doc.pages).toBe(2)
+  expect(doc.sheetOf('Projected total')).toBeDefined()
+  expect(doc.sheetOf('Project tools and expenses')).toBe(doc.sheetOf('Projected total'))
+  expect(doc.sheetOf('Expense credit carrying forward')).toBe(doc.sheetOf('Projected total'))
 })
 
 it('paginates long outcomes and repeated receipts without losing the extra-time charge or terms', async () => {

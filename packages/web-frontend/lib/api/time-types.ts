@@ -179,6 +179,7 @@ export interface RefreshOffer {
 
 export interface BillingCycle {
   mode?: RetainerMode
+  gift?: { minutes: number; label: string }
   refresh?: RefreshOffer & {
     id: string
     status:
@@ -450,6 +451,7 @@ interface WorkOutcome {
 }
 
 export interface InvoiceSnapshot {
+  workBreakdown?: InvoiceWorkReview['breakdown']
   billing_profile?: BillingProfile
   display_number?: string
   client_name_confirmed?: boolean

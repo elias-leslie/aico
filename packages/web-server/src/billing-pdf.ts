@@ -316,17 +316,23 @@ export async function billingPdf(
     }
     if (update) {
       if (cycle.refresh) {
-        room(64)
-        label('Next step')
-        y -= 21
-        paragraph(
+        const terms = layout(
           'A ' +
             money(cycle.refresh.cents) +
             ' refresh adds ' +
             duration(cycle.refresh.minutes) +
-            ' when paid in full. Unused hours carry forward.',
+            ' when paid in full. Unused hours carry forward.' +
+            (extra
+              ? ' This refresh covers future work only. Earlier extra time (' +
+                time(extra) +
+                ') stays separate.'
+              : ''),
           12,
         )
+        room(21 + terms.lines.length * terms.step)
+        label('Next step')
+        y -= 21
+        printParagraph(terms)
       }
       return finish()
     }
@@ -380,24 +386,6 @@ export async function billingPdf(
     const opening = cycle.expenseCreditBefore ?? 0
     const paid = cycle.expensePayments?.reduce((sum, p) => sum + p.cents, 0) ?? 0
     const applied = invoice.expense_credit_cents ?? 0
-    if (invoice.expenses_cents || extra || invoice.discount_cents || opening || paid || applied) {
-      section(issued ? 'Charges and credits' : 'Projected charges and credits')
-      if (extra) {
-        row(
-          'Extra time  ·  ' + time(extra) + ' at ' + money(plan.overage_rate_cents) + ' per hour',
-          money(invoice.labor_cents),
-        )
-      }
-      if (invoice.expenses_cents) row('Project tools and expenses', money(invoice.expenses_cents))
-      if (invoice.discount_cents) row('Discount', money(-invoice.discount_cents))
-      if (opening) row('Previous expense credit', money(-opening))
-      for (const payment of cycle.expensePayments ?? []) {
-        row(date(payment.date) + '  ·  Expense payment received', money(-payment.cents))
-      }
-      if (!opening && !paid && applied) row('Expense payment received', money(-applied))
-      if (opening + paid > applied)
-        row('Expense credit carrying forward', money(opening + paid - applied))
-    }
     const due = invoice.total_cents > 0
     const notes = [
       !issued && 'Only approved extras and expenses are billed separately.',
@@ -409,7 +397,30 @@ export async function billingPdf(
       .filter(Boolean)
       .join(' ')
     const note = layout(notes, 10.5)
-    room(60 + note.lines.length * note.step)
+    const totalHeight = 60 + note.lines.length * note.step
+    const charges: [string, number][] = []
+    if (extra) {
+      charges.push([
+        'Extra time  ·  ' + time(extra) + ' at ' + money(plan.overage_rate_cents) + ' per hour',
+        invoice.labor_cents,
+      ])
+    }
+    if (invoice.expenses_cents) charges.push(['Project tools and expenses', invoice.expenses_cents])
+    if (invoice.discount_cents) charges.push(['Discount', -invoice.discount_cents])
+    if (opening) charges.push(['Previous expense credit', -opening])
+    for (const payment of cycle.expensePayments ?? []) {
+      charges.push([date(payment.date) + '  ·  Expense payment received', -payment.cents])
+    }
+    if (!opening && !paid && applied) charges.push(['Expense payment received', -applied])
+    if (opening + paid > applied)
+      charges.push(['Expense credit carrying forward', opening + paid - applied])
+    if (charges.length) {
+      // Keep the total with its supporting figures, even on longer statements.
+      room(28 + 16 * charges.length + totalHeight)
+      section(issued ? 'Charges and credits' : 'Projected charges and credits')
+      for (const [label, amount] of charges) row(label, money(amount))
+    }
+    room(totalHeight)
     y -= 5
     page.drawRectangle({ x: left, y: y - 38, width, height: 38, color: tint })
     y -= 25

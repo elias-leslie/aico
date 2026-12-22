@@ -135,6 +135,7 @@ export function requestCopy(invoice: InvoiceSnapshot, request: RequestDetails, w
     const amount = money(request.refresh.cents)
     const block = hours(request.refresh.minutes)
     const remaining = hours(invoice.retainer_summary!.remaining_minutes)
+    const extra = invoice.retainer_summary!.overage_minutes
     return {
       subject: project + ' — one retainer refresh for ' + amount,
       message: [
@@ -144,6 +145,10 @@ export function requestCopy(invoice: InvoiceSnapshot, request: RequestDetails, w
           '. We have ' +
           remaining +
           ' of prepaid time left.',
+        extra
+          ? hours(extra) +
+            ' of earlier work falls outside prepaid time and is separate from this refresh.'
+          : '',
         'Would you approve one ' +
           amount +
           ' retainer refresh for another ' +

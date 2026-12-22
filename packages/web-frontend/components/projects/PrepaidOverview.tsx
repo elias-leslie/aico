@@ -36,21 +36,25 @@ interface Overview {
 
 function GiftTime({
   plan,
+  gift,
   step,
   disabled,
   revision,
   saveGift,
-}: Pick<Overview, 'plan' | 'step' | 'disabled' | 'revision' | 'saveGift'>) {
+}: Pick<Overview, 'plan' | 'step' | 'disabled' | 'revision' | 'saveGift'> & {
+  gift?: BillingCycle['gift']
+}) {
   const [editing, setEditing] = useState<string>()
   const [error, setError] = useState('')
-  const gift = plan.gift
   const [minutes, setMinutes] = useState(0)
   const [label, setLabel] = useState('')
   const stale = !!editing && editing !== revision
-  const originalExtra = gift?.before_overage_minutes ?? plan.overage_minutes
-  const extra = Math.max(0, originalExtra - minutes)
-  const balance = plan.available_minutes - plan.used_minutes + minutes + extra
-  const value = Math.round((minutes * plan.overage_rate_cents) / 60)
+  const originalExtra =
+    plan.gift?.before_overage_minutes ?? plan.overage_minutes
+  const applied = Math.min(minutes, plan.used_minutes)
+  const extra = Math.max(0, originalExtra - applied)
+  const balance = plan.available_minutes - plan.used_minutes + applied + extra
+  const value = Math.round((applied * plan.overage_rate_cents) / 60)
 
   if (!saveGift || (!gift && !plan.used_minutes)) return null
   if (!editing)
@@ -70,7 +74,13 @@ function GiftTime({
       </button>
     )
 
-  const valid = minutes <= plan.used_minutes && (minutes > 0 || !!gift)
+  // A reconciliation or rounding change can leave a saved gift outside today's
+  // allowed steps. Keep it visible and let either button reach a valid amount.
+  const max = Math.floor(plan.used_minutes / step) * step
+  const less = Math.min(max, (Math.ceil(minutes / step) - 1) * step)
+  const more = (Math.floor(minutes / step) + 1) * step
+  const invalidStep = minutes > max || minutes % step !== 0
+  const valid = !invalidStep && (minutes > 0 || !!gift)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!valid || !revision || disabled || stale) return
@@ -95,9 +105,9 @@ function GiftTime({
         <button
           type="button"
           className="lantern-btn small"
-          aria-label={`Remove ${step} minutes`}
+          aria-label={`Remove ${minutes - less} minutes`}
           disabled={disabled || !minutes}
-          onClick={() => setMinutes(Math.max(0, minutes - step))}
+          onClick={() => setMinutes(less)}
         >
           −
         </button>
@@ -105,9 +115,9 @@ function GiftTime({
         <button
           type="button"
           className="lantern-btn small"
-          aria-label={`Add ${step} minutes`}
-          disabled={disabled || minutes + step > plan.used_minutes}
-          onClick={() => setMinutes(minutes + step)}
+          aria-label={`Add ${more - minutes} minutes`}
+          disabled={disabled || more > max}
+          onClick={() => setMinutes(more)}
         >
           +
         </button>
@@ -120,6 +130,13 @@ function GiftTime({
           Clear
         </button>
       </div>
+      {invalidStep && (
+        <p className={css.full}>
+          {max
+            ? `Choose up to ${hours(max)} in ${step}-minute steps, or clear the gift.`
+            : 'Clear the gift to remove it.'}
+        </p>
+      )}
       <label className={css.full}>
         Statement label (optional)
         <input
@@ -145,9 +162,9 @@ function GiftTime({
             {hours(plan.remaining_minutes)} → {hours(balance)}
           </b>
         </div>
-        {originalExtra > 0 && minutes > 0 && (
+        {originalExtra > 0 && applied > 0 && (
           <p>
-            {hours(Math.min(minutes, originalExtra))} of this gift covers work
+            {hours(Math.min(applied, originalExtra))} of this gift covers work
             outside prepaid time.
           </p>
         )}
@@ -259,7 +276,8 @@ function WorkBreakdown({
   const byId = new Map(entries.map((e) => [e.id, e]))
   const flags = new Map(review?.flags.map((f) => [f.id, f]))
   const rows = new Map<string, Row[]>()
-  for (const row of review?.breakdown ?? []) {
+  const breakdown = issued ? invoice.workBreakdown : review?.breakdown
+  for (const row of breakdown ?? []) {
     if (recent && !row.recentMinutes) continue
     const bucket = rows.get(row.title)
     if (bucket) bucket.push(row)
@@ -369,7 +387,13 @@ function WorkBreakdown({
         </p>
       )}
       <div className={`${css.line} ${css.workTotal}`}>
-        <b>{issued ? 'Total worked' : 'Draft total'}</b>
+        <b>
+          {recent
+            ? 'Work since last update'
+            : issued
+              ? 'Total worked'
+              : 'Draft total'}
+        </b>
         <strong aria-live="polite">{hours(total)}</strong>
       </div>
     </div>
@@ -384,6 +408,8 @@ export function PrepaidOverview(props: Overview) {
     cycle.approval.extraCents ??
     Math.round((cycle.approval.extraMinutes * plan.overage_rate_cents) / 60)
   const extra = plan.overage_minutes
+  const gift = issued ? plan.gift : (cycle.gift ?? plan.gift)
+  const applied = plan.gift?.minutes ?? 0
   return (
     <div className={css.overview}>
       <div className={css.prepaid}>
@@ -431,13 +457,20 @@ export function PrepaidOverview(props: Overview) {
             </p>
           )}
           <div className={css.buttons}>
-            {plan.gift && (
+            {gift && (
               <b>
-                {plan.gift.label} · {hours(plan.gift.minutes)} ·{' '}
-                {money(plan.gift.value_cents)}
+                {gift.label} · {hours(applied)}
+                {gift.minutes > applied && ` of ${hours(gift.minutes)} applied`}{' '}
+                · {money(plan.gift?.value_cents ?? 0)}
               </b>
             )}
-            <GiftTime {...props} />
+            {gift && gift.minutes > applied && (
+              <p>
+                The remaining {hours(gift.minutes - applied)} will cover any new
+                work this period.
+              </p>
+            )}
+            <GiftTime {...props} gift={gift} />
           </div>
         </div>
         {request}

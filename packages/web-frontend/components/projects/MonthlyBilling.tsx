@@ -890,6 +890,8 @@ export function MonthlyBilling({
         revision: ready.revision,
       })
     } finally {
+      // The chosen gift lives on the cycle, the applied amount on the draft.
+      refresh()
       await preview.refetch()
       setResolving(false)
     }
