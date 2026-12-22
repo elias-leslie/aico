@@ -93,18 +93,17 @@ it.each(['normal recovery', 'offline signal', 'stalled first read'])(
   },
 )
 
-it.each(['window shown', 'app icon', 'window focused'])(
+it.each(['window shown', 'app icon', 'window focused', 'shown then focused'])(
   'recovers a stalled session list on %s without another click',
   async (wake) => {
     const setConsumer = vi.fn()
+    const fresh = Promise.withResolvers<Response>()
     vi.stubGlobal('launchQueue', { setConsumer })
     const network = vi
       .fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ items: [{ id: 'cached' }] }))
       .mockImplementationOnce(() => new Promise<Response>(() => {}))
-      .mockImplementation(async () =>
-        Response.json({ items: [{ id: 'cached' }, { id: 'new' }] }),
-      )
+      .mockImplementation(async () => (await fresh.promise).clone())
     vi.stubGlobal('fetch', network)
     const page = render(
       <Providers>
@@ -125,7 +124,8 @@ it.each(['window shown', 'app icon', 'window focused'])(
       })
       expect(network).toHaveBeenCalledTimes(2)
       const visibility = vi.spyOn(document, 'visibilityState', 'get')
-      if (wake === 'window shown') {
+      const shown = wake === 'window shown' || wake === 'shown then focused'
+      if (shown) {
         visibility.mockReturnValue('hidden')
         act(() => {
           document.dispatchEvent(
@@ -136,15 +136,36 @@ it.each(['window shown', 'app icon', 'window focused'])(
         visibility.mockReturnValue('visible')
       }
       await act(async () => {
-        if (wake === 'window shown')
+        if (shown)
           document.dispatchEvent(
             new Event('visibilitychange', { bubbles: true }),
           )
         else if (wake === 'app icon') launch()
         else window.dispatchEvent(new Event('focus'))
       })
+      if (wake === 'shown then focused') {
+        await act(async () => {
+          window.dispatchEvent(new Event('focus'))
+        })
+        await act(async () => {
+          launch()
+        })
+      }
       expect(network).toHaveBeenCalledTimes(3)
       expect(network.mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+      if (wake === 'window focused') {
+        await act(async () => {
+          window.dispatchEvent(new Event('blur'))
+          window.dispatchEvent(new Event('focus'))
+        })
+        expect(network.mock.calls[2]?.[1]?.signal?.aborted).toBe(true)
+        expect(network).toHaveBeenCalledTimes(4)
+      }
+      await act(async () => {
+        fresh.resolve(
+          Response.json({ items: [{ id: 'cached' }, { id: 'new' }] }),
+        )
+      })
       await screen.findByText('Sessions 2')
       expect(screen.queryByTestId('offline-strip')).toBeNull()
     } finally {

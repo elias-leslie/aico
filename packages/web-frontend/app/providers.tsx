@@ -32,13 +32,30 @@ export function Providers({ children }: { children: React.ReactNode }) {
   // Notes and Capture open on the project of the session on screen.
   useEffect(() => watchShownProject(queryClient), [queryClient])
   useEffect(() => {
-    const resume = () => void retryServerReach(queryClient, 'wake')
+    // Chrome can send visibility, focus and launch for one return. Share
+    // the read until it finishes, but a new return can replace a stalled one.
+    let waking: Promise<void> | undefined
+    const leave = () => {
+      waking = undefined
+    }
+    const resume = () => {
+      if (waking) return
+      const read = retryServerReach(queryClient, 'wake')
+      waking = read
+      void read.finally(() => {
+        if (waking === read) leave()
+      })
+    }
+    const visibility = () =>
+      document.visibilityState === 'visible' ? resume() : leave()
     handleAppLaunches(window, resume)
-    document.addEventListener('visibilitychange', resume)
+    document.addEventListener('visibilitychange', visibility)
     window.addEventListener('focus', resume)
+    window.addEventListener('blur', leave)
     return () => {
-      document.removeEventListener('visibilitychange', resume)
+      document.removeEventListener('visibilitychange', visibility)
       window.removeEventListener('focus', resume)
+      window.removeEventListener('blur', leave)
     }
   }, [queryClient])
 
