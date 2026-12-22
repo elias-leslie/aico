@@ -56,6 +56,8 @@ export interface Login {
   localOnly?: boolean
   /** Non-exportable credential used only by its project reader. */
   readerOnly?: true
+  /** Local age identity, accessible only through named recovery downloads. */
+  recoveryOnly?: true
   created: string
   rotated: string | null
   lastUsed: string | null
@@ -138,8 +140,15 @@ export interface ProjectReader {
   d1: boolean
   backupOnly?: true
 }
+interface RecoveryGrant {
+  project: string
+  email: string
+  revision: string
+}
 interface Index {
   version: 1
+  /** One named human per recovery identity. Never part of Login or LoginSnapshot. */
+  recoveryGrants?: Record<string, RecoveryGrant>
   entries: Login[]
   assignments: Record<string, string[]>
   audit: LoginAudit[]
@@ -240,6 +249,13 @@ export const loginMachine = () => machineName(hostname())
 // Legacy discovery grants ordinary files to all roles. Deposits must remain invisible if
 // the index disappears or is rolled back, including after rotation and peer updates.
 const depositFile = (name: string) => `.deposit-${name}`
+const recoveryName = /^[a-z0-9][a-z0-9._-]{0,79}-recovery-identity$/
+export function isRecoveryIdentity(entry: Login): boolean {
+  return entry.recoveryOnly === true
+}
+function genericLogin(entry: Login) {
+  if (isRecoveryIdentity(entry)) throw new LoginError('Use Recovery keys for this login')
+}
 export function loginName(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -714,6 +730,32 @@ export class LoginStore {
     )
       throw new LoginError('This operation requires the owner or their local agent session')
   }
+  private localIdentity(entry: Login) {
+    return (
+      entry.localOnly === true &&
+      entry.file === depositFile(entry.name) &&
+      !entry.replicaFrom &&
+      (entry.kind === 'tool login' || entry.kind === 'backup key') &&
+      !entry.tool &&
+      !entry.lab &&
+      !entry.readerOnly &&
+      !entry.verifierOnly
+    )
+  }
+  private ageRecipient(identity: Buffer): Buffer {
+    const result = spawnSync('/usr/bin/age-keygen', ['-y'], {
+      env: {},
+      input: identity,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    })
+    if (
+      result.error ||
+      result.status !== 0 ||
+      !/^age1[ac-hj-np-z02-9]{58}\n$/.test(result.stdout.toString())
+    )
+      throw new LoginError('Could not derive a single public age recipient')
+    return result.stdout
+  }
   /** Derive only the public recipient. Never give a caller the identity or a choice of program. */
   writeRecipient(name: string, destination: string, caller: LoginCaller): void {
     this.requireLocalOwner(caller)
@@ -733,32 +775,13 @@ export class LoginStore {
       this.change(
         (index) => {
           const entry = index.entries.find((candidate) => candidate.name === name)
-          if (
-            !entry?.localOnly ||
-            entry.file !== depositFile(name) ||
-            entry.replicaFrom ||
-            (entry.kind !== 'tool login' && entry.kind !== 'backup key') ||
-            entry.tool ||
-            entry.lab ||
-            entry.readerOnly ||
-            entry.verifierOnly ||
-            evaluateLoginScopeGaps(entry, caller).length
-          )
+          if (!entry || !this.localIdentity(entry) || evaluateLoginScopeGaps(entry, caller).length)
             throw new LoginError('Use a local age identity added to Logins as a tool login')
           const identity = privateFile(join(this.folder, entry.file))
           try {
-            const result = spawnSync('/usr/bin/age-keygen', ['-y'], {
-              env: {},
-              input: identity,
-              stdio: ['pipe', 'pipe', 'ignore'],
-            })
-            if (
-              result.error ||
-              result.status !== 0 ||
-              !/^age1[ac-hj-np-z02-9]{58}\n$/.test(result.stdout.toString())
-            )
-              throw new LoginError('Could not derive a single public age recipient')
-            writePrivate(stage, result.stdout)
+            writePrivate(stage, this.ageRecipient(identity))
+            // Existing local deposits bind only after successful validation.
+            if (this.eligibleRecovery(entry)) entry.recoveryOnly = true
             this.record(index, caller, 'age recipient', name)
             entry.lastUsed = this.now()
           } finally {
@@ -772,6 +795,144 @@ export class LoginStore {
       if (existsSync(stage)) unlinkSync(stage)
     }
     syncDir(dir)
+  }
+  private recoveryOwner(caller: LoginCaller) {
+    this.owner(caller)
+    this.requireLocalOwner(caller)
+    if (caller.session || caller.role !== 'owner')
+      throw new LoginError('Use the local owner account')
+  }
+  private eligibleRecovery(entry: Login) {
+    const project = entry.name.slice(0, -'-recovery-identity'.length)
+    return (
+      recoveryName.test(entry.name) &&
+      this.localIdentity(entry) &&
+      !entry.roles.length &&
+      !entry.ownerEmail &&
+      entry.machines.length === 1 &&
+      entry.machines[0] === this.node &&
+      (!entry.projects?.length || matchesProjectScope(entry, project))
+    )
+  }
+  private recoveryRevision(entry: Login) {
+    if (!isRecoveryIdentity(entry) || !this.eligibleRecovery(entry)) return
+    const info = lstatSync(join(this.folder, entry.file), { bigint: true, throwIfNoEntry: false })
+    if (
+      !info?.isFile() ||
+      Number(info.uid) !== process.getuid?.() ||
+      (Number(info.mode) & 0o777) !== 0o600
+    )
+      return
+    // Bind consent to the local file and login revision. A replaced file also
+    // invalidates the grant when the old index survives an interrupted rotation.
+    return createHash('sha256')
+      .update(JSON.stringify([entry.name, entry.revision, String(info.ino), String(info.ctimeNs)]))
+      .digest('hex')
+  }
+  recoveryCandidates(owner: LoginCaller) {
+    this.recoveryOwner(owner)
+    return this.read().entries.flatMap((entry) => {
+      const revision = this.recoveryRevision(entry)
+      return revision ? [{ name: entry.name, revision }] : []
+    })
+  }
+  recoveryGrants(owner: LoginCaller) {
+    this.recoveryOwner(owner)
+    return this.currentRecoveryGrants()
+  }
+  recoveryGrantsForRecipient(email: string) {
+    return this.currentRecoveryGrants().filter((grant) => grant.email === email.toLowerCase())
+  }
+  private currentRecoveryGrants() {
+    const index = this.read()
+    return index.entries.flatMap((entry) => {
+      const grant = index.recoveryGrants?.[entry.name]
+      return grant?.revision && grant.revision === this.recoveryRevision(entry)
+        ? [{ name: entry.name, ...grant }]
+        : []
+    })
+  }
+  private recoveryEntry(index: Index, name: string, grant: RecoveryGrant) {
+    const entry = index.entries.find((candidate) => candidate.name === loginName(name))
+    if (
+      !entry ||
+      name !== grant.project + '-recovery-identity' ||
+      !grant.revision ||
+      this.recoveryRevision(entry) !== grant.revision ||
+      typeof grant.email !== 'string' ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(grant.email)
+    )
+      throw new LoginError('Recovery identity unavailable or changed')
+    return entry
+  }
+  grantRecovery(name: string, owner: LoginCaller, grant: RecoveryGrant | null) {
+    this.recoveryOwner(owner)
+    loginName(name)
+    this.change((index) => {
+      if (!grant) {
+        const old = index.recoveryGrants?.[name]
+        if (!old || !index.recoveryGrants || !name.endsWith('-recovery-identity'))
+          throw new LoginError('No recovery grant to revoke')
+        delete index.recoveryGrants[name]
+        this.record(index, owner, 'recovery revoke', name, false, old.email)
+        return
+      }
+      const entry = this.recoveryEntry(index, name, grant)
+      const identity = privateFile(join(this.folder, entry.file))
+      try {
+        this.ageRecipient(identity)
+      } finally {
+        identity.fill(0)
+      }
+      const email = grant.email.toLowerCase()
+      index.recoveryGrants ??= {}
+      index.recoveryGrants[name] = { project: grant.project, email, revision: grant.revision }
+      this.record(index, owner, 'recovery grant', name, false, email)
+    })
+  }
+  /** Local authenticated web route only. The route verifies the current human
+   * and project membership. Recheck the grant and revision under the login lock. */
+  recoveryKey(name: string, grant: RecoveryGrant, owner?: LoginCaller): Buffer {
+    if (owner) this.recoveryOwner(owner)
+    return this.change((index) => {
+      const entry = this.recoveryEntry(index, name, grant)
+      const email = grant.email.toLowerCase()
+      const saved = index.recoveryGrants?.[name]
+      if (
+        owner
+          ? owner.userEmail?.toLowerCase() !== email
+          : !saved ||
+            saved.project !== grant.project ||
+            saved.email !== email ||
+            saved.revision !== grant.revision
+      )
+        throw new LoginError('Recovery access unavailable')
+      const identity = privateFile(join(this.folder, entry.file))
+      try {
+        this.ageRecipient(identity)
+        // Exclude comments or other metadata from the downloadable key.
+        const start =
+          identity.indexOf('AGE-SECRET-KEY-1') === 0
+            ? 0
+            : identity.indexOf('\nAGE-SECRET-KEY-1') + 1
+        const end = identity.indexOf(10, start)
+        const key = identity.subarray(start, end < 0 ? identity.length : end)
+        if (!/^AGE-SECRET-KEY-1[AC-HJ-NP-Z02-9]{58}\r?$/.test(key.toString()))
+          throw new LoginError('Invalid recovery identity')
+        this.record(
+          index,
+          owner ?? { role: 'human', machine: this.node },
+          'recovery download',
+          name,
+          false,
+          email,
+        )
+        entry.lastUsed = this.now()
+        return Buffer.concat([key, Buffer.from('\n')])
+      } finally {
+        identity.fill(0)
+      }
+    })
   }
   /** Local, create-only handoff from an approved issuer. No caller-supplied grants or tool destinations. */
   deposit(
@@ -827,7 +988,7 @@ export class LoginStore {
             throw new LoginError('This login name is already in use or was removed')
           writePrivate(stage, value)
           const created = this.now()
-          index.entries.push({
+          const entry: Login = {
             revision: this.revision(index),
             name,
             file,
@@ -840,7 +1001,12 @@ export class LoginStore {
             ...(reader ? { projects: [reader.project], readerOnly: true as const } : {}),
             rotated: null,
             lastUsed: null,
-          })
+          }
+          if (this.eligibleRecovery(entry) && value.includes('AGE-SECRET-KEY-1')) {
+            this.ageRecipient(value)
+            entry.recoveryOnly = true
+          }
+          index.entries.push(entry)
           index.localDeposits ??= []
           index.localDeposits.push(name)
           this.record(index, caller, 'deposit', name, false, 'Local, owner only')
@@ -898,6 +1064,7 @@ export class LoginStore {
     reader?: ProjectReader,
   ): Login {
     const old = index.entries.find((entry) => entry.name === name)
+    if (old) genericLogin(old)
     if (old?.readerOnly) throw new LoginError('Use the project reader to manage this connection')
     if (!old && this.hasDeposit(name))
       throw new LoginError('A private login file already exists. Restore its Logins index first.')
@@ -1328,6 +1495,7 @@ export class LoginStore {
     return this.change(
       (index) => {
         const entry = this.require(index, name, caller)
+        genericLogin(entry)
         if (entry.readerOnly)
           throw new LoginError('This connection is only available to its project reader')
         if (entry.verifierOnly) throw new LoginError('Only a verifier is stored here')
@@ -1404,6 +1572,7 @@ export class LoginStore {
    * in the login's activity. Everything else in the store stays the owner's. Restricted roles (policy) get
    * their test logins from a coordinator. */
   private siteLogin(entry: Login, caller: LoginCaller) {
+    genericLogin(entry)
     if (entry.readerOnly) throw new LoginError('Use the project reader to manage this connection')
     if (!caller.owner && !entry.lab)
       throw new LoginError(`${loginLabel(entry)} is not a site login. ${OWNER_CHANGES}`)
@@ -1656,6 +1825,7 @@ export class LoginStore {
         unlinkSync(join(this.env.HOME || '', entry.tool.authFile))
       index.entries = index.entries.filter((e) => e.name !== entry.name)
       if (index.projectReads) delete index.projectReads[entry.name]
+      if (index.recoveryGrants) delete index.recoveryGrants[entry.name]
       index.tombstones ||= {}
       index.tombstones[entry.name] = this.revision(index)
       this.record(index, caller, 'remove', entry.name)
@@ -1702,6 +1872,7 @@ export class LoginStore {
       const entry = this.find(index, loginName(name))
       if (!entry) throw new LoginError(noLogin(name, caller))
       if (entry.readerOnly) throw new LoginError('Use the project reader to manage this connection')
+      genericLogin(entry)
       const changes = applyLoginScopePatch(entry, scope, (message) => {
         throw new LoginError(message)
       })
@@ -1816,8 +1987,15 @@ export class LoginStore {
           ? []
           : this.trim(
               effectiveFull
-                ? index.audit.filter((event) => !localDeposits.has(event.name))
-                : index.audit.filter((event) => entries.some((entry) => entry.name === event.name)),
+                ? index.audit.filter(
+                    (event) =>
+                      !localDeposits.has(event.name) && !event.action.startsWith('recovery '),
+                  )
+                : index.audit.filter(
+                    (event) =>
+                      !event.action.startsWith('recovery ') &&
+                      entries.some((entry) => entry.name === event.name),
+                  ),
             ),
     }
   }

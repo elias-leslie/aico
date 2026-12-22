@@ -1,8 +1,15 @@
+import { spawnSync } from 'node:child_process'
 import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
-import { type LoginCaller, LoginStore, labIdentity, loginPolicy } from './logins'
+import {
+  isRecoveryIdentity,
+  type LoginCaller,
+  LoginStore,
+  labIdentity,
+  loginPolicy,
+} from './logins'
 import { toolLoginsFile, writePrivate } from './secret-files'
 
 let home: string, store: LoginStore
@@ -224,4 +231,142 @@ it('keeps private deposits independent of same-name logins and deletions on full
   expect(store.snapshot('beta', true).tombstones).toEqual({})
   expect(store.snapshot('beta', false).revocations).toEqual({})
   expect(() => store.deposit(name, value, 'password', agent)).toThrow()
+})
+
+function recoveryFixture() {
+  const key = spawnSync('/usr/bin/age-keygen', [], { stdio: ['ignore', 'pipe', 'ignore'] })
+  if (key.status !== 0) throw new Error('Missing synthetic age fixture')
+  const name = 'sample-recovery-identity'
+  store.deposit(name, key.stdout, 'tool login', agent)
+  const revision = store.recoveryCandidates(owner)[0]?.revision
+  if (!revision) throw new Error('Missing recovery identity metadata')
+  return {
+    name,
+    revision,
+    key: key.stdout,
+    grant: { project: 'sample', email: 'recipient@example.test', revision },
+  }
+}
+
+it('grants the signed-in human one current recovery identity, with no general grant or peer copy', () => {
+  const { name, key, grant } = recoveryFixture()
+  expect(() => store.recoveryKey(name, grant)).toThrow()
+  expect(() => store.recoveryKey(name, grant, agent)).toThrow()
+  expect(() => store.recoveryKey(name, grant, owner)).toThrow()
+  const self = { ...owner, userEmail: 'owner@example.test' }
+  const own = store.recoveryKey(name, { ...grant, email: self.userEmail }, self)
+  expect(own.toString().startsWith('AGE-SECRET-KEY-')).toBe(true)
+  expect(own.includes('#')).toBe(false)
+  expect(key.includes(own)).toBe(true)
+  expect(() => store.recoveryKey(name, grant, self)).toThrow()
+  for (const caller of [
+    agent,
+    { ...owner, machine: 'beta' },
+    { ...owner, collaborator: true },
+    { ...owner, session: 'agent' },
+  ]) {
+    expect(() => store.grantRecovery(name, caller, grant)).toThrow()
+    expect(() => store.recoveryCandidates(caller)).toThrow()
+    expect(() => store.recoveryGrants(caller)).toThrow()
+  }
+  store.grantRecovery(name, self, { ...grant, email: grant.email.toUpperCase() })
+  expect(store.recoveryGrants(self)).toEqual([{ name, ...grant }])
+  expect(store.recoveryGrantsForRecipient(grant.email)).toEqual([{ name, ...grant }])
+  expect(store.recoveryGrantsForRecipient('other@example.test')).toEqual([])
+  expect(store.recoveryKey(name, grant).equals(own)).toBe(true)
+  expect(() => store.value(name, agent)).toThrow()
+  expect(store.show(name, owner)).toMatchObject({ roles: [], machines: ['alpha'], localOnly: true })
+  expect(store.snapshot('beta', true).entries).toEqual([])
+  expect(JSON.stringify(store.snapshot('beta', true))).not.toContain(grant.email)
+  expect(store.audit(self)).toContainEqual(
+    expect.objectContaining({ action: 'recovery download', detail: grant.email }),
+  )
+  expect(readFileSync(store.path).includes(own)).toBe(false)
+  store.grantRecovery(name, self, null)
+  expect(() => store.recoveryKey(name, grant)).toThrow()
+  expect(store.recoveryGrants(owner)).toEqual([])
+})
+
+it('binds recovery authorization to one project, person, identity file and revision', () => {
+  const { name, key, grant } = recoveryFixture()
+  for (const changed of [
+    { project: 'other' },
+    { revision: '' },
+    { revision: 'old' },
+    { email: 'not-an-email' },
+  ]) {
+    expect(() => store.grantRecovery(name, owner, { ...grant, ...changed })).toThrow()
+  }
+  store.grantRecovery(name, owner, grant)
+  for (const changed of [
+    { project: 'other' },
+    { revision: 'old' },
+    { email: 'other@example.test' },
+  ]) {
+    expect(() => store.recoveryKey(name, { ...grant, ...changed })).toThrow()
+  }
+  const path = join(store.folder, store.show(name, owner).file)
+  writePrivate(path, key)
+  expect(() => store.recoveryKey(name, grant)).toThrow()
+  expect(store.recoveryGrants(owner)).toEqual([])
+  const changed = { ...grant, revision: store.recoveryCandidates(owner)[0]?.revision ?? '' }
+  store.grantRecovery(name, owner, changed)
+  writePrivate(path, key)
+  expect(() => store.recoveryKey(name, changed)).toThrow()
+  expect(store.recoveryGrants(owner)).toEqual([])
+  store.grantRecovery(name, owner, null)
+  expect(store.audit(owner)).toContainEqual(expect.objectContaining({ action: 'recovery revoke' }))
+})
+
+it('refuses non-age, non-local, role-readable and unrelated login sharing', () => {
+  const { name, key, grant } = recoveryFixture()
+  store.deposit('other', key, 'tool login', agent)
+  store.deposit('api-recovery-identity', key, 'API key', agent)
+  store.deposit('wrong-recovery-identity', value, 'tool login', agent)
+  const invalid = store.recoveryCandidates(owner).find((i) => i.name === 'wrong-recovery-identity')
+  expect(() =>
+    store.grantRecovery('wrong-recovery-identity', owner, {
+      ...grant,
+      project: 'wrong',
+      revision: invalid?.revision ?? '',
+    }),
+  ).toThrow()
+  expect(invalid).toBeUndefined()
+  for (const ordinary of ['wrong-recovery-identity', 'api-recovery-identity', 'other']) {
+    expect(isRecoveryIdentity(store.show(ordinary, owner))).toBe(false)
+    store.grant(ordinary, 'role', 'agent', true, owner)
+    store.setScope(ordinary, owner, { localOnly: false })
+  }
+  expect(store.recoveryCandidates(owner).map((i) => i.name)).toEqual([name])
+})
+
+it('excludes dedicated keys from generic reads, changes and sharing, including loopback owner calls', () => {
+  const { name, grant } = recoveryFixture()
+  expect(isRecoveryIdentity(store.show(name, owner))).toBe(true)
+  for (const call of [
+    () => store.value(name, owner, 'reveal'),
+    () => store.grant(name, 'role', 'agent', true, owner),
+    () => store.grant(name, 'machine', 'beta', true, owner),
+    () => store.setScope(name, owner, { localOnly: false }),
+    () => store.set(name, value, { roles: ['agent'] }, owner, true),
+    () => store.edit(name, { notes: 'generic' }, owner),
+  ])
+    expect(call).toThrow('Recovery keys')
+  store.writeRecipient(name, join(home, 'recipient'), agent)
+  store.grantRecovery(name, owner, grant)
+  expect(store.recoveryKey(name, grant).length > 0).toBe(true)
+  store.remove(name, owner, true)
+  expect(store.recoveryGrants(owner)).toEqual([])
+  expect(() => store.recoveryKey(name, grant)).toThrow()
+})
+
+it('binds an existing private identity after deriving the public recipient without opening read access', () => {
+  const { name } = recoveryFixture()
+  const index = JSON.parse(readFileSync(store.path, 'utf8'))
+  delete index.entries[0].recoveryOnly
+  writePrivate(store.path, JSON.stringify(index))
+  expect(store.recoveryCandidates(owner)).toEqual([])
+  store.writeRecipient(name, join(home, 'recipient'), agent)
+  expect(store.recoveryCandidates(owner).map((entry) => entry.name)).toEqual([name])
+  expect(() => store.value(name, owner)).toThrow('Recovery keys')
 })
