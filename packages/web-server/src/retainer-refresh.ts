@@ -88,7 +88,8 @@ export function confirmRefreshDelivery(
     const saved = JSON.parse(store.ownerBilling(key) ?? 'null') as Sent | null
     if (
       latest?.id !== id ||
-      latest.status !== 'unconfirmed' ||
+      latest.status === 'withdrawn' ||
+      latest.status === 'received' ||
       saved?.project !== project ||
       saved.request.id !== id ||
       saved.status !== 'unconfirmed'
@@ -99,10 +100,13 @@ export function confirmRefreshDelivery(
     if (
       !cycle?.refresh ||
       !plan?.prepaid ||
+      !Number.isFinite(at) ||
+      !Number.isFinite(saved.at) ||
       saved.to !== destination.to ||
       saved.approver !== destination.approver ||
       saved.at > at ||
       ownerDay(saved.at) < cycle.from ||
+      ownerDay(at) > cycle.to ||
       request.through !== cycle.to ||
       request.rateCents !== plan.overage_rate_cents ||
       request.includedMinutes !== plan.available_minutes ||
@@ -122,14 +126,18 @@ export function confirmRefreshDelivery(
         at,
         previous: { usedMinutes, remainingMinutes, coverage: saved.coverage },
       },
-      request: {
-        ...request,
-        usedMinutes: plan.used_minutes,
-        remainingMinutes: plan.remaining_minutes,
-      },
+      // If the contact answered while the owner was checking Sent, preserve
+      // exactly what they saw. Only the work coverage needs updating.
+      request: request.decision
+        ? request
+        : {
+            ...request,
+            usedMinutes: plan.used_minutes,
+            remainingMinutes: plan.remaining_minutes,
+          },
       coverage: Object.fromEntries(invoice.line_items.map((line) => [line.entry_id, line.minutes])),
     })
-    return { ...latest, status: 'requested', remainingMinutes: plan.remaining_minutes }
+    return latestRefresh(store, project)!
   })
 }
 

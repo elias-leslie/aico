@@ -15,6 +15,7 @@ const minute = 60_000
 function setup() {
   const items = [
     { id: 'aico', name: 'Aico' },
+    { id: 'ops', name: 'Site tools', supportRepo: true },
     { id: project, name: 'See You Sunday' },
     { id: 'cedar', name: 'Cedar' },
   ] as ReturnType<Registry['list']>
@@ -101,10 +102,7 @@ it('flags related owner sends across a working session even without an agent out
     expect(event.ref).toBeNull()
     expect(JSON.parse(event.meta_json ?? 'null')).toEqual({ beneficiaryHint: true })
   }
-  expect(blocks()).toMatchObject([
-    { raw_minutes: 1, billable_minutes: 15 },
-    { raw_minutes: 3, billable_minutes: 0 },
-  ])
+  expect(blocks()).toMatchObject([{ raw_minutes: 4, billable_minutes: 15 }])
   const result = review()()
   expect(result.status).toMatchObject({ reviewedMinutes: 0, pendingMinutes: 0, flaggedMinutes: 15 })
   expect(JSON.stringify(result)).not.toMatch(/Robin|Aico|1bab1e01|Mac|workspace/)
@@ -149,15 +147,28 @@ it('recognizes the tool from a third workspace and follows up on a confirmed pro
   expect(JSON.parse(activity()[3]!.meta_json!)).toEqual({ beneficiaryHint: true })
 })
 
+it('keeps the owner’s turn across another user and never extends it on scroll or typing', () => {
+  const { send, activity, blocks } = setup()
+  send(0, 'Check SeeYouSunday monitoring using Site tools.')
+  send(1, undefined, { kind: 'attention' })
+  send(2, 'Something else', { userEmail: 'guest@example.test' })
+  send(3)
+  send(4, undefined, { kind: 'ask_answered' })
+  expect(blocks()).toMatchObject([{ raw_minutes: 5 }])
+  send(7, 'Verify the backup.')
+  send(9, 'Unrelated task')
+  send(11, 'Check seeyousunday setup', { projectId: null })
+  expect(activity()).toHaveLength(3)
+  expect(blocks().map((b) => b.raw_minutes)).toEqual([5, 2, 5])
+})
+
 it.each(['ws_input', 'chat_send'] as const)(
   'confirms a %s hint once on the original clock without agent time',
   (kind) => {
     const { send, activity, review, blocks, recorder, rules } = setup()
     send(0, 'Please check seeyousunday backups', { kind })
     if (kind === 'ws_input') send(1)
-    expect(blocks()).toMatchObject([
-      { raw_minutes: kind === 'ws_input' ? 1 : 5, billable_minutes: 15 },
-    ])
+    expect(blocks()).toMatchObject([{ raw_minutes: 5, billable_minutes: 15 }])
     const read = review()
     expect(read().status.flaggedMinutes).toBe(15)
     const outcome = {

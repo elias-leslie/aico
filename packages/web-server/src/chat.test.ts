@@ -528,6 +528,8 @@ describe('Aico chat routes', () => {
   })
   it('branches from a turn without changing its source or copying later messages', async () => {
     const id = await start()
+    const sends: string[] = []
+    setChatActivityHook(chats, ({ submitted }) => submitted && sends.push(submitted))
     const source = JSON.stringify(chats.get(id).messages)
     first.setResponses([fauxAssistantMessage('Branch answer')])
     const result = await call('POST', `/api/chat/${id}/branch`, {
@@ -538,6 +540,7 @@ describe('Aico chat routes', () => {
     expect(result.status).toBe(200)
     await chats.settled(result.body.id)
     expect(chats.get(result.body.id)).toMatchObject({ parent: id, branchTurn: 1, state: 'idle' })
+    expect(sends).toEqual(['Try a different approach'])
     expect(chats.get(result.body.id).title).toMatch(/^Branch at turn 1 · /)
     expect(JSON.stringify(chats.get(id).messages)).toBe(source)
     expect(

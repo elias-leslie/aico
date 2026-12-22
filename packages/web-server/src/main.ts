@@ -283,7 +283,7 @@ function serve(): void {
   chatsRef = chats
   setChatActivityHook(chats, ({ cwd, userEmail, sessionId, submitted }) => {
     const projectId = timeRecorder.projectIdForPath(cwd)
-    if (projectId) {
+    if (projectId || submitted !== undefined) {
       timeRecorder.record({ projectId, userEmail, kind: 'chat_send', sessionId, submitted })
     }
   })

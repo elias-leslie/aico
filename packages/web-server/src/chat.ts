@@ -129,6 +129,23 @@ export function registerChatRoutes(
       questionsStatus: snapshot.state,
     }
   }
+  const recordSend = (
+    ctx: RequestContext,
+    chat: ReturnType<ChatSessions['summary']>,
+    submitted?: string,
+  ) => {
+    chatActivityHooks.get(chats)?.({
+      cwd: chat.cwd,
+      userEmail: ctx.user?.email ?? null,
+      sessionId: chat.id,
+      ...(submitted &&
+      chat.startedBy === 'owner' &&
+      !chat.testing &&
+      ctx.user?.role !== 'collaborator'
+        ? { submitted }
+        : {}),
+    })
+  }
   const preferences = (body: Record<string, unknown>) => {
     const model = optionalString(body, 'model', { max: 200 })
     const effort = body.effort === null ? null : optionalString(body, 'effort', { max: 20 })
@@ -173,14 +190,7 @@ export function registerChatRoutes(
         ...provenance(body),
       })
       onActivity?.({ cwd, userEmail: ctx.user?.email ?? null, sessionId: started.id })
-      chatActivityHooks.get(chats)?.({
-        cwd,
-        userEmail: ctx.user?.email ?? null,
-        sessionId: started.id,
-        ...(started.startedBy === 'owner' && !started.testing && ctx.user?.role !== 'collaborator'
-          ? { submitted }
-          : {}),
-      })
+      recordSend(ctx, started, submitted)
       return started
     }),
   )
@@ -248,12 +258,7 @@ export function registerChatRoutes(
           userEmail: ctx.user?.email ?? null,
           sessionId: ctx.params.id,
         })
-        chatActivityHooks.get(chats)?.({
-          cwd: sent.cwd,
-          userEmail: ctx.user?.email ?? null,
-          sessionId: ctx.params.id,
-          ...(!allowed && sent.startedBy === 'owner' && !sent.testing ? { submitted } : {}),
-        })
+        recordSend(ctx, sent, allowed ? undefined : submitted)
         return allowed ? sharedChatView(sent) : withQuestions(sent)
       }),
     { collaborator: true },
@@ -271,14 +276,17 @@ export function registerChatRoutes(
       if (!Number.isSafeInteger(body.turn) || Number(body.turn) < 1)
         throw new HttpError(422, 'Choose a reply to branch from.')
       const from = chats.get(ctx.params.id)
-      return chats.start({
+      const submitted = message(body)
+      const branch = await chats.start({
         role: from.role,
         cwd: from.cwd,
-        message: message(body),
+        message: submitted,
         ...preferences(body),
         ...provenance(body),
         branch: { id: from.id, turn: Number(body.turn) },
       })
+      recordSend(ctx, branch, submitted)
+      return branch
     }),
   )
   router.on('PUT', '/api/chat/:id/draft', async (ctx) =>

@@ -39,13 +39,18 @@ export class WorkOutcomes {
   // an outcome. Never inspect partial keystrokes or keep the submitted text.
   private beneficiary(input: Input, submitted: string, previous?: string) {
     const { source, userEmail, sessionId, at } = input
-    if (!this.registry || !source || !sessionId || !submitted.trim()) return
+    if (!this.registry || !sessionId || !submitted.trim()) return
     const { crossProject, excludeReport } = policy.journal
     if (mentions(submitted, [...crossProject.skip, ...excludeReport])) return
     const scope = projectScope(submitted)
     const named = this.registry
       .list()
-      .filter((p) => p.id !== source && mentions(scope, [p.id, p.name]))
+      .filter(
+        (p) =>
+          p.id !== source &&
+          mentions(scope, [p.id, p.name]) &&
+          (!p.supportRepo || this.store.billingEnabled(p.id)),
+      )
     if (named.length > 1) return
     const project =
       named[0]?.id ??
@@ -77,8 +82,20 @@ export class WorkOutcomes {
     if (kind === 'git_commit' || kind === 'ws_visible') return
     const prior = this.current.get(userEmail)
     if (prior && at < prior.at) return
+    // Within the same turn, scrolling or composing the next message neither
+    // renews the idle window nor cuts the existing one short.
+    if (
+      prior?.hint &&
+      prior.sessionId === sessionId &&
+      prior.source === input.source &&
+      !input.project &&
+      submitted === undefined &&
+      (kind === 'attention' || kind === 'ws_input' || kind === 'ask_answered')
+    )
+      return
     const sent = sessionId && (kind === 'ws_input' || kind === 'chat_send')
-    const previous = sent ? this.inputs.get(sessionId) : undefined
+    const inputKey = userEmail + '\0' + sessionId
+    const previous = sent ? this.inputs.get(inputKey) : undefined
     const hint =
       previous?.userEmail === userEmail && previous.source === input.source
         ? previous.hint
@@ -101,10 +118,10 @@ export class WorkOutcomes {
     if (!input.project && (prior ? prior.project : this.store.hasRunningClock(userEmail, at)))
       this.stop(userEmail, at)
     this.current.set(userEmail, input)
-    // Typing stops the clock but an outcome still belongs to the preceding
+    // Typing after a switch leaves the outcome attached to the preceding
     // send. A new message (even an ambiguous edited line) replaces that send.
     const typing = hint && kind === 'ws_input' && !input.project && submitted === undefined
-    if (sent && !typing) this.inputs.set(sessionId, input)
+    if (sent && !typing) this.inputs.set(inputKey, input)
   }
 
   submit(
@@ -140,7 +157,7 @@ export class WorkOutcomes {
         throw new HttpError(409, 'This work reference already has a different outcome.')
       return { saved: true, duplicate: true }
     }
-    const input = this.inputs.get(session)
+    const input = this.inputs.get(userEmail + '\0' + session)
     const creator = this.store.sessionOwner(session, true)
     if (
       !input ||

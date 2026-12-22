@@ -89,7 +89,26 @@ describe('verified refresh delivery', () => {
     }
   })
 
-  it('refuses changed terms or recipients, in-flight sends, decisions, receipts and stale requests', () => {
+  it.each([0, 300000])('keeps the exact response if the contact already decided %i', (cents) => {
+    const store = new WebStore(':memory:', { hostName: 'test' })
+    try {
+      store.saveOwnerBilling('delivery:' + project, recipient)
+      const answered = { ...request, decision: { at: at - 1, cents } }
+      store.saveOwnerBilling(key, { ...sent, request: answered })
+      expect(confirmRefreshDelivery(store, invoice, id, at).status).toBe(
+        cents ? 'approved' : 'declined',
+      )
+      expect(JSON.parse(store.ownerBilling(key)!)).toMatchObject({
+        request: answered,
+        coverage: { first: 60, second: 30 },
+        status: 'sent',
+      })
+      expect(store.ownerBilling(paymentKey(project, id))).toBeNull()
+    } finally {
+      store.close()
+    }
+  })
+  it('refuses changed terms or recipients, in-flight sends, receipts and stale requests', () => {
     const store = new WebStore(':memory:', { hostName: 'test' })
     try {
       const refuse = () => {
@@ -105,8 +124,7 @@ describe('verified refresh delivery', () => {
         { status: 'sending' },
         { request: { ...request, through: '2027-02-11' } },
         { request: { ...request, refresh: { ...request.refresh, minutes: 1200 } } },
-        { request: { ...request, decision: { at, cents: 300000 } } },
-        { request: { ...request, decision: { at, cents: 0 } } },
+        { at: at + 1 },
       ]) {
         store.saveOwnerBilling(key, { ...sent, ...change })
         refuse()

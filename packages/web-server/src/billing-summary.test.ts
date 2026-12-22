@@ -73,9 +73,11 @@ it('groups actual minutes once and reports only new work, using the last success
     store.saveOwnerBilling(refreshKey(project, 'three'), {
       ...sent,
       at: sent.at + 1,
+      deliveryConfirmed: { at: Date.parse('2026-12-16T17:00:00Z') },
       coverage: { [entries[0].id]: 45, [entries[2].id]: 60 },
     })
     const summary = report()
+    expect(summary.update.since).toBe('2026-12-16')
     expect(summary.breakdown.map((row) => row.recentMinutes)).toEqual([15, 60, 0])
     const section = {
       title: 'Website',

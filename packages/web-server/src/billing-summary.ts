@@ -15,6 +15,7 @@ type Review = ReturnType<typeof monthlyReview>
 type Rules = ReturnType<typeof publicTextPolicy>
 type SentUpdate = Partial<RequestRecord> & {
   at: number
+  deliveryConfirmed?: { at: number }
   project: string
   status: string
 }
@@ -125,7 +126,7 @@ export function prepaidWorkSummary(
     if (delta) work.push({ title, description: recent, minutes: delta })
   }
   const update = {
-    ...(sent ? { since: ownerDay(sent.at) } : {}),
+    ...(sent ? { since: ownerDay(sent.deliveryConfirmed?.at ?? sent.at) } : {}),
     minutes: work.reduce((n, row) => n + row.minutes, 0),
     work,
   } satisfies InvoicePresentation['update']

@@ -5015,6 +5015,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     '/api/time/projects/:projectId/refresh-delivery',
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      if (deps.standby) throw new HttpError(409, 'Confirm delivery on the active hub.')
       const body = objectBody(await ctx.body())
       if (body.confirmed !== true || body.monthly !== true)
         throw new HttpError(422, 'Confirm the delivered work update first.')
