@@ -18,7 +18,11 @@ import {
 } from './status-overview'
 
 export function projectChecks(assets: StatusAsset[]) {
-  return assets.filter((asset) => asset.kind === 'check' || asset.network)
+  return assets.filter(
+    (asset) =>
+      asset.kind === 'check' ||
+      (asset.network && asset.network.type !== 'unmonitored'),
+  )
 }
 
 function assetGroup(asset: StatusAsset) {

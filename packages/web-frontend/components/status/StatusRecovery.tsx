@@ -49,7 +49,8 @@ function Steps({ steps }: { steps: RecoveryStep[] }) {
   return (
     <span className={styles.rail}>
       {steps.map((step, index) => {
-        const state = step.earlier ? 'earlier' : step.state
+        const state =
+          step.earlier && step.state === 'ok' ? 'earlier' : step.state
         return (
           <Fragment key={step.label}>
             {index > 0 && <ArrowRight size={14} aria-hidden="true" />}
@@ -229,7 +230,9 @@ function RecoveryPanel({
           </strong>
           <small>{asset.recovery.description}</small>
         </span>
-        <Signal state={tested ? 'earlier' : asset.state} />
+        <Signal
+          state={tested && asset.state === 'ok' ? 'earlier' : asset.state}
+        />
       </button>
     )
   }

@@ -215,6 +215,7 @@ it('preserves off and capture evidence independently from repository verificatio
       what: '/srv/workspaces recovery',
     }),
     row({ id: 'office/backup/restore-drill', kind: 'backup', project: 'aico' }),
+    row({ id: 'office/backup/drive/.agent', kind: 'backup' }),
     row({
       id: 'standby/backup/drive/aico-standby',
       machine: 'standby',
@@ -240,10 +241,55 @@ it('preserves off and capture evidence independently from repository verificatio
     },
   })
   expect(assets.get('backup:office/drive/aico-office')?.lastRestore).toBeUndefined()
+  expect(assets.get('backup:office/drive/.agent')?.lastCapture).toBe(capture)
   expect(assets.get('backup:standby/drive/aico-standby')).toMatchObject({
     state: 'unknown',
     lastCapture: capture,
   })
   expect(assets.get('status:office/backup/restore-drill')?.lastRestore).toBe(capture)
   expect(JSON.stringify([...assets.values()])).not.toMatch(/hidden-|\/hidden\/|\/srv\/workspaces/)
+})
+
+it('uses existing remote Drive receipts only while the fleet check is current', async () => {
+  const cfg = backupConfig({ AICO_BACKUP_MACHINE: 'office' })
+  await writeFile(
+    env.AICO_BACKUPS_CONFIG as string,
+    JSON.stringify({
+      ...cfg,
+      workstation: 'office',
+      stateDir: directory,
+      driveClients: { standby: { ...Object.values(cfg.driveClients)[0], guests: [] } },
+      legacyHostState: join(directory, 'old'),
+      legacyDriveState: join(directory, 'old2'),
+    }),
+  )
+  await writeFile(
+    env.HOST_STEWARD_STATE as string,
+    JSON.stringify({
+      checks: {
+        backups: {
+          remote_drive: [
+            {
+              machine: 'standby',
+              source: 'aico-standby',
+              captured: Date.parse(capture) / 1000,
+              state: 'ok',
+            },
+            {
+              machine: 'unknown',
+              source: 'private-source',
+              captured: Date.parse(capture) / 1000,
+              state: 'ok',
+            },
+          ],
+        },
+      },
+    }),
+  )
+  const check = row({ id: 'office/check-backups', kind: 'check' })
+  const id = 'backup:standby/drive/aico-standby'
+  const current = await inventory([check])
+  expect(current.get(id)).toMatchObject({ state: 'ok', lastCapture: capture, reportedAt: reported })
+  expect(current.has('backup:unknown/drive/private-source')).toBe(false)
+  expect((await inventory([{ ...check, shown: 'late' }])).get(id)?.state).toBe('unknown')
 })

@@ -24,6 +24,7 @@ export interface DeclaredAsset {
 interface HostSteward {
   declared: DeclaredAsset[]
   discovered: RecordValue[]
+  remoteDrive: RecordValue[]
   at?: string
 }
 
@@ -79,6 +80,7 @@ export async function readHostSteward(env: NodeJS.ProcessEnv): Promise<HostStewa
   const at = typeof last === 'number' && last > 0 ? new Date(last * 1000) : undefined
   return {
     declared,
+    remoteDrive: list(object(object(state.checks).backups).remote_drive).map(object),
     discovered: list(discovery.discovered).map(object),
     at: at && Number.isFinite(at.getTime()) ? at.toISOString() : undefined,
   }

@@ -139,6 +139,13 @@ describe('Status access', () => {
     expect(session.ownerStatus).not.toHaveBeenCalled()
   })
 
+  it('does not count missing availability probes as live incidents', async () => {
+    session.query = 'project=demo&tab=checks'
+    show()
+    expect(await screen.findByText('1 to check')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /Review website/ })).toBeNull()
+  })
+
   it('hides the old project data when access is refused on refresh', async () => {
     const { client } = show()
     await screen.findByRole('button', { name: /Project website/ })

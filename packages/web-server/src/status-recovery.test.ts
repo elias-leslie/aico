@@ -126,12 +126,24 @@ describe('SeeYouSunday recovery projection', () => {
     expect(asset(result, 'workspaces').recovery?.steps).toContainEqual({
       label: 'Drive',
       at,
-      state: 'ok',
+      state: 'late',
       earlier: true,
     })
     expect(asset(result, 'forms').lastRestore).toBeUndefined()
     expect(asset(result, 'national-search').lastRestore).toBe(at)
     expect(asset(result, 'recovery-access').state).toBe('uncovered')
+  })
+
+  it('keeps a missing or late report visible after an earlier offline skip', async () => {
+    const meaning = 'SeeYouSunday coverage offline'
+    for (const shown of ['late', 'unknown'] as const) {
+      const result = await projectRecovery(
+        'seeyousunday',
+        [job('coverage', { meaning, shown })],
+        'owner',
+      )
+      expect(asset(result, 'coverage').state).toBe(shown)
+    }
   })
 
   it('tracks a failed audit separately from the older healthy retention preview', async () => {

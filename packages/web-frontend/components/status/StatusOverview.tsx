@@ -90,6 +90,7 @@ export function StatusOverview({
     (kind || search || issues ? 'checks' : 'connections')
   const query = useQuery({
     queryKey: ['status-assets', owner, actor, project],
+    enabled: !owner || activeTab !== 'checks',
     queryFn: async ({ signal }) => {
       const path = project
         ? `/api/status/assets?${new URLSearchParams({ project })}`

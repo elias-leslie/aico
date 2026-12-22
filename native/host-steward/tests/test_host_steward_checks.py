@@ -511,7 +511,12 @@ def test_backups_moved_sources_keep_verified_coverage_in_the_previous_repository
     ]}
     runner = aico_backup_runner(data)
     runner.rules = ((["fleet-backups-fixture"], Result(0, json.dumps(fleet))), *runner.rules)
-    out = backups.run(ctx("backups", run=runner, fleet_status_command=["fleet-backups-fixture"], native_config=str(tmp_path / "absent")))
+    check = ctx("backups", run=runner, fleet_status_command=["fleet-backups-fixture"], native_config=str(tmp_path / "absent"))
+    out = backups.run(check)
+    assert check.state["remote_drive"] == [
+        {"machine": "aico", "source": e["source"], "state": "warn", "captured": None}
+        for e in drive
+    ]
     assert states(out)["backups.pve"] == "ok"
     assert states(out)["backups.native"] == "ok"
 

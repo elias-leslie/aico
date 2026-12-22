@@ -77,7 +77,15 @@ export async function discoverInventory(
   const current = new Set(running ? read(running) : undefined)
   const topology = machineInventory(steward, read(guests), rows, registered, machine)
   const getMachine = (name: string) => topology.assets.get(topology.aliases.get(name) ?? '')
-  const backups = backupInventory(rows, machine, getMachine, current, env, now())
+  const backups = backupInventory(
+    rows,
+    machine,
+    getMachine,
+    current,
+    env,
+    now(),
+    steward.remoteDrive,
+  )
   const assets = new Map([...topology.assets, ...backups.assets])
   const repositories = new Map<string, StatusAsset[]>()
   const deploymentReports = new Map<string, StatusAsset>()

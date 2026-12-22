@@ -74,7 +74,7 @@ function readCheck(row: ShownRow | undefined, running: Set<string>): Reading {
     (row.shown === 'unknown' && row.unknown_why === 'back') || (row.shown === 'ok' && !at)
   let state: AssetState = row.shown
   if (running.has(row.id) || retrying) state = 'running'
-  else if (row.shown === 'off' || row.state === 'off' || skipped) state = 'off'
+  else if (row.shown === 'off' || (row.shown === 'ok' && skipped)) state = 'off'
   else if (waiting) state = 'pending'
   return {
     state,
@@ -271,7 +271,7 @@ export async function projectRecovery(
     : auditCheck
   const diskStep: RecoveryStep = { label: 'T7 disk', state: disk.state, at: disk.at }
   const driveStep: RecoveryStep = drive.passedAt
-    ? { label: 'Drive', state: 'ok', at: drive.passedAt, earlier: true }
+    ? { label: 'Drive', state: drive.state, at: drive.passedAt, earlier: true }
     : { label: 'Drive', state: drive.state, at: drive.at }
   const diskId = `${recoveryProject}/disk`
   const driveId = `${recoveryProject}/drive`

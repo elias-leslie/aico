@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import pwd
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -110,6 +111,9 @@ def aico_backups(ctx: Ctx) -> list[Signal]:
         return Signal(code, "failed" if any(s == "failed" for s, _ in issues) else "warn",
                       {"why": "; ".join(why for _, why in issues[:3])}) if issues else Signal(code, "ok")
 
+    # Status can reuse the latest remote read without contacting peers. Never
+    # persist repository paths, snapshot names, errors or backup contents here.
+    ctx.state.pop("remote_drive", None)
     fleet_result = ctx.run(ctx.cfg["fleet_status_command"], timeout=ctx.cfg["status_timeout_s"])
     try:
         fleet = json.loads(fleet_result.out) if fleet_result.rc == 0 else None
@@ -145,14 +149,30 @@ def aico_backups(ctx: Ctx) -> list[Signal]:
                 machine_rows = [row for row in rows if isinstance(row, dict) and row.get("kind") == "machine" and isinstance(row.get("machine"), str)]
                 off = {row["machine"] for row in machine_rows if row.get("shown") == "off"}
                 off -= {row["machine"] for row in machine_rows if row.get("shown") == "ok"}
+        local_machine = data.get("machine") if isinstance(data, dict) else None
+        remote: list[dict[str, Any]] = []
         for owner in owners:
             if owner["state"] == "unknown":
                 if owner["machine"] not in off:
                     drive_problems.append(("warn", f"{owner['machine']}: backup owner is unread"))
             else:
+                if owner["machine"] != local_machine and re.fullmatch(r"[a-z0-9][a-z0-9._-]*", owner["machine"]):
+                    for entry in owner["entries"]:
+                        source_id = entry.get("source")
+                        if (entry.get("target") != "drive" or not isinstance(source_id, str)
+                                or not re.fullmatch(r"\.?[a-z0-9][a-z0-9._-]*", source_id)
+                                or entry.get("state") not in ("ok", "warn", "failed", "off")):
+                            continue
+                        verified_at = to_ts(entry.get("dataAt")) if entry.get("snapshot") else None
+                        state = entry["state"]
+                        if state == "ok" and (not verified_at or copy_state(entry) != "ok"):
+                            state = "unknown"
+                        remote.append({"machine": owner["machine"], "source": source_id,
+                                       "state": state, "captured": verified_at})
                 drive_problems += run_problems("drive", ctx.cfg["drive_stale_hours"], owner.get("runs"), owner["machine"])
                 drive_problems += [("failed", f"{owner['machine']}: {e.get('source', 'unknown')} copy failed")
                                    for e in owner["entries"] if e.get("state") == "failed"]
+        ctx.state["remote_drive"] = remote
         for name in ctx.site["pve"]["backup_required_targets"]:
             assigned = [owner for owner in owners if name in owner["sources"]]
             matches = [e for owner in owners if owner["state"] == "read"

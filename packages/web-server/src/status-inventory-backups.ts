@@ -16,7 +16,7 @@ import type { ShownRow } from '@aico/status'
 import { assetLabel, stateDetail, statusAssetState } from './status-inventory-evidence'
 import type { DeclaredAsset } from './status-inventory-hosts'
 
-const COPY = /^(native|drive|append|external)\/([a-z0-9][a-z0-9._-]*)$/
+const COPY = /^(native|drive|append|external)\/(\.?[a-z0-9][a-z0-9._-]*)$/
 const sourceById = new Map(migrated.sources.map((source) => [source.id, source]))
 
 interface CopyReport {
@@ -152,6 +152,7 @@ export function backupInventory(
   running: ReadonlySet<string>,
   env: NodeJS.ProcessEnv,
   now: number,
+  remoteDrive: readonly Record<string, unknown>[],
 ) {
   const copies = new Map<string, CopyReport>()
   const jobs = new Map(rows.filter((row) => row.kind === 'job').map((row) => [row.id, row]))
@@ -205,6 +206,33 @@ export function backupInventory(
   } catch {
     // An invalid local configuration leaves existing reports usable.
   }
+  // The native backup check already reads every Drive owner. Only join a
+  // sanitized observation to its declared owner and never revive a stale one.
+  const check = rows.find((row) => row.id === machine + '/check-backups')
+  const remote = new Map<string, { state: AssetState; at?: string }>()
+  if (check && !['off', 'late', 'unknown'].includes(check.shown)) {
+    for (const { machine: peer, source, state, captured } of remoteDrive) {
+      if (
+        typeof peer !== 'string' ||
+        typeof source !== 'string' ||
+        peer === machine ||
+        (state !== 'ok' &&
+          state !== 'off' &&
+          state !== 'failed' &&
+          state !== 'warn' &&
+          state !== 'unknown')
+      )
+        continue
+      const at =
+        typeof captured === 'number' && captured > 0 && captured * 1000 <= now
+          ? new Date(captured * 1000).toISOString()
+          : undefined
+      remote.set(copyId({ machine: peer, source, target: 'drive' }), {
+        state: state === 'ok' && !at ? 'unknown' : state,
+        at,
+      })
+    }
+  }
   const assets = new Map<string, StatusAsset>()
   const bySource = new Map<string, StatusAsset[]>()
   for (const copy of copies.values()) {
@@ -214,9 +242,37 @@ export function backupInventory(
       `jobs/backups-${copy.target}${cfg && copy.machine !== cfg.workstation ? `-${copy.machine}` : ''}`,
     )
     const local = copy.machine === machine
-    const state = copyState(copy, running, host?.state === 'off', local, saved, now)
+    const observed = remote.get(copyId(copy))
+    const newer =
+      observed &&
+      check &&
+      !copy.retained &&
+      copy.entry &&
+      (!copy.row || check.updated_at > copy.row.updated_at)
+    const state =
+      newer && host?.state !== 'off'
+        ? observed.state
+        : copyState(copy, running, host?.state === 'off', local, saved, now)
     const verification = local && copy.target === 'drive' ? saved?.runs.verify : undefined
-    const asset = assetForCopy(copy, state, host?.id, job, cfg, verification)
+    const asset = assetForCopy(
+      newer
+        ? {
+            ...copy,
+            row: undefined,
+            entry: { ...copy.entry!, dataAt: observed.at ?? null },
+          }
+        : copy,
+      state,
+      host?.id,
+      job,
+      cfg,
+      verification,
+    )
+    if (newer) {
+      asset.source = 'Fleet backup check'
+      asset.reportedAt = check.updated_at
+      if (state === 'failed') asset.lastFailure = check.updated_at
+    }
     assets.set(asset.id, asset)
     if (!copy.retained) bySource.set(copy.source, [...(bySource.get(copy.source) ?? []), asset])
   }

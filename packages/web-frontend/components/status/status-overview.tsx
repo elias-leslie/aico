@@ -73,7 +73,10 @@ export function assetState(asset: StatusAsset): EvidenceState {
 }
 
 export function isAssetIssue(asset: StatusAsset) {
-  return ['failed', 'warn', 'late', 'unknown'].includes(asset.state)
+  return (
+    asset.network?.type !== 'unmonitored' &&
+    ['failed', 'warn', 'late', 'unknown'].includes(asset.state)
+  )
 }
 
 export function hasEvidenceGap(asset: StatusAsset) {

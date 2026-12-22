@@ -751,13 +751,15 @@ function serve(): void {
     running: () => runs.ids(),
     access: projectRecords.statusAccess,
     projectHosts: projectRecords.projectHosts,
-    inventory: (rows) =>
-      discoverInventory(rows, {
+    inventory: (rows) => {
+      const projects = registry.list()
+      return discoverInventory(rows, {
         machine,
-        projects: () => registry.list(),
-        guests: () => machines.guests(),
+        projects: () => projects,
+        guests: () => machines.guests(rows, projects),
         running: () => runs.ids(),
-      }),
+      })
+    },
   })
   registerExportRoutes(api, config, sync.loop)
   const execFileAsync = promisify(execFile)

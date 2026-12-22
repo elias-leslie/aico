@@ -8,7 +8,7 @@
 // as owner-stopped first, so an always-on one shows off instead of paging (show.ts).
 
 import type { Guest, GuestAction, GuestTask } from '@aico/fleet/power'
-import type { StatusStore } from '@aico/status'
+import type { ShownRow, StatusStore } from '@aico/status'
 import type { Place } from '@aico/tasks'
 import { HttpError } from './tether'
 
@@ -275,7 +275,10 @@ export class Places {
   }
 
   /** Hosts are separate from guests. In particular the current server may itself be a guest. */
-  hosts() {
+  hosts(
+    rows: readonly ShownRow[] = this.options.status.read({ kind: ['machine'] }).rows,
+    declared = this.options.declared(),
+  ) {
     const names = new Set([this.options.machine])
     const guests = new Set<string>()
     for (const guest of this.snapshot?.values() ?? []) {
@@ -283,24 +286,28 @@ export class Places {
       guests.add(guest.name)
       guests.add(this.machineOf(guest))
     }
-    const declared = this.options.declared()
     for (const place of declared) {
       if (place.machine) (place.kind === 'host' ? names : guests).add(place.machine)
     }
-    for (const row of this.options.status.read({ kind: ['machine'] }).rows)
-      if (!row.id.startsWith('fleet/')) names.add(row.machine)
+    for (const row of rows)
+      if (row.kind === 'machine' && !row.id.startsWith('fleet/')) names.add(row.machine)
     return [...names]
       .filter((name) => !guests.has(name))
       .map((machine) => {
         const label =
           declared.find((p) => p.kind === 'host' && p.machine === machine)?.label ?? machine
-        const { state, since } = this.view({
-          kind: 'host',
-          label,
-          machine,
-          power: false,
-          intent: 'always',
-        })
+        const { state, since } = this.hostView(
+          {
+            busy: null,
+            failed: null,
+            kind: 'host',
+            label,
+            machine,
+            power: false,
+            intent: 'always',
+          },
+          rows,
+        )
         return { machine, label, state, since }
       })
   }
@@ -426,13 +433,16 @@ export class Places {
     }
   }
 
-  private hostView(base: Place & Pick<PlaceView, 'busy' | 'failed'>): PlaceView {
+  private hostView(
+    base: Place & Pick<PlaceView, 'busy' | 'failed'>,
+    rows?: readonly ShownRow[],
+  ): PlaceView {
     const at = iso(this.now())
     if (base.machine === undefined || base.machine === this.options.machine)
       return { ...base, state: 'running', since: iso(this.startedAt), asOf: at }
-    const row = this.options.status
-      .read({ machine: [base.machine], kind: ['machine'] })
-      .rows.find((r) => r.kind === 'machine' && r.machine === base.machine)
+    const row = (
+      rows ?? this.options.status.read({ machine: [base.machine], kind: ['machine'] }).rows
+    ).find((r) => r.kind === 'machine' && r.machine === base.machine)
     if (!row)
       return {
         ...base,

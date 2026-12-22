@@ -13,6 +13,7 @@
 
 import { spawn } from 'node:child_process'
 import type { Guest } from '@aico/fleet/power'
+import type { ShownRow } from '@aico/status'
 import type { Place, Project } from '@aico/tasks'
 import { hostPower, type TetherClient } from '@aico/tether-client'
 import { hostCall } from './hosts'
@@ -59,14 +60,12 @@ export class MachinesService {
   ) {}
 
   /** Every declared place that is a Proxmox guest, with the project that declares it. */
-  private declared(): { place: Place; project: Project }[] {
-    return this.registry
-      .list()
-      .flatMap((project) =>
-        project.runtime
-          .filter((place) => place.kind !== 'host' && place.id !== undefined)
-          .map((place) => ({ place, project })),
-      )
+  private declared(projects = this.registry.list()): { place: Place; project: Project }[] {
+    return projects.flatMap((project) =>
+      project.runtime
+        .filter((place) => place.kind !== 'host' && place.id !== undefined)
+        .map((place) => ({ place, project })),
+    )
   }
 
   private placeFor(guest: Guest, declared = this.declared()): Place {
@@ -90,13 +89,14 @@ export class MachinesService {
     return this.guests()
   }
 
-  guests() {
+  guests(rows?: readonly ShownRow[], projects = this.registry.list()) {
     const { guests, asOf, failure } = this.places.guestList()
-    const declared = this.declared()
+    const declared = this.declared(projects)
+    const expectedOff = this.places.expectedOffSnapshot()
     const items = guests.map((guest): MachineGuest => {
       const mine = declared.filter((d) => d.place.id === guest.vmid)
       const place = this.placeFor(guest, declared)
-      const view = this.places.view(place)
+      const view = this.places.view(place, expectedOff)
       return {
         machine: place.machine ?? guest.name,
         vmid: guest.vmid,
@@ -117,7 +117,15 @@ export class MachinesService {
         ),
       }
     })
-    return { items, hosts: this.places.hosts(), asOf, failure }
+    return {
+      items,
+      hosts: this.places.hosts(
+        rows,
+        projects.flatMap((p) => p.runtime),
+      ),
+      asOf,
+      failure,
+    }
   }
 
   /** The guest a machine name stands for, with its place. */
