@@ -3836,6 +3836,43 @@ describe('Owner monthly billing', () => {
       await verify()
       await post('/suggest-work', { from: first.range_start, to: first.range_end })
       const draft = (await post('/invoices/preview', first)).body
+      const gift = {
+        range_start: first.range_start,
+        minutes: 45,
+        label: 'Holiday gift',
+        revision: draft.revision,
+      }
+      expect((await post('/gift', { ...gift, minutes: 41 })).status).toBe(422)
+      expect((await post('/gift', { ...gift, minutes: 135 })).status).toBe(422)
+      expect((await post('/gift', { ...gift, label: 'owner@example.org' })).status).toBe(422)
+      expect(
+        (await invoke(router, 'POST', base + '/gift', { body: gift, user: NATE })).status,
+      ).toBe(403)
+      expect((await post('/gift', gift)).status).toBe(200)
+      expect((await post('/gift', gift)).status).toBe(409)
+      const changed = (await post('/invoices/preview', first)).body
+      expect(changed.invoice).toMatchObject({
+        total_minutes: 120,
+        total_cents: 0,
+        retainer_summary: {
+          gift: { label: 'Holiday gift', minutes: 45, value_cents: 9375 },
+          remaining_minutes: 1365,
+        },
+        presentation: {
+          update: { minutes: 120 },
+          cycle: { payments: [{ opening: true, minutes: 1440, cents: 300000 }] },
+        },
+      })
+      expect((await post('/invoices/preview', second)).body.invoice).toMatchObject({
+        retainer_summary: { carryover_minutes: 1365, remaining_minutes: 2745 },
+      })
+      expect(await get(base + '?cycle=0')).toMatchObject({
+        retainer_burn: { remaining_minutes: 2745 },
+      })
+      expect((await post('/invoices', { ...first, revision: draft.revision })).status).toBe(409)
+      expect(
+        (await post('/gift', { ...gift, revision: changed.revision, minutes: 0 })).status,
+      ).toBe(200)
       expect(draft).toMatchObject({
         invoice: {
           total_minutes: 120,
@@ -3845,6 +3882,7 @@ describe('Owner monthly billing', () => {
       })
       const issue = () => post('/invoices', { ...first, revision: draft.revision })
       expect((await issue()).body).toMatchObject({ invoice: { total_cents: 0 } })
+      expect((await post('/gift', gift)).status).toBe(409)
       expect((await issue()).status).toBe(409)
       await verify()
       expect(await get('/api/billing?year=2026')).toMatchObject({
@@ -4598,6 +4636,9 @@ describe('Owner monthly billing', () => {
       expect(asks.create).not.toHaveBeenCalled()
       // A manual refresh is available even with 23 hours left.
       const first = await submit()
+      expect((await preview()).invoice).toMatchObject({
+        presentation: { update: { since: '2026-12-17', minutes: 0, work: [] } },
+      })
       expect(asks.create).toHaveBeenCalledWith(
         expect.objectContaining({ open: expect.stringContaining('#billing-refresh') }),
       )
@@ -4608,6 +4649,7 @@ describe('Owner monthly billing', () => {
       const id = await submit()
       const url = '/requests/' + id
       expect((await get(url, OWNER)).status).toBe(403)
+      expect((await get(url, NATE)).body).not.toHaveProperty('coverage')
       expect((await get(url, NATE)).body).toMatchObject({
         requestedCents: 300000,
         refresh: { cents: 300000, minutes: 1440 },
@@ -4639,6 +4681,14 @@ describe('Owner monthly billing', () => {
       expect((await post('/refresh-receipt', receipt)).body.paidAt).toBe(paidAt)
       expect((await preview()).invoice).toMatchObject({
         retainer_summary: { remaining_minutes: 2820, prepaid: { paid_cents: 600000 } },
+        presentation: {
+          cycle: {
+            payments: [
+              { opening: true, minutes: 1440, cents: 300000 },
+              { date: '2026-12-17', minutes: 1440, cents: 300000 },
+            ],
+          },
+        },
       })
       expect((await post('/agreement', { ...terms, mode: 'monthly' })).status).toBe(409)
       expect(send).toHaveBeenCalledTimes(2)

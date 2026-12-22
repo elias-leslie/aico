@@ -1,4 +1,4 @@
-import { buildInvoiceSnapshot, type InvoiceSnapshot } from '@aico/time'
+import { buildInvoiceSnapshot, computePrepaidRetainer, type InvoiceSnapshot } from '@aico/time'
 import { PDFDocument, PDFPage } from 'pdf-lib'
 import { expect, it, vi } from 'vitest'
 import { billingPdf, type DocumentKind } from './billing-pdf'
@@ -126,6 +126,182 @@ it('shows actual prepaid use, receipts and any extras without implying a renewal
   expect(extra.text).toContain('15m extra this period')
   expect(extra.text).toContain('Total due $31.25')
   expect(extra.text).toContain('Pay by check')
+})
+
+function statement() {
+  const base = snapshot(3285, false, true)
+  const payments = ['2028-05-05', '2028-05-08', '2028-05-14'].map((date, i) => ({
+    date,
+    opening: i === 0,
+    cents: 300000,
+    minutes: 1440,
+  }))
+  const summary = computePrepaidRetainer(
+    {
+      receipts: payments.map((p) => ({ ...p, paidAt: Date.parse(p.date) })),
+      overageRateCents: 12500,
+      gift: { label: 'Holiday gift', minutes: 120 },
+    },
+    [{ started_at: '2028-05-14T12:00:00Z', minutes: base.total_minutes }],
+  )
+  const presentation = {
+    ...base.presentation,
+    cycle: {
+      ...base.presentation.cycle!,
+      payments,
+      refresh: { cents: 300000, minutes: 1440 },
+      expenseCreditBefore: 1000,
+      expensePayments: [{ date: '2028-05-09', cents: 39000 }],
+    },
+    outcomes: [
+      {
+        title: 'Search',
+        description: 'Built the directory and verified listings, opening times and filters.',
+        minutes: 1095,
+      },
+      {
+        title: 'Website and forms',
+        description:
+          'Tested signups on phones and computers and simplified the questions visitors see.',
+        minutes: 810,
+      },
+      {
+        title: 'Launch preparation',
+        description: 'Checked the web address change, hosting setup and site recovery steps.',
+        minutes: 720,
+      },
+      {
+        title: 'Team access',
+        description: 'Set up separate previews and tested who can see the site and edit content.',
+        minutes: 360,
+      },
+      {
+        title: 'Reporting',
+        description:
+          'Reviewed visitor activity, prepared a progress report and shared feedback with the team.',
+        minutes: 300,
+      },
+    ],
+    update: {
+      since: '2028-05-13',
+      minutes: 135,
+      work: [
+        { title: 'Form improvements', description: 'Simplified signups on phones.', minutes: 135 },
+      ],
+    },
+  }
+  return {
+    ...base,
+    presentation,
+    retainer_summary: summary,
+    expenses_cents: 39999,
+    expense_credit_cents: 39999,
+    labor_cents: 0,
+    total_cents: 0,
+  }
+}
+
+it('shows only new work and remaining prepaid time on refreshes, including the first and empty updates', async () => {
+  const invoice = statement()
+  const { presentation } = invoice
+  const { update } = presentation
+  const doc = await render(invoice, 'progress')
+  expect(doc.pages).toBe(1)
+  for (const phrase of [
+    'Work update',
+    'Since the May 13, 2028 update',
+    '2h 15m',
+    '19h 15m',
+    'Simplified signups',
+    'For approval only',
+    '$3,000.00 refresh adds 24 hours when paid in full',
+    'Next statement',
+  ])
+    expect(doc.text).toContain(phrase)
+  expect(doc.text).not.toMatch(
+    /Holiday gift|Search|54h 45m|Published a signup|We opened|We launched|Pay by check|expense|399\.99/i,
+  )
+  const first = await render(
+    { ...invoice, presentation: { ...presentation, update: { ...update, since: undefined } } },
+    'progress',
+    true,
+  )
+  expect(first.text).toContain('Since May 5, 2028')
+  expect(first.text).toContain('Hours are preliminary.')
+  const empty = await render(
+    { ...invoice, presentation: { ...presentation, update: { ...update, minutes: 0, work: [] } } },
+    'progress',
+  )
+  expect(empty.text).toContain('No new work since the last update.')
+  expect(empty.text).not.toMatch(
+    /Simplified signups|We launched|We opened|Published a signup|Search/,
+  )
+})
+
+it('lists full-period outcomes and payments once, keeping the gift and expense credit separate', async () => {
+  const invoice = statement()
+  for (const kind of ['draft', 'invoice'] as const) {
+    const doc = await render(invoice, kind)
+    expect(doc.pages).toBe(1)
+    for (const phrase of [
+      '54h 45m',
+      '18h 15m',
+      '13h 30m',
+      'Built the directory',
+      'Initial payment',
+      'May 8, 2028 · Refresh paid',
+      'May 14, 2028 · Refresh paid',
+      'Holiday gift · 2h.',
+      '$250.00, provided at no charge.',
+      'Prepaid time used - 52h 45m',
+      'Carrying forward 19h 15m',
+      '-$10.00',
+      'May 9, 2028 · Expense payment received -$390.00',
+      'Expense credit carrying forward $0.01',
+      kind === 'draft' ? 'Projected total $0.00' : 'Amount due $0.00',
+    ])
+      expect(doc.text).toContain(phrase)
+    expect(doc.text.match(/Holiday gift/g)).toHaveLength(1)
+    expect(doc.text.match(/\$0\.00/g)).toHaveLength(2)
+    expect(doc.text.match(/\$3,000\.00/g)).toHaveLength(3)
+    expect(doc.text).not.toMatch(
+      /Simplified signups|We launched|We opened|Published a signup|Pay by check|Due Jun 26|Extra time/,
+    )
+  }
+})
+
+it('paginates long outcomes and repeated receipts without losing the extra-time charge or terms', async () => {
+  const base = snapshot(1455, false, true)
+  const doc = await render(
+    {
+      ...base,
+      presentation: {
+        ...base.presentation,
+        outcomes: [
+          {
+            title: 'Publishing',
+            description: 'Reviewed all content. '.repeat(420) + ' Last page.',
+            minutes: 1455,
+          },
+        ],
+        cycle: {
+          ...base.presentation.cycle!,
+          expensePayments: Array.from({ length: 50 }, () => ({ date: '2028-05-05', cents: 1 })),
+        },
+      },
+    },
+    'invoice',
+  )
+  expect(doc.pages).toBeGreaterThan(2)
+  expect(doc.text.match(/Expense payment received/g)).toHaveLength(50)
+  for (const phrase of [
+    'Last page.',
+    'Extra time · 15m at $125.00 per hour',
+    'Due Jun 26, 2028',
+    '$31.25',
+    'Pay by check.',
+  ])
+    expect(doc.text).toContain(phrase)
 })
 
 it('shows expense payments as credits in the draft and issued charge table', async () => {

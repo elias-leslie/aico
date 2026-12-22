@@ -29,6 +29,7 @@ import { BillingReview, type ReviewControls } from './BillingReview'
 import { ClientApprovals } from './ClientApprovals'
 import { InvoiceView } from './InvoiceView'
 import css from './MonthlyBilling.module.css'
+import { PrepaidOverview } from './PrepaidOverview'
 
 const mailProblems: Record<string, string> = {
   missing:
@@ -877,6 +878,49 @@ export function MonthlyBilling({
         : editor === 'invoice' && today < next
           ? 'This ' + documentName + ' can be issued on ' + date(next) + '.'
           : ''
+  const saveGift = async (minutes: number, label: string) => {
+    if (!ready?.revision || resolving || preview.isFetching)
+      throw new Error('The draft changed. Check the latest hours.')
+    setResolving(true)
+    try {
+      await post(endpoint + 'gift', {
+        range_start: from,
+        minutes,
+        label,
+        revision: ready.revision,
+      })
+    } finally {
+      await preview.refetch()
+      setResolving(false)
+    }
+  }
+  const requestButton = current &&
+    !saved &&
+    !pending &&
+    data.is_owner &&
+    plan && (
+      <div className={css.buttons}>
+        <button
+          className="lantern-btn small"
+          type="button"
+          disabled={!ready?.revision || resolving}
+          onClick={() => setEditor('request')}
+        >
+          {replenishing ? 'Request refresh' : 'Request more hours'}
+        </button>
+        {(replenishing || !hasExtraApproval(cycle)) &&
+          !requestDelivery &&
+          autoRequest && (
+            <span>
+              {plan.remaining_minutes <= mail.overage.remainingMinutes
+                ? 'The retainer is at the request threshold.'
+                : 'Aico will prepare the draft at ' +
+                  formatHoursDecimal(mail.overage.remainingMinutes) +
+                  ' remaining.'}
+            </span>
+          )}
+      </div>
+    )
   const connect = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const fields = new FormData(e.currentTarget)
@@ -1014,6 +1058,10 @@ export function MonthlyBilling({
               <span>
                 {data.billing.client} ·{' '}
                 {money(data.billing.effective_rate_cents ?? 0)}/h
+                {data.is_owner &&
+                  replenishing &&
+                  mail.recipient &&
+                  ` · Billing emails to ${mail.recipient}`}
               </span>
             </div>
             <div className={css.buttons}>
@@ -1098,114 +1146,116 @@ export function MonthlyBilling({
                 <p role="status">Preparing the work summary…</p>
               ) : (
                 <>
-                  {section === 'Overview' && (
-                    <>
-                      <div className={css.balance}>
-                        <div className={css.line}>
-                          <strong>
-                            {hours(usedMinutes)}{' '}
-                            <small>
-                              of {hours(paidMinutes)}
-                              {replenishing && ' prepaid'}
-                            </small>
-                          </strong>
-                          <b>
-                            {!replenishing && extra
-                              ? hours(extra) + ' extra'
-                              : hours(plan.remaining_minutes) + ' remaining'}
-                          </b>
-                        </div>
-                        <progress
-                          aria-label="Retainer hours used"
-                          value={Math.min(paidMinutes, usedMinutes)}
-                          max={paidMinutes || 1}
-                        />
-                        <div className={css.line}>
-                          <span>
-                            {replenishing
-                              ? hours(invoice.total_minutes) + ' this period'
-                              : 'Retainer ' +
-                                money(invoice.retainer_cents ?? 0)}
-                          </span>
-                          <span>Expenses {money(spent)}</span>
-                          <span>
-                            Additional labor{' '}
-                            {replenishing && !!extra && hours(extra) + ' · '}
-                            {money(plan.overage_cents)}
-                          </span>
-                        </div>
-                        {replenishing && (
-                          <p>
-                            Unused hours carry forward. Each refresh adds{' '}
-                            {formatHoursDecimal(offer.minutes)} for{' '}
-                            {money(offer.cents)} after payment.
-                          </p>
-                        )}
-                      </div>
-                      {current && !saved && !pending && data.is_owner && (
-                        <div className={css.buttons}>
-                          <button
-                            className="lantern-btn small"
-                            type="button"
-                            disabled={!ready?.revision}
-                            onClick={() => setEditor('request')}
-                          >
-                            {replenishing
-                              ? 'Request refresh'
-                              : 'Request more hours'}
-                          </button>
-                          {(replenishing || !hasExtraApproval(cycle)) &&
-                            !requestDelivery &&
-                            autoRequest && (
-                              <span>
-                                {plan.remaining_minutes <=
-                                mail.overage.remainingMinutes
-                                  ? 'The retainer is at the request threshold.'
-                                  : 'Aico will prepare the draft at ' +
-                                    formatHoursDecimal(
-                                      mail.overage.remainingMinutes,
-                                    ) +
-                                    ' remaining.'}
-                              </span>
-                            )}
-                        </div>
-                      )}
-                      <div className={css.line}>
-                        <h3>Work this period</h3>
-                        <span>
-                          {saved
-                            ? replenishing
-                              ? 'Statement issued'
-                              : 'Invoiced'
-                            : 'Next ' + documentName + ' ' + date(next)}
-                        </span>
-                      </div>
-                      {narrative?.progress.length ? (
-                        <div className={css.narrative}>
-                          {narrative.highlight && (
-                            <strong>{narrative.highlight}</strong>
-                          )}
-                          {narrative.progress.map((paragraph) => (
-                            <p key={paragraph}>{paragraph}</p>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className={css.groups}>
-                          {invoice.presentation?.deliverables.map((g) => (
-                            <div key={g.title}>
-                              <div>
-                                <b>{g.title}</b>
-                                <p>{g.description}</p>
-                              </div>
-                              <strong>{hours(g.minutes)}</strong>
+                  {section === 'Overview' &&
+                  replenishing &&
+                  plan.prepaid &&
+                  data.is_owner ? (
+                    <PrepaidOverview
+                      key={data.project_id + ':' + from}
+                      cycle={cycle}
+                      invoice={invoice}
+                      plan={plan}
+                      review={saved ? undefined : review}
+                      entries={data.entries}
+                      issued={!!saved}
+                      step={data.billing.round_min}
+                      disabled={
+                        working ||
+                        resolving ||
+                        preview.isFetching ||
+                        previewUnavailable
+                      }
+                      revision={ready?.revision}
+                      saveGift={
+                        saved ||
+                        invoices.some(
+                          (i) => (i.presentation?.cycle?.from ?? '') > from,
+                        )
+                          ? undefined
+                          : saveGift
+                      }
+                      request={
+                        requestButton && (
+                          <div className={css.review}>
+                            <div className={css.line}>
+                              <h3>Next refresh</h3>
+                              <b>
+                                {money(offer.cents)} ·{' '}
+                                {formatHoursDecimal(offer.minutes)}
+                              </b>
                             </div>
-                          ))}
-                          {!invoice.total_minutes && (
-                            <p>Work will appear as you use this project.</p>
-                          )}
+                            {requestButton}
+                            {blocked && <p>{hold}</p>}
+                          </div>
+                        )
+                      }
+                    />
+                  ) : (
+                    section === 'Overview' && (
+                      <>
+                        <div className={css.balance}>
+                          <div className={css.line}>
+                            <strong>
+                              {hours(usedMinutes)}{' '}
+                              <small>of {hours(paidMinutes)}</small>
+                            </strong>
+                            <b>
+                              {extra
+                                ? hours(extra) + ' extra'
+                                : hours(plan.remaining_minutes) + ' remaining'}
+                            </b>
+                          </div>
+                          <progress
+                            aria-label="Retainer hours used"
+                            value={Math.min(paidMinutes, usedMinutes)}
+                            max={paidMinutes || 1}
+                          />
+                          <div className={css.line}>
+                            <span>
+                              Retainer {money(invoice.retainer_cents ?? 0)}
+                            </span>
+                            <span>Expenses {money(spent)}</span>
+                            <span>
+                              Additional labor {money(plan.overage_cents)}
+                            </span>
+                          </div>
                         </div>
-                      )}
-                    </>
+                        {requestButton}
+                        <div className={css.line}>
+                          <h3>Work this period</h3>
+                          <span>
+                            {saved
+                              ? 'Invoiced'
+                              : 'Next ' + documentName + ' ' + date(next)}
+                          </span>
+                        </div>
+                        {narrative?.progress.length ? (
+                          <div className={css.narrative}>
+                            {narrative.highlight && (
+                              <strong>{narrative.highlight}</strong>
+                            )}
+                            {narrative.progress.map((paragraph) => (
+                              <p key={paragraph}>{paragraph}</p>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className={css.groups}>
+                            {invoice.presentation?.deliverables.map((g) => (
+                              <div key={g.title}>
+                                <div>
+                                  <b>{g.title}</b>
+                                  <p>{g.description}</p>
+                                </div>
+                                <strong>{hours(g.minutes)}</strong>
+                              </div>
+                            ))}
+                            {!invoice.total_minutes && (
+                              <p>Work will appear as you use this project.</p>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )
                   )}
                   {!saved && (
                     <>

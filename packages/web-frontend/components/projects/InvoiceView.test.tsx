@@ -175,6 +175,89 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
+  it('shows full-period outcomes, complimentary time, receipts and credit separately from charges', () => {
+    const cycle = {
+      from: '2026-11-12',
+      to: '2026-12-11',
+      next: '2026-12-12',
+      nextEnd: '2027-01-11',
+      due: '2026-12-26',
+      payments: [
+        { date: '2026-11-12', opening: true, cents: 300000, minutes: 1440 },
+        { date: '2026-11-28', cents: 300000, minutes: 1440 },
+      ],
+      expensePayments: [{ date: '2026-12-03', cents: 39901 }],
+      expenseCreditBefore: 100,
+    }
+    render(
+      <InvoiceView
+        invoice={{
+          ...invoice,
+          presentation: {
+            ...presentation,
+            cycle,
+            narrative: {
+              progress: ['Progress only'],
+              invoice: ['Prior narrative'],
+            },
+            outcomes: [
+              {
+                title: 'Bookings',
+                description: 'Simplified checkout.',
+                minutes: 570,
+              },
+            ],
+            update: {
+              minutes: 90,
+              work: [
+                { title: 'Refresh only', description: 'Update', minutes: 90 },
+              ],
+            },
+          },
+          retainer_line: null,
+          retainer_cents: 0,
+          retainer_summary: {
+            ...allowance,
+            prepaid: {
+              paid_cents: 600000,
+              received_cents: 600000,
+              purchased_minutes: 2880,
+              consumed_minutes: 450,
+            },
+            available_minutes: 2880,
+            remaining_minutes: 2430,
+            gift: {
+              label: 'Holiday gift',
+              minutes: 120,
+              value_cents: 25000,
+              before_overage_minutes: 90,
+            },
+          },
+          expense_credit_cents: 40000,
+          subtotal_cents: 40000,
+          total_cents: 0,
+        }}
+      />,
+    )
+    const doc = clientDocument()
+    expect(doc).toHaveTextContent(/Bookings.*Simplified checkout.*9h 30m/)
+    expect(doc).not.toHaveTextContent(
+      /Refresh only|Progress only|Prior narrative|Additional labor|Retainer due|Booking calendar/,
+    )
+    expect(doc).toHaveTextContent(
+      /Initial payment.*\+ 24h.*Nov 28, 2026.*Refresh paid.*\+ 24h/,
+    )
+    expect(doc).toHaveTextContent(
+      /Holiday gift · 2h.*\$250.00.*no charge.*\$0.00/,
+    )
+    expect(doc).toHaveTextContent(
+      /Prepaid time used.*7h 30m.*Carrying forward.*40h 30m/,
+    )
+    expect(doc).toHaveTextContent(
+      /Expense payment received.*−\$399.01.*Expense credit carrying forward.*\$0.01.*Total.*\$0.00/,
+    )
+    expect(doc).toHaveTextContent('No payment due.')
+  })
   it('shows an expense payment separately from discounts on issued and draft invoices', () => {
     const credited = {
       ...invoice,

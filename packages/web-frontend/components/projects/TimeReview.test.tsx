@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type {
   BillingCycle,
   BillingMailDraft,
+  InvoiceSnapshot,
   InvoiceWorkReview,
   ProjectTimeResponse,
   TimeEntryView,
@@ -80,13 +81,23 @@ const entry: TimeEntryView = {
   },
 }
 
+type Presentation = NonNullable<InvoiceSnapshot['presentation']>
+interface Preview {
+  gift?: NonNullable<InvoiceSnapshot['retainer_summary']>['gift']
+  outcomes?: Presentation['outcomes']
+  update?: Presentation['update']
+  narrative?: Presentation['narrative']
+}
+
 function setup(
   {
     workReview,
     periods,
+    preview,
     ...changes
   }: Partial<ProjectTimeResponse> & {
     workReview?: InvoiceWorkReview
+    preview?: Preview
     periods?: Record<string, Pick<BillingCycle, 'from' | 'to' | 'next'>>
   } = {},
   owner = true,
@@ -142,7 +153,8 @@ function setup(
       return Response.json({
         note: 'Researched development options and advised the team.',
       })
-    if (path.endsWith('/reconcile')) revision += '-resolved'
+    if (path.endsWith('/reconcile') || path.endsWith('/gift'))
+      revision += '-resolved'
     if (path.endsWith('/mail-draft')) {
       const { draft, action, estimate } = body as {
         draft?: BillingMailDraft
@@ -193,6 +205,9 @@ function setup(
           currency: 'USD',
           issued_at: data.owner_today,
           presentation: {
+            outcomes: preview?.outcomes,
+            update: preview?.update,
+            narrative: preview?.narrative,
             cycle: { ...cycle, workStart: '2027-12-07' },
             deliverables: [
               {
@@ -206,6 +221,7 @@ function setup(
           retainer_cents: cycle.mode === 'replenishing' ? 0 : 300000,
           expenses_cents: 40000,
           retainer_summary: {
+            gift: preview?.gift,
             ...(cycle.mode === 'replenishing' && {
               prepaid: {
                 purchased_minutes: 2880,
@@ -217,7 +233,7 @@ function setup(
               included_minutes: 1440,
             }),
             available_minutes: 1440,
-            remaining_minutes: 1380,
+            remaining_minutes: 1380 + (preview?.gift?.minutes ?? 0),
             overage_minutes: 0,
             overage_rate_cents: 12500,
             overage_cents: 0,
@@ -263,6 +279,7 @@ function setupCycle(
     mode?: BillingCycle['mode']
     refresh?: BillingCycle['refresh']
     workReview?: InvoiceWorkReview
+    preview?: Preview
     entries?: TimeEntryView[]
     owner_today?: string
     periods?: Record<string, Pick<BillingCycle, 'from' | 'to' | 'next'>>
@@ -313,6 +330,140 @@ describe('Reviewing project time', () => {
     approver: 'client@example.com',
     overage: { enabled: true, remainingMinutes: 120, requestMinutes: 0 },
   }
+  it('keeps the private hour breakdown with a reviewed narrative and filters evidence by delivered update', async () => {
+    const outcome = {
+      title: 'Checkout',
+      description: 'Tested card payments.',
+      minutes: 60,
+    }
+    const { writes } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        preview: {
+          outcomes: [outcome],
+          update: {
+            since: '2027-12-23',
+            minutes: 15,
+            work: [
+              { ...outcome, description: 'Checked refunds.', minutes: 15 },
+            ],
+          },
+          narrative: {
+            progress: ['Entire period progress.'],
+            invoice: ['Entire period statement.'],
+          },
+        },
+        workReview: {
+          pendingMinutes: 15,
+          reviewedMinutes: 45,
+          flaggedMinutes: 0,
+          flags: [],
+          breakdown: [
+            {
+              id: entry.id,
+              title: outcome.title,
+              minutes: 45,
+              recentMinutes: 0,
+              pending: false,
+            },
+            {
+              id: 'later',
+              title: outcome.title,
+              minutes: 15,
+              recentMinutes: 15,
+              pending: true,
+            },
+          ],
+        },
+        entries: [
+          entry,
+          {
+            ...entry,
+            id: 'later',
+            review: { ...entry.review!, evidence: ['Later evidence'] },
+          },
+        ],
+      },
+    )
+    fireEvent.click(await screen.findByText('Checkout'))
+    expect(screen.getByText('Tested card payments.')).toBeVisible()
+    fireEvent.click(screen.getByText(/· 45m$/))
+    expect(screen.getByText('Private supporting fact')).toBeVisible()
+    fireEvent.click(button('Since last update'))
+    expect(screen.getByText('Checked refunds.')).toBeVisible()
+    expect(screen.queryByText('Private supporting fact')).toBeNull()
+    fireEvent.click(screen.getByText(/· 15m · Pending/))
+    expect(screen.getByText('Later evidence')).toBeVisible()
+    fireEvent.click(button('This period'))
+    expect(screen.getByText('Tested card payments.')).toBeVisible()
+    expect(writes).not.toHaveBeenCalled()
+  })
+  it('saves one gift against the reviewed period in billing increments', async () => {
+    const { writes } = setupCycle({}, { mode: 'replenishing' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Gift time' }))
+    expect(button('Save gift')).toBeDisabled()
+    fireEvent.click(button('Add 15 minutes'))
+    fireEvent.click(button('Add 15 minutes'))
+    fireEvent.change(screen.getByLabelText('Statement label (optional)'), {
+      target: { value: 'Thank you' },
+    })
+    expect(screen.getByText('$62.50')).toBeVisible()
+    expect(screen.getByText('23h → 23h 30m')).toBeVisible()
+    expect(writes).not.toHaveBeenCalled()
+    fireEvent.click(button('Save gift'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/gift',
+      {
+        revision: 'draft',
+        range_start: '2027-12-12',
+        minutes: 30,
+        label: 'Thank you',
+      },
+    )
+  })
+  it('shows previously covered extra time when removing a gift, and refuses a stale edit', async () => {
+    const { writes, client } = setupCycle(
+      {},
+      {
+        mode: 'replenishing',
+        preview: {
+          gift: {
+            minutes: 60,
+            before_overage_minutes: 30,
+            label: 'Thank you',
+            value_cents: 12500,
+          },
+        },
+      },
+    )
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit gift' }))
+    fireEvent.click(button('Clear'))
+    expect(screen.getByText('30m')).toBeVisible()
+    expect(screen.getByText('24h → 23h 30m')).toBeVisible()
+    await act(async () => {
+      client.setQueriesData<{ revision: string }>(
+        { queryKey: ['time', 'monthly'] },
+        (prior) => prior && { ...prior, revision: 'changed' },
+      )
+    })
+    expect(await screen.findByText(/draft changed.*reopen/)).toBeVisible()
+    expect(button('Remove gift')).toBeDisabled()
+    expect(writes).not.toHaveBeenCalled()
+    fireEvent.click(button('Cancel'))
+    fireEvent.click(button('Edit gift'))
+    fireEvent.click(button('Clear'))
+    fireEvent.click(button('Remove gift'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/gift',
+      {
+        revision: 'changed',
+        range_start: '2027-12-12',
+        minutes: 0,
+        label: '',
+      },
+    )
+  })
   it('keeps monthly as the default and lets the owner switch to refresh as needed', async () => {
     const { writes } = setupCycle()
     fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))

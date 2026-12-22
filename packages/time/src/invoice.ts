@@ -229,7 +229,7 @@ export function computeEffectiveHourlyRate(
 // Each payment buys time once. A later refresh cannot also cover work that
 // already ran past the balance, even if both happened in one statement.
 export function computePrepaidRetainer(
-  { prior, receipts, overageRateCents }: NonNullable<BuildInvoiceInput['prepaid']>,
+  { prior, receipts, overageRateCents, gift }: NonNullable<BuildInvoiceInput['prepaid']>,
   entries: readonly (Pick<InvoiceLineItem, 'started_at' | 'minutes' | 'work_range'> &
     Partial<Pick<InvoiceLineItem, 'ended_at'>>)[],
 ): InvoiceRetainerSummary {
@@ -260,15 +260,32 @@ export function computePrepaidRetainer(
   // that could not have been covered by funds already on hand.
   let purchased = 0
   let received = 0
-  let extra = 0
+  let shortfall = 0
   for (const d of deposits) {
-    extra = Math.max(extra, d.workBefore - carry - purchased)
+    shortfall = Math.max(shortfall, d.workBefore - carry - purchased)
     purchased += d.minutes
     received += d.cents
   }
-  extra = Math.max(extra, used - carry - purchased)
-  const consumed = used - extra
+  shortfall = Math.max(shortfall, used - carry - purchased)
+  // Gifting the earliest work reduces every cumulative shortfall by the
+  // same amount (down to zero). Apply it once to the largest shortfall.
+  const gifted =
+    gift && Number.isSafeInteger(gift.minutes) && gift.minutes > 0
+      ? Math.min(gift.minutes, used)
+      : 0
+  const extra = Math.max(0, shortfall - gifted)
+  const consumed = used - gifted - extra
   return {
+    ...(gifted && gift
+      ? {
+          gift: {
+            minutes: gifted,
+            label: gift.label.trim() || 'Complimentary time',
+            value_cents: Math.round((gifted * overageRateCents) / 60),
+            before_overage_minutes: shortfall,
+          },
+        }
+      : {}),
     prepaid: {
       purchased_minutes: (prior?.purchased_minutes ?? 0) + purchased,
       consumed_minutes: (prior?.consumed_minutes ?? 0) + consumed,
@@ -433,6 +450,33 @@ function summarizeTitles(titles: string[]): string {
   return others.length > 1 ? `${first}, ${second} and ${others.length} more` : titles.join(', ')
 }
 
+// The owner can drill into work and payments by ID. Never copy those keys
+// or freeze the caller's private records into the public presentation.
+function publicOutcomes(work: NonNullable<InvoicePresentation['outcomes']>) {
+  return work.map(({ title, description, minutes }) => ({ title, description, minutes }))
+}
+
+function publicCycle({
+  payments,
+  expensePayments,
+  ...cycle
+}: NonNullable<InvoicePresentation['cycle']>) {
+  return {
+    ...cycle,
+    ...(payments && {
+      payments: payments.map(({ date, cents, minutes, opening }) => ({
+        date,
+        cents,
+        minutes,
+        ...(opening !== undefined && { opening }),
+      })),
+    }),
+    ...(expensePayments && {
+      expensePayments: expensePayments.map(({ date, cents }) => ({ date, cents })),
+    }),
+  }
+}
+
 function buildPresentation(
   input: NonNullable<BuildInvoiceInput['presentation']>,
   lines: readonly InvoiceLineItem[],
@@ -479,9 +523,18 @@ function buildPresentation(
     ),
   ].slice(0, 2)
   const lead = outcomes.join(' ')
+  const { update } = input
   return {
+    ...(update && {
+      update: {
+        ...(update.since && { since: update.since }),
+        minutes: update.minutes,
+        work: publicOutcomes(update.work),
+      },
+    }),
+    ...(input.outcomes && { outcomes: publicOutcomes(input.outcomes) }),
     ...(input.narrative ? { narrative: input.narrative } : {}),
-    ...(input.cycle ? { cycle: input.cycle } : {}),
+    ...(input.cycle ? { cycle: publicCycle(input.cycle) } : {}),
     summary: input.cycle
       ? ''
       : input.summary.trim() ||

@@ -31,11 +31,18 @@ export async function billingPdf(
   const start = cycle.workStart ?? cycle.earlierWork?.from ?? cycle.from
   const through = issued || asOf > cycle.to ? cycle.to : asOf
   const prepaid = plan.prepaid
+  // Older, frozen statements predate the separate update and statement summaries.
+  const update = prepaid && progress ? presentation.update : undefined
+  const work = prepaid && (progress ? update?.work : presentation.outcomes)
   const title = progress
-    ? 'Work summary'
+    ? update
+      ? 'Work update'
+      : 'Work summary'
     : prepaid
       ? issued
-        ? 'Statement'
+        ? work
+          ? 'Monthly statement'
+          : 'Statement'
         : 'Draft statement'
       : issued
         ? 'Invoice'
@@ -96,8 +103,8 @@ export async function billingPdf(
     })
   }
 
-  function rule(color = hairline, thickness = 0.7) {
-    page.drawLine({ start: { x: left, y }, end: { x: right, y }, color, thickness })
+  function rule(color = hairline, thickness = 0.7, at = y) {
+    page.drawLine({ start: { x: left, y: at }, end: { x: right, y: at }, color, thickness })
   }
 
   // The final 86 points are reserved for the payment status and page footer.
@@ -118,7 +125,7 @@ export async function billingPdf(
   }
 
   // Wrap the lead sentence and body as one paragraph, measuring each in its actual face.
-  function layout(value: string, size: number, lead = '') {
+  function layout(value: string, size: number, lead = '', edge = right) {
     type Run = { text: string; x: number; font: typeof regular }
     const lines: Run[][] = [[]]
     let x = left
@@ -134,7 +141,7 @@ export async function billingPdf(
         line = ''
         x = left
       }
-      const fits = (text: string) => measure(text, font, size) <= right - x
+      const fits = (text: string) => measure(text, font, size) <= edge - x
       for (const word of safe(part).split(/ +/)) {
         const next = line ? line + ' ' + word : word
         if (fits(next)) {
@@ -166,6 +173,44 @@ export async function billingPdf(
     printParagraph(layout(value, size, lead), color)
   }
 
+  const finish = async () => {
+    const pages = doc.getPages()
+    for (const [i, sheet] of pages.entries()) {
+      page = sheet
+      y = 86
+      rule(teal, 1.1)
+      y -= 25
+      draw(
+        issued && (!prepaid || invoice.total_cents > 0)
+          ? profile?.payee
+            ? 'Pay to ' + profile.payee
+            : title
+          : update && cycle.refresh
+            ? 'For approval only. No payment requested.'
+            : 'No payment requested.',
+        left,
+        11,
+        bold,
+        teal,
+        false,
+        250,
+      )
+      const status = progress
+        ? (prepaid ? 'Next statement  ·  ' : 'Next invoice  ·  ') + date(cycle.next)
+        : issuedOn || 'Draft for review'
+      draw(
+        status + (pages.length > 1 ? '  /  ' + (i + 1) + ' of ' + pages.length : ''),
+        right,
+        10.5,
+        regular,
+        muted,
+        true,
+        245,
+      )
+    }
+    return Buffer.from(await doc.save())
+  }
+
   const payee = [profile?.payee, profile?.business].filter(Boolean).join('  /  ')
   if (
     measure(safe(invoice.project_name), serif, 12) > 240 ||
@@ -179,8 +224,8 @@ export async function billingPdf(
     y -= 16
   }
   rule(teal, 1.4)
-  y -= 47
-  draw(title, left, 32, serif)
+  y -= work && !update ? 40 : 47
+  draw(title, left, work ? 28 : 32, serif, ink, false, 238)
   if (measure(safe(invoice.client.name), bold, 10) > 266) {
     y -= 23
     paragraph('', 11, invoice.client.name)
@@ -189,7 +234,11 @@ export async function billingPdf(
     y -= 17
   }
   draw(
-    progress ? date(start) + ' – ' + date(through) : issuedOn || 'Planned for ' + date(cycle.next),
+    update
+      ? date(through)
+      : progress
+        ? date(start) + ' – ' + date(through)
+        : issuedOn || 'Planned for ' + date(cycle.next),
     right,
     10.5,
     regular,
@@ -219,6 +268,158 @@ export async function billingPdf(
   const extra = plan.overage_minutes
   const allowance = plan.available_minutes
   const counted = invoice.total_minutes
+  if (work && prepaid) {
+    const time = (minutes: number) => (minutes < 60 && minutes > 0 ? minutes + 'm' : hours(minutes))
+    if (update) {
+      page.drawRectangle({ x: left, y: y - 70, width, height: 70, color: tint })
+      y -= 29
+      draw(time(update.minutes), left + 16, 20, bold, teal)
+      draw(time(plan.remaining_minutes), right - 16, 20, bold, teal, true)
+      y -= 22
+      draw(
+        update.since ? 'Since the ' + date(update.since) + ' update' : 'Since ' + date(start),
+        left + 16,
+        11,
+      )
+      draw('Prepaid time left', right - 16, 11, regular, ink, true)
+      y -= 46
+      if (provisional) paragraph('Hours are preliminary.', 11, '', muted)
+    } else {
+      y -= 6
+    }
+    label(update ? 'What changed' : 'Work completed')
+    if (!update) draw(time(counted), right, 11, bold, teal, true)
+    y -= 21
+    if (!work.length) {
+      paragraph(
+        update?.since ? 'No new work since the last update.' : 'No work recorded yet.',
+        11,
+        '',
+        muted,
+      )
+    }
+    for (const group of work) {
+      const lead = group.title.trim()
+      const detail = group.description.trim()
+      const block = layout(
+        detail === lead ? '' : detail,
+        update ? 12 : 11,
+        lead && !/[.!?]$/.test(lead) ? lead + '.' : lead,
+        update ? right : right - 84,
+      )
+      const step = update ? 17 : 14
+      room(Math.min(block.lines.length, 3) * step)
+      if (!update) draw(time(group.minutes), right, 11, bold, ink, true, 76)
+      printParagraph({ ...block, step })
+      rule(hairline, 0.7, y + 5)
+      y -= update ? 19 : 9
+    }
+    if (update) {
+      if (cycle.refresh) {
+        room(64)
+        label('Next step')
+        y -= 21
+        paragraph(
+          'A ' +
+            money(cycle.refresh.cents) +
+            ' refresh adds ' +
+            duration(cycle.refresh.minutes) +
+            ' when paid in full. Unused hours carry forward.',
+          12,
+        )
+      }
+      return finish()
+    }
+
+    if (plan.gift) {
+      const gift = plan.gift
+      const line = layout(
+        'Valued at ' + money(gift.value_cents) + ', provided at no charge.',
+        10.5,
+        gift.label + '  ·  ' + time(gift.minutes) + '.',
+        right - 80,
+      )
+      room(line.lines.length * line.step + 20)
+      y -= 4
+      draw(money(0), right, 11, bold, teal, true)
+      printParagraph(line, teal)
+    }
+
+    function section(heading: string) {
+      room(68)
+      y -= 8
+      label(heading)
+      y -= 20
+    }
+    function row(item: string, amount: string, receipt = '') {
+      room(18)
+      draw(item, left, 11, regular, ink, false, receipt ? 288 : 389)
+      draw(receipt, right - 115, 11, regular, ink, true, 105)
+      draw(amount, right, 11, bold, ink, true, 110)
+      y -= 16
+    }
+    section('Prepaid time')
+    row('Opening balance', time(plan.carryover_minutes))
+    if (cycle.payments) {
+      for (const payment of cycle.payments) {
+        row(
+          payment.opening ? 'Initial payment' : date(payment.date) + '  ·  Refresh paid',
+          '+ ' + time(payment.minutes),
+          money(payment.cents),
+        )
+      }
+    } else if (prepaid.received_cents) {
+      row('Payments received', '+ ' + time(plan.included_minutes), money(prepaid.received_cents))
+    }
+    room(40)
+    row('Prepaid time used', '- ' + time(allowance - plan.remaining_minutes))
+    rule(hairline, 0.7, y + 8)
+    y -= 5
+    row('Carrying forward', time(plan.remaining_minutes))
+
+    const opening = cycle.expenseCreditBefore ?? 0
+    const paid = cycle.expensePayments?.reduce((sum, p) => sum + p.cents, 0) ?? 0
+    const applied = invoice.expense_credit_cents ?? 0
+    if (invoice.expenses_cents || extra || invoice.discount_cents || opening || paid || applied) {
+      section(issued ? 'Charges and credits' : 'Projected charges and credits')
+      if (extra) {
+        row(
+          'Extra time  ·  ' + time(extra) + ' at ' + money(plan.overage_rate_cents) + ' per hour',
+          money(invoice.labor_cents),
+        )
+      }
+      if (invoice.expenses_cents) row('Project tools and expenses', money(invoice.expenses_cents))
+      if (invoice.discount_cents) row('Discount', money(-invoice.discount_cents))
+      if (opening) row('Previous expense credit', money(-opening))
+      for (const payment of cycle.expensePayments ?? []) {
+        row(date(payment.date) + '  ·  Expense payment received', money(-payment.cents))
+      }
+      if (!opening && !paid && applied) row('Expense payment received', money(-applied))
+      if (opening + paid > applied)
+        row('Expense credit carrying forward', money(opening + paid - applied))
+    }
+    const due = invoice.total_cents > 0
+    const notes = [
+      !issued && 'Only approved extras and expenses are billed separately.',
+      issued && due && profile?.terms,
+      issued && due && profile?.instructions,
+      issued && profile?.contact,
+      'Work details and receipts available on request.',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    const note = layout(notes, 10.5)
+    room(60 + note.lines.length * note.step)
+    y -= 5
+    page.drawRectangle({ x: left, y: y - 38, width, height: 38, color: tint })
+    y -= 25
+    draw(issued ? 'Amount due' : 'Projected total', left + 14, 16, bold, teal)
+    if (due) draw('Due ' + date(cycle.due), left + 160, 11, regular, muted)
+    draw(money(invoice.total_cents), right - 14, 16, bold, teal, true, 180)
+    y -= 33
+    printParagraph(note, muted)
+    return finish()
+  }
   const logged =
     allowance && !extra
       ? (counted % 60 ? duration(counted) : counted / 60) + ' of ' + duration(allowance)
@@ -431,37 +632,5 @@ export async function billingPdf(
     if (notes) paragraph(notes, 10.5, '', muted)
   }
 
-  const pages = doc.getPages()
-  for (const [i, sheet] of pages.entries()) {
-    page = sheet
-    y = 86
-    rule(teal, 1.1)
-    y -= 25
-    draw(
-      issued && (!prepaid || invoice.total_cents > 0)
-        ? profile?.payee
-          ? 'Pay to ' + profile.payee
-          : title
-        : 'No payment requested.',
-      left,
-      11,
-      bold,
-      teal,
-      false,
-      250,
-    )
-    const status = progress
-      ? (prepaid ? 'Next statement  ·  ' : 'Next invoice  ·  ') + date(cycle.next)
-      : issuedOn || 'Draft for review'
-    draw(
-      status + (pages.length > 1 ? '  /  ' + (i + 1) + ' of ' + pages.length : ''),
-      right,
-      10.5,
-      regular,
-      muted,
-      true,
-      245,
-    )
-  }
-  return Buffer.from(await doc.save())
+  return finish()
 }

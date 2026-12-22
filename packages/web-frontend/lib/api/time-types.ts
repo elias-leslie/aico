@@ -389,6 +389,12 @@ export interface InvoiceRetainerLine {
 
 export interface InvoiceRetainerSummary {
   prepaid?: PrepaidBalance
+  gift?: {
+    minutes: number
+    label: string
+    value_cents: number
+    before_overage_minutes?: number
+  }
   label: string
   amount_cents: number
   includes_hours: boolean
@@ -437,14 +443,30 @@ export interface InvoicePersonSummary {
   entry_count: number
 }
 
+interface WorkOutcome {
+  title: string
+  description: string
+  minutes: number
+}
+
 export interface InvoiceSnapshot {
   billing_profile?: BillingProfile
   display_number?: string
   client_name_confirmed?: boolean
   presentation?: {
     narrative?: { progress: string[]; invoice: string[]; highlight?: string }
+    outcomes?: WorkOutcome[]
+    update?: { since?: string; minutes: number; work: WorkOutcome[] }
     cycle?: {
       refresh?: RefreshOffer
+      payments?: {
+        date: string
+        cents: number
+        minutes: number
+        opening?: boolean
+      }[]
+      expensePayments?: { date: string; cents: number }[]
+      expenseCreditBefore?: number
       paid?: boolean
       from: string
       to: string
@@ -552,6 +574,13 @@ export interface BillingDecision {
 }
 
 export interface InvoiceWorkReview {
+  breakdown?: {
+    id: string
+    title: string
+    minutes: number
+    recentMinutes: number
+    pending: boolean
+  }[]
   narrativePending?: boolean
   pendingMinutes: number
   flaggedMinutes: number

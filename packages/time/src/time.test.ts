@@ -426,6 +426,86 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     })
   })
 
+  it('gifts the earliest work once, including a shortfall before a mid-session payment', () => {
+    const work = (day: string, minutes: number, elapsed = minutes) => {
+      const start = Date.parse(day + 'T15:00:00Z')
+      return {
+        ...sampleEntries()[0],
+        id: day,
+        started_at: new Date(start).toISOString(),
+        ended_at: new Date(start + elapsed * MIN).toISOString(),
+        raw_minutes: elapsed,
+        billable_minutes: minutes,
+        adjustment_min: 0,
+      }
+    }
+    const prepaid = {
+      receipts: [
+        { paidAt: Date.parse('2026-12-07T00:00:00Z'), minutes: 1440, cents: 300000 },
+        { paidAt: Date.parse('2026-12-15T16:21:00Z'), minutes: 1440, cents: 300000 },
+      ],
+      overageRateCents: 12500,
+    }
+    const input = {
+      ...sampleInvoice(),
+      entries: [work('2026-12-16', 1365), work('2026-12-15', 90, 190), work('2026-12-11', 1500)],
+      expenses: [sampleExpense],
+      expenseCreditCents: 1500,
+    }
+    const original = buildInvoiceSnapshot({ ...input, prepaid })
+    const gift = { minutes: 120, label: 'Christmas gift' }
+    const result = buildInvoiceSnapshot({ ...input, prepaid: { ...prepaid, gift } })
+    if (!original.ok || !result.ok) throw new Error('Expected prepaid statements')
+    expect(original.invoice.retainer_summary).toMatchObject({
+      overage_minutes: 98,
+      remaining_minutes: 23,
+    })
+    expect(result.invoice).toMatchObject({
+      total_minutes: 2955,
+      line_items: original.invoice.line_items,
+      total_cents: 0,
+      labor_cents: 0,
+      discount_cents: 0,
+      expense_credit_cents: 1500,
+      retainer_summary: {
+        gift: { ...gift, value_cents: 25000 },
+        prepaid: {
+          purchased_minutes: 2880,
+          consumed_minutes: 2835,
+          paid_cents: 600000,
+          received_cents: 600000,
+        },
+        used_minutes: 2955,
+        remaining_minutes: 45,
+        overage_minutes: 0,
+      },
+    })
+    const saved = JSON.parse(result.meta_json).retainer_summary
+    expect(saved.gift).toEqual({ ...gift, value_cents: 25000, before_overage_minutes: 98 })
+    const next = computePrepaidRetainer(
+      { prior: saved.prepaid, receipts: [], overageRateCents: 12500 },
+      [{ started_at: '2027-01-15T15:00:00Z', minutes: 60 }],
+    )
+    expect(next).toMatchObject({ carryover_minutes: 45, remaining_minutes: 0, overage_minutes: 15 })
+    expect(next.gift).toBeUndefined()
+  })
+
+  it('limits a gift to actual work and ignores invalid durations', () => {
+    const work = [{ started_at: '2026-12-08T10:00:00Z', minutes: 15 }]
+    const prepaid = { receipts: [], overageRateCents: 12500 }
+    const calculate = (minutes: number) =>
+      computePrepaidRetainer({ ...prepaid, gift: { minutes, label: ' ' } }, work)
+    expect(calculate(120)).toMatchObject({
+      gift: { minutes: 15, label: 'Complimentary time', value_cents: 3125 },
+      prepaid: { consumed_minutes: 0, purchased_minutes: 0 },
+      remaining_minutes: 0,
+      overage_minutes: 0,
+    })
+    for (const minutes of [-30, 0, 2.5, Infinity, NaN]) {
+      expect(calculate(minutes)).toEqual(computePrepaidRetainer(prepaid, work))
+    }
+  })
+
   it('draws prepaid hours chronologically, charging only earlier extra work and recorded expenses', () => {
     const prior = {
       purchased_minutes: 1440,
@@ -647,6 +727,51 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     expect(Object.isFrozen(presentation.deliverables[0])).toBe(true)
     expect(Object.isFrozen(presentation.deliverables[0].details)).toBe(true)
     expect(Object.isFrozen(presentation.deliverables[0].details[0])).toBe(true)
+  })
+
+  it('freezes update and statement work without private payment or outcome IDs', () => {
+    const task = { title: 'Forms', description: 'Tested forms.', minutes: 60, id: 'private-id' }
+    const opening = {
+      date: '2026-12-01',
+      minutes: 1440,
+      cents: 300000,
+      opening: true,
+      id: 'private-id',
+    }
+    const receipt = { date: '2026-12-15', cents: 1500, id: 'private-id' }
+    const result = buildInvoiceSnapshot({
+      ...sampleInvoice(),
+      presentation: {
+        summary: '',
+        appendix: false,
+        work: {},
+        outcomes: [{ ...task, minutes: 150 }],
+        update: { since: '2026-12-08', minutes: 60, work: [task] },
+        cycle: {
+          from: '2026-12-01',
+          to: '2026-12-31',
+          next: '2027-01-01',
+          nextEnd: '2027-01-31',
+          due: '2027-01-15',
+          payments: [opening],
+          expensePayments: [receipt],
+          expenseCreditBefore: 400,
+        },
+      },
+    })
+    if (!result.ok) throw new Error(result.error)
+    expect(result.meta_json).not.toContain('private-id')
+    expect(JSON.parse(result.meta_json).presentation).toMatchObject({
+      outcomes: [{ title: 'Forms', description: 'Tested forms.', minutes: 150 }],
+      update: { since: '2026-12-08', minutes: 60, work: [{ title: 'Forms', minutes: 60 }] },
+      cycle: {
+        payments: [{ date: '2026-12-01', cents: 300000, minutes: 1440, opening: true }],
+        expensePayments: [{ date: '2026-12-15', cents: 1500 }],
+        expenseCreditBefore: 400,
+      },
+    })
+    expect(Object.isFrozen(result.invoice.presentation?.update?.work[0])).toBe(true)
+    expect(Object.isFrozen(task)).toBe(false)
   })
 
   it('freezes the public payee and display series without changing identity or the priced lines', () => {

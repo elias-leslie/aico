@@ -224,6 +224,8 @@ export async function requestEmail(
 
 // A request id locates a record. Only the named, authenticated collaborator may answer.
 export interface RequestRecord {
+  /** Owner-only snapshot of the minutes covered by a delivered work update. */
+  coverage?: Record<string, number>
   request: RequestDetails
   approver?: string
   approvalRevision: string

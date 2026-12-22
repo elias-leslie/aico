@@ -1,0 +1,215 @@
+// Hours belong to the ledger. A writer can combine related descriptions, never
+// choose which time to charge, how long it took or which entries are new.
+import { effectiveMinutes, type InvoicePresentation } from '@aico/time'
+import { inAutomaticBilling } from './automatic-ai'
+import { runBillingBatch } from './billing-attempt'
+import { ownerDay } from './billing-cycle'
+import { billingPrompt } from './billing-prompt'
+import type { TimeEntryRow, WebStore } from './db'
+import { billingResponse, fingerprint, type publicTextPolicy, validWording } from './invoice-work'
+import type { monthlyReview } from './monthly-review'
+
+type Review = ReturnType<typeof monthlyReview>
+type Rules = ReturnType<typeof publicTextPolicy>
+type SentUpdate = {
+  at: number
+  project: string
+  status: string
+  coverage?: Record<string, number>
+}
+type Section = { title: string; description: string; recent: string; sources: number[] }
+
+function lastUpdate(store: WebStore, project: string, start: number, end: number) {
+  return store
+    .listOwnerBilling('sent:' + project + ':refresh')
+    .map(({ data }) => JSON.parse(data) as SentUpdate)
+    .filter((s) => s.project === project && s.status === 'sent' && s.at >= start && s.at <= end)
+    .sort((a, b) => b.at - a.at)[0]
+}
+
+export function prepaidWorkSummary(
+  store: WebStore,
+  project: string,
+  period: { from: string; fromMs: number; toMs: number },
+  entries: readonly TimeEntryRow[],
+  review: Review,
+  rules: Rules,
+) {
+  const sent = lastUpdate(store, project, period.fromMs, period.toMs)
+  const breakdown = entries.flatMap((entry) => {
+    const { id } = entry
+    const item = review.work[id]
+    const minutes = effectiveMinutes(entry)
+    if (!item || minutes <= 0) return []
+    // Older requests only kept the time of delivery. New ones also remember
+    // the work included, so a late entry isn't lost and extended work counts once.
+    const previous = sent?.coverage
+      ? (sent.coverage[id] ?? 0)
+      : sent && Date.parse(entry.started_at) <= sent.at
+        ? minutes
+        : 0
+    return [
+      {
+        id,
+        title: item.title,
+        minutes,
+        recentMinutes: Math.max(0, minutes - previous),
+        pending: review.pending.has(id),
+      },
+    ]
+  })
+  const titles = [...new Set(breakdown.map((row) => row.title))].sort()
+  const topics = titles.map((title, index) => {
+    const rows = breakdown.filter((row) => row.title === title)
+    const facts = rows.map((row) => review.work[row.id])
+    return {
+      index,
+      title,
+      period: facts.find((item) => item.brief)?.brief ?? facts[0].description,
+      recent: [
+        ...new Set(
+          rows.filter((row) => row.recentMinutes).map((row) => review.work[row.id].description),
+        ),
+      ],
+    }
+  })
+  const key = 'prepaid-summary:' + project + ':' + period.from
+  const signature = fingerprint(topics)
+  const cached: { signature: string; sections: Section[] } | null = JSON.parse(
+    store.ownerBilling(key) ?? 'null',
+  )
+  const reviewed =
+    cached?.signature === signature ? readSections(cached.sections, topics, rules) : undefined
+  const sections =
+    reviewed ??
+    topics.map((topic) => ({
+      title: topic.title,
+      description: topic.period,
+      recent: topic.recent[0] ?? '',
+      sources: [topic.index],
+    }))
+  const byTitle = new Map(sections.flatMap((s) => s.sources.map((i) => [titles[i], s] as const)))
+  const grouped = breakdown.map((row) => ({ ...row, title: byTitle.get(row.title)!.title }))
+  const outcomes: { title: string; description: string; minutes: number }[] = []
+  const work: typeof outcomes = []
+  for (const { title, description, recent } of sections) {
+    const rows = grouped.filter((row) => row.title === title)
+    const minutes = rows.reduce((n, row) => n + row.minutes, 0)
+    const delta = rows.reduce((n, row) => n + row.recentMinutes, 0)
+    outcomes.push({ title, description, minutes })
+    if (delta) work.push({ title, description: recent, minutes: delta })
+  }
+  const update = {
+    ...(sent ? { since: ownerDay(sent.at) } : {}),
+    minutes: work.reduce((n, row) => n + row.minutes, 0),
+    work,
+  } satisfies InvoicePresentation['update']
+  return {
+    key,
+    signature,
+    topics,
+    breakdown: grouped,
+    outcomes,
+    update,
+    narrative: reviewed
+      ? {
+          progress: work.map((row) => row.description),
+          invoice: outcomes.map((row) => row.description),
+        }
+      : undefined,
+  }
+}
+
+function readSections(value: unknown, topics: { recent: string[] }[], rules: Rules) {
+  if (!Array.isArray(value) || !value.length) return
+  const remaining = new Set(topics.map((_, index) => index))
+  const headings = new Set<string>()
+  const result: Section[] = []
+  for (const s of value) {
+    if (
+      !s ||
+      !validWording(s, rules) ||
+      headings.has(s.title) ||
+      !Array.isArray(s.sources) ||
+      !s.sources.length ||
+      typeof s.recent !== 'string'
+    )
+      return
+    headings.add(s.title)
+    let hasNew = false
+    for (const source of s.sources) {
+      if (!remaining.delete(source)) return
+      hasNew ||= !!topics[source].recent.length
+    }
+    if (hasNew ? !validWording({ title: s.title, description: s.recent }, rules) : !!s.recent)
+      return
+    result.push({
+      title: s.title,
+      description: s.description,
+      recent: s.recent,
+      sources: s.sources,
+    })
+  }
+  if (!remaining.size) return result
+}
+
+const sectionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['sections'],
+  properties: {
+    sections: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['title', 'description', 'recent', 'sources'],
+        properties: {
+          title: { type: 'string' },
+          description: { type: 'string' },
+          recent: { type: 'string' },
+          sources: { type: 'array', items: { type: 'integer' } },
+        },
+      },
+    },
+  },
+}
+
+// Reuse the existing on-demand narrative pass. The owner and both documents
+// share a grouping. New work has its own evidence and never borrows a full brief.
+export async function reviewPrepaidSummary(
+  store: WebStore,
+  project: { id: string; rootPath: string | null },
+  summary: ReturnType<typeof prepaidWorkSummary>,
+  rules: Rules,
+) {
+  if (!summary.topics.length || summary.narrative) return
+  const { key, signature, topics } = summary
+  const prompt = billingPrompt('billing-client-review')
+  await runBillingBatch(
+    store,
+    [{ key, signature: fingerprint([signature, prompt]) }],
+    (a) => a,
+    inAutomaticBilling(),
+    async () => {
+      const response = await billingResponse(
+        'summary',
+        {
+          cwd: project.rootPath ?? process.cwd(),
+          schema: sectionSchema,
+          usageSource: 'billing',
+          question: prompt + '\n' + JSON.stringify({ kind: 'prepaid', topics }),
+        },
+        (value) => readSections((value as { sections?: unknown })?.sections, topics, rules),
+      )
+      if (store.billingEnabled(project.id))
+        store.saveOwnerBilling(key, {
+          signature,
+          sections: response.result,
+          reviewer: response.model,
+          at: Date.now(),
+        })
+    },
+    true,
+  )
+}

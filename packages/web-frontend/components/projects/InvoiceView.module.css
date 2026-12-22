@@ -171,6 +171,11 @@
   font-size: 0.94em;
 }
 
+.ledger,
+.ledger dd {
+  margin: 0;
+}
+
 .ledger > div {
   display: flex;
   justify-content: space-between;
@@ -182,6 +187,10 @@
   text-align: right;
   white-space: nowrap;
   font-weight: 600;
+}
+
+.ledger dt {
+  min-width: 0;
 }
 
 .ledger .total {

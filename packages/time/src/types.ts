@@ -283,6 +283,14 @@ export interface InvoiceRateBreakdown {
 }
 
 export interface InvoiceRetainerSummary {
+  /** Complimentary work included in used_minutes, without a charge or prepaid deduction. */
+  readonly gift?: {
+    readonly minutes: number
+    readonly label: string
+    readonly value_cents: number
+    /** Shortfall without the gift, for the owner's private comparison. */
+    readonly before_overage_minutes?: number
+  }
   /** Paid balances at statement close. Extra time is separate from prepaid usage. */
   readonly prepaid?: {
     readonly purchased_minutes: number
@@ -341,11 +349,32 @@ export interface InvoicePersonSummary {
   readonly entry_count: number
 }
 
+interface InvoiceOutcome {
+  readonly title: string
+  readonly description: string
+  readonly minutes: number
+}
+
 export interface InvoicePresentation {
+  /** Work since the last delivered update, independent of the statement period. */
+  readonly update?: {
+    readonly since?: string
+    readonly minutes: number
+    readonly work: readonly InvoiceOutcome[]
+  }
+  readonly outcomes?: readonly InvoiceOutcome[]
   readonly narrative?: { progress: string[]; invoice: string[]; highlight?: string }
   readonly cycle?: {
     readonly mode?: 'monthly' | 'replenishing'
     readonly refresh?: { cents: number; minutes: number }
+    readonly payments?: readonly {
+      date: string
+      cents: number
+      minutes: number
+      opening?: boolean
+    }[]
+    readonly expensePayments?: readonly { date: string; cents: number }[]
+    readonly expenseCreditBefore?: number
     readonly paid?: boolean
     from: string
     to: string
@@ -462,6 +491,8 @@ export interface BuildInvoiceInput {
   preview?: boolean
   /** Reviewed client text keyed by the original time entry ID. */
   presentation?: {
+    update?: InvoicePresentation['update']
+    outcomes?: InvoicePresentation['outcomes']
     narrative?: InvoicePresentation['narrative']
     cycle?: InvoicePresentation['cycle']
     summary: string
@@ -483,8 +514,10 @@ export interface BuildInvoiceInput {
   /** Opening balance and confirmed deposits for this statement only. */
   prepaid?: {
     prior?: InvoiceRetainerSummary['prepaid']
-    receipts: readonly { paidAt: number; minutes: number; cents: number }[]
+    receipts: readonly { paidAt: number; minutes: number; cents: number; opening?: boolean }[]
     overageRateCents: number
+    /** Earliest work this period provided at no charge. Never a deposit. */
+    gift?: { minutes: number; label: string }
   }
   /** Whether overage hours beyond the retainer cap are billed (default `true`; `false` waives/comps overage). */
   billOverage?: boolean

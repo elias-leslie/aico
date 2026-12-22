@@ -433,6 +433,7 @@ export async function editDraft(
       approvedExtraLaborCents: approvedCents,
       invoiceTotalCents: invoice.total_cents,
       work:
+        (refresh ? invoice.presentation?.update : invoice.presentation?.outcomes) ??
         invoice.presentation?.narrative ??
         invoice.presentation?.deliverables.map((d) => d.description),
       planOnly: roadmap

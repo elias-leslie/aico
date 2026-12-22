@@ -4,13 +4,18 @@ import { ExternalLink, Printer } from 'lucide-react'
 import Link from 'next/link'
 import {
   formatDateLong,
-  formatDuration,
   formatMoney,
   formatSyncTimestamp,
   type InvoiceSnapshot,
 } from '@/lib/api/time'
 import { formatWorkRange } from '@/lib/work-range'
 import styles from './InvoiceView.module.css'
+import {
+  datedRows,
+  ExpenseCredits,
+  hours,
+  PrepaidLedger,
+} from './PrepaidLedger'
 
 type WorkGroup = NonNullable<
   InvoiceSnapshot['presentation']
@@ -30,11 +35,6 @@ function overview(groups: readonly WorkGroup[]) {
       amount_cents: rest.reduce((sum, group) => sum + group.amount_cents, 0),
     },
   ]
-}
-
-function hours(minutes: number) {
-  if (minutes % 60 === 0) return `${minutes / 60}h`
-  return minutes < 60 ? `${minutes}m` : formatDuration(minutes)
 }
 
 function coversHours(invoice: InvoiceSnapshot) {
@@ -74,8 +74,6 @@ function date(value: string) {
 }
 
 function AppendixGroup({ group }: { group: WorkGroup }) {
-  // Client details have no entry IDs and even identical entries can recur.
-  const occurrences = new Map<string, number>()
   return (
     <tbody>
       <tr>
@@ -83,21 +81,17 @@ function AppendixGroup({ group }: { group: WorkGroup }) {
           {group.title}
         </th>
       </tr>
-      {group.details.map((detail) => {
-        const occurrence = (occurrences.get(detail.date) ?? 0) + 1
-        occurrences.set(detail.date, occurrence)
-        return (
-          <tr key={`${detail.date}-${occurrence}`}>
-            <td>
-              {detail.work_range
-                ? formatWorkRange(detail.work_range)
-                : date(detail.date)}
-            </td>
-            <td>{detail.description}</td>
-            <td className={styles.figure}>{hours(detail.minutes)}</td>
-          </tr>
-        )
-      })}
+      {datedRows(group.details).map((detail) => (
+        <tr key={detail.key}>
+          <td>
+            {detail.work_range
+              ? formatWorkRange(detail.work_range)
+              : date(detail.date)}
+          </td>
+          <td>{detail.description}</td>
+          <td className={styles.figure}>{hours(detail.minutes)}</td>
+        </tr>
+      ))}
     </tbody>
   )
 }
@@ -105,6 +99,18 @@ function AppendixGroup({ group }: { group: WorkGroup }) {
 function Allowance({ invoice }: { invoice: InvoiceSnapshot }) {
   const plan = invoice.retainer_summary
   const line = invoice.retainer_line
+  if (
+    plan?.prepaid &&
+    (invoice.presentation?.outcomes ||
+      invoice.presentation?.cycle?.payments ||
+      plan.gift)
+  )
+    return (
+      <section className={styles.charges}>
+        <h3>Prepaid time</h3>
+        <PrepaidLedger invoice={invoice} />
+      </section>
+    )
   if (plan?.prepaid) {
     return (
       <p className={styles.allowance}>
@@ -257,7 +263,7 @@ function Charges({
             <dd>{money(plan.overage_cents)}</dd>
           </div>
         ) : (
-          (presentation?.cycle ||
+          ((presentation?.cycle && !plan?.prepaid) ||
             labor > 0 ||
             (!covered && invoice.total_minutes > 0)) && (
             <div>
@@ -307,7 +313,8 @@ function Charges({
         )}
       </dl>
       <dl className={styles.ledger}>
-        {(discount > 0 || expenseCredit > 0) && (
+        {(discount > 0 ||
+          (expenseCredit > 0 && !presentation?.cycle?.expensePayments)) && (
           <>
             <div>
               <dt>Subtotal</dt>
@@ -332,12 +339,7 @@ function Charges({
               ))}
           </>
         )}
-        {expenseCredit > 0 && (
-          <div>
-            <dt>Expense payment received</dt>
-            <dd>−{money(expenseCredit)}</dd>
-          </div>
-        )}
+        <ExpenseCredits invoice={invoice} />
         <div className={styles.total}>
           <dt>Total ({currency})</dt>
           <dd>{money(total)}</dd>
@@ -363,14 +365,18 @@ export function InvoiceView({
   const currency = /^[a-z]{3}$/i.test(invoice.currency)
     ? invoice.currency.toUpperCase()
     : '—'
-  const narrative = cycle && presentation?.narrative?.invoice
-  const groups = presentation?.deliverables ?? []
-  const workLabel = cycle ? 'Work summary' : 'Work completed'
-  const appendix = presentation?.appendix
-    ? groups.filter((group) => group.details.length)
-    : []
-  const number = isPreview ? null : publicNumber(invoice)
   const prepaid = invoice.retainer_summary?.prepaid
+  const outcomes = prepaid && cycle && presentation?.outcomes
+  const narrative =
+    !outcomes && cycle ? presentation?.narrative?.invoice : undefined
+  const groups = presentation?.deliverables ?? []
+  const workLabel = cycle && !outcomes ? 'Work summary' : 'Work completed'
+  const rows = outcomes ?? (cycle ? groups : overview(groups))
+  const appendix =
+    !outcomes && presentation?.appendix
+      ? groups.filter((group) => group.details.length)
+      : []
+  const number = isPreview ? null : publicNumber(invoice)
   const documentName = prepaid ? 'Statement' : 'Invoice'
   const balanceDue = (invoice.total_cents ?? invoice.subtotal_cents) > 0
   const title = isPreview
@@ -460,7 +466,9 @@ export function InvoiceView({
             </strong>
           </div>
         </header>
-        {narrative?.length ? (
+        {outcomes ? (
+          !outcomes.length && <p>No work recorded yet.</p>
+        ) : narrative?.length ? (
           <section aria-label={workLabel}>
             {narrative.map((paragraph) => (
               <p key={paragraph} className={styles.summary}>
@@ -474,17 +482,17 @@ export function InvoiceView({
           )
         )}
 
-        {!narrative?.length && groups.length > 0 && (
+        {!narrative?.length && rows.length > 0 && (
           <table className={styles.table} aria-label={workLabel}>
             <thead>
               <tr>
                 <th scope="col">{workLabel}</th>
-                {!presentation?.cycle && (
+                {(!cycle || outcomes) && (
                   <th scope="col" className={styles.figure}>
-                    Hours
+                    {outcomes ? hours(invoice.total_minutes) : 'Hours'}
                   </th>
                 )}
-                {!covered && (
+                {!covered && !outcomes && (
                   <th scope="col" className={styles.figure}>
                     Amount
                   </th>
@@ -492,7 +500,7 @@ export function InvoiceView({
               </tr>
             </thead>
             <tbody>
-              {(cycle ? groups : overview(groups)).map((group) => (
+              {rows.map((group) => (
                 <tr key={group.title}>
                   <td>
                     <strong>{group.title}</strong>
@@ -502,10 +510,10 @@ export function InvoiceView({
                       </span>
                     )}
                   </td>
-                  {!presentation?.cycle && (
+                  {(!cycle || outcomes) && (
                     <td className={styles.figure}>{hours(group.minutes)}</td>
                   )}
-                  {!covered && (
+                  {!covered && 'amount_cents' in group && (
                     <td className={styles.figure}>
                       {formatMoney(group.amount_cents, currency)}
                     </td>
@@ -528,7 +536,9 @@ export function InvoiceView({
             {!prepaid && !!(invoice.expenses_cents || invoice.labor_cents) && (
               <> Other charges due {date(cycle.due)}.</>
             )}
-            {!!invoice.expenses_cents && ' Receipts available upon request.'}
+            {outcomes
+              ? ' Work details and receipts available on request.'
+              : !!invoice.expenses_cents && ' Receipts available upon request.'}
           </p>
         )}
         {profile &&

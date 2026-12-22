@@ -392,3 +392,165 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.overview {
+  display: grid;
+  grid-template-areas: "balance" "work";
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  --accent: var(--lantern);
+  --secondary: color-mix(in srgb, var(--bone) 25%, var(--mist));
+}
+.billing:has(.overview) {
+  container-type: inline-size;
+}
+@container (min-width: 800px) {
+  .overview {
+    grid-template-areas: "work balance";
+    grid-template-columns: minmax(0, 1.6fr) minmax(315px, 1fr);
+    gap: 28px;
+  }
+}
+.prepaid {
+  grid-area: balance;
+  min-width: 0;
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.prepaid .balance > strong {
+  display: block;
+  margin-top: 6px;
+  font-size: 26px;
+}
+.prepaid .balance > .buttons:not(:empty),
+.prepaid .balance .divider {
+  margin-top: 12px;
+}
+.prepaid .balance summary {
+  color: var(--lantern);
+}
+.overview p,
+.overview .line span,
+.prepaid .buttons > span {
+  color: var(--secondary);
+}
+.prepaid .gift {
+  flex-basis: 100%;
+  margin: 0;
+}
+.prepaid .gift > .full {
+  flex-basis: 100%;
+}
+.gift output {
+  min-width: 5em;
+  text-align: center;
+  font-size: 18px;
+}
+.divider,
+.workTotal,
+.outcome {
+  border-top: 1px solid var(--paper-veil);
+}
+.overview summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.overview summary:hover {
+  color: var(--lantern);
+}
+.divider summary,
+.workTotal {
+  padding-top: 12px;
+}
+.divider[open] summary {
+  margin-bottom: 8px;
+}
+.work {
+  grid-area: work;
+  min-width: 0;
+}
+.billing .work > p {
+  margin: 8px 0 12px;
+}
+.segment {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 3px;
+  gap: 2px;
+  background: var(--rim);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.segment button {
+  padding: 6px 10px;
+  min-height: 35px;
+  color: var(--mist);
+  font: inherit;
+  border: none;
+  background: none;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.segment button[aria-pressed="true"] {
+  background: var(--paper-veil);
+  color: var(--bone);
+  font-weight: 600;
+}
+.segment button:focus-visible {
+  outline: 2px solid var(--lantern);
+}
+.outcome .line {
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: nowrap;
+  padding: 12px 0;
+  flex: 1;
+}
+.outcome .line > div {
+  min-width: 0;
+}
+.outcome strong {
+  white-space: nowrap;
+}
+.outcome p {
+  font-weight: 400;
+}
+.outcome > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+}
+.outcome > summary::-webkit-details-marker {
+  display: none;
+}
+.outcome > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  transform: rotate(-45deg);
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  color: var(--mist);
+}
+.outcome[open] > summary::before {
+  transform: rotate(45deg);
+}
+.record {
+  padding: 8px 0;
+  border-top: 1px solid var(--paper-veil);
+  margin-left: 16px;
+}
+.record summary {
+  font-weight: 400;
+}
+.billing .record p {
+  margin-top: 5px;
+}
+@media (pointer: coarse) {
+  .segment button,
+  .gift button {
+    min-height: 44px;
+  }
+}
