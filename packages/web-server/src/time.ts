@@ -166,6 +166,7 @@ import {
   type UserDirectory,
 } from './users'
 import { collectWorkNotes } from './work-journal'
+import { WorkOutcomes } from './work-outcome'
 
 const execFileAsync = promisify(execFile)
 
@@ -217,11 +218,13 @@ export interface TimeActivityRecorderOptions {
  * the target project has `billing_enabled === true`.
  */
 export class TimeActivityRecorder {
+  readonly outcomes: WorkOutcomes
   private readonly lastRecorded = new Map<string, number>()
   private readonly throttleMs: number
   private readonly now: () => number
 
   constructor(private readonly options: TimeActivityRecorderOptions) {
+    this.outcomes = new WorkOutcomes(options.store)
     this.now = options.now ?? Date.now
     this.throttleMs = options.throttleMs ?? WS_THROTTLE_MS
   }
@@ -256,8 +259,8 @@ export class TimeActivityRecorder {
   /** Record a raw activity event if (and only if) the project has billing enabled. */
   record(input: TimeActivityInput): boolean {
     try {
-      const projectId = input.projectId?.trim().toLowerCase()
-      if (!projectId || input.kind === 'ws_visible') return false
+      const projectId = input.projectId?.trim().toLowerCase() ?? ''
+      if ((!projectId && !input.sessionId) || input.kind === 'ws_visible') return false
       const userEmail = this.resolveEmail(input.userEmail)
       const at = input.at ?? this.now()
 
@@ -265,22 +268,37 @@ export class TimeActivityRecorder {
       if (input.kind === 'ws_input' || input.kind === 'attention') {
         key = `${projectId}\0${userEmail}\0${input.kind}\0${input.sessionId ?? ''}`
         const prev = this.lastRecorded.get(key)
-        if (prev !== undefined && at - prev < this.throttleMs) {
+        if (
+          prev !== undefined &&
+          at - prev < this.throttleMs &&
+          !this.outcomes.switched(userEmail, input.sessionId, projectId)
+        ) {
           return false
         }
       }
-      if (!this.options.store.billingEnabled(projectId)) return false
-
-      if (input.kind === 'attention' && !agreement(this.options.store, projectId)) return false
-      this.options.store.recordTimeActivity({
-        projectId,
+      const tracked =
+        this.options.store.billingEnabled(projectId) &&
+        (input.kind !== 'attention' || !!agreement(this.options.store, projectId))
+      const activity = tracked
+        ? this.options.store.recordTimeActivity({
+            projectId,
+            userEmail,
+            kind: input.kind,
+            at,
+            sessionId: input.sessionId ?? null,
+            ref: input.ref ?? null,
+            metaJson: input.meta ? JSON.stringify(input.meta) : null,
+            dedupeByRef: input.kind === 'git_commit',
+          })
+        : undefined
+      this.outcomes.observe({
         userEmail,
-        kind: input.kind,
         at,
-        sessionId: input.sessionId ?? null,
-        ref: input.ref ?? null,
-        metaJson: input.meta ? JSON.stringify(input.meta) : null,
-        dedupeByRef: input.kind === 'git_commit',
+        source: projectId,
+        project: tracked ? projectId : '',
+        sessionId: input.sessionId,
+        kind: input.kind,
+        activity: activity?.id,
       })
       if (key) {
         this.lastRecorded.set(key, at)
@@ -289,7 +307,7 @@ export class TimeActivityRecorder {
           if (oldest) this.lastRecorded.delete(oldest)
         }
       }
-      return true
+      return tracked
     } catch {
       // Activity recording must never disrupt live terminal, chat, ask, or review paths.
       return false
@@ -1466,7 +1484,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
   const inReview = new Map<
     string,
-    { automatic: boolean; run: ReturnType<typeof reviewMonthlyWork> }
+    { automatic: boolean; summary: boolean; run: ReturnType<typeof reviewMonthlyWork> }
   >()
   function checkCycle(
     project: ReturnType<typeof requireBillingProject>,
@@ -1474,16 +1492,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     range: ReturnType<typeof billingCycle>,
     plan: NonNullable<ReturnType<typeof agreement>>,
     materializedAfter: number,
+    summary = true,
   ): ReturnType<typeof reviewMonthlyWork> {
     const key = project.id + ':' + range.from
     const active = inReview.get(key)
     const automatic = inAutomaticBilling()
     if (active) {
-      if (automatic || !active.automatic) return active.run
+      if ((automatic || !active.automatic) && (!summary || active.summary)) return active.run
       // An explicit request can finish work that an automatic run deferred.
       return active.run
         .catch(() => undefined)
-        .then(() => checkCycle(project, owner, range, plan, materializedAfter))
+        .then(() => checkCycle(project, owner, range, plan, materializedAfter, summary))
     }
     const rules = publicTextPolicy(deps.registry, deps.store, project.id)
     const readWork = () => {
@@ -1520,17 +1539,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       range.from,
       deps.draftWork,
       deps.draftWork,
+      summary,
     )
       .then(async (result) => {
-        if (!deps.draftWork && deps.store.billingEnabled(project.id)) {
+        if (summary && !deps.draftWork && deps.store.billingEnabled(project.id)) {
           const { rows, reviews } = readWork()
-          const { work } = monthlyReview(deps.store, rows, reviews, rules, range.from)
-          await reviewNarrative(deps.store, project, range.from, work, reviews)
+          const { work, status } = monthlyReview(deps.store, rows, reviews, rules, range.from)
+          if (!status.flaggedMinutes && !status.pendingMinutes)
+            await reviewNarrative(deps.store, project, range.from, work, reviews)
         }
         return result
       })
       .finally(() => inReview.delete(key))
-    inReview.set(key, { automatic, run })
+    inReview.set(key, { automatic, summary, run })
     return run
   }
 
@@ -1623,14 +1644,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const plan = agreement(deps.store, projectId)
     const blocks = plan
       ? activeBlocks(
-          [...deps.store.allProjectSettings()].flatMap(([id, billing]) =>
-            billing.billing_enabled
-              ? deps.store.listTimeActivity({
-                  projectId: id,
-                  fromMs: Math.max(plan.trackingFrom, midnight(ownerDay(fromMs))),
-                  toMs: Math.min(now(), toMs + DAY_MS),
-                })
-              : [],
+          [
+            '',
+            ...[...deps.store.allProjectSettings()]
+              .filter(([, billing]) => billing.billing_enabled)
+              .map(([id]) => id),
+          ].flatMap((id) =>
+            deps.store.listTimeActivity({
+              projectId: id,
+              fromMs: Math.max(plan.trackingFrom, midnight(ownerDay(fromMs))),
+              toMs: Math.min(now(), toMs + DAY_MS),
+            }),
           ),
           projectId,
           now(),
@@ -1664,6 +1688,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         rawMinutes: block.raw_minutes,
         billableMinutes: block.billable_minutes,
         sourceRef: block.key,
+        reallocate: 'reallocate' in block && block.reallocate === true,
       })
       if (res.changed && !res.tombstoned) {
         changedEntries.push(res.entry)
@@ -2528,6 +2553,52 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     { ownerOnly: true },
   )
 
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/outcomes',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const owner = currentUserIdentity(ctx.user, deps.users?.()).email
+      if (!deps.recorder || deps.standby)
+        throw new HttpError(409, 'Record the outcome on the active hub.')
+      return deps.recorder.outcomes.submit(
+        project.id,
+        owner,
+        body,
+        publicTextPolicy(deps.registry, deps.store, project.id),
+        (at, inserting) => {
+          const instant = new Date(at).toISOString()
+          const day = ownerDay(at)
+          return (
+            listAllProjectInvoices(project.id, project.name).some(
+              (i) => i.presentation?.cycle && i.range_start <= instant && i.range_end >= instant,
+            ) ||
+            deps.store
+              .listTimeEntries({
+                projectId: project.id,
+                userEmail: owner,
+                from: instant,
+                to: inserting ? undefined : instant,
+              })
+              .some(
+                (e) =>
+                  (e.started_at <= instant ||
+                    (e.source_ref?.startsWith('clock:') && ownerDay(e.started_at) === day)) &&
+                  (!!e.invoice_id ||
+                    e.status !== 'draft' ||
+                    !e.billable ||
+                    (inserting &&
+                      (!!e.adjustment_min ||
+                        !!deps.store.ownerBilling('time-resolution:' + project.id + ':' + e.id)))),
+              )
+          )
+        },
+      )
+    },
+    { ownerOnly: true },
+  )
+
   /** Project Time tab view: week entries, unattended agent hours, people, and watermarks. */
   router.on(
     'GET',
@@ -2553,12 +2624,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       usersByEmail.set(me.email, me.name)
 
       const shouldRefresh = ctx.query.get('refresh') !== '0'
-      // An open clock ends one millisecond before the materialization time.
-      // Never review its changing tail, even if sync and rendering took time.
-      const materializedAfter = now()
       let blocksByRef = new Map<string, WorkBlock>()
       if (shouldRefresh) {
-        if (!collab)
+        if (!collab && !plan)
           await journal(project.id, me.email).catch(() =>
             console.warn('[aico-web] Incomplete billing work journal for', project.id),
           )
@@ -2623,11 +2691,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const reviews = rules
         ? draftReviews(deps.store, project, cycle ? allInRange : visibleEntries, rules, prefs)
         : null
-      if (!automatic && reviews) for (const { view } of reviews.values()) view.autoEligible = false
+      // A hidden legacy review panel must not launch a second review for an agreement.
+      if ((!automatic || plan) && reviews)
+        for (const { view } of reviews.values()) view.autoEligible = false
       let allocations: Adjustment[] = []
       const frozen = plan && cycle ? frozenMinutes(project, allInRange) : new Map<string, number>()
       if (plan && cycle && rules && reviews) {
-        const { status, work } = monthlyReview(
+        const { status } = monthlyReview(
           deps.store,
           allInRange.filter((e) => !frozen.has(e.id) && cycleEntry(e, me.email, plan)),
           reviews,
@@ -2635,19 +2705,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           cycle.from,
         )
         allocations = status.reconciled
-        if (
-          shouldRefresh &&
-          automatic &&
-          deps.schedule &&
-          (status.pendingMinutes ||
-            (!deps.draftWork &&
-              status.reviewedMinutes &&
-              !savedNarrative(deps.store, project.id, cycle.from, work))) &&
-          cycle.from >= plan.first
-        )
-          void automaticReview(project.id, () =>
-            checkCycle(project, me.email, cycle, plan, materializedAfter),
-          ).catch(() => console.warn('[aico-web] Monthly work review unavailable for', project.id))
       }
       const notes = deps.store.billingReads(
         visibleEntries.flatMap((entry) => {
@@ -3871,7 +3928,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     project: { id: string; name: string; rootPath: string | null; settings: ProjectSettings },
     body: Record<string, unknown>,
     user: RequestUser | undefined,
-    preview = false,
+    preview: boolean | 'captured' = false,
   ) => {
     const rangeStart = requiredString(body, 'range_start', { max: 64 })
     const rangeEnd = requiredString(body, 'range_end', { max: 64 })
@@ -4036,7 +4093,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const roundMin = project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
 
     const commits =
-      preview && includeTimeEntries
+      preview === true && includeTimeEntries
         ? await readProjectCommits(
             project.id,
             project.rootPath,
@@ -4050,7 +4107,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     // Git reads complete before entering SQLite. Preview imports into a rollback-only
     // transaction, with no journal writes to the shared state repository.
     const calculate = () => {
-      if (preview && includeTimeEntries) {
+      if (preview === true && includeTimeEntries) {
         for (const commit of commits) deps.store.recordTimeActivity(commit)
         sessionizeProjectRange(project.id, project.settings, fromMs, toMs, usersByEmail)
       }
@@ -4424,7 +4481,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           )
         : undefined
       const input: BuildInvoiceInput = {
-        preview,
+        preview: !!preview,
         presentation: {
           summary,
           appendix,
@@ -5121,44 +5178,40 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         range.toMs,
         names,
       )
-      try {
-        await automaticReview(id, () => checkCycle(project, owner, range, plan, materializedAfter))
-      } catch {
-        console.warn('[aico-web] Monthly work review unavailable for', id)
+      // Classify each changed, closed interval once. Prose for the whole period
+      // only earns its cost at close, at a request threshold or on explicit demand.
+      const review = async (summary: boolean) => {
+        try {
+          await automaticReview(id, () =>
+            checkCycle(project, owner, range, plan, materializedAfter, summary),
+          )
+        } catch {
+          console.warn('[aico-web] Monthly work review unavailable for', id)
+        }
       }
-      const { result } = await prepareInvoiceInput(
-        project,
-        { range_start: range.from, range_end: range.to },
-        undefined,
-        true,
-      )
+      await review(offset === -1)
+      const captured = () =>
+        prepareInvoiceInput(
+          project,
+          { range_start: range.from, range_end: range.to },
+          undefined,
+          'captured',
+        )
+      let { result } = await captured()
       if (!result.ok) continue
       const destination = delivery(deps.store, id)
       const options = destination.overage
       const burn = result.invoice.retainer_summary
       const approved = spending(deps.store, id, range.from, rateFor(project.settings))
-      const held = !!(
-        result.workReview?.narrativePending ||
-        result.workReview?.pendingMinutes ||
-        result.workReview?.flaggedMinutes ||
-        result.blockingCount ||
-        result.behindPeers?.length
-      )
       const kind = offset === -1 ? 'invoice' : 'request'
+      const key = draftKey(id, range.from, kind === 'request' ? requestKind : kind)
+      const alreadyPrepared = () =>
+        deps.store.ownerBilling('skip:' + key) || deps.store.ownerBilling('notice:' + key)
       if (
         kind === 'request' &&
         result.invoice.expenses_cents > Math.max(plan.expenseLimit, approved.expenseCents)
       )
         note('costs', 'Project expenses exceed the recorded approval.')
-      // One actionable reminder, even below the extra-hours threshold. Reuse
-      // the draft itself when the hold clears so owner edits aren't lost.
-      if (deps.asks && deps.publicHost && result.workReview?.flaggedMinutes) {
-        await closeDraft(id, range.from, requestKind, 'withdraw')
-        await closeDraft(id, range.from, 'invoice', 'withdraw')
-        await draftNotice(deps.store, deps.asks, deps.publicHost, result.invoice, 'review', true)
-        continue
-      }
-      await closeDraft(id, range.from, 'review', 'done')
       if (kind === 'request') {
         const latest = refresh ? latestRefresh(deps.store, id) : undefined
         if (
@@ -5186,9 +5239,34 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             : deps.store.ownerBilling(requestKey(id, range.from)))
         ) {
           await closeDraft(id, range.from, requestKind, 'withdraw')
+          if (!result.workReview?.flaggedMinutes) await closeDraft(id, range.from, 'review', 'done')
           continue
         }
-      } else {
+        if (
+          !alreadyPrepared() &&
+          !result.workReview?.flaggedMinutes &&
+          (result.workReview?.pendingMinutes || result.workReview?.narrativePending)
+        ) {
+          await review(true)
+          result = (await captured()).result
+          if (!result.ok) continue
+        }
+      }
+      if (deps.asks && deps.publicHost && result.workReview?.flaggedMinutes) {
+        await closeDraft(id, range.from, requestKind, 'withdraw')
+        await closeDraft(id, range.from, 'invoice', 'withdraw')
+        await draftNotice(deps.store, deps.asks, deps.publicHost, result.invoice, 'review', true)
+        continue
+      }
+      await closeDraft(id, range.from, 'review', 'done')
+      const held = !!(
+        result.workReview?.narrativePending ||
+        result.workReview?.pendingMinutes ||
+        result.workReview?.flaggedMinutes ||
+        result.blockingCount ||
+        result.behindPeers?.length
+      )
+      if (kind === 'invoice') {
         await closeDraft(id, range.from, requestKind, 'withdraw')
         if (!destination.enabled || !deps.asks || !deps.publicHost) {
           note(
@@ -5200,9 +5278,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           continue
         }
       }
-      const key = draftKey(id, range.from, kind === 'request' ? requestKind : kind)
-      if (deps.store.ownerBilling('skip:' + key) || deps.store.ownerBilling('notice:' + key))
-        continue
+      if (alreadyPrepared()) continue
       await editDraft(draftInput(project, result.invoice, result.revision, kind), {
         action: 'open',
       })

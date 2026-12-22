@@ -95,6 +95,19 @@ it('uses the initial read for the first batch and rereads decisions after review
   expect(reviewer).toHaveBeenCalledTimes(1)
 })
 
+it('classifies new evidence once and waits for a draft to write the period summary', async () => {
+  const { project, period, store, block, drafts, rules } = sample()
+  const rows = [block(12, search).row, block(13, map).row]
+  const read = () => ({ rows, reviews: drafts(rows) })
+  const reviewer = vi.fn(async () => ({ items: [answer(search), answer(map, 1)] }))
+  const grouper = vi.fn(async () => ({ items: [answer(brief)] }))
+  for (const summary of [false, false, true, true]) {
+    await reviewMonthlyWork(store, project, read, rules, period, reviewer, grouper, summary)
+    expect(reviewer).toHaveBeenCalledTimes(1)
+    expect(grouper).toHaveBeenCalledTimes(summary ? 1 : 0)
+  }
+})
+
 it('keeps each reviewed detail behind the monthly brief and rechecks a changed selection', async () => {
   const { block, run, read, store } = sample()
   const rows = [block(13, search).row, block(14, map).row, block(15, map).row]

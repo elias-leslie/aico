@@ -299,6 +299,65 @@ it('patches only the ordinary work note using its exact revision and never retri
 })
 
 const log = ['log', '--ref', 'test-a', '--start', '2026-12-17T13:00:00-05:00', '--minutes', '10']
+it('prepares a requested period without issuing, sending or returning private statement details', async () => {
+  const cycle = { from: '2026-12-12', to: '2027-01-11', first: '2026-11-12' }
+  const h = fixture(
+    { cycle, is_owner: true },
+    { updated: 1 },
+    {
+      ok: true,
+      invoice: { client: 'hidden' },
+      workReview: {
+        pendingMinutes: 0,
+        flaggedMinutes: 15,
+        flags: [{ id: 'one', reason: 'private' }],
+      },
+    },
+  )
+  expect(await h.run(['prepare', '--send'])).toBe(2)
+  expect(await h.run(['prepare', '--previous'])).toBe(0)
+  expect(h.request.mock.calls.map(([url]) => url)).toEqual([
+    base + '?cycle=-1&refresh=0',
+    base + '/suggest-work',
+    base + '/invoices/preview',
+  ])
+  expect(h.body()).toEqual({ range_start: cycle.from, range_end: cycle.to, monthly: true })
+  expect(h.result()).toEqual({
+    from: cycle.from,
+    to: cycle.to,
+    pending_minutes: 0,
+    flagged_minutes: 15,
+    flagged: ['one'],
+    summary_pending: false,
+    blocked: true,
+    waiting_for_sync: false,
+  })
+})
+
+it('reports outcomes for the current session without accepting an agent clock or a different session', async () => {
+  const args = ['outcome', '--title', 'Directory', '--ref', 'search', '--uncertain']
+  const summary = 'Improved search for visitors.'
+  const h = fixture({ saved: true, duplicate: false })
+  const local = { ...env, AICO_WIDGET_ID: 'aico-widget-abcdef12' }
+  expect(await h.run(args, summary)).toBe(2)
+  for (const flag of ['--minutes', '--session', '--start']) {
+    expect(
+      await timeRequest('site', [...args, flag, '12345678'], local, () => summary, h.request),
+    ).toBe(2)
+  }
+  expect(h.request).not.toHaveBeenCalled()
+  expect(await timeRequest('site', args, local, () => summary, h.request)).toBe(0)
+  expect(h.request.mock.calls[0][0]).toBe(base + '/outcomes')
+  expect(h.body()).toEqual({
+    session: 'abcdef12',
+    summary,
+    title: 'Directory',
+    ref: 'search',
+    uncertain: true,
+  })
+  expect(h.result()).toEqual({ saved: true, duplicate: false })
+})
+
 it('submits only a nonbillable agent draft and checks the existing reference against the whole request', async () => {
   const item = { ...row, source: 'agent', source_ref: 'test-a' }
   const h = fixture(item, item, item, { ...item, billable: true })

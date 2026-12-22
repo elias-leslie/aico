@@ -2493,6 +2493,31 @@ export class WebStore {
     }
   }
 
+  hasRunningClock(user: string, at: number) {
+    for (const [id, settings] of this.allProjectSettings()) {
+      if (!settings.billing_enabled) continue
+      if (
+        this.db
+          .prepare(`SELECT 1 FROM time_activity WHERE project_id=? AND user_email=?
+         AND at BETWEEN ? AND ? AND kind NOT IN ('git_commit','ws_visible') LIMIT 1`)
+          .get(id, user, at - settings.billing_idle_min * 60000, at)
+      )
+        return true
+    }
+    return false
+  }
+
+  attachOutcome(id: string, outcome: { title: string; description: string; uncertain: boolean }) {
+    const changed = this.db
+      .prepare(
+        `UPDATE time_activity SET meta_json=json_insert(
+        json_insert(COALESCE(meta_json,'{}'),'$.outcomes',json('[]')),
+        '$.outcomes[#]',json(?)) WHERE id=?`,
+      )
+      .run(JSON.stringify(outcome), id)
+    if (!changed.changes) throw new Error('Missing work activity')
+  }
+
   // Keep work notes with their local activity. No new clock event, sync row or time entry.
   recordWorkNotes(cursor: string, next: number, notes: Map<string, string[]>, turn: string) {
     this.transaction(() => {
@@ -2694,7 +2719,7 @@ export class WebStore {
     // Other projects supply conflict signals only. Never merge their evidence into local work.
     const activity = this.db
       .prepare(`SELECT at, user_email, kind FROM time_activity WHERE project_id!=?
-        AND at BETWEEN ? AND ? AND kind!='ws_visible'
+        AND at BETWEEN ? AND ? AND kind NOT IN ('ws_visible','clock_stop')
         AND user_email IN (SELECT value FROM json_each(?)) ORDER BY at`)
       .all(project, from, to, people)
       .map((row) => ({ at: Number(row.at), email: String(row.user_email), kind: row.kind }))
@@ -3440,6 +3465,7 @@ export class WebStore {
     rawMinutes: number
     billableMinutes: number
     sourceRef: string
+    reallocate?: boolean
   }): AutoUpsertResult {
     return this.transaction(() => {
       const projectId = input.projectId.trim().toLowerCase()
@@ -3543,7 +3569,12 @@ export class WebStore {
       }
 
       const nextRaw = Math.max(existing.raw_minutes, Math.round(input.rawMinutes))
-      const nextBillable = Math.max(existing.billable_minutes, Math.round(input.billableMinutes))
+      const nextBillable =
+        input.reallocate &&
+        input.startedAt === existing.started_at &&
+        input.endedAt >= existing.ended_at
+          ? Math.round(input.billableMinutes)
+          : Math.max(existing.billable_minutes, Math.round(input.billableMinutes))
       const nextEnded = input.endedAt > existing.ended_at ? input.endedAt : existing.ended_at
       const nextStarted =
         input.startedAt < existing.started_at ? input.startedAt : existing.started_at

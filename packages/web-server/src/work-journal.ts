@@ -119,6 +119,15 @@ export async function collectWorkNotes(
     if (!session || item.parentId || isTestRun({ project, cwd: item.cwd }) || !startedAt) continue
     const userEmail = store.sessionOwner(session)?.email ?? (item.project ? owner : undefined)
     if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
+    const suffix = fingerprint([project, item.id, userEmail.toLowerCase()]) + ':offset'
+    const cursor = 'work-journal:v6:' + suffix
+    // A completed transcript with the same final record has no new text to
+    // page through. A resumed turn changes this stamp or clears the outcome.
+    const settled =
+      item.endedAt && item.outcome
+        ? fingerprint([session, item.endedAt, item.outcome, item.toolCalls, item.tokens])
+        : undefined
+    if (settled && store.meta(cursor + ':settled') === settled) continue
     const activity = store
       .listTimeActivity({
         projectId: project,
@@ -137,8 +146,6 @@ export async function collectWorkNotes(
     if (!activity.some((row) => row.kind !== 'ws_visible')) continue
     // The transcript survives a resume under a different Tether session. Keep
     // its offset, but only reconnect a prompt to this exact session's activity.
-    const suffix = fingerprint([project, item.id, userEmail.toLowerCase()]) + ':offset'
-    const cursor = 'work-journal:v6:' + suffix
     const previous = 'work-journal:v5:' + suffix
     const priorOffset = Number(store.meta(previous))
     let from = Number(store.meta(cursor))
@@ -169,7 +176,12 @@ export async function collectWorkNotes(
         replay ? { before: replay, limit: settings.pageSize } : { from, limit: settings.pageSize },
       )
       const next = replay || (page.newer ?? page.size)
-      if (next <= from || !store.billingEnabled(project)) break
+      if (!store.billingEnabled(project)) break
+      if (next <= from) {
+        if (settled && next === from && from > 0 && page.newer === null)
+          store.syncHandle().setMeta(cursor + ':settled', settled)
+        break
+      }
       const notes = new Map<string, string[]>()
       const verifying = recheck && replay > 0
       if (verifying && (page.older !== null || page.size < replay)) {
@@ -208,7 +220,10 @@ export async function collectWorkNotes(
         anchor.meta_json = JSON.stringify({ workNotes: merged })
       }
       store.recordWorkNotes(cursor, next, notes, turn?.id ?? '')
-      if (!replay && page.newer === null) break
+      if (!replay && page.newer === null) {
+        if (settled) store.syncHandle().setMeta(cursor + ':settled', settled)
+        break
+      }
       replay = 0
       from = next
     }

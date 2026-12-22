@@ -3448,6 +3448,298 @@ describe('Owner monthly billing', () => {
       description: 'Reviewed the project.',
     })),
   })
+  it('keeps Time reads out of the automatic review queue and captures history only once per scheduled pass', async () => {
+    const dir = makeTempDir('work-capture-')
+    const now = () => Date.parse('2026-12-16T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const reviewer = vi.fn(draftWork)
+    const git = vi.fn(async () => '')
+    const registry = makeRegistry()
+    const id = 'seeyousunday'
+    registry.list()[0].root_path = dir
+    const historyEvents = vi.fn()
+    const history = vi.fn(async () => ({
+      items: [{ id: 'codex:test', sessionId: 'feedface', startedAt: now() - 7200000, project: id }],
+    }))
+    let tick!: (id: string, owner: string) => Promise<void>
+    try {
+      store.upsertProjectSettings(id, {
+        billingEnabled: true,
+        billingClient: 'Client',
+        billingBaseRateCents: 10000,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+      })
+      registerTimeApi(router, {
+        store,
+        registry,
+        users: makeUsers,
+        hostName: 'test',
+        now,
+        git,
+        schedule: (fn) => {
+          tick = fn
+        },
+        draftWork: reviewer,
+        tether: { history, historyEvents } as unknown as TetherClient,
+      })
+      expect(
+        (
+          await invoke(router, 'POST', base + '/agreement', {
+            body: { first: '2026-12-12', dueDays: 14 },
+            user: OWNER,
+          })
+        ).status,
+      ).toBe(200)
+      store.recordTimeActivity({
+        projectId: id,
+        userEmail: OWNER.email!,
+        sessionId: 'feedface',
+        kind: 'ws_input',
+        at: now() - 3600000,
+        metaJson: JSON.stringify({ workNotes: ['Checked search results.'] }),
+      })
+      const view = await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      expect(view.body.entries).toMatchObject([{ review: { autoEligible: false } }])
+      expect(historyEvents).not.toHaveBeenCalled()
+      expect(reviewer).not.toHaveBeenCalled()
+      git.mockClear()
+      await tick(id, OWNER.email!)
+      expect(git).toHaveBeenCalledTimes(1)
+      expect(reviewer).toHaveBeenCalledTimes(1)
+      await tick(id, OWNER.email!)
+      expect(reviewer).toHaveBeenCalledTimes(1)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('links a finished outcome to owner input once, without charging runtime or disclosing the source session', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    const recorder = new TimeActivityRecorder({ store, now, users: makeUsers })
+    const reviewer = vi.fn(draftWork)
+    const post = (path: string, body: unknown, user = OWNER) =>
+      invoke(router, 'POST', base + path, { user, body })
+    const session = 'deadbeef'
+    const note = {
+      session,
+      ref: 'calendar',
+      title: 'Directory',
+      summary: 'Fixed the calendar for visitors.',
+    }
+    const input = (projectId: string, sessionId: string) =>
+      recorder.record({ projectId, sessionId, kind: 'ws_input', userEmail: OWNER.email })
+    const preview = () =>
+      post('/invoices/preview', {
+        range_start: '2026-12-12',
+        range_end: '2027-01-11',
+        monthly: true,
+      })
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingIdleMin: 5,
+        billingRoundMin: 15,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+        recorder,
+      })
+      expect((await post('/agreement', { first: '2026-12-12', dueDays: 14 })).status).toBe(200)
+      wall += 1000
+      expect((await post('/outcomes', note)).status).toBe(403)
+      expect(input('aico', session)).toBe(false)
+      expect((await post('/outcomes', note, NATE)).status).toBe(403)
+      store.setSessionOwner(session, NATE.email!, 'Other user')
+      expect((await post('/outcomes', note)).status).toBe(403)
+      store.setSessionOwner(session, OWNER.email!, 'Owner')
+      expect((await post('/outcomes', { ...note, minutes: 900 })).status).toBe(422)
+      expect((await post('/outcomes', { ...note, summary: 'Updated Secret Client.' })).status).toBe(
+        422,
+      )
+      wall += 60000
+      input('aico', 'aaaaaaaa')
+      wall += 3600000
+      expect((await post('/outcomes', note)).body).toEqual({ saved: true, duplicate: false })
+      expect((await post('/outcomes', note)).body).toEqual({ saved: true, duplicate: true })
+      expect((await post('/outcomes', { ...note, summary: 'Different result.' })).status).toBe(409)
+      expect(store.listTimeActivity({ projectId: 'aico' })).toEqual([])
+      const activity = store.listTimeActivity({ projectId })
+      expect(activity).toHaveLength(1)
+      expect(activity[0].session_id).toBeNull()
+      expect(JSON.stringify(activity)).not.toContain(session)
+      const range = { from: '2026-12-12', to: '2027-01-11' }
+      expect((await post('/suggest-work', range)).status).toBe(200)
+      expect(reviewer).not.toHaveBeenCalled()
+      expect(store.listTimeEntries({ projectId })).toMatchObject([
+        { raw_minutes: 1, billable_minutes: 15 },
+      ])
+      const view = await preview()
+      expect(view.body.workReview).toMatchObject({
+        reviewedMinutes: 15,
+        pendingMinutes: 0,
+        flaggedMinutes: 0,
+      })
+      expect(JSON.stringify(view.body)).toContain(note.summary)
+      expect(JSON.stringify(view.body)).not.toContain(session)
+      const recorded = store.listTimeEntries({ projectId })[0]
+      store.lockTimeEntryFromInvoice(recorded.id, 'issued')
+      expect((await post('/outcomes', { ...note, ref: 'late-change' })).status).toBe(409)
+      expect((await post('/outcomes', note)).body).toEqual({ saved: true, duplicate: true })
+      expect(store.listTimeActivity({ projectId })).toEqual(activity)
+      wall += 24 * 3600000
+      input(projectId, 'cccccccc')
+      const second = { ...note, ref: 'issue', session: 'cccccccc', uncertain: true }
+      expect((await post('/outcomes', second)).status).toBe(200)
+      wall += 360000
+      expect((await preview()).body.workReview).toMatchObject({ flaggedMinutes: 15 })
+      expect(reviewer).not.toHaveBeenCalled()
+      expect(store.listInvoices()).toEqual([])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('moves a rounding increment only once on late cross-project attribution and protects settled time', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router(),
+      projectId = 'seeyousunday'
+    const recorder = new TimeActivityRecorder({ store, now, users: makeUsers })
+    const event = (
+      projectId: string,
+      sessionId: string,
+      kind: 'ws_input' | 'attention' = 'ws_input',
+    ) => recorder.record({ projectId, sessionId, kind, userEmail: OWNER.email })
+    const materialize = async () => {
+      expect((await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })).status).toBe(200)
+      return store.listTimeEntries({ projectId })
+    }
+    const submit = (session: string, summary = 'Checked search results.') =>
+      invoke(router, 'POST', base + '/outcomes', {
+        user: OWNER,
+        body: { session, ref: 'search', title: 'Directory', summary },
+      })
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingIdleMin: 5,
+        billingRoundMin: 15,
+      })
+      store.saveOwnerBilling('agreement:' + projectId, {
+        first: '2026-12-12',
+        trackingFrom: wall,
+        priorAuthor: '',
+        owner: OWNER.email,
+        dueDays: 14,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+        recorder,
+      })
+      event('aico', 'eeeeeeee')
+      wall += 60000
+      event('aico', 'aaaaaaaa')
+      wall += 120000
+      event('aico', 'bbbbbbbb')
+      wall += 180000
+      event(projectId, 'cccccccc')
+      wall += 120000
+      event('aico', 'dddddddd', 'attention')
+      wall += 360000
+      const [later] = await materialize()
+      expect(later).toMatchObject({ raw_minutes: 2, billable_minutes: 15 })
+      expect((await submit('aaaaaaaa', 'Confidential work for internal review.')).status).toBe(422)
+      expect((await submit('aaaaaaaa')).status).toBe(200)
+      const rows = await materialize()
+      expect(rows).toMatchObject([
+        { raw_minutes: 2, billable_minutes: 15 },
+        { id: later.id, raw_minutes: 2, billable_minutes: 0 },
+      ])
+      expect(await materialize()).toEqual(rows)
+      store.lockTimeEntryFromInvoice(later.id, 'issued')
+      expect((await submit('eeeeeeee')).status).toBe(409)
+      expect(store.listTimeActivity({ projectId })).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('stops on a genuine switch to untracked work and accepts a fast return inside the keyboard throttle', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    const recorder = new TimeActivityRecorder({ store, now, users: makeUsers, throttleMs: 30000 })
+    const event = (
+      projectId: string,
+      kind: 'ws_input' | 'ws_visible' | 'git_commit' = 'ws_input',
+      userEmail = OWNER.email,
+    ) => recorder.record({ projectId, kind, userEmail, sessionId: 'aabbccdd' })
+    try {
+      store.upsertProjectSettings(projectId, { billingEnabled: true, billingIdleMin: 5 })
+      store.saveOwnerBilling('agreement:' + projectId, {
+        first: '2026-12-12',
+        trackingFrom: wall,
+        dueDays: 14,
+        priorAuthor: '',
+        owner: OWNER.email,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+        recorder,
+      })
+      expect(event(projectId)).toBe(true)
+      wall += 5000
+      event('aico', 'ws_visible')
+      event('aico', 'git_commit')
+      event('aico', 'ws_input', NATE.email)
+      expect(store.listTimeActivity({ projectId: '' })).toEqual([])
+      wall += 5000
+      expect(event('aico')).toBe(false)
+      expect(store.listTimeActivity({ projectId: '' })).toMatchObject([
+        { at: wall, session_id: null, ref: null, meta_json: null },
+      ])
+      wall += 5000
+      expect(event(projectId)).toBe(true)
+      wall += 360000
+      await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      const rows = store.listTimeEntries({ projectId })
+      expect(rows).toHaveLength(2)
+      expect(Date.parse(rows[0].ended_at) - Date.parse(rows[0].started_at)).toBe(9999)
+      expect(rows[1].raw_minutes).toBe(5)
+      expect(rows.reduce((sum, row) => sum + row.billable_minutes, 0)).toBe(15)
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps unissued and closed prepaid usage in sync without rebilling the block or subscriptions', async () => {
     const now = () => Date.parse('2027-01-18T16:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'test', now })

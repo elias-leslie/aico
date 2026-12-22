@@ -38,6 +38,21 @@ it('sums active time once across sessions and rounds once daily, ignoring backgr
     activeBlocks([event(0, 'git_commit'), event(8, 'ws_visible')], project, t + 60 * 60000, 5, 15),
   ).toEqual([])
 })
+it('keeps the original clock keys around a subsequently attributed switch', () => {
+  const before = [event(0), event(2, 'clock_stop', ''), event(4)]
+  const original = activeBlocks(before, project, t + 10 * 60000, 5, 15)
+  const linked = activeBlocks(
+    [...before, event(2), event(4, 'clock_stop', '')],
+    project,
+    t + 10 * 60000,
+    5,
+    15,
+  )
+  expect(linked.map((row) => row.raw_minutes)).toEqual([2, 2, 5])
+  expect([linked[0].key, linked[2].key]).toEqual(original.map((row) => row.key))
+  expect(linked.reduce((total, row) => total + row.billable_minutes, 0)).toBe(15)
+})
+
 it('uses owner midnights across DST and clips a month-end anchor without drifting', () => {
   const plan = {
     first: '2026-01-31',

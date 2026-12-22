@@ -137,11 +137,14 @@ export function activeBlocks(
     rows.push(e)
     byUser.set(e.user_email, rows)
   }
-  const result: WorkBlock[] = []
+  const result: (WorkBlock & { reallocate?: boolean })[] = []
   const dayOf = billingCalendar()
   const boundaries = new Map<number, number>()
   for (const [user, rows] of byUser) {
-    rows.sort((a, b) => a.at - b.at)
+    // A user may subsequently identify the client of an initially untracked input.
+    rows.sort(
+      (a, b) => a.at - b.at || Number(b.kind === 'clock_stop') - Number(a.kind === 'clock_stop'),
+    )
     const days = new Map<number, { start: number; end: number; events: TimeActivityRow[] }[]>()
     for (const [i, e] of rows.entries()) {
       if (e.project_id !== project) continue
@@ -156,7 +159,9 @@ export function activeBlocks(
       if (end <= e.at) continue
       const blocks = days.get(day) ?? []
       const last = blocks.at(-1)
-      if (last?.end === e.at) {
+      // A later attribution must not merge across a previously recorded
+      // stop. The neighboring clock IDs carry reviews and owner decisions.
+      if (last?.end === e.at && rows[i - 1]?.kind !== 'clock_stop') {
         last.end = end
         last.events.push(e)
       } else blocks.push({ start: e.at, end, events: [e] })
@@ -165,11 +170,17 @@ export function activeBlocks(
     for (const blocks of days.values()) {
       let elapsed = 0
       let counted = 0
+      let reallocate = false
       for (const block of blocks) {
+        // An earlier input assigned after a later draft was materialized can
+        // move a rounding increment between the two rows. Only that user's
+        // remaining drafts on this day may need a downward correction.
+        reallocate ||= block.events.some((e) => e.id.startsWith('outcome:'))
         elapsed += block.end - block.start
         const cumulative = roundUpMinutes(elapsed / 60000, step)
         const started_at = new Date(block.start).toISOString()
         result.push({
+          ...(reallocate ? { reallocate: true } : {}),
           project_id: project,
           user_email: user,
           key: 'clock:' + project + ':' + user + ':' + started_at,

@@ -339,9 +339,33 @@ export function reviewFor(
       )
     })
   const localMixed = overlap || subjects.some(policyForProject.foreignCommit)
+  let uncertain = false
+  let outcomeCount = 0
+  const outcomes = activity.flatMap((event) => {
+    if (!event.meta_json) return []
+    try {
+      const rows = JSON.parse(event.meta_json)?.outcomes
+      if (!Array.isArray(rows)) return []
+      outcomeCount += rows.length
+      uncertain ||= rows.some((row) => row?.uncertain === true)
+      return rows
+        .filter((row) => row && validOutcome(row, policyForProject))
+        .map((row) => ({
+          title: String(row.title),
+          description: String(row.description),
+          activity: event.id,
+          session: event.session_id,
+        }))
+    } catch {
+      return []
+    }
+  })
+  const supplied = new Set(outcomes.map((outcome) => outcome.activity))
+  const sessions = new Set(outcomes.flatMap((o) => (o.session ? [o.session] : [])))
   const turns = activity
-    .filter((event) => event.session_id)
+    .filter((event) => event.session_id && !supplied.has(event.id))
     .map((event) => workNotes(event.meta_json).filter(policyForProject.safe))
+  if (outcomes.length) turns.push(outcomes.map((o) => o.description))
   // Only a complete canonical sentence can stand in for a sensitive status report.
   const canonical = turns.flat().filter(isCheckNote)
   const notes = turns
@@ -402,6 +426,22 @@ export function reviewFor(
   const localKey = fingerprint([entryKey, subjects, localMixed])
   const local = {
     host: store.hostName,
+    ...(uncertain ? { uncertain: true } : {}),
+    ...(outcomeCount === 1 &&
+    outcomes.length === 1 &&
+    updates.includes(outcomes[0]!.description) &&
+    !localMixed &&
+    !stored?.manual &&
+    entry.source === 'auto' &&
+    activity.every(
+      (event) =>
+        event.kind === 'git_commit' ||
+        event.kind === 'ws_visible' ||
+        supplied.has(event.id) ||
+        (!!event.session_id && sessions.has(event.session_id)),
+    )
+      ? { outcome: { title: outcomes[0]!.title, description: outcomes[0]!.description } }
+      : {}),
     basis: fingerprint([entryKey, prefs.aliases, author, !!stored?.manual]),
     key: localKey,
     attempt: updates.length ? fingerprint([localKey, updates]) : localKey,
@@ -491,6 +531,11 @@ export function reviewFor(
     key,
     attempt,
     sessionWork,
+    uncertain: context.uncertain === true,
+    outcome:
+      context.outcome && !mixed && !sessionWork && validOutcome(context.outcome, policyForProject)
+        ? context.outcome
+        : undefined,
     sessions: new Set(activity.flatMap((e) => (e.session_id ? [e.session_id] : []))),
     topic: statusCheck
       ? monitoring.title
@@ -1033,6 +1078,15 @@ export async function writeOutcomes(
   }
 }
 const draft: WorkDrafter = (evidence, cwd) => writeOutcomes(evidence, cwd)
+
+export function validOutcome(copy: { title: string; description: string }, rules: TextPolicy) {
+  return (
+    validWording(copy, rules) &&
+    [copy.title, copy.description].every(
+      (line) => journalSafe(line) && !mentions(line, policy.journal.excludeReport),
+    )
+  )
+}
 
 function journalSafe(text: string) {
   return (

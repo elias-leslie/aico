@@ -2,12 +2,19 @@ import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { maskSecrets } from '@aico/shared/secrets'
 import { webUrl } from './status'
+import { teamSession } from './team-threads'
 
 export const timeHelp = `st -P PROJECT time list [--from DATE --to DATE] [--pending | --flagged]
 st -P PROJECT time audit [--from DATE --to DATE] [--events]
 st -P PROJECT time show ID
 st -P PROJECT time note ID --revision REV < note.txt
 st -P PROJECT time log --ref REF --start TIMESTAMP --minutes N < note.txt
+st -P PROJECT time prepare [--previous]
+Prepare reviews work for a requested statement, then previews the period. It never issues or sends.
+st -P BENEFICIARY time outcome --ref TASK --title TITLE [--uncertain] < summary.txt
+Outcome links a short client-safe result to your session's latest owner input on this hub.
+Use a stable task reference, including for retry. Omit names, amounts, numbers and internal details.
+Use --uncertain for genuine client vs overhead ambiguity. Never supply elapsed agent time.
 Reads use existing local records only. The default is this UTC week. Bare dates count whole UTC days.
 For a local day, use both inclusive bounds with offsets. Example for a day in Florida in December
 st -P PROJECT time audit --from 2026-12-17T00:00:00-05:00 --to 2026-12-17T23:59:59.999-05:00
@@ -245,6 +252,14 @@ export async function timeRequest(
       }),
     })
     if (!response.ok) {
+      if (action === 'outcome')
+        throw new RequestError(
+          response.status === 409
+            ? 'Check the beneficiary, task reference and open tracking period. Do not log duplicate time.'
+            : response.status === 403
+              ? 'No matching owner input here. Do not estimate time.'
+              : 'Check the project and client-safe wording of the outcome.',
+        )
       if (response.status === 409)
         throw new RequestError(
           'Entry changed or locked. Run time show ID to verify its revision and whether a work note can be edited.',
@@ -256,6 +271,86 @@ export async function timeRequest(
     return (await response.json()) as T
   }
   const run = async () => {
+    if (action === 'prepare') {
+      if (args.length && (args.length !== 1 || args[0] !== '--previous')) throw new UsageError()
+      const { cycle, is_owner } = await api<{
+        is_owner: boolean
+        cycle?: { from: string; to: string; first: string }
+      }>(`?cycle=${args.length ? -1 : 0}&refresh=0`)
+      if (
+        !is_owner ||
+        !cycle ||
+        !validDate(cycle.from) ||
+        !validDate(cycle.to) ||
+        cycle.from < cycle.first
+      )
+        throw new RequestError('Choose a tracked owner statement period.')
+      const { from, to } = cycle
+      await api('/suggest-work', { from, to })
+      const preview = await api<{
+        ok: boolean
+        blockingCount?: number
+        behindPeers?: unknown[]
+        workReview?: {
+          pendingMinutes: number
+          flaggedMinutes: number
+          narrativePending?: boolean
+          flags: { id: string }[]
+        }
+      }>('/invoices/preview', { range_start: from, range_end: to, monthly: true })
+      const review = preview.workReview
+      if (!preview.ok || !review) throw new RequestError('Open Billing to check the draft period.')
+      return {
+        from,
+        to,
+        pending_minutes: review.pendingMinutes,
+        flagged_minutes: review.flaggedMinutes,
+        flagged: review.flags.map((row) => row.id),
+        summary_pending: !!review.narrativePending,
+        blocked: !!(
+          preview.blockingCount ||
+          review.flaggedMinutes ||
+          review.pendingMinutes ||
+          review.narrativePending ||
+          preview.behindPeers?.length
+        ),
+        waiting_for_sync: !!preview.behindPeers?.length,
+      }
+    }
+    if (action === 'outcome') {
+      const { values, tokens } = parseArgs({
+        args,
+        tokens: true,
+        options: {
+          ref: { type: 'string' },
+          title: { type: 'string' },
+          uncertain: { type: 'boolean' },
+        },
+      })
+      const { ref, title, uncertain } = values
+      const session = teamSession(env)
+      if (
+        !session ||
+        !ref ||
+        !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(ref) ||
+        !title?.trim() ||
+        title.length > 80 ||
+        tokens.length !== Object.keys(values).length
+      )
+        throw new UsageError(
+          'Use time outcome in the working session with --ref TASK and --title TITLE.',
+        )
+      const summary = noteText(input)
+      const saved = await api<{ saved: boolean; duplicate: boolean }>('/outcomes', {
+        session,
+        ref,
+        title: title.trim(),
+        summary,
+        uncertain: !!uncertain,
+      })
+      if (saved.saved !== true) throw new RequestError('The outcome was not confirmed.')
+      return { saved: true, duplicate: saved.duplicate === true }
+    }
     if (action === 'log') {
       const {
         values: { ref, start, minutes },

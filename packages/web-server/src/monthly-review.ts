@@ -42,6 +42,7 @@ type Item = {
   choice?: ReturnType<typeof allocation>
   manualNote?: string
   manualOverlap?: boolean
+  merged?: boolean
   continuations?: TimeEntryRow[]
 }
 
@@ -125,6 +126,8 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         ) {
           prior.continuations ??= []
           prior.continuations.push(entry)
+          if (review.uncertain && !prior.choice)
+            prior.conflict = 'Check whether this work belongs to the client or internal overhead.'
         }
         if (evidence.length) {
           prior.evidence.push(...evidence)
@@ -181,6 +184,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
               (i.choice?.minutes ?? effectiveMinutes(i.entry)) * 60000,
       )
       if (host) {
+        host.merged = true
         host.evidence = [...new Set([...host.evidence, ...evidence])]
         host.signature = fingerprint([host.signature, review.attempt, evidence])
         reconciled.push({
@@ -205,9 +209,11 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         ? undefined
         : review.mixed
           ? 'This interval includes other project activity or overlapping identities.'
-          : review.manual && review.view.state === 'review'
-            ? 'The saved description no longer matches this activity.'
-            : undefined,
+          : review.uncertain
+            ? 'Check whether this work belongs to the client or internal overhead.'
+            : review.manual && review.view.state === 'review'
+              ? 'The saved description no longer matches this activity.'
+              : undefined,
       evidence,
       key: (choice ? 'confirmed-work:' : 'work-check:') + entry.project_id + ':' + entry.id,
       signature: fingerprint([
@@ -229,7 +235,27 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
       item.key = 'confirmed-group:' + entry.project_id + ':' + choice.group
       item.signature = fingerprint([choice.group, choice.reason])
     }
-    if (!item.conflict) item.decision = saved(decisions, item.key, item.signature, rules)
+    if (!item.conflict) {
+      item.decision = saved(decisions, item.key, item.signature, rules)
+      // The working agent already supplied the client copy. More than one
+      // outcome or a merged interval still needs the regular synthesis pass.
+      if (
+        !item.decision &&
+        !choice &&
+        !review.manual &&
+        review.outcome &&
+        !item.continuations &&
+        !item.merged &&
+        evidence.includes(review.outcome.description)
+      ) {
+        item.decision = {
+          ...review.outcome,
+          signature: item.signature,
+          reviewer: 'session',
+          at: Date.parse(entry.started_at),
+        }
+      }
+    }
     // Earlier clocks made a draft just because a terminal attached. Preserve
     // signed work, disputed entries and owner edits. A verified reconnect or
     // a mere presence event with no other evidence needs no time decision.
@@ -393,10 +419,14 @@ export function monthlyReview(
     } else {
       pending.add(entry.id)
       status.pendingMinutes += minutes
-      work[entry.id] = {
-        title: 'Work summary pending',
-        description: 'Recorded time awaiting review.',
-      }
+      // Keep reviewed details visible while the shared brief is deferred.
+      // The period remains pending for issuance until that brief is validated.
+      work[entry.id] = decision
+        ? { title: decision.title, description: decision.description }
+        : {
+            title: 'Work summary pending',
+            description: 'Recorded time awaiting review.',
+          }
     }
     if (!review.manual || choice) {
       review.view.evidence = evidence
@@ -428,6 +458,7 @@ export async function reviewMonthlyWork(
   period: string,
   reviewer: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, 'review', undefined, rules),
   grouper: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, true, undefined, rules),
+  summary = true,
 ) {
   const readItems = () => {
     const { rows, reviews } = readWork()
@@ -590,7 +621,7 @@ export async function reviewMonthlyWork(
       unchecked,
     )
   }
-  if (!store.billingEnabled(project.id)) return { updated }
+  if (!summary || !store.billingEnabled(project.id)) return { updated }
   await run(
     ungrouped(missing.length ? readItems() : items).map(
       ({ key, signature, title, descriptions }) => ({

@@ -54,6 +54,57 @@ it('links first-turn work to the owner typing before the transcript starts, with
   expect(store.listTimeEntries()).toEqual([])
 })
 
+it('leaves an unchanged finished transcript alone and resumes at the saved cursor', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const project = 'booking',
+    sessionId = 'abcdef12',
+    userEmail = 'owner@example.org'
+  const startedAt = Date.parse('2026-12-12T12:00:00Z')
+  let endedAt = startedAt + 5000
+  store.upsertProjectSettings(project, { billingEnabled: true })
+  store.recordTimeActivity({
+    projectId: project,
+    sessionId,
+    userEmail,
+    kind: 'ws_input',
+    at: startedAt,
+  })
+  const history = async () => ({
+    items: [{ id: 'codex:one', sessionId, project, startedAt, endedAt, outcome: 'completed' }],
+  })
+  const historyEvents = vi.fn(async (_id: string, { from }: { from: number }) => ({
+    size: from + 21,
+    newer: null,
+    items: [
+      {
+        at: endedAt,
+        role: 'assistant',
+        kind: 'text',
+        text: from ? 'Checked the calendar.' : 'Tested the directory.',
+      },
+    ],
+  }))
+  const read = () =>
+    collectWorkNotes(
+      store,
+      { history, historyEvents } as unknown as TetherClient,
+      { list: () => [] },
+      project,
+      userEmail,
+    )
+  await read()
+  await read()
+  expect(historyEvents).toHaveBeenCalledTimes(1)
+  endedAt += 10000
+  await read()
+  expect(historyEvents.mock.calls.map(([, page]) => page.from)).toEqual([0, 21])
+  expect(workNotes(store.listTimeActivity({ projectId: project })[0].meta_json)).toEqual([
+    'Tested the directory.',
+    'Checked the calendar.',
+  ])
+})
+
 it('does not turn directory verification, budget plans and links into completed monitoring', () => {
   const store = new WebStore(':memory:', { hostName: 'sample' })
   onTestFinished(() => store.close())
