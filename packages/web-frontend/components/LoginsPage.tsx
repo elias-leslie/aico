@@ -193,6 +193,14 @@ export function LoginsPage() {
       onKeyDownCapture={() => message && setMessage('')}
     >
       <SectionHead title="Logins" sub="Saved accounts and who can use them.">
+        <Link
+          className="lantern-btn small"
+          href="/recovery-keys"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Recovery keys
+        </Link>
         <button
           type="button"
           className="lantern-btn small"

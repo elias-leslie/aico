@@ -3,6 +3,7 @@
 import { contextDbPath, loadPolicy, openContext } from '@aico/context'
 import { probeLoginPage } from '@aico/fleet/login-probe'
 import {
+  isRecoveryIdentity,
   LoginError,
   type LoginKind,
   labIdentity,
@@ -45,7 +46,7 @@ export function registerLoginRoutes(
         readOnly = client.offline
       const assignments = await client.assignments(owner)
       return {
-        entries: entries.filter((entry) => !entry.readerOnly),
+        entries: entries.filter((entry) => !entry.readerOnly && !isRecoveryIdentity(entry)),
         machine: loginMachine(),
         assignments,
         revealSeconds: loginPolicy.revealSeconds,

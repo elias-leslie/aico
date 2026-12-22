@@ -9,6 +9,7 @@ import { TerminalSkeleton } from '../TerminalSkeleton'
  * offline captures and mockups (they work from the saved copy). */
 const STANDALONE = [
   '/approve-hours',
+  '/recovery-keys',
   '/review-timeline',
   '/projects/window',
   '/invite',

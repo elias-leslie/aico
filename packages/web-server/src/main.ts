@@ -96,6 +96,7 @@ import { registerProjectTeam } from './project-team'
 import { registerProjectWorkflows } from './project-workflows'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
+import { registerRecoveryLogins } from './recovery-logins'
 import { registerRoutineRoutes } from './routines'
 import { createWebServer } from './server'
 import { createServiceAppsServer } from './service-apps'
@@ -663,6 +664,11 @@ function serve(): void {
   })
   registerCloudflareReaders(api, {
     publicHost: config.publicHost,
+    project: (id) => registry.get(id),
+  })
+  registerRecoveryLogins(api, {
+    publicHost: config.publicHost,
+    users,
     project: (id) => registry.get(id),
   })
   registerLoginRoutes(api, process.env, tether, config.dataDir)

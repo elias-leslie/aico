@@ -11,6 +11,7 @@ import {
   RefreshCw,
   SquareTerminal,
 } from 'lucide-react'
+import Link from 'next/link'
 import { useState } from 'react'
 import { requestShell } from '@/lib/frame/new-session-request'
 import { useLinkedReleases } from '@/lib/hooks/use-aico-release'
@@ -343,6 +344,16 @@ export function SessionHostOrder({
                   </>
                 )}
               </>
+            )}
+            {onClose && roster.auth.multiUser && (
+              <Link
+                className="lantern-btn mt-4"
+                href="/recovery-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Backup recovery keys
+              </Link>
             )}
             {onClose && roster.owner && roster.auth.multiUser && (
               <MachineSharing machines={machines} />

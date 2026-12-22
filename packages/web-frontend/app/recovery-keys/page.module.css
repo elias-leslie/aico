@@ -1,0 +1,63 @@
+.page {
+  height: var(--terminal-viewport-height, 100dvh);
+  overflow-y: auto;
+  padding: max(18px, env(safe-area-inset-top)) 16px
+    max(18px, env(safe-area-inset-bottom));
+  background: var(--ink);
+  color: var(--bone);
+  font: 16px / 1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.panel {
+  margin: clamp(0px, 6vh, 40px) auto;
+  width: min(100%, 34rem);
+  padding: clamp(18px, 6vw, 32px);
+  background: var(--rim);
+  border-radius: 16px;
+  border: 1px solid var(--frame-edge);
+}
+.panel h1 {
+  font: 600 clamp(25px, 6vw, 32px) / 1.2 var(--font-display);
+}
+.panel p {
+  color: var(--mist);
+  margin-top: 12px;
+}
+.panel [role="alert"] {
+  color: var(--term-error-text);
+}
+.project {
+  border-top: 1px solid var(--frame-edge);
+  padding-top: 20px;
+  margin-top: 22px;
+}
+.project h2 {
+  color: var(--lantern);
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+.project h3 {
+  margin-top: 24px;
+  font-weight: 600;
+}
+.project label {
+  display: block;
+  margin-top: 16px;
+}
+.project select,
+.project button {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 46px;
+  font-size: 1rem;
+  margin-top: 12px;
+  white-space: normal;
+}
+.project select {
+  border: 1px solid var(--frame-edge);
+  background: var(--ink);
+  border-radius: 8px;
+  color: var(--bone);
+  padding: 8px;
+}
