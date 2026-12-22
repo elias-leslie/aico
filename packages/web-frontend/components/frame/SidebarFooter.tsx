@@ -156,6 +156,22 @@ export function SidebarFooter({
         className={rail ? styles.railFooter : styles.footer}
         data-testid={rail ? 'rail-footer' : 'sidebar-footer'}
       >
+        {auth.statusProjects?.map((project) => {
+          const href = `/status?project=${encodeURIComponent(project)}`
+          const label = `Status · ${project}`
+          return (
+            <Link
+              key={project}
+              href={href}
+              className={styles.iconBtn}
+              aria-label={label}
+              title={label}
+              onClick={(event) => openHref(event, href)}
+            >
+              <Activity size={18} strokeWidth={1.7} aria-hidden="true" />
+            </Link>
+          )
+        })}
         {auth.permissions?.viewChanges && (
           <Link
             href="/changes"

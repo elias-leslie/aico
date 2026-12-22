@@ -14,6 +14,7 @@ export interface AuthSession {
   name: string | null
   email: string | null
   permissions: UserPermissions | null
+  statusProjects?: string[]
   workProjects?: string[]
 }
 
@@ -26,6 +27,7 @@ interface AuthSessionResponse {
   name?: string | null
   email?: string | null
   permissions?: UserPermissions | null
+  statusProjects?: string[]
   workProjects?: string[]
 }
 
@@ -119,6 +121,7 @@ function sameSession(a: AuthSession, b: AuthSession): boolean {
     a.multiUser === b.multiUser &&
     a.name === b.name &&
     a.email === b.email &&
+    JSON.stringify(a.statusProjects) === JSON.stringify(b.statusProjects) &&
     JSON.stringify(a.workProjects) === JSON.stringify(b.workProjects) &&
     samePermissions(a.permissions, b.permissions)
   )
@@ -146,6 +149,7 @@ function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
     name,
     email,
     permissions,
+    statusProjects: raw.statusProjects,
     workProjects: raw.workProjects,
   }
 }

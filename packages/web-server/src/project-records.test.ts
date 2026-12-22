@@ -235,6 +235,39 @@ function fixture() {
   return { root, repo, devices, hub, fetchFn, secrets, users }
 }
 
+it('requires a live per-member Status grant and both host grants for an individual link', () => {
+  const { hub, users, devices } = fixture()
+  const { configure, controls, project } = hub('alpha')
+  const user = { ...editor, permissions: { ...editor.permissions, hosts: ['beta'] } }
+  const grant = { role: 'editor', author: 'ali', status: true }
+  const update = (member: object) =>
+    configure({
+      members: {
+        'editor@example.com': member,
+        'reader@example.com': { role: 'reader', author: 'rick' },
+      },
+      devices: { ...devices, beta: { ...devices.beta, authors: ['ali'] } },
+    })
+  expect(controls.statusAccess(user).size).toBe(0)
+  update(grant)
+  expect(controls.statusAccess(user).get('app')).toEqual([])
+  users.replace({ users: [owner, user, reader].map((u) => ({ ...u, email: u.email! })) })
+  expect(controls.statusAccess(user).get('app')).toEqual(['beta'])
+  expect(controls.statusAccess(reader).size).toBe(0)
+  expect(controls.statusAccess({ ...user, mode: 'local' }).size).toBe(0)
+  expect(
+    controls.statusAccess({ ...user, permissions: { ...user.permissions, projects: [] } }).size,
+  ).toBe(0)
+  update({ ...grant, expiresAt: 100 })
+  expect(controls.statusAccess(user).size).toBe(0)
+  update(grant)
+  project.archived = true
+  expect(controls.statusAccess(user).size).toBe(0)
+  project.archived = false
+  users.replace({ users: [{ ...owner, email: owner.email! }] })
+  expect(controls.statusAccess(user).size).toBe(0)
+})
+
 it('publishes through a private outbox after restart, keeps both offline versions across clock skew and resolves by ancestry', async () => {
   const { repo, hub } = fixture()
   const a = hub('alpha')

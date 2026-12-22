@@ -77,6 +77,7 @@ export interface ApiDeps {
   sessionViewers?: (user: RequestUser | undefined, sessions: WebSession[]) => Map<string, string[]>
   users?: () => UserDirectory | undefined
   sessionControl?: SessionControl
+  statusProjects?: (user: RequestUser) => string[]
   tether: TetherClient
   store: WebStore
   chats?: ChatSessions
@@ -1188,6 +1189,10 @@ export function buildApi(deps: ApiDeps): Router {
           name: ctx.user.name,
           role: ctx.user.role,
           permissions: ctx.user.permissions,
+          ...(ctx.user.role === 'collaborator' &&
+            deps.statusProjects && {
+              statusProjects: deps.statusProjects(ctx.user),
+            }),
           ...(ctx.user.role === 'collaborator' &&
             !ctx.user.permissions.interactiveTerminals && {
               workProjects: [...new Set(deps.sessionControl?.work(ctx.user).map((g) => g.project))],

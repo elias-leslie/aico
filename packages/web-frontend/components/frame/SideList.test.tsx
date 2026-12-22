@@ -76,6 +76,29 @@ describe('SideList', () => {
     expect(link).toHaveAttribute('aria-current', 'page')
   })
 
+  it('links to the granted project status without exposing the owner view', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          enabled: true,
+          role: 'collaborator',
+          statusProjects: ['example'],
+        }),
+      ),
+    )
+    render(
+      <SideList
+        pathname="/status"
+        query={new URLSearchParams('project=example')}
+      />,
+    )
+    const link = await screen.findByRole('link', { name: 'Status' })
+    expect(link).toHaveAttribute('href', '/status?project=example')
+    expect(link).toHaveAttribute('aria-current', 'page')
+    expect(screen.queryByRole('link', { name: 'Machines' })).toBeNull()
+  })
+
   it('shows only Projects, Changes and Workbench for collaborators', async () => {
     vi.stubGlobal(
       'fetch',

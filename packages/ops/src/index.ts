@@ -1,4 +1,6 @@
+export { localBackupCoverage } from './backup-coverage'
 export * from './backup-plan'
+export { readState as readBackupState } from './backup-runtime'
 export * from './backups'
 export * from './deploy'
 export * from './logs'

@@ -40,6 +40,7 @@ export function statusSub({
 
 /** The page title with its way back, the project crumb, and the phone's Search and Filters buttons. */
 export function StatusHeader({
+  embedded = false,
   project,
   pickedProject,
   filtered,
@@ -49,6 +50,7 @@ export function StatusHeader({
   onSearch,
   onFilters,
 }: {
+  embedded?: boolean
   /** The project the page is fixed to. */
   project: string
   /** The project filter in force (the page's, or one picked). */
@@ -62,11 +64,13 @@ export function StatusHeader({
   onFilters: () => void
 }) {
   const back = pickedProject ? 'Back to Status' : 'Back to all rows'
+  const Heading = embedded ? 'h2' : 'h1'
+  const backHref = embedded ? '/status?tab=checks' : '/status'
   return (
     <header className="status-head">
       {project ? (
         <Link
-          href="/status"
+          href={backHref}
           className="lantern-icon-btn"
           aria-label="Back to Status"
           title="Back to Status"
@@ -88,18 +92,18 @@ export function StatusHeader({
       {pickedProject ? (
         <>
           <span className="crumb">
-            <Link href="/status" onClick={onShowAll}>
+            <Link href={backHref} onClick={onShowAll}>
               Status
             </Link>{' '}
             /
           </span>
-          <h1>{pickedProject}</h1>
+          <Heading>{pickedProject}</Heading>
         </>
       ) : (
-        <h1>Status</h1>
+        <Heading>{embedded ? 'All checks' : 'Status'}</Heading>
       )}
       <span className="sub">{sub}</span>
-      {!project && (
+      {!embedded && !project && (
         <Link href="/status?view=monitoring" className="lantern-btn">
           <Radio size={16} aria-hidden="true" />
           Monitoring

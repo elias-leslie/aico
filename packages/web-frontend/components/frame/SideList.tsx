@@ -127,6 +127,7 @@ const COLLABORATOR_PLACES: readonly Place[] = [
 ]
 
 function CollaboratorSideList({
+  statusProjects,
   viewChanges,
   pathname,
   query,
@@ -134,6 +135,7 @@ function CollaboratorSideList({
   pathname: string
   query: URLSearchParams
   viewChanges: boolean
+  statusProjects?: string[]
 }) {
   return (
     <nav
@@ -142,6 +144,21 @@ function CollaboratorSideList({
       data-testid="frame-side-list"
     >
       <div className={styles.sideGroup}>
+        {statusProjects?.map((project) => (
+          <Link
+            key={project}
+            href={`/status?project=${encodeURIComponent(project)}`}
+            className={styles.sideItem}
+            aria-current={
+              pathname === '/status' && query.get('project') === project
+                ? 'page'
+                : undefined
+            }
+          >
+            <Activity className="h-4 w-4" strokeWidth={1.7} />
+            {statusProjects.length === 1 ? 'Status' : `Status · ${project}`}
+          </Link>
+        ))}
         {COLLABORATOR_PLACES.map((place) => {
           if (place.href === '/changes' && !viewChanges) return null
           const Icon = place.icon
@@ -252,11 +269,13 @@ export function SideList({
   pathname: string
   query: URLSearchParams
 }) {
-  const { status, isCollaborator, permissions } = useAuthSession()
+  const { status, isCollaborator, permissions, statusProjects } =
+    useAuthSession()
   if (status !== 'ready') return null
   if (isCollaborator) {
     return (
       <CollaboratorSideList
+        statusProjects={statusProjects}
         viewChanges={permissions?.viewChanges === true}
         pathname={pathname}
         query={query}

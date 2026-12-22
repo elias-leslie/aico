@@ -13,6 +13,7 @@ import {
   isCounted,
   matches,
   NO_FILTER,
+  PROBLEMS,
   rollup,
   type Shown,
   type StatusFilter,
@@ -59,6 +60,31 @@ export function StatusPage({
   /** Opening kind, as in /status?kind=machine. */
   kind?: string
 }) {
+  return (
+    <StatusChecks
+      status={useStatus()}
+      project={project}
+      search={search}
+      kind={kind}
+    />
+  )
+}
+
+export function StatusChecks({
+  status,
+  project,
+  search,
+  kind,
+  issues = false,
+  embedded = false,
+}: {
+  status: ReturnType<typeof useStatus>
+  project: string
+  search: string
+  kind: string
+  issues?: boolean
+  embedded?: boolean
+}) {
   const {
     view,
     loading,
@@ -68,7 +94,7 @@ export function StatusPage({
     failedAt,
     refetch,
     refreshing,
-  } = useStatus()
+  } = status
   const now = useClock(30_000)
   const phone = useMediaQuery('(max-width: 767px)')
   const sessions = useStatusSessions()
@@ -79,6 +105,7 @@ export function StatusPage({
     project,
     search,
     kind,
+    states: issues ? [...PROBLEMS] : NO_FILTER.states,
   })
   const [healthyOpen, setHealthyOpen] = useState(false)
   const [offOpen, setOffOpen] = useState(false)
@@ -148,6 +175,7 @@ export function StatusPage({
     !!filter.machine ||
     !!filter.search.trim()
   const options = filterOptions(all, projects, filter.project)
+  const Page = embedded ? 'section' : 'main'
 
   const body = (
     <StatusBody
@@ -209,7 +237,7 @@ export function StatusPage({
   // The phone with search open: the header gives way to the field and a count.
   if (phone && searching)
     return (
-      <main className="status-page" ref={pageRef}>
+      <Page className="status-page" ref={pageRef}>
         <SearchHead
           search={filter.search}
           matches={shown.length}
@@ -222,13 +250,17 @@ export function StatusPage({
         />
         <div className="status">{body}</div>
         {overlays}
-      </main>
+      </Page>
     )
 
   return (
-    <main className="status-page" ref={pageRef}>
+    <Page
+      className={embedded ? 'status-page status-checks' : 'status-page'}
+      ref={pageRef}
+    >
       <div className="status">
         <StatusHeader
+          embedded={embedded}
           project={project}
           pickedProject={filter.project}
           filtered={filtered}
@@ -278,6 +310,6 @@ export function StatusPage({
         {body}
       </div>
       {overlays}
-    </main>
+    </Page>
   )
 }

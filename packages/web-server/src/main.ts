@@ -118,6 +118,8 @@ import {
   sustainedKey,
   sustainedNotice,
 } from './status-actions'
+import { registerStatusAssets } from './status-assets'
+import { discoverInventory } from './status-inventory'
 import { registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { listTools } from './tether'
@@ -358,6 +360,7 @@ function serve(): void {
   const api = buildApi({
     needsYou,
     sessionViewers: (user, sessions) => team.sessionViewers(user, sessions),
+    statusProjects: (user) => [...projectRecords.statusAccess(user).keys()],
     users: () => users,
     sessionControl,
     machine,
@@ -739,6 +742,23 @@ function serve(): void {
   notify.register(api, () => app.changed())
   app.register(api)
   registerMonitorRoutes(api, monitors, () => app.changed())
+  registerStatusAssets(api, {
+    machine,
+    dataDir: config.dataDir,
+    status,
+    monitors,
+    tether,
+    running: () => runs.ids(),
+    access: projectRecords.statusAccess,
+    projectHosts: projectRecords.projectHosts,
+    inventory: (rows) =>
+      discoverInventory(rows, {
+        machine,
+        projects: () => registry.list(),
+        guests: () => machines.guests(),
+        running: () => runs.ids(),
+      }),
+  })
   registerExportRoutes(api, config, sync.loop)
   const execFileAsync = promisify(execFile)
   let cachedIdentity: HubFleetIdentity | null = null

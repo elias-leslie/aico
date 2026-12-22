@@ -1,6 +1,7 @@
 // `aico status`: this machine's Status rows from aico-web (GET /api/status), problems
 // first with what each means and what to do, healthy rows folded into a count.
 
+import type { StatusAssets } from '@aico/shared/status-assets'
 import { localClock, localTime, readingDay } from '@aico/shared/time'
 import { concentration, counted, type ShownRow, type StatusView } from '@aico/status'
 
@@ -10,6 +11,13 @@ const STATUS_USAGE = `Usage: ${cliName()} status [options]
 
 Shows every check, job, backup, service, VM and machine that reports to Aico on this
 machine: problems first (failed, late, unknown, warn), healthy rows folded into a count.
+
+Inventory and connections:
+  --assets [--project P] [--json]  discovered assets, links, checks and recovery evidence
+  assets set ID [--label NAME] [--group NAME] [--project P] [--expected CADENCE]
+                [--depends-on ID,ID]   add local metadata (manual:NAME for a new asset)
+  assets clear ID                     clear local metadata only
+  These edits never grant project access, change health or start or stop protection.
 
 Options:
   --state S[,S]     failed, late, unknown, warn, ok, off
@@ -153,7 +161,89 @@ export function formatStatus(
   return `${out.join('\n')}\n`
 }
 
+async function assetCli(argv: string[], io: StatusCliIo): Promise<number> {
+  const json = argv.includes('--json')
+  const args = argv.filter((arg) => arg !== '--assets' && arg !== '--json')
+  const edit = args[0] === 'assets'
+  const invalid = () => {
+    io.err(`See ${cliName()} status --help for inventory options.\n`)
+    return 2
+  }
+  let path = '/api/status/assets'
+  let body: string | undefined
+  if (edit) {
+    const [, op, id, ...options] = args
+    if (!id || (op !== 'set' && op !== 'clear') || (op === 'clear' && options.length))
+      return invalid()
+    const fields: Record<string, string | string[]> = {}
+    for (let i = 0; i < options.length; i += 2) {
+      const key = options[i]
+      const value = options[i + 1]
+      if (!key || !value || value.startsWith('--')) return invalid()
+      if (key === '--depends-on') fields.dependsOn = value.split(',')
+      else if (['--label', '--group', '--expected', '--project'].includes(key))
+        fields[key.slice(2)] = value
+      else return invalid()
+    }
+    if (op === 'set' && !options.length) return invalid()
+    body = JSON.stringify({ op, id, fields })
+  } else if (args.length) {
+    if (args.length !== 2 || args[0] !== '--project' || !args[1] || args[1].startsWith('--'))
+      return invalid()
+    path += '?project=' + encodeURIComponent(args[1])
+  }
+  let response: Response
+  try {
+    response = await io.fetch(io.baseUrl + path, {
+      signal: AbortSignal.timeout(10_000),
+      ...(body && { method: 'POST', headers: { 'content-type': 'application/json' }, body }),
+    })
+  } catch {
+    io.err('Aico could not be reached.\n')
+    return 69
+  }
+  const answer = (await response.json().catch(() => null)) as
+    | (Partial<StatusAssets> & { detail?: string })
+    | null
+  if (!response.ok || !answer || (!edit && !Array.isArray(answer.assets))) {
+    io.err((answer?.detail ?? 'Inventory unavailable') + '\n')
+    return response.status === 422 ? 2 : 1
+  }
+  if (json || edit) io.out(JSON.stringify(answer, null, 2) + '\n')
+  else {
+    const { assets } = answer as StatusAssets
+    io.out(
+      assets.length
+        ? assets
+            .map((asset) => {
+              const ms = asset.network?.rttMs ?? asset.network?.responseMs
+              const path = asset.recovery?.steps.map((step) => step.label).join(' → ')
+              return (
+                [
+                  asset.state.padEnd(9),
+                  asset.id,
+                  asset.label,
+                  ms == null ? '' : ms + ' ms',
+                  path,
+                  asset.detail,
+                ]
+                  .filter(Boolean)
+                  .join('  ') + '\n'
+              )
+            })
+            .join('')
+        : 'No assets found.\n',
+    )
+  }
+  return 0
+}
+
 export async function runStatusCli(argv: string[], io: StatusCliIo): Promise<number> {
+  if (
+    (argv.includes('--assets') || argv[0] === 'assets') &&
+    !argv.some((a) => a === '--help' || a === '-h')
+  )
+    return assetCli(argv, io)
   const query = new URLSearchParams()
   let all = false
   let json = false

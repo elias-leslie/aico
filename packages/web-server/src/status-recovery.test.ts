@@ -1,0 +1,204 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { StatusAsset } from '@aico/shared/status-assets'
+import type { ShownRow } from '@aico/status'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { isProjectRecoveryCheck, projectRecovery } from './status-recovery'
+
+const at = '2026-11-02T12:00:00.000Z'
+const failure = '2026-11-02T13:00:00.000Z'
+const hidden = 'private-fixture-value'
+
+function job(kind: string, patch: Partial<ShownRow> = {}): ShownRow {
+  return {
+    id: `jobs/seeyousunday-${kind}`,
+    kind: 'job',
+    project: 'seeyousunday',
+    machine: 'fixture-office',
+    what: hidden,
+    meaning: hidden,
+    run_id: hidden,
+    actions: [{ kind: 'log', ref: hidden }],
+    state: 'ok',
+    shown: 'ok',
+    last_run: at,
+    updated_at: at,
+    shown_since: null,
+    ...patch,
+  }
+}
+
+function asset(rows: StatusAsset[], name: string) {
+  const found = rows.find((item) => item.id === `seeyousunday/${name}`)
+  if (!found) throw new Error(`Missing recovery asset ${name}`)
+  return found
+}
+
+describe('SeeYouSunday recovery projection', () => {
+  let root: string
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'status-recovery-'))
+    vi.stubEnv('AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT', root)
+  })
+
+  afterEach(async () => {
+    vi.unstubAllEnvs()
+    await rm(root, { recursive: true })
+  })
+
+  async function workspace(device: string, verified: string, checkouts: string[]) {
+    const directory = join(root, 'workspaces', device)
+    await mkdir(directory, { recursive: true })
+    await writeFile(
+      join(directory, 'latest.json'),
+      JSON.stringify({
+        version: 1,
+        device,
+        captured: '20261102T115958123456Z',
+        verified,
+        checkouts: Object.fromEntries(checkouts.map((name) => [name, { overlay: hidden }])),
+        files: { [hidden]: 1 },
+      }),
+    )
+  }
+
+  it('uses the approved checks and limits collaborator receipts to authorized workspaces', async () => {
+    await workspace('allowed-device', at, [hidden])
+    await workspace('other-device', failure, ['other-file', hidden])
+    const jobs = [
+      job('workspaces'),
+      job('private'),
+      job('made-up'),
+      job('d1', { project: 'other' }),
+    ]
+    expect(isProjectRecoveryCheck(jobs[0] as ShownRow)).toBe(true)
+    expect(isProjectRecoveryCheck(jobs[2] as ShownRow)).toBe(false)
+    expect(isProjectRecoveryCheck(jobs[3] as ShownRow)).toBe(false)
+    expect(await projectRecovery('other', jobs, 'project')).toEqual([])
+
+    const project = await projectRecovery('seeyousunday', jobs, 'project', [], ['allowed-device'])
+    expect(asset(project, 'workspaces')).toMatchObject({
+      lastCapture: '2026-11-02T11:59:58.123Z',
+      lastRestore: at,
+      recovery: {
+        evidence: expect.arrayContaining([{ label: '1 restored checkout', state: 'ok', at }]),
+      },
+    })
+    expect(asset(project, 'directory-d1').state).toBe('pending')
+    expect(project.filter((item) => item.kind === 'check').map((item) => item.label)).toEqual([
+      'Workspace restore check',
+    ])
+    expect(project.some((item) => item.id === 'seeyousunday/private')).toBe(false)
+    const data = JSON.stringify(project)
+    for (const privateValue of [
+      hidden,
+      'fixture-office',
+      'allowed-device',
+      'other-device',
+      'jobs/',
+      root,
+    ])
+      expect(data).not.toContain(privateValue)
+
+    const owner = await projectRecovery('seeyousunday', jobs, 'owner')
+    expect(asset(owner, 'workspaces').lastRestore).toBe(failure)
+    expect(asset(owner, 'private').state).toBe('ok')
+    expect(asset(owner, 'workspaces').recovery?.evidence).toContainEqual({
+      label: 'other-device · 2 checkouts verified',
+      state: 'ok',
+      at: failure,
+    })
+    expect(JSON.stringify(owner)).not.toContain('other-file')
+  })
+
+  it('keeps a verified earlier Drive copy distinct from a current disk checkpoint', async () => {
+    const rows = [
+      job('drive-proof', { shown: 'late' }),
+      job('disk-checkpoint', { last_run: failure }),
+      job('backup-receipts'),
+      job('national-restore'),
+    ]
+    const result = await projectRecovery('seeyousunday', rows, 'owner')
+    expect(asset(result, 'drive')).toMatchObject({ state: 'late', lastRestore: at })
+    expect(asset(result, 'disk')).toMatchObject({ state: 'ok', reportedAt: failure })
+    expect(asset(result, 'workspaces').recovery?.steps).toContainEqual({
+      label: 'Drive',
+      at,
+      state: 'ok',
+      earlier: true,
+    })
+    expect(asset(result, 'forms').lastRestore).toBeUndefined()
+    expect(asset(result, 'national-search').lastRestore).toBe(at)
+    expect(asset(result, 'recovery-access').state).toBe('uncovered')
+  })
+
+  it('tracks a failed audit separately from the older healthy retention preview', async () => {
+    await writeFile(
+      join(root, 'coverage.json'),
+      JSON.stringify({
+        state: 'ok',
+        captured: at,
+        gaps: [],
+        metrics: { nativeRetained: 9, driveRetained: 3, privateInputs: hidden },
+        fingerprints: { privateInputs: hidden },
+      }),
+    )
+    const result = await projectRecovery(
+      'seeyousunday',
+      [
+        job('coverage', {
+          state: 'failed',
+          shown: 'failed',
+          last_run: failure,
+          meaning: `Exited 1: SeeYouSunday coverage attention uncovered-d1-database ${hidden}`,
+        }),
+        job('drive-proof', {
+          meaning:
+            'Recovery disk is offline. Existing copies retained, no new verification claimed.',
+        }),
+        job('d1'),
+      ],
+      'project',
+      ['jobs/seeyousunday-d1'],
+    )
+    expect(asset(result, 'coverage')).toMatchObject({
+      state: 'failed',
+      lastFailure: failure,
+      recovery: {
+        evidence: expect.arrayContaining([
+          { label: 'Last verified retention preview', state: 'ok', at },
+          { label: 'An additional database needs coverage', state: 'uncovered', at: failure },
+        ]),
+      },
+    })
+    expect(asset(result, 'disk').retention).toMatch(/^9 retained points/)
+    expect(asset(result, 'drive')).toMatchObject({
+      state: 'off',
+      retention: expect.stringMatching(/^3 retained points/),
+    })
+    expect(asset(result, 'drive').lastRestore).toBeUndefined()
+    expect(asset(result, 'directory-d1').state).toBe('running')
+    expect(JSON.stringify(result)).not.toContain(hidden)
+  })
+
+  it('preserves a powered-off workspace’s previous proof and ignores malformed receipts', async () => {
+    await workspace('parked-device', at, [hidden])
+    await workspace('invalid-device', hidden, [hidden])
+    const rows = [
+      job('workspaces', { last_run: undefined }),
+      job('ignored', { kind: 'machine', machine: 'parked-device', state: 'off', shown: 'off' }),
+    ]
+    const result = await projectRecovery('seeyousunday', rows, 'owner')
+    expect(asset(result, 'workspaces')).toMatchObject({
+      state: 'pending',
+      lastRestore: at,
+      recovery: {
+        evidence: expect.arrayContaining([
+          { label: '1 previously restored checkout', state: 'ok', at },
+        ]),
+      },
+    })
+  })
+})

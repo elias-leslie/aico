@@ -16,6 +16,8 @@ interface Grant {
 }
 interface Member extends Grant {
   author: string
+  /** Read the project's published health projection. Team membership alone grants none. */
+  status?: true
   /** Dedicated managed VMs allowed to act through this hub, without their own signer. */
   guests?: string[]
 }
@@ -133,7 +135,12 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
         reserved.add(peer)
       }
     }
-    members.set(email, { ...grant(entry), author, ...(guests && { guests }) })
+    members.set(email, {
+      ...grant(entry),
+      author,
+      ...(guests && { guests }),
+      ...(entry.status === true && { status: true }),
+    })
   }
   const github = data.githubCli === undefined ? undefined : objectBody(data.githubCli)
   if (

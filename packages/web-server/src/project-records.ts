@@ -39,6 +39,7 @@ import { selectedWorkflow } from './project-workflows'
 import { isThreadRecord } from './team-threads'
 import { HttpError } from './tether'
 import {
+  canAccessHost,
   canAccessProject,
   canReviewChanges,
   canViewChanges,
@@ -551,6 +552,59 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   }
   return {
     actor,
+    projectHosts(id: string) {
+      try {
+        const cfg = project(id)
+        if (!cfg) return []
+        return [
+          ...[...cfg.devices.keys()].filter((name) => name !== hostName),
+          ...[...cfg.members.values()].flatMap((member) => member.guests ?? []),
+          ...(cfg.ownerGuest ? [cfg.ownerGuest] : []),
+        ]
+      } catch {
+        return []
+      }
+    },
+    // Keep grants on the same local configuration and revocation path as Team.
+    // A shared signer (such as the hub) is never a personal link.
+    statusAccess(user: RequestUser) {
+      const allowed = new Map<string, string[]>()
+      if (user.role !== 'collaborator' || !user.email) return allowed
+      try {
+        const snapshot = projects()
+        for (const [id, cfg] of snapshot) {
+          const member = cfg.members.get(user.email.toLowerCase())
+          if (!member?.status) continue
+          try {
+            if (!actor(id, user, snapshot)) continue
+            const current = users().resolve({ viaCloudflare: true, email: user.email })
+            if (!current.ok) continue
+            const devices = [...cfg.devices.entries()]
+              .filter(
+                ([, device]) =>
+                  active(device, now()) &&
+                  device.authors.length === 1 &&
+                  device.authors[0] === member.author,
+              )
+              .map(([name]) => name)
+            allowed.set(
+              id,
+              [...devices, ...(member.guests ?? [])].filter(
+                (name) =>
+                  name !== hostName &&
+                  canAccessHost(user, name) &&
+                  canAccessHost(current.user, name),
+              ),
+            )
+          } catch {
+            // A retired or unavailable project cannot grant access.
+          }
+        }
+      } catch {
+        // A missing or invalid deployment file must not break sign-in.
+      }
+      return allowed
+    },
     async syncWork(id: string, user?: RequestUser) {
       if (!actor(id, user)) throw denied()
       await sync(id)
