@@ -57,6 +57,11 @@ describe('server reach', () => {
         .catch(() => {}),
     )
     expect(result.current.down).toBe(true)
+    // A local cache edit is no evidence the server came back.
+    act(() => {
+      client.setQueryData(['terminal-sessions', true], [])
+    })
+    expect(result.current.down).toBe(true)
     await act(() =>
       client.fetchQuery({
         queryKey: ['terminal-sessions', true],

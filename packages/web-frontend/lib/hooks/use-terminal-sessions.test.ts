@@ -88,7 +88,9 @@ describe('useTerminalSessions', () => {
     expect(result.current.sessions[1].id).toBe('session-2')
 
     // Verify fetch was called with the correct URL
-    expect(mockFetch).toHaveBeenCalledWith('/api/sessions', undefined)
+    expect(mockFetch).toHaveBeenCalledWith('/api/sessions', {
+      signal: expect.any(AbortSignal),
+    })
   })
 
   it('handles API errors gracefully', async () => {

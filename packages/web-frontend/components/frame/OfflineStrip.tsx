@@ -2,7 +2,7 @@
 
 import { useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
-import { useServerReach } from '@/lib/frame/server-reach'
+import { retryServerReach, useServerReach } from '@/lib/frame/server-reach'
 import { useClock } from '@/lib/hooks/use-clock'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { at } from '@/lib/status'
@@ -27,7 +27,7 @@ export function OfflineStrip() {
       <button
         type="button"
         className="lantern-btn small"
-        onClick={() => void queryClient.refetchQueries({ type: 'active' })}
+        onClick={() => void retryServerReach(queryClient)}
       >
         <RefreshCw
           className="h-3.5 w-3.5"

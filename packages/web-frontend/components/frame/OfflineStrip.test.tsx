@@ -10,7 +10,7 @@ import { OfflineStrip } from './OfflineStrip'
 const refetch = vi.hoisted(() => vi.fn())
 vi.mock('@tanstack/react-query', async (real) => ({
   ...(await real<typeof import('@tanstack/react-query')>()),
-  useQueryClient: () => ({ refetchQueries: refetch }),
+  useQueryClient: () => ({ refetchQueries: refetch, cancelQueries: vi.fn() }),
 }))
 
 afterEach(() => {
@@ -24,7 +24,7 @@ describe('OfflineStrip', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('says since when, keeps what it last knew, and Retry refetches what is on screen', () => {
+  it('says since when, keeps what it last knew, and Retry refetches what is on screen', async () => {
     render(<OfflineStrip />)
     act(() => {
       const today = new Date()
@@ -35,7 +35,9 @@ describe('OfflineStrip', () => {
     expect(screen.getByTestId('offline-strip')).toHaveTextContent(
       /Can’t reach Aico since 3:04\s?PM\. Showing what it last knew\./,
     )
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    })
     expect(refetch).toHaveBeenCalledWith({ type: 'active' })
     act(() => markAnswered())
     expect(screen.queryByTestId('offline-strip')).toBeNull()

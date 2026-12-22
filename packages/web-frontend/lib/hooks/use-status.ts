@@ -20,8 +20,10 @@ export function useStatus() {
   const now = useClock(STATUS_POLL_MS)
   const query = useQuery({
     queryKey: STATUS_QUERY_KEY,
-    queryFn: () =>
-      apiFetch<StatusView>('/api/status', undefined, 'Couldn’t load status'),
+    networkMode: 'always',
+    refetchOnReconnect: true,
+    queryFn: ({ signal }) =>
+      apiFetch<StatusView>('/api/status', { signal }, 'Couldn’t load status'),
     refetchInterval: STATUS_POLL_MS,
     refetchOnWindowFocus: true,
     retry: 1,

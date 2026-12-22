@@ -6,7 +6,7 @@
 // `since` is the last time it answered (or, if it never did on this load,
 // when the first try failed): "Can't reach Aico since 4:23 PM".
 
-import type { QueryCache, QueryClient } from '@tanstack/react-query'
+import type { QueryCache, QueryClient, QueryKey } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
 import { ApiError } from '../api-fetch'
 
@@ -29,6 +29,13 @@ let state: ServerReach = UP
 let lastOk: number | null = null
 let firstFail: number | null = null
 const listeners = new Set<() => void>()
+const recoveryListeners = new Set<() => void>()
+
+/** Wake live connections once per outage, including recovery without an online event. */
+export function onServerRecovery(listener: () => void) {
+  recoveryListeners.add(listener)
+  return () => recoveryListeners.delete(listener)
+}
 
 function publish(next: ServerReach) {
   if (
@@ -50,9 +57,13 @@ export function isUnreachable(error: unknown): boolean {
 }
 
 export function markAnswered(at = Date.now()) {
+  const wasDown = state.down
   lastOk = at
   firstFail = null
   publish({ ...UP, answered: true })
+  if (wasDown) {
+    for (const listener of recoveryListeners) listener()
+  }
 }
 
 export function markFailed(at = Date.now()) {
@@ -60,15 +71,26 @@ export function markFailed(at = Date.now()) {
   publish({ down: true, since: lastOk ?? firstFail, answered: lastOk !== null })
 }
 
+function isWatched({ queryKey }: { queryKey: QueryKey }) {
+  return typeof queryKey[0] === 'string' && WATCHED.has(queryKey[0])
+}
+
+/** Refetch alone can reuse a stalled first request when there's no cached answer.
+ * Abort our reachability reads first, keeping their last good data and all edits. */
+export async function retryServerReach(client: QueryClient) {
+  await client.cancelQueries({ type: 'active', predicate: isWatched })
+  await client.refetchQueries({ type: 'active' })
+}
+
 /** Follow the watched polls in `client`; returns the stop function. */
 export function watchServerReach(client: QueryClient): () => void {
   const cache: QueryCache = client.getQueryCache()
   return cache.subscribe((event) => {
     if (event.type !== 'updated') return
-    const key = event.query.queryKey[0]
-    if (typeof key !== 'string' || !WATCHED.has(key)) return
+    if (!isWatched(event.query)) return
     const action = event.action
-    if (action.type === 'success') markAnswered(event.query.state.dataUpdatedAt)
+    if (action.type === 'success' && !action.manual)
+      markAnswered(event.query.state.dataUpdatedAt)
     else if (
       (action.type === 'failed' && action.failureCount >= FAILED_TRIES) ||
       action.type === 'error'

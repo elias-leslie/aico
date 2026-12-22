@@ -3,6 +3,7 @@
 import { isLocalAddress } from '@aico/shared/project-environment'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ConnectionStatus } from '../../components/terminal.types'
+import { onServerRecovery } from '../frame/server-reach'
 import {
   type AccessModeFrame,
   type HistoryFrame,
@@ -92,6 +93,8 @@ export function useTerminalWebSocket({
   const mountedRef = useRef(true)
   const connectRef = useRef<(() => void) | undefined>(undefined)
   const connectingRef = useRef(false)
+  // Hidden terminals stay mounted, but disconnect until shown again.
+  const activeRef = useRef(false)
   const hasConnectedRef = useRef(false)
   const pingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -151,6 +154,7 @@ export function useTerminalWebSocket({
   }, [])
 
   const connect = useCallback(() => {
+    activeRef.current = true
     if (connectingRef.current) return
     connectingRef.current = true
 
@@ -195,6 +199,7 @@ export function useTerminalWebSocket({
   }, [connect])
 
   const disconnect = useCallback(() => {
+    activeRef.current = false
     connectingRef.current = false
     if (timeoutIdRef.current) {
       clearTimeout(timeoutIdRef.current)
@@ -231,16 +236,20 @@ export function useTerminalWebSocket({
   const canAutoReconnect = useCallback(
     () =>
       mountedRef.current &&
+      activeRef.current &&
       statusRef.current !== 'session_dead' &&
       statusRef.current !== 'access_denied',
     [],
   )
 
-  // Auto-reconnect when page becomes visible (mobile resume from sleep)
+  // A device waking up and the hub answering again both warrant the same
+  // check. Do not tear down a healthy terminal when HTTP recovers.
   useEffect(() => {
-    const handleVisibilityChange = () => {
+    let stopProbe: (() => void) | undefined
+    const checkConnection = () => {
       if (document.visibilityState !== 'visible') return
       if (!canAutoReconnect()) return
+      stopProbe?.()
       const ws = wsRef.current
       if (
         !ws ||
@@ -253,20 +262,26 @@ export function useTerminalWebSocket({
       if (ws.readyState !== WebSocket.OPEN) return
       // A socket can look open after the phone slept and still be dead:
       // ask the server for a word, and replace the socket if none comes.
-      let heard = false
-      const listener = () => {
-        heard = true
+      const finish = () => {
+        clearTimeout(timer)
+        ws.removeEventListener('message', finish)
+        stopProbe = undefined
       }
-      ws.addEventListener('message', listener)
-      ws.send(JSON.stringify({ __ctrl: true, ping: true, probe: true }))
-      setTimeout(() => {
-        ws.removeEventListener('message', listener)
-        if (!heard && mountedRef.current && wsRef.current === ws) reconnect()
+      const timer = setTimeout(() => {
+        finish()
+        if (canAutoReconnect() && wsRef.current === ws) reconnect()
       }, RESUME_PROBE_MS)
+      stopProbe = finish
+      ws.addEventListener('message', finish)
+      ws.send(JSON.stringify({ __ctrl: true, ping: true, probe: true }))
     }
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-    return () =>
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    const unsubscribe = onServerRecovery(checkConnection)
+    document.addEventListener('visibilitychange', checkConnection)
+    return () => {
+      unsubscribe()
+      stopProbe?.()
+      document.removeEventListener('visibilitychange', checkConnection)
+    }
   }, [canAutoReconnect, reconnect])
 
   // Remote sockets can look open minutes after the network drops. Keep

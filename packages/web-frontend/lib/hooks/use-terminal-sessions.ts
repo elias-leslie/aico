@@ -153,9 +153,6 @@ export const SESSION_REFRESH_MS = 5_000
 
 const jsonHeaders = { 'Content-Type': 'application/json' }
 
-const fetchSessions = async (): Promise<TerminalSession[]> =>
-  (await apiFetch<SessionListResponse>('/api/sessions')).items
-
 const updateSession = (sessionId: string, req: UpdateSessionRequest) =>
   apiFetch<TerminalSession>(`/api/sessions/${sessionId}`, {
     method: 'PATCH',
@@ -217,7 +214,11 @@ export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
   } = useQuery({
     queryKey: sessionsKey,
     enabled: auth.status === 'ready',
-    queryFn: fetchSessions,
+    queryFn: async ({ signal }) =>
+      (await apiFetch<SessionListResponse>('/api/sessions', { signal })).items,
+    // This read establishes whether Aico answers, even if the browser missed "online".
+    networkMode: 'always',
+    refetchOnReconnect: true,
     // Agent state (needs you, working, ...) changes without any web app
     // action, so keep the list fresh while the app is open.
     refetchInterval: SESSION_REFRESH_MS,

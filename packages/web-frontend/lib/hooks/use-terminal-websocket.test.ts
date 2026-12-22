@@ -1,11 +1,16 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CONNECTION_TIMEOUT } from '../constants/terminal'
+import {
+  markAnswered,
+  markFailed,
+  resetServerReachForTest,
+} from '../frame/server-reach'
 import { useTerminalWebSocket } from './use-terminal-websocket'
 
 const sockets: MockWebSocket[] = []
 
-class MockWebSocket {
+class MockWebSocket extends EventTarget {
   static CONNECTING = 0
   static OPEN = 1
   static CLOSING = 2
@@ -19,6 +24,7 @@ class MockWebSocket {
   readyState = MockWebSocket.CONNECTING
 
   constructor(readonly url: string) {
+    super()
     sockets.push(this)
   }
 
@@ -42,9 +48,62 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  resetServerReachForTest()
 })
 
 describe('useTerminalWebSocket network changes', () => {
+  it.each([true, false])(
+    'checks an open socket once when Aico answers again (responsive: %s)',
+    (responsive) => {
+      vi.useFakeTimers()
+      const { result } = renderHook(() =>
+        useTerminalWebSocket({ sessionId: 's1' }),
+      )
+      act(() => result.current.connect())
+      const ws = sockets[0]
+      act(() => ws.emitOpen())
+      const send = vi.spyOn(ws, 'send')
+      act(() => {
+        markAnswered()
+        markFailed()
+        markAnswered()
+        markAnswered()
+        if (responsive) ws.dispatchEvent(new MessageEvent('message'))
+        vi.advanceTimersByTime(3000)
+      })
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        JSON.stringify({ __ctrl: true, ping: true, probe: true }),
+      )
+      expect(sockets).toHaveLength(responsive ? 1 : 2)
+      expect(result.current.status).toBe(
+        responsive ? 'connected' : 'connecting',
+      )
+    },
+  )
+
+  it('resumes a lost terminal immediately after the server answers, leaving hidden terminals alone', () => {
+    vi.useFakeTimers()
+    const { result } = renderHook(() =>
+      useTerminalWebSocket({ sessionId: 's1' }),
+    )
+    act(() => result.current.connect())
+    act(() => sockets[0].emitOpen())
+    act(() => {
+      markFailed()
+      sockets[0].onerror?.(new Event('error'))
+      markAnswered()
+    })
+    expect(sockets).toHaveLength(2)
+    act(() => {
+      sockets[1].emitOpen()
+      result.current.disconnect()
+      markFailed()
+      markAnswered()
+      vi.advanceTimersByTime(3000)
+    })
+    expect(sockets).toHaveLength(2)
+  })
+
   it('releases the connecting flag after a stalled handshake so the next socket opens', () => {
     vi.useFakeTimers()
     const { result } = renderHook(() =>
@@ -97,6 +156,8 @@ describe('useTerminalWebSocket network changes', () => {
     })
     expect(result.current.status).toBe('access_denied')
     act(() => {
+      markFailed()
+      markAnswered()
       document.dispatchEvent(new Event('visibilitychange'))
       window.dispatchEvent(new Event('online'))
       vi.advanceTimersByTime(60_000)
