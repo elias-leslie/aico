@@ -245,7 +245,7 @@ describe('AppFrame', () => {
               enabled: true,
               mode: 'cloudflare-access',
               authenticated: true,
-              email: 'nate.freeman.npi@gmail.com',
+              email: 'teammate@example.org',
               name: 'Nate Freeman',
               role: 'collaborator',
             }),

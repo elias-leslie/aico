@@ -795,13 +795,7 @@
       "is_default": false,
       "config": {
         "path": "project-backups",
-        "root_path": "/media/kasadis/Backups/davion-gem",
-        "offsite_gio_uri": "google-drive://eliasleslie@gmail.com/0ABTXoyBqewLJUk9PVA/1u49hftdtwOEfY7pe_zaORj7ZmlO8-Qqq",
-        "offsite_transport": "rclone",
-        "offsite_rclone_config": "/home/kasadis/.local/state/summitflow/backup-keys/summitflow-drive.conf",
-        "offsite_rclone_remote": "summitflow-drive:SummitFlow-Archives",
-        "offsite_rclone_root_id": "1Vz1s07gYoSjb3gS_RQ03pAFkGEYvdUwc",
-        "offsite_rclone_permanent_expiry": false
+        "root_path": "/media/kasadis/Backups/davion-gem"
       }
     }
   ]

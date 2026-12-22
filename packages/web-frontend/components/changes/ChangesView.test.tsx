@@ -136,7 +136,7 @@ describe('ChangesView', () => {
             project_id: body.project_id,
             status: body.status,
             note: body.note ?? '',
-            updated_by_email: 'nate.freeman.npi@gmail.com',
+            updated_by_email: 'teammate@example.org',
             updated_by_name: 'Nate Freeman',
             updated_at: '2026-12-11T15:00:00Z',
           }),
@@ -157,7 +157,7 @@ describe('ChangesView', () => {
               sha: null,
               subject: '1 uncommitted change in map.tsx',
               author_name: 'Nate Freeman',
-              author_email: 'nate.freeman.npi@gmail.com',
+              author_email: 'teammate@example.org',
               at: new Date().toISOString(),
               files_changed: 1,
               insertions: 12,
@@ -179,7 +179,7 @@ describe('ChangesView', () => {
           total: 1,
           filters: {
             projects: ['seeyousunday'],
-            authors: ['nate.freeman.npi@gmail.com'],
+            authors: ['teammate@example.org'],
             hosts: ['kasadis-gem'],
           },
         }),
@@ -299,7 +299,7 @@ describe('ChangesView', () => {
               sha: null,
               subject: 'Uncommitted change in map.tsx',
               author_name: 'Nate Freeman',
-              author_email: 'nate.freeman.npi@gmail.com',
+              author_email: 'teammate@example.org',
               at: new Date().toISOString(),
               files_changed: 1,
               insertions: 4,
@@ -314,7 +314,7 @@ describe('ChangesView', () => {
           total: 1,
           filters: {
             projects: ['seeyousunday'],
-            authors: ['eliasleslie@gmail.com', 'nate.freeman.npi@gmail.com'],
+            authors: ['owner@example.org', 'teammate@example.org'],
             hosts: ['collab-kasadis-gem'],
           },
           offlinePeers: ['collab-nate-mbp'],
@@ -337,7 +337,7 @@ describe('ChangesView', () => {
     // Author filter sends ?author=... to backend.
     const authorSelect = screen.getByLabelText('Author')
     fireEvent.change(authorSelect, {
-      target: { value: 'nate.freeman.npi@gmail.com' },
+      target: { value: 'teammate@example.org' },
     })
     await waitFor(() => {
       expect(
@@ -345,7 +345,7 @@ describe('ChangesView', () => {
           (r) =>
             r.method === 'GET' &&
             r.url.includes('/api/changes?') &&
-            r.url.includes('author=nate.freeman.npi%40gmail.com'),
+            r.url.includes('author=teammate%40example.org'),
         ),
       ).toBe(true)
     })

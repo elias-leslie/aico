@@ -56,7 +56,7 @@ const overviewMock = {
   availableHosts: ['collab-kasadis-gem', 'davion-sidarli'],
   users: [
     {
-      email: 'eliasleslie@gmail.com',
+      email: 'owner@example.org',
       name: 'Elias',
       role: 'owner' as const,
       permissions: {
@@ -70,7 +70,7 @@ const overviewMock = {
   invites: [
     {
       id: 'inv-1',
-      email: 'nate.freeman.npi@gmail.com',
+      email: 'teammate@example.org',
       name: 'Nate Freeman',
       role: 'collaborator' as const,
       permissions: {
@@ -97,7 +97,7 @@ const overviewMock = {
         'MCowBQYDK2VwAyEAxDaYEt1Qk6qh5G/pDsSdCtO0MCW3UOgC0NFkyiJ8PzI=',
       enrolledCode: 'ABCD-1234-EF56',
       inviteUrl: 'https://collab-kasadis-gem.summitflow.dev/invite?id=inv-1',
-      createdByEmail: 'eliasleslie@gmail.com',
+      createdByEmail: 'owner@example.org',
       createdAt: '2026-12-09T20:00:00.000Z',
       expiresAt: '2026-12-23T20:00:00.000Z',
       updatedAt: '2026-12-09T20:05:00.000Z',
@@ -499,7 +499,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       users: [
         ...overviewMock.users,
         {
-          email: 'nate.freeman.npi@gmail.com',
+          email: 'teammate@example.org',
           name: 'Nate Freeman',
           role: 'collaborator' as const,
           permissions: {
@@ -742,7 +742,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       users: [
         ...overviewMock.users,
         {
-          email: 'nate.freeman.npi@gmail.com',
+          email: 'teammate@example.org',
           name: 'Nate Freeman',
           role: 'collaborator' as const,
           permissions: {
@@ -1026,7 +1026,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       users: [
         ...overviewMock.users,
         {
-          email: 'nate.freeman.npi@gmail.com',
+          email: 'teammate@example.org',
           name: 'Nate Freeman',
           role: 'collaborator' as const,
           permissions: {

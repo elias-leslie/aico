@@ -79,12 +79,12 @@ describe('Collab invites, permissions & peer onboarding', () => {
     allowlistPath = join(dir, 'fleet-peers.json')
     fleetConfigPath = join(dir, 'fleet.json')
     saveUsersConfig(usersFile, {
-      users: [{ email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' }],
+      users: [{ email: 'owner@example.org', name: 'Elias', role: 'owner' }],
     })
     users = new UserDirectory(loadUsersConfig(usersFile))
     cf = makeFakeCloudflare()
     userChangedCalls = []
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
 
     const router = new Router()
     registerCollabRoutes(router, {
@@ -198,7 +198,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     const createRes = await req('/api/collab/invites', {
       method: 'POST',
       body: JSON.stringify({
-        email: 'nate.freeman.npi@gmail.com',
+        email: 'teammate@example.org',
         name: 'Nate Freeman',
         role: 'collaborator',
         deviceSlug: 'nate-mbp',
@@ -221,10 +221,10 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(created.invite.peerHostname).toBeNull()
     expect(created.cloudflare.policySynced).toBe(true)
     expect(created.cloudflare.tunnelProvisioned).toBe(false)
-    expect(cf.synced).toContainEqual({ email: 'nate.freeman.npi@gmail.com', action: 'add' })
+    expect(cf.synced).toContainEqual({ email: 'teammate@example.org', action: 'add' })
 
     // 2. Nate immediately gets scoped browser access without restart (Option 2A).
-    verifiedEmail = 'nate.freeman.npi@gmail.com'
+    verifiedEmail = 'teammate@example.org'
     const allowedPreview = await req('/api/previews', {
       method: 'POST',
       body: JSON.stringify({ project_id: 'seeyousunday', slug: 'map' }),
@@ -300,7 +300,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(bundle.remoteHub).toEqual({ url: 'https://collab-kasadis-gem.summitflow.dev' })
     expect(bundle).toMatchObject({ fleetMode: 'managed', identity: { hosts: {} } })
     // Peer bundle writes explicit least-privilege collaborator permissions (never omitted/fail-open).
-    const remoteOwnerEntry = bundle.users.users.find((u) => u.email === 'eliasleslie@gmail.com')
+    const remoteOwnerEntry = bundle.users.users.find((u) => u.email === 'owner@example.org')
     expect(remoteOwnerEntry).toMatchObject({
       role: 'collaborator',
       permissions: {
@@ -338,7 +338,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(enrolled.invite.enrolledCode).toBe('ABCD-1234-EF56')
 
     // 6. Owner clicks Approve & Pair -> pins key + adds WAN peerHub.
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     const approveRes = await req(`/api/collab/invites/${created.invite.id}/approve`, {
       method: 'POST',
       body: '{}',
@@ -395,22 +395,19 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(fleetDoc.peers[0]).not.toHaveProperty('dial')
 
     // 7. Owner updates Nate's permissions live to disable managePreviews.
-    const patchRes = await req(
-      `/api/collab/users/${encodeURIComponent('nate.freeman.npi@gmail.com')}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({
-          permissions: {
-            projects: ['seeyousunday'],
-            interactiveTerminals: false,
-            managePreviews: false,
-            linkPeerHub: true,
-          },
-        }),
-      },
-    )
+    const patchRes = await req(`/api/collab/users/${encodeURIComponent('teammate@example.org')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        permissions: {
+          projects: ['seeyousunday'],
+          interactiveTerminals: false,
+          managePreviews: false,
+          linkPeerHub: true,
+        },
+      }),
+    })
     expect(patchRes.status).toBe(200)
-    verifiedEmail = 'nate.freeman.npi@gmail.com'
+    verifiedEmail = 'teammate@example.org'
     const blockedPreview = await req('/api/previews', {
       method: 'POST',
       body: JSON.stringify({ project_id: 'seeyousunday', slug: 'blocked' }),
@@ -418,26 +415,24 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(blockedPreview.status).toBe(403)
 
     // 8. Owner revokes Nate -> removed from users.json, CF policy, fleet pins, WAN peer, and tunnel.
-    verifiedEmail = 'eliasleslie@gmail.com'
-    const revokeRes = await req(
-      `/api/collab/users/${encodeURIComponent('nate.freeman.npi@gmail.com')}`,
-      { method: 'DELETE' },
-    )
+    verifiedEmail = 'owner@example.org'
+    const revokeRes = await req(`/api/collab/users/${encodeURIComponent('teammate@example.org')}`, {
+      method: 'DELETE',
+    })
     expect(revokeRes.status).toBe(200)
-    expect(cf.synced).toContainEqual({ email: 'nate.freeman.npi@gmail.com', action: 'remove' })
+    expect(cf.synced).toContainEqual({ email: 'teammate@example.org', action: 'remove' })
     expect(cf.deletedTunnels).toHaveLength(1)
     expect(cf.deletedTunnels[0]?.tunnelId).toBe('tun-nate-mbp')
-    expect(userChangedCalls).toContain('nate.freeman.npi@gmail.com')
+    expect(userChangedCalls).toContain('teammate@example.org')
     const pinsAfter = JSON.parse(readFileSync(allowlistPath, 'utf8')) as { pins: unknown[] }
     expect(pinsAfter.pins).toHaveLength(0)
     const fleetAfter = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as { peers: unknown[] }
     expect(fleetAfter.peers).toHaveLength(0)
 
     // Last owner cannot be revoked.
-    const selfRevoke = await req(
-      `/api/collab/users/${encodeURIComponent('eliasleslie@gmail.com')}`,
-      { method: 'DELETE' },
-    )
+    const selfRevoke = await req(`/api/collab/users/${encodeURIComponent('owner@example.org')}`, {
+      method: 'DELETE',
+    })
     expect(selfRevoke.status).toBe(409)
   })
 
@@ -584,7 +579,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       })
       expect(response.status).toBe(409)
     }
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     expect(
       (await req('/api/collab/users/assigned%40example.com', { method: 'DELETE' })).status,
     ).toBe(200)
@@ -608,7 +603,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     })
     expect(enrolled.status).toBe(200)
     expect(store.collabPeerDials(invite.id)).toBe(true)
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     // The privileged Fleet CLI has already installed the exact approved pin.
     // Aico web has read access only and must not try to replace the file.
     const pin = { name: 'collab-mobile', publicKey: NATE_PUBKEY, role: 'collaborator' }
@@ -635,7 +630,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       body: JSON.stringify({ deviceSlug: 'mobile', publicKey: NATE_PUBKEY }),
     })
     expect(enrollment.status).toBe(200)
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     const name = 'collab-mobile'
     const pin = {
       name,
@@ -726,7 +721,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     })
     expect(enroll1.status).toBe(200)
 
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     expect(
       (await req(`/api/collab/invites/${created.invite.id}/approve`, { method: 'POST' })).status,
     ).toBe(200)
@@ -832,7 +827,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     ).toBe(403)
 
     // Re-enable linkPeerHub, enroll, then make allowlistPath unwritable (a directory) -> approve returns 500, stays enrolled!
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     await req(`/api/collab/users/${encodeURIComponent('live@example.com')}`, {
       method: 'PATCH',
       body: JSON.stringify({ permissions: { linkPeerHub: true } }),
@@ -848,7 +843,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     ).toBe(200)
 
     mkdirSync(allowlistPath, { recursive: true })
-    verifiedEmail = 'eliasleslie@gmail.com'
+    verifiedEmail = 'owner@example.org'
     const badApprove = await req(`/api/collab/invites/${created.invite.id}/approve`, {
       method: 'POST',
     })
@@ -973,7 +968,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       tunnelId: null,
       accessAppId: null,
       accessAud: null,
-      createdByEmail: 'eliasleslie@gmail.com',
+      createdByEmail: 'owner@example.org',
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     })
     const overviewRes = await req('/api/collab')
@@ -2482,7 +2477,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     const localUsersFile = join(syncDir, 'users.json')
     saveUsersConfig(localUsersFile, {
       users: [
-        { email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' },
+        { email: 'owner@example.org', name: 'Elias', role: 'owner' },
         {
           email: 'nate@example.com',
           name: 'Nate',
@@ -2526,7 +2521,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       collabStateSync: stateSync,
     })
 
-    let actorEmail = 'eliasleslie@gmail.com'
+    let actorEmail = 'owner@example.org'
     const server = createWebServer(
       {
         host: '127.0.0.1',
@@ -2760,7 +2755,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     )
     saveUsersConfig(relUsersFile, {
       users: [
-        { email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' },
+        { email: 'owner@example.org', name: 'Elias', role: 'owner' },
         {
           email: 'nate@example.com',
           name: 'Nate',
@@ -2774,7 +2769,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     let failSystemd = false
     let peerActive = true
     let busyCount = 0
-    let actor = 'eliasleslie@gmail.com'
+    let actor = 'owner@example.org'
     const relRouter = new Router()
     let hostedState = 'Disabled'
     let checkedAt = new Date().toISOString()
@@ -2911,7 +2906,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       }
 
       // Owner switches mode to pinned, tries update/rollback -> 409, then switches to manual.
-      actor = 'eliasleslie@gmail.com'
+      actor = 'owner@example.org'
       const pinRes = await call('/api/collab/release/mode', {
         method: 'POST',
         body: JSON.stringify({ mode: 'pinned', reason: 'Keep stable' }),

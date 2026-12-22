@@ -22,9 +22,9 @@ function runGit(cwd: string, args: string[]) {
     env: {
       ...process.env,
       GIT_AUTHOR_NAME: 'Nate Freeman',
-      GIT_AUTHOR_EMAIL: 'nate.freeman.npi@gmail.com',
+      GIT_AUTHOR_EMAIL: 'teammate@example.org',
       GIT_COMMITTER_NAME: 'Nate Freeman',
-      GIT_COMMITTER_EMAIL: 'nate.freeman.npi@gmail.com',
+      GIT_COMMITTER_EMAIL: 'teammate@example.org',
     },
     stdio: 'pipe',
   })
@@ -106,7 +106,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       },
     }
     await router.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
-      email: 'nate.freeman.npi@gmail.com',
+      email: 'teammate@example.org',
       name: 'Nate Freeman',
       role: 'collaborator',
       mode: 'cloudflare-access',
@@ -237,7 +237,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       project_id: 'seeyousunday',
       subject: 'Initial church directory',
       author_name: 'Nate Freeman',
-      author_email: 'nate.freeman.npi@gmail.com',
+      author_email: 'teammate@example.org',
       preview_url: 'https://sys-main.summitflow.dev',
     })
 
@@ -269,7 +269,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       change_key: commitKey,
       status: 'needs_review',
       note: 'Check county polygon boundary clipping',
-      updated_by_email: 'nate.freeman.npi@gmail.com',
+      updated_by_email: 'teammate@example.org',
       updated_by_name: 'Nate Freeman',
     })
 
@@ -384,7 +384,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
               sha: localSha,
               subject: 'Initial church directory',
               author_name: 'Nate Freeman',
-              author_email: 'nate.freeman.npi@gmail.com',
+              author_email: 'teammate@example.org',
               at: new Date().toISOString(),
               files_changed: 1,
               insertions: 1,
@@ -396,7 +396,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
                 project_id: 'seeyousunday',
                 status: 'needs_review',
                 note: 'Peer review note',
-                updated_by_email: 'nate.freeman.npi@gmail.com',
+                updated_by_email: 'teammate@example.org',
                 updated_by_name: 'Nate Freeman',
                 updated_at: '2026-12-09T20:00:00Z',
               },
@@ -503,7 +503,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
         },
       }
       await fedRouter.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
-        email: 'nate.freeman.npi@gmail.com',
+        email: 'teammate@example.org',
         name: 'Nate Freeman',
         role: 'collaborator',
         mode: 'cloudflare-access',
@@ -645,7 +645,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
           res as never,
           new URL('http://127.0.0.1/api/changes/fetch'),
           {
-            email: 'nate.freeman.npi@gmail.com',
+            email: 'teammate@example.org',
             name: 'Nate Freeman',
             role: 'collaborator',
             mode: 'cloudflare-access',
@@ -752,7 +752,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
         sha: commitSha,
         status: 'reviewed',
         note: 'Looks great from Nate offline shift',
-        updatedByEmail: 'nate.freeman.npi@gmail.com',
+        updatedByEmail: 'teammate@example.org',
         updatedByName: 'Nate Freeman',
         updatedAt: '2026-12-11T15:00:00.000Z',
       })
@@ -775,7 +775,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
         name: 'owner-checkout',
         state: 'working',
       })
-      store.setSessionOwner('sess-owner', 'eliasleslie@gmail.com', 'Kasadis')
+      store.setSessionOwner('sess-owner', 'owner@example.org', 'Kasadis')
 
       // Mock gh runner: check-runs returns 403 -> falls back to Actions workflow_runs.
       const ghCalls: { args: string[]; ghConfigDir?: string }[] = []
@@ -848,7 +848,7 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
           },
         }
         await p5bRouter.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
-          email: user.role === 'owner' ? 'eliasleslie@gmail.com' : 'nate.freeman.npi@gmail.com',
+          email: user.role === 'owner' ? 'owner@example.org' : 'teammate@example.org',
           name: user.role === 'owner' ? 'Kasadis' : 'Nate Freeman',
           role: user.role,
           mode: 'cloudflare-access',

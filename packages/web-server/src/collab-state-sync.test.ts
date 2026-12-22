@@ -135,7 +135,7 @@ describe('Option 2 Private aico-collab-state Syncer', () => {
         sha,
         status: 'needs_review',
         note: 'Check church map cluster bounds',
-        updatedByEmail: 'eliasleslie@gmail.com',
+        updatedByEmail: 'owner@example.org',
         updatedByName: 'Kasadis',
       })
       expect(hubA.status().state).toBe('synced')

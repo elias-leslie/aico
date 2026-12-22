@@ -191,7 +191,6 @@ export function InviteForm({
             type="text"
             required
             value={name}
-            placeholder="Nate Freeman"
             onChange={(e) => setName(e.target.value)}
           />
         </label>
@@ -201,7 +200,6 @@ export function InviteForm({
             type="email"
             required
             value={email}
-            placeholder="nate.freeman.npi@gmail.com"
             onChange={(e) => setEmail(e.target.value)}
           />
         </label>
@@ -244,7 +242,7 @@ export function InviteForm({
                   <input
                     type="text"
                     value={deviceSlug}
-                    placeholder="Short name, for example nate-mbp"
+                    placeholder="Short name, for example work-mac"
                     onChange={(e) => setDeviceSlug(e.target.value)}
                   />
                 </label>

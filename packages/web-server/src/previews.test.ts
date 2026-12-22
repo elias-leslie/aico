@@ -146,7 +146,7 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
         },
       }
       await router.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
-        email: 'nate.freeman.npi@gmail.com',
+        email: 'teammate@example.org',
         name: 'Nate Freeman',
         role,
         mode: 'cloudflare-access',
@@ -179,7 +179,7 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
       project_id: 'seeyousunday',
       port: 3100,
       url: 'https://sys-nate-map.summitflow.dev',
-      owner_email: 'nate.freeman.npi@gmail.com',
+      owner_email: 'teammate@example.org',
       owner_name: 'Nate Freeman',
     })
     expect(reloads).toBe(1)
@@ -204,7 +204,7 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
 
     const listed = await invoke(
       'GET',
-      '/api/previews?project=seeyousunday&owner=nate.freeman.npi@gmail.com',
+      '/api/previews?project=seeyousunday&owner=teammate@example.org',
     )
     expect(listed.json.total).toBe(1)
 
