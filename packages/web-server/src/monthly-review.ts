@@ -1,13 +1,12 @@
 // Only the owner's monthly work descriptions pass through here. The reviewer has
 // no authority to add time, change prices, approve an overage or send anything.
 import { maskSecrets } from '@aico/shared/secrets'
-import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
 import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import { inAutomaticBilling } from './automatic-ai'
 import { runBillingBatch } from './billing-attempt'
-import { type Agreement, agreement } from './billing-cycle'
+import { type Agreement, agreement, billingCalendar } from './billing-cycle'
 import { type Adjustment, allocation, type Flag } from './billing-reconciliation'
 import { DEFAULT_BILLING_ROUND_MIN, type TimeEntryRow, type WebStore } from './db'
 import {
@@ -51,7 +50,7 @@ type Item = {
 export const manualWorkKey = (entry: TimeEntryRow) =>
   'manual-work:' + entry.project_id + ':' + entry.id
 
-export function usesWorkNote(store: WebStore, entry: TimeEntryRow) {
+export function usesWorkNote(store: Pick<WebStore, 'ownerBilling'>, entry: TimeEntryRow) {
   return entry.source === 'manual' && !!store.ownerBilling(manualWorkKey(entry))
 }
 
@@ -65,7 +64,12 @@ export function cycleEntry(e: TimeEntryRow, owner: string, plan: Agreement) {
   )
 }
 
-function saved(store: WebStore, key: string, signature: string, rules: Rules) {
+function saved(
+  store: Pick<WebStore, 'ownerBilling'>,
+  key: string,
+  signature: string,
+  rules: Rules,
+) {
   const decision: Decision | null = JSON.parse(store.ownerBilling(key) ?? 'null')
   if (decision?.signature === signature && (decision.reason || validWording(decision, rules)))
     return decision
@@ -76,12 +80,24 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
   const items: Item[] = []
   const reconciled: Adjustment[] = []
   const plan = entries.length ? agreement(store, entries[0].project_id) : null
+  const decisions = store.billingReads(
+    entries.flatMap(({ project_id, id }) => {
+      const suffix = project_id + ':' + id
+      return [
+        'time-resolution:' + suffix,
+        'manual-work:' + suffix,
+        'work-check:' + suffix,
+        'confirmed-work:' + suffix,
+      ]
+    }),
+  )
+  const dayOf = billingCalendar()
   const paid = new Map<string, Item>()
   for (const entry of [...entries].sort((a, b) => a.started_at.localeCompare(b.started_at))) {
     const day = JSON.stringify([
       entry.project_id,
       entry.user_email,
-      readingDay(Date.parse(entry.started_at)),
+      dayOf(Date.parse(entry.started_at)),
     ])
     const clock = entry.source === 'auto' && entry.source_ref?.startsWith('clock:')
     // A new paid block starts a new quarter, even when the owner excludes it.
@@ -117,7 +133,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
       }
       continue
     }
-    const choice = allocation(store, entry)
+    const choice = allocation(decisions, entry)
     if (choice) {
       reconciled.push({
         id: entry.id,
@@ -179,7 +195,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         continue
       }
     }
-    const manualNote = usesWorkNote(store, entry) ? entry.note.trim() : undefined
+    const manualNote = usesWorkNote(decisions, entry) ? entry.note.trim() : undefined
     const item: Item = {
       manualNote,
       choice,
@@ -213,7 +229,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
       item.key = 'confirmed-group:' + entry.project_id + ':' + choice.group
       item.signature = fingerprint([choice.group, choice.reason])
     }
-    if (!item.conflict) item.decision = saved(store, item.key, item.signature, rules)
+    if (!item.conflict) item.decision = saved(decisions, item.key, item.signature, rules)
     // Earlier clocks made a draft just because a terminal attached. Preserve
     // signed work, disputed entries and owner edits. A verified reconnect or
     // a mere presence event with no other evidence needs no time decision.
@@ -429,12 +445,14 @@ export async function reviewMonthlyWork(
     for (let offset = 0; offset < checks.length; offset += policy.journal.batchSize) {
       if (!store.billingEnabled(project.id)) return
       // Exclusions, edits and allocations can change while a prior batch is running.
-      const current = new Map(pending(readItems()).map(({ key, signature }) => [key, signature]))
+      const batch = checks.slice(offset, offset + policy.journal.batchSize)
+      const current =
+        offset === 0
+          ? null
+          : new Map(pending(readItems()).map(({ key, signature }) => [key, signature]))
       await runBillingBatch(
         store,
-        checks
-          .slice(offset, offset + policy.journal.batchSize)
-          .filter(({ key, signature }) => current.get(key) === signature),
+        current ? batch.filter(({ key, signature }) => current.get(key) === signature) : batch,
         (check) => check,
         inAutomaticBilling(),
         async (batch) => {
@@ -574,12 +592,14 @@ export async function reviewMonthlyWork(
   }
   if (!store.billingEnabled(project.id)) return { updated }
   await run(
-    ungrouped(readItems()).map(({ key, signature, title, descriptions }) => ({
-      key,
-      signature,
-      heading: title,
-      lines: [title, ...descriptions],
-    })),
+    ungrouped(missing.length ? readItems() : items).map(
+      ({ key, signature, title, descriptions }) => ({
+        key,
+        signature,
+        heading: title,
+        lines: [title, ...descriptions],
+      }),
+    ),
     grouper,
     ungrouped,
   )

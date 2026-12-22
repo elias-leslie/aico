@@ -1709,12 +1709,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   // republish older approvals or adjustments, even on the private owner link.
   const authorNoteKey = (entry: TimeEntryRow) =>
     'entry-note:' + entry.project_id + ':' + entry.user_email + ':' + entry.id
-  const visibleEntry = (entry: TimeEntryRow, collab: boolean, email: string) => {
+  const visibleEntry = (
+    entry: TimeEntryRow,
+    collab: boolean,
+    email: string,
+    reads: Pick<WebStore, 'ownerBilling'> = deps.store,
+  ) => {
     const own = entry.user_email.toLowerCase() === email
-    if (!collab && own && usesWorkNote(deps.store, entry))
+    if (!collab && own && usesWorkNote(reads, entry))
       return { ...entry, use_note_for_review: true as const }
-    const ownerNote = !collab && !own ? deps.store.ownerBilling(noteKey(entry)) : null
-    const saved = ownerNote ?? deps.store.ownerBilling(authorNoteKey(entry))
+    const ownerNote = !collab && !own ? reads.ownerBilling(noteKey(entry)) : null
+    const saved = ownerNote ?? reads.ownerBilling(authorNoteKey(entry))
     return saved === null ? entry : { ...entry, note: JSON.parse(saved) as string }
   }
 
@@ -2644,9 +2649,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             checkCycle(project, me.email, cycle, plan, materializedAfter),
           ).catch(() => console.warn('[aico-web] Monthly work review unavailable for', project.id))
       }
+      const notes = deps.store.billingReads(
+        visibleEntries.flatMap((entry) => {
+          const own = entry.user_email.toLowerCase() === me.email
+          return [
+            authorNoteKey(entry),
+            ...(!collab && !own ? [noteKey(entry)] : []),
+            ...(!collab && own && entry.source === 'manual' ? [manualWorkKey(entry)] : []),
+          ]
+        }),
+      )
       const formattedEntries = visibleEntries.map((entry) => ({
         ...formatEntry(
-          visibleEntry(entry, collab, me.email),
+          visibleEntry(entry, collab, me.email, notes),
           project.settings.billing_rates,
           blocksByRef,
           effectiveRate.effective_rate_cents,
@@ -2655,16 +2670,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         ...(cycle && !workRange(entry)
           ? {
               sessions: [
-                ...new Set(
-                  deps.store
-                    .listTimeActivity({
-                      projectId: project.id,
-                      userEmail: entry.user_email,
-                      fromMs: Date.parse(entry.started_at),
-                      toMs: Date.parse(entry.ended_at),
-                    })
-                    .flatMap((e) => (e.session_id ? [e.session_id] : [])),
-                ),
+                ...(reviews?.get(entry.id)?.sessions ??
+                  new Set(
+                    deps.store
+                      .listTimeActivity({
+                        projectId: project.id,
+                        userEmail: entry.user_email,
+                        fromMs: Date.parse(entry.started_at),
+                        toMs: Date.parse(entry.ended_at),
+                      })
+                      .flatMap((e) => (e.session_id ? [e.session_id] : [])),
+                  )),
               ],
             }
           : {}),
@@ -2776,12 +2792,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const replenishing = plan?.mode === 'replenishing'
       const retainerBurn = collab
         ? null
-        : computeMonthlyRetainerBurn(
-            project,
-            replenishing
-              ? (cycle?.from ?? ownerDay(ctx.query.has('from') ? fromMs : now()))
-              : fromIso,
-          )
+        : replenishing
+          ? computeMonthlyRetainerBurn(
+              project,
+              cycle?.from ?? ownerDay(ctx.query.has('from') ? fromMs : now()),
+            )
+          : (burns.get(fromIso.slice(0, 7)) ?? computeMonthlyRetainerBurn(project, fromIso))
 
       return {
         project_id: project.id,

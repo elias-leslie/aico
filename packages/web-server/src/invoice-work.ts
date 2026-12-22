@@ -1,13 +1,12 @@
 import { createHash } from 'node:crypto'
 import { ask, dataDir, type ModelHealth, recordModelHealth } from '@aico/agent'
 import { maskSecrets } from '@aico/shared/secrets'
-import { readingDay } from '@aico/shared/time'
 import { type Registry, readRoadmap } from '@aico/tasks'
 import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import { AutomaticBillingPaused, inAutomaticBilling } from './automatic-ai'
 import { billingAttempted, runBillingBatch } from './billing-attempt'
-import { agreement } from './billing-cycle'
+import { agreement, billingCalendar } from './billing-cycle'
 import { billingPrompt } from './billing-prompt'
 import type { TimeEntryRow, WebStore } from './db'
 import { HttpError } from './tether'
@@ -81,6 +80,15 @@ const mentions = (text: string, terms: string[]) => {
   return terms.some((term) => term.trim() && normal.includes(words(term)))
 }
 
+// Prepare the vocabulary once per policy, keeping the same whole-word matching.
+function matcher(terms: string[]) {
+  const patterns = terms.filter((term) => term.trim()).map(words)
+  return (text: string) => {
+    const normal = words(text)
+    return patterns.some((pattern) => normal.includes(pattern))
+  }
+}
+
 export function containsTaxId(text: string) {
   const normalized = text.normalize('NFKC')
   return (
@@ -104,23 +112,27 @@ export function publicTextPolicy(
     if (id !== project && settings.billing_client && settings.billing_client !== client)
       clients.push(settings.billing_client)
   }
-  const foreign = (text: string) => mentions(text, clients) || mentions(text, other)
+  const matchesClient = matcher(clients)
+  const matchesOther = matcher(other)
+  const internal = matcher(policy.internalTerms)
+  const technical = matcher(policy.journal.technicalTerms)
+  const foreign = (text: string) => matchesClient(text) || matchesOther(text)
   // "Manage [this project] in Aico" names the tool used for the change.
   // Strip tool phrases for attribution only. Client copy still checks the original.
   const foreignCommit = (text: string) => {
-    if (mentions(text, clients)) return true
-    if (!mentions(text, other)) return false
+    if (matchesClient(text)) return true
+    if (!matchesOther(text)) return false
     if (!mentions(text, own ? [project, own.name] : [project])) return true
     let scope = words(text)
     for (const phrase of policy.journal.toolPhrases) scope = scope.replaceAll(words(phrase), ' ')
-    return mentions(scope, other)
+    return matchesOther(scope)
   }
   const safe = (text: string) =>
     Boolean(text.trim()) &&
     !containsTaxId(text) &&
     maskSecrets(text) === text &&
     !foreign(text) &&
-    !mentions(text, policy.internalTerms) &&
+    !internal(text) &&
     !/[\p{C}<>@`\\]|:\/\/|(?:^|\s)[~/]|\b\w+\.\w{2,}\b|\b[\da-f]{8,}\b|\b\d+(?:\.\d+){3}\b/iu.test(
       text,
     )
@@ -129,8 +141,7 @@ export function publicTextPolicy(
   const names = (client ?? '')
     .split(/\s+/u)
     .filter((part) => part.length > 1 && !mentions(part, policy.journal.commonNameWords))
-  const clientCopy = (text: string) =>
-    !mentions(text, names) && !mentions(text, policy.journal.technicalTerms)
+  const clientCopy = (text: string) => !mentions(text, names) && !technical(text)
   return {
     safe,
     foreign,
@@ -171,7 +182,7 @@ function combinedChecks(notes: string[]) {
   )
 }
 export function isCheckNote(line: string) {
-  return !!line && line === combinedChecks([line])
+  return line.startsWith('Checked ') && line === combinedChecks([line])
 }
 // Keep the check alongside other work even if later report lines fill the journal.
 export function mergeWorkNotes(prior: string[], lines: string[]) {
@@ -224,17 +235,29 @@ export function siteCheckNote(text: string, rules: TextPolicy) {
 function workTopic(evidence: string[], rules: TextPolicy) {
   let best = 0
   let topic = ''
+  const lines = evidence.map(words)
   for (const item of policy.journal.topics) {
-    const score = item.terms.reduce(
-      (count, term) => count + Number(evidence.some((line) => mentions(line, [term]))),
-      0,
-    )
+    const score = item.terms.reduce((count, term) => {
+      const match = words(term)
+      return count + Number(!!term.trim() && lines.some((line) => line.includes(match)))
+    }, 0)
     if (score > best && rules.safe(item.title)) {
       best = score
       topic = item.title
     } else if (score === best) topic = ''
   }
   return topic
+}
+
+function reviewIdentities(email: string, prefs: Preferences) {
+  const belongsTo = (address: string) => prefs.aliases[address] ?? address
+  return [
+    ...new Set([
+      email,
+      belongsTo(email),
+      ...Object.keys(prefs.aliases).filter((a) => belongsTo(a) === belongsTo(email)),
+    ]),
+  ]
 }
 
 // Only original scoped activity. Never use owner notes or previous invoice drafts as evidence.
@@ -244,22 +267,18 @@ export function reviewFor(
   policyForProject: TextPolicy,
   prefs: Preferences,
   publishContext = false,
+  batch?: ReturnType<WebStore['reviewReads']>,
 ) {
   const { project_id: project, user_email: email } = entry
-  const source = store.invoiceReview(project, entry.id)
+  const identities = reviewIdentities(email, prefs)
+  const reads =
+    batch ?? store.reviewReads(project, [entry], identities, policy.journal.contextMinutes * 60_000)
+  const source = reads.invoiceReview(project, entry.id)
   const stored: Review | null = source ? JSON.parse(source) : null
-  const belongsTo = (address: string) => prefs.aliases[address] ?? address
-  const identities = [
-    ...new Set([
-      email,
-      belongsTo(email),
-      ...Object.keys(prefs.aliases).filter((a) => belongsTo(a) === belongsTo(email)),
-    ]),
-  ]
   const range = workRange(entry)
   const activity = range
     ? []
-    : store.listTimeActivity({
+    : reads.listTimeActivity({
         projectId: project,
         userEmail: email,
         fromMs: Date.parse(entry.started_at),
@@ -267,10 +286,10 @@ export function reviewFor(
       })
   // Keep changes as evidence for active work without starting a clock for a commit.
   const clock = entry.source_ref?.startsWith('clock:')
-  const plan = clock ? agreement(store, project) : null
+  const plan = clock ? agreement(reads, project) : null
   const author = plan?.owner === email ? plan.priorAuthor : null
   const changes = clock
-    ? store
+    ? reads
         .listTimeActivity({
           projectId: project,
           fromMs: Date.parse(entry.started_at),
@@ -289,7 +308,7 @@ export function reviewFor(
   })
   const overlap =
     !range &&
-    store.invoiceOverlap(entry, identities, (other) => {
+    reads.invoiceOverlap(entry, identities, (other) => {
       if (workRange(other)) return false
       // Legacy drafts can represent only a restored tab in a different project.
       // Respect real activity, manual edits and reviewed work on that project.
@@ -300,7 +319,7 @@ export function reviewFor(
         other.note.trim()
       )
         return true
-      const events = store.listTimeActivity({
+      const events = reads.listTimeActivity({
         projectId: other.project_id,
         userEmail: other.user_email,
         fromMs: Date.parse(other.started_at),
@@ -312,11 +331,11 @@ export function reviewFor(
       )
         return true
       const suffix = other.project_id + ':' + other.id
-      if (store.ownerBilling('time-resolution:' + suffix)) return true
-      const decision = store.ownerBilling('work-check:' + suffix)
+      if (reads.ownerBilling('time-resolution:' + suffix)) return true
+      const decision = reads.ownerBilling('work-check:' + suffix)
       return (
         !!(decision && !JSON.parse(decision).reason) ||
-        !!JSON.parse(store.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
+        !!JSON.parse(reads.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
       )
     })
   const localMixed = overlap || subjects.some(policyForProject.foreignCommit)
@@ -395,7 +414,7 @@ export function reviewFor(
     launch: localLaunch,
   }
   const contextKey = 'billing-context:' + project + ':' + entry.id
-  const raw = store.ownerBilling(contextKey)
+  const raw = reads.ownerBilling(contextKey)
   let context = local
   if (publishContext) {
     if (raw !== JSON.stringify(local)) store.saveOwnerBilling(contextKey, local)
@@ -500,7 +519,7 @@ export function reviewFor(
         state === 'review' &&
         !stored?.manual &&
         evidence.length > 0 &&
-        !billingAttempted(store, { key: project + ':' + entry.id, signature: attempt }),
+        !billingAttempted(reads, { key: project + ':' + entry.id, signature: attempt }),
     },
   }
 }
@@ -525,12 +544,23 @@ export function draftReviews(
     sessions: Set<string>
     topic: string
   }
+  const dayOf = billingCalendar()
   const anchors = new Map<number, Anchor[]>()
   const missing: TimeEntryRow[] = []
   const person = (entry: TimeEntryRow) => prefs.aliases[entry.user_email] ?? entry.user_email
-  for (const entry of entries) {
-    if (entry.project_id !== project.id || entry.invoice_id || entry.status === 'invoiced') continue
-    const review = reviewFor(store, entry, rules, prefs, publishContext)
+  const eligible = entries.filter(
+    (e) => e.project_id === project.id && !e.invoice_id && e.status !== 'invoiced',
+  )
+  if (!eligible.length) return reviews
+  const emails = [...new Set(eligible.map((entry) => entry.user_email))]
+  const reads = store.reviewReads(
+    project.id,
+    eligible,
+    [...new Set(emails.flatMap((email) => reviewIdentities(email, prefs)))],
+    policy.journal.contextMinutes * 60_000,
+  )
+  for (const entry of eligible) {
+    const review = reviewFor(store, entry, rules, prefs, publishContext, reads)
     reviews.set(entry.id, review)
     if (!entry.billable || entry.source === 'agent' || review.view.state === 'excluded') continue
     const at = Date.parse(entry.started_at)
@@ -538,7 +568,7 @@ export function draftReviews(
       review.topic ||
       (review.outcomeKey ? workTopic([review.view.title, review.view.description], rules) : '')
     if (!review.mixed && topic) {
-      const day = readingDay(at)
+      const day = dayOf(at)
       const related = anchors.get(day) ?? []
       related.push({ at, person: person(entry), sessions: review.sessions, topic })
       anchors.set(day, related)
@@ -553,7 +583,7 @@ export function draftReviews(
   for (const entry of missing) {
     const review = reviews.get(entry.id)!
     const at = Date.parse(entry.started_at)
-    const day = readingDay(at)
+    const day = dayOf(at)
     const ids = [...review.sessions]
     let closest: Anchor | undefined
     let best = Infinity

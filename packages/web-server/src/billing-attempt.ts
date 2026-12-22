@@ -4,7 +4,10 @@ import type { WebStore } from './db'
 type Attempt = { key: string; signature: string }
 const active = new WeakMap<WebStore, Set<string>>()
 
-export function billingAttempted(store: WebStore, { key, signature }: Attempt) {
+export function billingAttempted(
+  store: Pick<WebStore, 'ownerBilling'>,
+  { key, signature }: Attempt,
+) {
   return store.ownerBilling('attempt:' + key) === JSON.stringify(signature)
 }
 

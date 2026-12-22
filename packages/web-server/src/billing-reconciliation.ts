@@ -46,7 +46,7 @@ function basis(e: TimeEntryRow) {
     e.adjustment_min,
   ])
 }
-export function allocation(store: WebStore, e: TimeEntryRow) {
+export function allocation(store: Pick<WebStore, 'ownerBilling'>, e: TimeEntryRow) {
   const value: Allocation | null = JSON.parse(store.ownerBilling(key(e)) ?? 'null')
   return value?.basis === basis(e) ? value : undefined
 }

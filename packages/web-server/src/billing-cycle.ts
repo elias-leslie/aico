@@ -5,6 +5,13 @@ import { HttpError } from './tether'
 
 const DAY = 86_400_000
 const iso = (date: number) => new Date(date).toISOString().slice(0, 10)
+const ownerZone = () => process.env.TZ || process.env.AICO_OWNER_TZ || 'America/New_York'
+// Reuse the calendar within one calculation. A later pass picks up a changed owner zone.
+export function billingCalendar() {
+  const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: ownerZone() })
+  return (at: number) => Date.parse(calendar.format(at))
+}
+
 export const ownerDay = (at: number | string) => iso(readingDay(at))
 // Interpret a wall-clock input in the owner's zone, independently of the browser.
 // Refuse repeated and skipped DST minutes rather than choosing an arbitrary instant.
@@ -15,7 +22,7 @@ export function ownerLocalTime(value: unknown): number {
   if (!Number.isFinite(nominal) || new Date(nominal).toISOString().slice(0, 16) !== value)
     throw new HttpError(422, 'Use a valid receipt date and time.')
   const format = new Intl.DateTimeFormat('en-CA', {
-    timeZone: process.env.TZ || process.env.AICO_OWNER_TZ || 'America/New_York',
+    timeZone: ownerZone(),
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -50,13 +57,16 @@ export interface Agreement {
   owner?: string
 }
 
-export function agreement(store: WebStore, project: string): Agreement | null {
+export function agreement(
+  store: Pick<WebStore, 'ownerBilling'>,
+  project: string,
+): Agreement | null {
   return JSON.parse(store.ownerBilling('agreement:' + project) ?? 'null')
 }
 
 // The owner calendar can differ from both the server and browser time zones.
 // Find the actual boundary, including a 23- or 25-hour day.
-export function midnight(date: string) {
+export function midnight(date: string, dayOf = billingCalendar()) {
   const value = Date.parse(date)
   if (!Number.isFinite(value) || iso(value) !== date)
     throw new HttpError(422, 'Check the billing date.')
@@ -64,7 +74,7 @@ export function midnight(date: string) {
   let right = value + DAY
   while (left < right) {
     const middle = Math.floor((left + right) / 2)
-    if (readingDay(middle) < value) left = middle + 1
+    if (dayOf(middle) < value) left = middle + 1
     else right = middle
   }
   return left
@@ -128,14 +138,15 @@ export function activeBlocks(
     byUser.set(e.user_email, rows)
   }
   const result: WorkBlock[] = []
+  const dayOf = billingCalendar()
   const boundaries = new Map<number, number>()
   for (const [user, rows] of byUser) {
     rows.sort((a, b) => a.at - b.at)
     const days = new Map<number, { start: number; end: number; events: TimeActivityRow[] }[]>()
     for (const [i, e] of rows.entries()) {
       if (e.project_id !== project) continue
-      const day = readingDay(e.at)
-      if (!boundaries.has(day)) boundaries.set(day, midnight(iso(day + DAY)))
+      const day = dayOf(e.at)
+      if (!boundaries.has(day)) boundaries.set(day, midnight(iso(day + DAY), dayOf))
       const end = Math.min(
         now,
         e.at + idle * 60000,

@@ -75,8 +75,25 @@ function sample() {
       store.recordWorkNotes('journal', 1, new Map([[activity.id, [detail, note]]]), activity.id)
     return { row, addNote }
   }
-  return { store, rules, block, drafts, run, read }
+  return { project, period, store, rules, block, drafts, run, read }
 }
+
+it('uses the initial read for the first batch and rereads decisions after review', async () => {
+  const { project, period, store, block, drafts, rules } = sample()
+  const rows = [block(12, search).row]
+  const read = vi.fn(() => ({ rows, reviews: drafts(rows) }))
+  const reviewer = vi.fn(async () => {
+    expect(read).toHaveBeenCalledTimes(1)
+    return { items: [answer(search)] }
+  })
+  await reviewMonthlyWork(store, project, read, rules, period, reviewer)
+  expect(reviewer).toHaveBeenCalledTimes(1)
+  expect(read).toHaveBeenCalledTimes(2)
+  read.mockClear()
+  await reviewMonthlyWork(store, project, read, rules, period, reviewer)
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(reviewer).toHaveBeenCalledTimes(1)
+})
 
 it('keeps each reviewed detail behind the monthly brief and rechecks a changed selection', async () => {
   const { block, run, read, store } = sample()

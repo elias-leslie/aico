@@ -736,6 +736,20 @@ export interface TimeActivityRow {
   meta_json: string | null
 }
 
+/** Activity is sorted by timestamp. Keep the inclusive bounds and tie order of listTimeActivity. */
+function activityWindow<T extends { at: number }>(rows: T[], from: number, to: number) {
+  let lo = 0
+  let hi = rows.length
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    if (rows[mid]!.at < from) lo = mid + 1
+    else hi = mid
+  }
+  let end = lo
+  while (end < rows.length && rows[end]!.at <= to) end++
+  return rows.slice(lo, end)
+}
+
 export interface TimeEntryRow {
   id: string
   project_id: string
@@ -2650,38 +2664,100 @@ export class WebStore {
     return [...byId.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   }
 
-  invoiceOverlap(
-    entry: TimeEntryRow,
+  /** One synchronous draft pass. A later pass (in particular after awaiting a reviewer)
+   * reads again, including exclusions, late activity and decisions on other projects. */
+  reviewReads(
+    project: string,
+    entries: TimeEntryRow[],
     identities: string[],
-    counts: (other: TimeEntryRow) => boolean,
-  ): boolean {
-    const parameters = identities.map(() => '?').join(',')
-    const conflicts = this.db
-      .prepare(`SELECT * FROM time_entries
-      WHERE deleted=0 AND id!=? AND user_email IN (${parameters})
-        AND (project_id!=? OR user_email!=?) AND (started_at = ? OR (started_at < ? AND ended_at > ?))`)
-      .all(
-        entry.id,
-        ...identities,
-        entry.project_id,
-        entry.user_email,
-        entry.started_at,
-        entry.ended_at,
-        entry.started_at,
-      )
-    if (conflicts.some((row) => counts(this.timeEntryFromRow(row)))) return true
-    return Boolean(
+    contextMs: number,
+  ): Pick<WebStore, 'ownerBilling' | 'invoiceReview' | 'listTimeActivity'> & {
+    invoiceOverlap(
+      entry: TimeEntryRow,
+      identities: string[],
+      counts: (other: TimeEntryRow) => boolean,
+    ): boolean
+  } {
+    let first = entries[0]!.started_at
+    let last = first
+    let from = Infinity
+    let to = -Infinity
+    for (const entry of entries) {
+      if (entry.started_at < first) first = entry.started_at
+      if (entry.ended_at > last) last = entry.ended_at
+      if (entry.started_at > last) last = entry.started_at
+      from = Math.min(from, Date.parse(entry.started_at))
+      to = Math.max(to, Date.parse(entry.ended_at))
+    }
+    const local = this.listTimeActivity({ projectId: project, fromMs: from, toMs: to + contextMs })
+    const people = JSON.stringify(identities)
+    // Other projects supply conflict signals only. Never merge their evidence into local work.
+    const activity = this.db
+      .prepare(`SELECT at, user_email, kind FROM time_activity WHERE project_id!=?
+        AND at BETWEEN ? AND ? AND kind!='ws_visible'
+        AND user_email IN (SELECT value FROM json_each(?)) ORDER BY at`)
+      .all(project, from, to, people)
+      .map((row) => ({ at: Number(row.at), email: String(row.user_email), kind: row.kind }))
+    const candidates = this.db
+      .prepare(`SELECT * FROM time_entries WHERE deleted=0 AND started_at<=?
+        AND (started_at>=? OR ended_at>?) AND user_email IN (SELECT value FROM json_each(?))
+        AND (project_id!=? OR ?)`)
+      .all(last, first, first, people, project, Number(identities.length > 1))
+      .map((row) => this.timeEntryFromRow(row))
+    const keys = entries.map((entry) => project + ':' + entry.id)
+    const requested = new Set(keys)
+    const reviews = new Map(
       this.db
-        .prepare(`SELECT 1 FROM time_activity
-      WHERE user_email IN (${parameters}) AND project_id!=? AND at BETWEEN ? AND ?
-        AND kind!='ws_visible' ${entry.source_ref?.startsWith('clock:') ? "AND kind!='git_commit'" : ''} LIMIT 1`)
-        .get(
-          ...identities,
-          entry.project_id,
-          Date.parse(entry.started_at),
-          Date.parse(entry.ended_at),
-        ),
+        .prepare(`SELECT id,data FROM invoice_reviews WHERE project_id=? AND deleted=0
+          AND id IN (SELECT value FROM json_each(?))`)
+        .all(project, JSON.stringify(keys))
+        .map((row) => [String(row.id), String(row.data)]),
     )
+    const billing = this.billingReads([
+      'agreement:' + project,
+      ...keys.flatMap((key) => ['attempt:' + key, 'billing-context:' + key]),
+    ])
+    return {
+      ...billing,
+      invoiceReview: (id, entry) =>
+        id === project && entry && requested.has(id + ':' + entry)
+          ? (reviews.get(id + ':' + entry) ?? null)
+          : this.invoiceReview(id, entry),
+      listTimeActivity: (filter) => {
+        const { fromMs, toMs, userEmail } = filter
+        if (
+          filter.projectId !== project ||
+          fromMs === undefined ||
+          toMs === undefined ||
+          fromMs < from ||
+          toMs > to + contextMs ||
+          filter.sessionId
+        )
+          return this.listTimeActivity(filter)
+        const rows = activityWindow(local, fromMs, toMs)
+        const email = userEmail?.trim().toLowerCase()
+        return email ? rows.filter((row) => row.user_email === email) : rows
+      },
+      invoiceOverlap: (entry, emails, counts) => {
+        const start = Date.parse(entry.started_at)
+        const end = Date.parse(entry.ended_at)
+        const clock = entry.source_ref?.startsWith('clock:')
+        return (
+          candidates.some(
+            (other) =>
+              other.id !== entry.id &&
+              emails.includes(other.user_email) &&
+              (other.project_id !== project || other.user_email !== entry.user_email) &&
+              (other.started_at === entry.started_at ||
+                (other.started_at < entry.ended_at && other.ended_at > entry.started_at)) &&
+              counts(other),
+          ) ||
+          activityWindow(activity, start, end).some(
+            (row) => emails.includes(row.email) && (!clock || row.kind !== 'git_commit'),
+          )
+        )
+      },
+    }
   }
 
   // Each scope binds a project to one immutable GitHub repository ID.
@@ -3123,6 +3199,19 @@ export class WebStore {
         SELECT scope,?,id FROM team_messages AS m WHERE scope=? AND id=? AND author!=? AND ${teamVisibility}`)
       for (const id of ids) mark.run(reader, scope, id, reader, ...viewers(viewer))
     })
+  }
+
+  billingReads(keys: string[]): Pick<WebStore, 'ownerBilling'> {
+    const values = new Map<string, string | null>(keys.map((id) => [id, null]))
+    if (values.size) {
+      const rows = this.db
+        .prepare(
+          'SELECT id,data FROM owner_billing WHERE deleted=0 AND id IN (SELECT value FROM json_each(?))',
+        )
+        .all(JSON.stringify([...values.keys()]))
+      for (const row of rows) values.set(String(row.id), String(row.data))
+    }
+    return { ownerBilling: (id) => (values.has(id) ? values.get(id)! : this.ownerBilling(id)) }
   }
 
   ownerBilling(id: string): string | null {

@@ -68,6 +68,57 @@ function sample() {
   return { entry, store, rules, prefs, read, confirm }
 }
 describe('private invoice work review', () => {
+  it('batches a period without mixing aliases, projects or adjacent activity into the evidence', () => {
+    const { store, entry, rules, prefs } = sample()
+    const alias = 'alias@example.test'
+    prefs.aliases[alias] = userEmail
+    const rows = Array.from({ length: 12 }, (_, i) => entry(i + 1))
+    const project = { id: projectId, rootPath: null }
+    const review = (list: TimeEntryRow[]) => draftReviews(store, project, list, rules, prefs)
+    const at = (i: number) => Date.parse(rows[i]!.started_at)
+    const clock = rows[2]!
+    clock.source_ref = 'clock:' + clock.id
+    const activity = (i: number, kind: string, offset = 0) =>
+      store.recordTimeActivity({
+        projectId: 'birch',
+        userEmail: alias,
+        kind,
+        at: at(i) + offset,
+        sessionId: 'private',
+        metaJson: JSON.stringify({ workNotes: ['Private client detail.'] }),
+      })
+    activity(0, 'ws_visible')
+    activity(1, 'git_commit')
+    activity(2, 'git_commit')
+    activity(3, 'ws_input', 1)
+    activity(4, 'ws_input')
+    const local = { projectId, userEmail, kind: 'ws_input', at: at(3) }
+    store.recordTimeActivity({ ...local, sessionId: 'here' })
+    store.recordTimeActivity({ ...local, sessionId: 'later', at: at(3) + 1 })
+    // An alias on the same project can conflict even outside the selected rows.
+    entry(6, 'Checkout', alias)
+    const prepare = vi.spyOn(store.syncHandle().db, 'prepare')
+    review(rows.slice(0, 2))
+    const small = prepare.mock.calls.length
+    prepare.mockClear()
+    const batch = review(rows)
+    expect(prepare.mock.calls).toHaveLength(small)
+    prepare.mockRestore()
+    expect(rows.slice(0, 6).map((row) => batch.get(row.id)?.mixed)).toEqual([
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+    ])
+    expect(batch.get(rows[3]!.id)?.sessions).toEqual(new Set(['here']))
+    expect(JSON.stringify([...batch.values()])).not.toContain('Private client detail')
+    for (const row of rows) expect(batch.get(row.id)).toEqual(review([row]).get(row.id))
+    activity(3, 'ws_input')
+    expect(review(rows).get(rows[3]!.id)?.mixed).toBe(true)
+  })
+
   it('reviews a time-scoped session summary without changing minutes or using private notes', async () => {
     const { store, entry, rules, prefs, read } = sample()
     const row = entry(3)
