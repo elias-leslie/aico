@@ -90,6 +90,9 @@ export function AgreementForm({
       await post(base(data.project_id) + 'agreement', {
         mode: fields.get('mode'),
         first: fields.get('first'),
+        ...(replenishing && {
+          includeWorkspace: fields.has('includeWorkspace'),
+        }),
         includeEarlierWork: fields.has('includeEarlierWork'),
         ...(replenishing && early
           ? { firstWorkDay: fields.get('firstWorkDay') || null }
@@ -214,6 +217,16 @@ export function AgreementForm({
               defaultValue={plan?.firstWorkDay}
             />
             <small>Leave blank to include the full opening month.</small>
+          </label>
+        )}
+        {replenishing && (
+          <label className={css.early}>
+            <input
+              type="checkbox"
+              name="includeWorkspace"
+              defaultChecked={plan?.includeWorkspace}
+            />
+            Show Aico workspace usage as included ($0) on monthly statements
           </label>
         )}
         <button type="submit" className="lantern-btn small">

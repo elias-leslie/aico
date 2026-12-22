@@ -3740,6 +3740,111 @@ describe('Owner monthly billing', () => {
     }
   })
 
+  it('freezes included workspace use by active day and distinct session without billing it', async () => {
+    const now = () => Date.parse('2027-01-18T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    const post = (path: string, body: Record<string, unknown>) =>
+      invoke(router, 'POST', base + path, { body, user: OWNER })
+    const first = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const second = { range_start: '2027-01-12', range_end: '2027-02-11', monthly: true }
+    const terms = {
+      first: first.range_start,
+      mode: 'replenishing',
+      includeEarlierWork: true,
+      firstWorkDay: '2026-12-07',
+      dueDays: 14,
+      openingPaid: 300000,
+      expenseLimit: 40000,
+    }
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingBaseRateCents: 12500,
+        billingClient: 'Client',
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+      })
+      expect((await post('/agreement', terms)).status).toBe(200)
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2026-12-07T16:00:00Z',
+        raw_minutes: 60,
+      })
+      await post('/suggest-work', { from: first.range_start, to: first.range_end })
+      const record = (
+        day: string,
+        sessionId: string | null,
+        kind = 'ws_input',
+        project = projectId,
+      ) =>
+        store.recordTimeActivity({
+          projectId: project,
+          kind,
+          at: Date.parse(day),
+          sessionId,
+          userEmail: 'participant@example.org',
+        })
+      record('2026-12-07T04:59:59Z', 'too-early')
+      record('2026-12-07T05:00:00Z', 'workspace-a')
+      record('2026-12-08T01:00:00Z', 'workspace-a')
+      record('2026-12-08T02:00:00Z', 'workspace-b', 'chat_send')
+      record('2026-12-09T15:00:00Z', 'passive', 'ws_visible')
+      record('2026-12-10T15:00:00Z', 'commit', 'git_commit')
+      record('2026-12-11T15:00:00Z', 'other', 'ws_input', 'aico')
+      record('2026-12-12T15:00:00Z', null)
+      record('2027-01-12T04:59:59Z', 'workspace-a')
+      record('2027-01-12T05:00:00Z', 'workspace-c')
+      record('2027-01-19T05:00:00Z', 'future')
+      const original = (await post('/invoices/preview', first)).body
+      expect(JSON.stringify(original)).not.toContain('includedWorkspace')
+      expect((await post('/agreement', { ...terms, includeWorkspace: 'true' })).status).toBe(422)
+      expect((await post('/agreement', { ...terms, includeWorkspace: true })).status).toBe(200)
+      const draft = (await post('/invoices/preview', first)).body
+      const includedWorkspace =
+        '2 project sessions on 2 days. The team can test and share changes before they go live.'
+      expect(draft).toMatchObject({
+        invoice: {
+          total_minutes: 60,
+          total_cents: 0,
+          presentation: { cycle: { includedWorkspace } },
+        },
+      })
+      expect(JSON.stringify(draft.invoice)).not.toMatch(
+        /workspace-a|participant@|workspaceEvidence/,
+      )
+      expect(draft.revision).not.toBe(original.revision)
+      expect((await post('/invoices', { ...first, revision: draft.revision })).status).toBe(200)
+      expect(JSON.parse(store.listInvoices(projectId)[0].meta_json!).workspaceEvidence).toEqual({
+        '2026-12-07': ['workspace-a', 'workspace-b'],
+        '2027-01-11': ['workspace-a'],
+      })
+      expect(JSON.stringify((await post('/invoices/preview', second)).body)).toContain(
+        '1 project session on 1 day.',
+      )
+      expect((await post('/agreement', { ...terms, includeWorkspace: false })).status).toBe(200)
+      expect(JSON.stringify((await post('/invoices/preview', second)).body)).not.toContain(
+        'includedWorkspace',
+      )
+      const saved = (await invoke(router, 'GET', base + '/invoices', { user: OWNER })).body
+      expect(saved).toMatchObject({
+        invoices: [{ presentation: { cycle: { includedWorkspace } } }],
+      })
+      expect(JSON.stringify(saved)).not.toContain('workspace-a')
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps unissued and closed prepaid usage in sync without rebilling the block or subscriptions', async () => {
     const now = () => Date.parse('2027-01-18T16:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'test', now })

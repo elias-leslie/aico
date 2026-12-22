@@ -17,6 +17,7 @@ import {
   datedRows,
   ExpenseCredits,
   hours,
+  IncludedWorkspace,
   PrepaidLedger,
 } from './PrepaidLedger'
 
@@ -490,6 +491,7 @@ export function PrepaidOverview(props: Overview) {
           </dl>
           <p>{money(cycle.expenseLimit)} expense limit per statement.</p>
         </details>
+        <IncludedWorkspace invoice={invoice} />
         <p>
           {issued ? 'Statement issued' : `Next statement ${date(cycle.next)}`}
         </p>

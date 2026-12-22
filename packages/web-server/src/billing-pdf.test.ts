@@ -285,6 +285,28 @@ it('lists full-period outcomes and payments once, keeping the gift and expense c
   }
 })
 
+it('shows included workspace use only on the statement, independently of payments and gifts', async () => {
+  const base = statement()
+  const includedWorkspace =
+    '29 project sessions on 11 days. The team can test and share changes before they go live.'
+  const invoice = {
+    ...base,
+    presentation: {
+      ...base.presentation,
+      cycle: { ...base.presentation.cycle, includedWorkspace },
+    },
+  }
+  for (const kind of ['draft', 'invoice'] as const) {
+    const doc = await render(invoice, kind)
+    expect(doc.text).toContain('Aico managed workspace · Included $0.00 ' + includedWorkspace)
+    expect(doc.text.match(/Aico managed workspace/g)).toHaveLength(1)
+    expect(doc.text.match(/\$0\.00/g)).toHaveLength(3)
+    expect(doc.text).toContain('Holiday gift · 2h.')
+    expect(doc.text).toContain('Carrying forward 19h 15m')
+  }
+  expect((await render(invoice, 'progress')).pdf).toEqual((await render(base, 'progress')).pdf)
+})
+
 it('keeps the projected total together with its charges after a longer work summary', async () => {
   const base = statement()
   const outcomes = base.presentation.outcomes.map((row) => ({

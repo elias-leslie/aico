@@ -14,6 +14,7 @@ import {
   datedRows,
   ExpenseCredits,
   hours,
+  IncludedWorkspace,
   PrepaidLedger,
 } from './PrepaidLedger'
 
@@ -523,6 +524,7 @@ export function InvoiceView({
             </tbody>
           </table>
         )}
+        <IncludedWorkspace invoice={invoice} />
         <Allowance invoice={invoice} />
         <Charges invoice={invoice} currency={currency} />
         {cycle && (

@@ -366,6 +366,8 @@ export interface InvoicePresentation {
   readonly narrative?: { progress: string[]; invoice: string[]; highlight?: string }
   readonly cycle?: {
     readonly mode?: 'monthly' | 'replenishing'
+    /** Frozen statement copy for managed access provided at no charge. */
+    readonly includedWorkspace?: string
     readonly refresh?: { cents: number; minutes: number }
     readonly payments?: readonly {
       date: string

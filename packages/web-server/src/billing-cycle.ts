@@ -45,6 +45,7 @@ export function ownerLocalTime(value: unknown): number {
 
 export interface Agreement {
   mode?: 'monthly' | 'replenishing'
+  includeWorkspace?: boolean
   first: string
   includeEarlierWork?: boolean
   firstWorkDay?: string

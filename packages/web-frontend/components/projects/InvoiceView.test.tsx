@@ -188,6 +188,7 @@ describe('InvoiceView', () => {
       ],
       expensePayments: [{ date: '2026-12-03', cents: 39901 }],
       expenseCreditBefore: 100,
+      includedWorkspace: '29 project sessions on 11 days.',
     }
     render(
       <InvoiceView
@@ -240,6 +241,9 @@ describe('InvoiceView', () => {
       />,
     )
     const doc = clientDocument()
+    expect(doc).toHaveTextContent(
+      /Aico managed workspace · Included.*29 project sessions on 11 days\..*\$0\.00/,
+    )
     expect(doc).toHaveTextContent(/Bookings.*Simplified checkout.*9h 30m/)
     expect(doc).not.toHaveTextContent(
       /Refresh only|Progress only|Prior narrative|Additional labor|Retainer due|Booking calendar/,

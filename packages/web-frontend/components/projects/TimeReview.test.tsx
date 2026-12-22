@@ -627,14 +627,19 @@ describe('Reviewing project time', () => {
     fireEvent.click(screen.getByText('Agreement and payment terms'))
     const mode = screen.getByLabelText('Retainer type')
     expect(mode).toHaveValue('monthly')
+    expect(screen.queryByLabelText(/Show Aico workspace usage/)).toBeNull()
     fireEvent.change(mode, { target: { value: 'replenishing' } })
     expect(screen.getByText(/never renews the retainer/)).toBeVisible()
+    const included = screen.getByLabelText(/Show Aico workspace usage/)
+    expect(included).not.toBeChecked()
+    fireEvent.click(included)
     expect(writes).not.toHaveBeenCalled()
     fireEvent.click(button('Save agreement'))
     expect(writes).toHaveBeenCalledWith(
       '/api/time/projects/orchard/agreement',
       expect.objectContaining({
         mode: 'replenishing',
+        includeWorkspace: true,
         openingPaid: 300000,
         first: '2027-12-12',
       }),

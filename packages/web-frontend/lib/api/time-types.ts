@@ -228,6 +228,7 @@ export interface BillingCycle {
   plan: {
     mode?: RetainerMode
     first: string
+    includeWorkspace?: boolean
     includeEarlierWork?: boolean
     firstWorkDay?: string
     openingPaid: number
@@ -461,6 +462,7 @@ export interface InvoiceSnapshot {
     update?: { since?: string; minutes: number; work: WorkOutcome[] }
     cycle?: {
       refresh?: RefreshOffer
+      includedWorkspace?: string
       payments?: {
         date: string
         cents: number

@@ -21,6 +21,32 @@ type SentUpdate = Partial<RequestRecord> & {
 }
 type Section = { title: string; description: string; recent: string; sources: number[] }
 
+// A session can span several days or have several contributors. Count it
+// once per period. Only the summary belongs in the client presentation.
+export function workspaceUsage(
+  store: Pick<WebStore, 'listTimeActivity'>,
+  projectId: string,
+  fromMs: number,
+  toMs: number,
+) {
+  const sessions = new Set<string>()
+  const days = new Map<string, Set<string>>()
+  for (const { kind, session_id, at } of store.listTimeActivity({ projectId, fromMs, toMs })) {
+    if (!session_id || (kind !== 'ws_input' && kind !== 'chat_send')) continue
+    sessions.add(session_id)
+    const day = ownerDay(at)
+    if (!days.has(day)) days.set(day, new Set())
+    days.get(day)!.add(session_id)
+  }
+  const usage = sessions.size
+    ? `${sessions.size} project session${sessions.size === 1 ? '' : 's'} on ${days.size} day${days.size === 1 ? '' : 's'}. `
+    : ''
+  return {
+    summary: usage + 'The team can test and share changes before they go live.',
+    evidence: Object.fromEntries([...days].map(([day, ids]) => [day, [...ids]])),
+  }
+}
+
 function lastUpdate(store: WebStore, project: string, start: number, end: number) {
   return store
     .listOwnerBilling('sent:' + project + ':refresh')

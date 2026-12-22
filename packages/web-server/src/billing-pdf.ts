@@ -351,6 +351,16 @@ export async function billingPdf(
       printParagraph(line, teal)
     }
 
+    if (cycle.includedWorkspace) {
+      const usage = layout(cycle.includedWorkspace, 10.5)
+      room(22 + usage.step * usage.lines.length)
+      y -= 6
+      draw('Aico managed workspace  ·  Included', left, 10.5, bold, teal)
+      draw(money(0), right, 11, bold, teal, true)
+      y -= 15
+      printParagraph(usage)
+    }
+
     function section(heading: string) {
       room(68)
       y -= 8

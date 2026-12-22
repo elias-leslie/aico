@@ -91,7 +91,7 @@ import {
 import { reviewNarrative, savedNarrative } from './billing-narrative'
 import { billingPdf, money } from './billing-pdf'
 import { type Adjustment, invoiceTime, resolveTime } from './billing-reconciliation'
-import { prepaidWorkSummary, reviewPrepaidSummary } from './billing-summary'
+import { prepaidWorkSummary, reviewPrepaidSummary, workspaceUsage } from './billing-summary'
 import {
   type CollabStateSync,
   personIdForEmail,
@@ -2441,6 +2441,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           : body.includeEarlierWork
       if (typeof includeEarlierWork !== 'boolean')
         throw new HttpError(422, 'Check the first retainer setting.')
+      const includeWorkspace =
+        body.includeWorkspace === undefined ? prior?.includeWorkspace : body.includeWorkspace
+      if (includeWorkspace !== undefined && typeof includeWorkspace !== 'boolean')
+        throw new HttpError(422, 'Check the included workspace setting.')
       const firstWorkDay =
         mode === 'replenishing' && includeEarlierWork
           ? body.firstWorkDay === undefined
@@ -2505,6 +2509,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         ...(mode === 'replenishing'
           ? {
               mode: 'replenishing' as const,
+              ...(includeWorkspace && { includeWorkspace: true }),
               firstWorkDay,
               openingMinutes:
                 prior?.openingPaid === openingPaid && prior?.openingMinutes !== undefined
@@ -4462,6 +4467,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         checked && replenishing
           ? prepaidWorkSummary(deps.store, project.id, cycle, eligible, checked, rules)
           : undefined
+      const workspace =
+        replenishing && plan?.includeWorkspace
+          ? workspaceUsage(deps.store, project.id, cycle.fromMs, Math.min(cycle.toMs, now()))
+          : undefined
       const narrative = grouped
         ? grouped.narrative
         : checked && cycle
@@ -4556,6 +4565,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
                   ...(replenishing
                     ? {
                         mode: cycle.mode,
+                        ...(workspace && { includedWorkspace: workspace.summary }),
                         payments: (prepaid?.receipts ?? [])
                           .map(({ paidAt, cents, minutes, opening }) => {
                             return {
@@ -4728,7 +4738,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (!preview && body.revision !== undefined && body.revision !== revision)
         throw new HttpError(409, 'The invoice changed. Check the updated preview before issuing.')
       return {
-        result: { ...result, revision, ...review },
+        result: { ...result, revision, ...review, workspaceEvidence: workspace?.evidence },
         hubPrefix,
         year,
         seq,
@@ -5752,6 +5762,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
               ? JSON.stringify({
                   ...JSON.parse(meta_json),
                   workBreakdown: result.workReview.breakdown,
+                  workspaceEvidence: result.workspaceEvidence,
                 })
               : meta_json,
             subtotalCents: invoice.subtotal_cents,

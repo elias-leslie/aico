@@ -21,6 +21,22 @@ export function datedRows<T extends { date: string }>(rows: readonly T[]) {
   })
 }
 
+export function IncludedWorkspace({ invoice }: { invoice: InvoiceSnapshot }) {
+  const usage = invoice.presentation?.cycle?.includedWorkspace
+  if (!usage) return null
+  return (
+    <dl className={css.ledger} aria-label="Included services">
+      <div className={css.allowance}>
+        <dt>
+          <strong>Aico managed workspace · Included</strong>
+          <span className={css.description}>{usage}</span>
+        </dt>
+        <dd>{formatMoney(0, invoice.currency)}</dd>
+      </div>
+    </dl>
+  )
+}
+
 export function PrepaidLedger({ invoice }: { invoice: InvoiceSnapshot }) {
   const plan = invoice.retainer_summary
   const payments = invoice.presentation?.cycle?.payments
