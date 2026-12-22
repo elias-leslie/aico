@@ -6,7 +6,12 @@
 // `since` is the last time it answered (or, if it never did on this load,
 // when the first try failed): "Can't reach Aico since 4:23 PM".
 
-import type { QueryCache, QueryClient, QueryKey } from '@tanstack/react-query'
+import {
+  onlineManager,
+  type QueryCache,
+  type QueryClient,
+  type QueryKey,
+} from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
 import { ApiError } from '../api-fetch'
 
@@ -89,9 +94,18 @@ export function watchServerReach(client: QueryClient): () => void {
     if (event.type !== 'updated') return
     if (!isWatched(event.query)) return
     const action = event.action
-    if (action.type === 'success' && !action.manual)
+    if (action.type === 'success' && !action.manual) {
       markAnswered(event.query.state.dataUpdatedAt)
-    else if (
+      // The PWA can miss the browser's online event and leave the rest of
+      // the page paused. Resume normally only when the browser and hub agree.
+      // A loopback server can answer even when the internet is down.
+      if (
+        !onlineManager.isOnline() &&
+        client.getDefaultOptions().queries?.networkMode === 'online' &&
+        navigator.onLine === true
+      )
+        onlineManager.setOnline(true)
+    } else if (
       (action.type === 'failed' && action.failureCount >= FAILED_TRIES) ||
       action.type === 'error'
     ) {

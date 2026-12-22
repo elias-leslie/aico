@@ -9,6 +9,7 @@ import {
   resetServerReachForTest,
   watchServerReach,
 } from '@/lib/frame/server-reach'
+import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useStatus } from '@/lib/hooks/use-status'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { OfflineStrip } from './OfflineStrip'
@@ -33,6 +34,7 @@ function WindowWithSessions() {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   onlineManager.setOnline(true)
   resetServerReachForTest()
 })
@@ -59,6 +61,7 @@ it.each(['normal recovery', 'offline signal', 'stalled first read'])(
     try {
       const retry = await screen.findByRole('button', { name: 'Retry' })
       if (reason === 'offline signal') {
+        vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
         act(() => onlineManager.setOnline(false))
       } else if (reason === 'stalled first read') {
         network.mockImplementationOnce(() => new Promise<Response>(() => {}))
@@ -88,6 +91,72 @@ it.each(['normal recovery', 'offline signal', 'stalled first read'])(
   },
 )
 
+function ProjectsWindow() {
+  const projects = useProjectOverview()
+  return (
+    <>
+      <WindowWithSessions />
+      <span>Projects {projects.data?.length}</span>
+    </>
+  )
+}
+
+it('resumes paused projects and a queued edit once after a missed online event and a real hub reply', async () => {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { networkMode: 'online', retry: false, staleTime: 30000 },
+      mutations: { networkMode: 'online' },
+    },
+  })
+  const stop = watchServerReach(client)
+  onlineManager.setOnline(false)
+  const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+  let available = false
+  const network = vi.fn<typeof fetch>(async (url) => {
+    if (!available) throw new TypeError('Failed to fetch')
+    return Response.json(
+      url === '/api/projects/overview' ? [{ id: 'site' }] : { items: [] },
+    )
+  })
+  vi.stubGlobal('fetch', network)
+  const page = render(
+    <QueryClientProvider client={client}>
+      <ProjectsWindow />
+    </QueryClientProvider>,
+  )
+  try {
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    const save = vi.fn(async () => true)
+    const edit = client.getMutationCache().build(client, { mutationFn: save })
+    await act(async () => {
+      void edit.execute(undefined)
+    })
+    expect(edit.state.isPaused).toBe(true)
+    online.mockReturnValue(true)
+    await act(async () => {
+      client.setQueryData(['status'], { machine: 'cached' })
+      fireEvent.click(retry)
+    })
+    expect(onlineManager.isOnline()).toBe(false)
+    expect(save).not.toHaveBeenCalled()
+    expect(screen.getByTestId('offline-strip')).toBeInTheDocument()
+    available = true
+    await act(async () => {
+      fireEvent.click(retry)
+    })
+    expect(screen.queryByTestId('offline-strip')).toBeNull()
+    await screen.findByText('Projects 1')
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(
+      network.mock.calls.filter(([url]) => url === '/api/projects/overview'),
+    ).toHaveLength(1)
+  } finally {
+    page.unmount()
+    stop()
+    client.clear()
+  }
+})
+
 function StatusWindow() {
   const { view } = useStatus()
   return (
@@ -116,6 +185,7 @@ it('Retry retains the last status through another failure and can replace a hung
   try {
     const retry = await screen.findByRole('button', { name: 'Retry' })
     expect(screen.getByText('cached')).toBeInTheDocument()
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
     act(() => onlineManager.setOnline(false))
     network.mockImplementationOnce(() => new Promise<Response>(() => {}))
     await act(async () => {
