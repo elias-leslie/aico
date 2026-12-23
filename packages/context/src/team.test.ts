@@ -222,7 +222,7 @@ it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (versi
   syncTeam(db, previous, 'apply', at)
 
   expect(syncTeam(db, baseline, 'apply', later)).toMatchObject({
-    installedVersion: 4,
+    installedVersion: baseline.version,
     applied: [`memory:${memory.id}`],
     preserved: [],
   })
@@ -245,6 +245,26 @@ it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (versi
     'approved project and release',
   )
   expect(() => syncTeam(db, previous, 'apply', later)).toThrow('newer release')
+})
+
+it('upgrades v4 with Review backup guidance for future Codex and Claude sessions', () => {
+  const db = fresh()
+  const previous = structuredClone(baseline)
+  previous.version = 4
+  const memory = previous.memories.find((row) => row.content.includes('delivery backup'))
+  if (!memory) throw new Error('Missing Review guidance.')
+  memory.content = 'Back up existing data before migrations.'
+  syncTeam(db, previous, 'apply', at)
+  expect(syncTeam(db, baseline, 'apply', later)).toMatchObject({
+    installedVersion: baseline.version,
+    applied: [`memory:${memory.id}`],
+    preserved: [],
+  })
+  for (const tool of ['codex', 'claude-code'] as const) {
+    const text = deliver(db, { tool, project }).text
+    expect(text).toContain('delivery backup --target review --status')
+    expect(text).toContain('Queued and running are not proof')
+  }
 })
 
 it('upgrades unchanged rows only, retains usage and rolls back using native revisions', () => {
