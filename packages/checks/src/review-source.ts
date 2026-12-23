@@ -275,23 +275,30 @@ export async function planReviewSync(
   const changed = new Set<string>()
   const expected: (Entry & { path: string })[] = []
   const excluded = new Set<string>()
+  const alreadyShared = new Set<string>()
   for (const path of paths(before, current, baseline, actual, original)) {
     const old = before.get(path)
     const next = current.get(path)
     const existing = actual.get(path)
     if (existing && !regular(existing)) return blocked
     if (local.has(path)) {
-      if (old && !same(old, next)) excluded.add(old.hash)
+      if (old) excluded.add(old.hash)
+      if (next) excluded.add(next.hash)
       continue
     }
     if (retained.has(path) || !canEdit(path)) {
       const pinned = retained.has(path) ? original.get(path) : baseline.get(path)
       if (!same(existing, pinned)) return blocked
       if (pinned && (!same(old, pinned) || !same(next, pinned))) return blocked
-      if (old && !pinned && !same(old, next)) excluded.add(old.hash)
+      if (pinned) alreadyShared.add(pinned.hash)
+      else {
+        if (old) excluded.add(old.hash)
+        if (next) excluded.add(next.hash)
+      }
       continue
     }
     if (!same(existing, old)) return diverged
+    if (old) alreadyShared.add(old.hash)
     if (same(old, next)) continue
     if (next && (!regular(next) || (next.mode === '100755' && old?.mode !== '100755')))
       return blocked
@@ -299,8 +306,9 @@ export async function planReviewSync(
     if (next) expected.push({ path, ...next })
   }
   if (!changed.size) return { state: 'current', revision }
-  // An excluded blob must not cross the boundary via a rename.
-  if (expected.some(({ hash }) => excluded.has(hash))) return blocked
+  // Detect direct copies as well as renames, including changes made in
+  // the same revision. Previously shared contents are already visible.
+  if (expected.some(({ hash }) => excluded.has(hash) && !alreadyShared.has(hash))) return blocked
   const files = [...changed].sort()
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
   const spec = [from, upstream, '--', ...files.map((path) => `:(literal)${path}`)]

@@ -110,6 +110,28 @@ function fixture() {
   return { repo, shared, restricted, clean, home, recheck, mark, put }
 }
 
+it('fast-forwards the full Review copy across an empty commit', async () => {
+  const { shared, repo, clean } = fixture()
+  repo('switch', '-qc', 'empty')
+  repo('commit', '--allow-empty', '-qm', 'No tree changes')
+  const upstream = repo('rev-parse', 'HEAD')
+  repo('switch', '-q', 'preview/review')
+  repo('update-ref', 'refs/remotes/origin/preview/review', shared.revision)
+  expect(await fastForwardReview({ ...shared, upstream, paths: [] })).toBe('updated')
+  expect(repo('rev-parse', 'refs/remotes/origin/preview/review')).toBe(upstream)
+  expect(repo('rev-parse', 'HEAD')).toBe(upstream)
+  clean()
+})
+
+it('never transfers full source to a busy checkout', async () => {
+  const { shared, mark, clean } = fixture()
+  mark('working')
+  const receive = vi.fn()
+  expect(await fastForwardReview({ ...shared, receive })).toBe('busy')
+  expect(receive).not.toHaveBeenCalled()
+  clean()
+})
+
 it('checks and installs an exact filtered commit without pushing', async () => {
   const { repo, restricted, home, clean, recheck } = fixture()
   expect(await applyReviewSync(restricted)).toBe('updated')

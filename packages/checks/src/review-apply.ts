@@ -9,6 +9,7 @@ type Guest = {
   paths: string[]
   run(args: string[], input?: string): Promise<string>
   recheck(): Promise<void>
+  receive?(): Promise<void>
 }
 type Restricted = Guest & {
   patch: string
@@ -36,12 +37,16 @@ if "$st" lease --guard commit >/dev/null; then :; else
   [[ $? == 1 ]] && stop busy
   exit 1
 fi
-foreign=$("$st" lease --foreign "$@")
+if (( $# )); then foreign=$("$st" lease --foreign "$@")
+else foreign=$("$st" lease --foreign .)
+fi
 [[ $foreign == '{}' ]] || stop busy
 root=$(git rev-parse --show-toplevel)
 [[ $root == "$PWD" ]] || stop diverged
-ignored=$(git --literal-pathspecs ls-files --others --ignored --exclude-standard -- "$@")
-[[ -z $ignored ]] || stop busy
+if (( $# )); then
+  ignored=$(git --literal-pathspecs ls-files --others --ignored --exclude-standard -- "$@")
+  [[ -z $ignored ]] || stop busy
+fi
 for marker in index.lock MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-apply rebase-merge BISECT_LOG sequencer; do
   path=$(git rev-parse --git-path "$marker")
   [[ ! -e $path ]] || stop busy
@@ -92,6 +97,12 @@ trap '"$st" lease --release "$hold" >/dev/null' EXIT
   String.raw`
 git merge --ff-only --no-overwrite-ignore --no-autostash --no-edit -q "$target"
 [[ $(git rev-parse HEAD) == "$target" ]]
+# The owner's credential-free mirror imports verified objects without a fetch.
+# Advance only the old matching tracking ref and never rewind another fetch.
+tracking=refs/remotes/origin/preview/review
+if [[ $(git rev-parse --verify -q "$tracking") == "$base" ]]; then
+  git update-ref "$tracking" "$target" "$base"
+fi
 echo updated
 `
 
@@ -104,7 +115,7 @@ async function apply(options: Guest | Restricted): Promise<Outcome> {
     normalize(checkout) !== checkout ||
     !oid.test(revision) ||
     !oid.test(upstream) ||
-    !paths.length ||
+    (!paths.length && 'patch' in options) ||
     paths.some(
       (path) =>
         !path ||
@@ -155,7 +166,7 @@ async function apply(options: Guest | Restricted): Promise<Outcome> {
       await exec(prepare, upstream, [hash.digest('hex'), ...paths], options.patch)
     ).trim()
     if (!oid.test(candidate)) throw new Error('Missing verified Review commit.')
-  }
+  } else await options.receive?.()
   await exec(
     'git merge-base --is-ancestor "$base" "$target" && "$st" check --acceptance --sha "$target"',
     candidate,

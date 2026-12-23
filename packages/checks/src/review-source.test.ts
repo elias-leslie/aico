@@ -217,25 +217,35 @@ it('refuses a matching but unrelated sync even when the asserted source exists l
   expect((await plan(upstream)).state).toBe('diverged')
 })
 
-it.each(['protected build', 'retained', 'symlink', 'private move', 'private descendant'])(
-  'does not generate a patch for unsafe deltas: %s',
-  async (kind) => {
-    const { source, guest, plan, sourcePath, publicFile, privateFile, put, commit } = fixture()
-    if (kind === 'protected build') put(sourcePath, 'web/package.json', '{"changed":true}')
-    if (kind === 'retained') put(sourcePath, 'web/tests/preview.test.mjs', 'changed')
-    if (kind === 'symlink') symlinkSync('/private/file', join(sourcePath, 'web/preview/link.ts'))
-    if (kind === 'private move') source(['mv', privateFile, 'web/preview/moved.ts'])
-    if (kind === 'private descendant') {
-      rmSync(join(sourcePath, publicFile))
-      put(sourcePath, `${publicFile}/.excluded`, 'excluded private file')
-    }
-    const upstream = commit(source)
-    expect(await plan(upstream)).toEqual({
-      state: 'protected',
-      revision: guest(['rev-parse', 'HEAD']).trim(),
-    })
-  },
-)
+it.each([
+  'protected build',
+  'retained',
+  'symlink',
+  'private move',
+  'private copy',
+  'new private copy',
+  'private descendant',
+])('does not generate a patch for unsafe deltas: %s', async (kind) => {
+  const { source, guest, plan, sourcePath, publicFile, privateFile, put, commit } = fixture()
+  if (kind === 'protected build') put(sourcePath, 'web/package.json', '{"changed":true}')
+  if (kind === 'retained') put(sourcePath, 'web/tests/preview.test.mjs', 'changed')
+  if (kind === 'symlink') symlinkSync('/private/file', join(sourcePath, 'web/preview/link.ts'))
+  if (kind === 'private move') source(['mv', privateFile, 'web/preview/moved.ts'])
+  if (kind === 'private copy') put(sourcePath, 'web/preview/copy.ts', 'retained private code')
+  if (kind === 'new private copy') {
+    put(sourcePath, privateFile, 'new private content')
+    put(sourcePath, 'web/preview/copy.ts', 'new private content')
+  }
+  if (kind === 'private descendant') {
+    rmSync(join(sourcePath, publicFile))
+    put(sourcePath, `${publicFile}/.excluded`, 'excluded private file')
+  }
+  const upstream = commit(source)
+  expect(await plan(upstream)).toEqual({
+    state: 'protected',
+    revision: guest(['rev-parse', 'HEAD']).trim(),
+  })
+})
 
 it('fast-forwards the exact public projection repeatedly and retains private files', async () => {
   const {

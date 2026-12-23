@@ -50,9 +50,12 @@ function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
   f.read.mockResolvedValue(f.tip)
   f.tip.mockResolvedValue(upstream)
   f.plan.mockResolvedValue({ state: 'ready', paths: ['web/a'], patch: 'public', revision: base })
-  f.git.mockReturnValue('web/a\0')
+  f.git.mockReturnValue('web/[slug]/route.ts\0private/secret-path\0')
   f.pack.mockReturnValue(Buffer.from('pack'))
-  f.ff.mockResolvedValue('updated')
+  f.ff.mockImplementation(async ({ receive }) => {
+    await receive()
+    return 'updated'
+  })
   f.apply.mockImplementation(async ({ recheck }) => {
     await recheck()
     return 'updated'
@@ -131,6 +134,9 @@ it.each(['editor', 'owner'] as const)(
     expect((await run()).results[0].state).toBe('updated')
     const owner = kind === 'owner'
     expect(f.pack).toHaveBeenCalledTimes(owner ? 1 : 0)
+    const claim = f.work.mock.calls.find(([, args]) => args[0] === 'start')?.[1]
+    expect(claim.slice(-2)).toEqual(['--path', '.'])
+    expect(JSON.stringify(claim)).not.toContain('secret-path')
     expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(!owner)
     expect(
       remote.mock.calls.some(

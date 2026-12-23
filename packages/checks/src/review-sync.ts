@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, normalize } from 'node:path'
+import { isAbsolute, join, normalize } from 'node:path'
 import { parseArgs } from 'node:util'
-import { validWorkPath } from '@aico/shared/team-work'
 import { reviewReader } from './deploy'
 import { DeploymentError, type ReviewSourceRepo, withReviewRepo } from './deploy-source'
 import { deliveryPolicy } from './review'
@@ -143,7 +142,6 @@ type WorkResult = { id?: string; confirmed?: boolean; clear?: boolean; overlaps?
 async function coordinate(
   project: string,
   env: NodeJS.ProcessEnv,
-  paths: string[],
   use: (ensure: () => Promise<void>) => Promise<State>,
 ): Promise<State> {
   const work = async (args: string[]) => {
@@ -153,8 +151,9 @@ async function coordinate(
     })
     return { code, result }
   }
-  const folders = new Set(paths.map((path) => (validWorkPath(path) ? path : dirname(path))))
-  const args = ['--branch', branch, ...[...folders].flatMap((p) => ['--path', p])]
+  // This is a whole-branch fast-forward. Never put private filenames or
+  // route patterns (e.g. [slug]) into shared Team records.
+  const args = ['--branch', branch, '--path', '.']
   if ((await work(['list'])).code) throw new Error('Team work unavailable.')
   if (!(await work(['check', ...args])).result.clear) return 'busy'
   const { result, code } = await work([
@@ -268,7 +267,7 @@ export async function reviewSync(
             : await fullPlan(project, expectedActor, executor.source, run, repo, upstream)
           if (plan.state !== 'ready' || values['dry-run']) return plan.state
           step = 'coordinate'
-          return coordinate(project, env, plan.paths, async (ensure) => {
+          return coordinate(project, env, async (ensure) => {
             const recheck = async () => {
               checkPolicy()
               const latest = await authorize(origin, project, peer)
@@ -292,17 +291,25 @@ export async function reviewSync(
               })
             }
             if ('checkout' in plan && !projection) {
-              await recheck()
-              await receiveSource(
+              return fastForwardReview({
+                ...plan,
+                project,
                 run,
-                plan.checkout,
                 upstream,
-                plan.revision,
-                repo,
-                !!grant.ownerGuest,
-              )
-              step = 'verify'
-              return fastForwardReview({ ...plan, project, run, upstream, recheck })
+                recheck,
+                receive: async () => {
+                  await recheck()
+                  await receiveSource(
+                    run,
+                    plan.checkout,
+                    upstream,
+                    plan.revision,
+                    repo,
+                    !!grant.ownerGuest,
+                  )
+                  step = 'verify'
+                },
+              })
             }
             throw new Error('Review route mismatch.')
           })
