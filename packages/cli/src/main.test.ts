@@ -827,8 +827,9 @@ describe('root command contracts', () => {
     expect(await outside.go(['team', 'read'])).toBe(0)
     expect(outside.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('alpha')
   })
-  it('forwards the current widget for threads, work, references, requests and every Plan action', async () => {
+  it('forwards the current widget for Review sync, Team work and every Plan action', async () => {
     for (const args of [
+      ['delivery', 'sync', '--target', 'review'],
       ['team', 'work', 'list'],
       ['team', 'work', 'check', '--branch', 'main'],
       ['team', 'thread', 'reply'],

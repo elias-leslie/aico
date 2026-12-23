@@ -900,6 +900,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (verb === 'status')
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
     if (
+      (verb === 'delivery' && rest[0] === 'sync') ||
       (verb === 'team' &&
         (['reply', 'post', 'thread', 'reference', 'request', 'work'].includes(rest[0]) ||
           (rest[0] === 'read' && rest.includes('--agent')))) ||
