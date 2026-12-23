@@ -408,9 +408,15 @@ export async function withReviewRepo<T>(
       ownerPack(previous) {
         if (!/^[0-9a-f]{40}$/.test(previous)) throw new DeploymentError('Invalid starting commit.')
         run('merge-base', '--is-ancestor', previous, upstream)
+        // An owner VM may have just one snapshot. Normal ^previous also
+        // excludes its ancestors, which leaves a merge's other parent
+        // missing from a shallow mirror. Advertise just the known base
+        // to this pack process. Never change either repository's history.
+        const boundary = join(bare, 'owner-boundary')
+        writeFileSync(boundary, `${previous}\n`)
         const pack = spawnSync('git', ['pack-objects', '--stdout', '--revs'], {
           cwd: bare,
-          env,
+          env: { ...env, GIT_SHALLOW_FILE: boundary },
           input: `${upstream}\n^${previous}\n`,
           maxBuffer: 256 * 1024 * 1024,
         })

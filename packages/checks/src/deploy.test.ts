@@ -849,6 +849,62 @@ it('does not report an unsent change or an access denial if Review advances afte
   expect(pushed).toBe(true)
 })
 
+it('supplies the other parent of a merge to an owner with only the Review snapshot', async () => {
+  const { root, executor } = fixture()
+  const { git, sha } = checkout(root, 'preview/review')
+  const make = (...parents: string[]) =>
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      'commit-tree',
+      `${sha}^{tree}`,
+      ...parents.flatMap((p) => ['-p', p]),
+      '-m',
+      'fixture',
+    )
+  const previous = make(sha)
+  const other = make(sha, previous)
+  const tip = make(other, previous)
+  git('update-ref', 'refs/heads/preview/review', previous)
+  const guest = join(root, 'shallow')
+  git(
+    '-c',
+    'protocol.file.allow=always',
+    'clone',
+    '-q',
+    '--bare',
+    '--depth=1',
+    `file://${root}`,
+    guest,
+  )
+  expect(git('--git-dir', guest, 'rev-list', '--count', 'HEAD')).toBe('1')
+  const local = vcs.git
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    if (args[0] === 'ls-remote') return `${tip}\trefs/heads/preview/review\n`
+    if (args[0] === 'fetch') return ''
+    if (args[0] === 'config' && args[1] === '--get') return 'fixture'
+    if (args.includes('FETCH_HEAD')) return tip
+    return local(cwd, args, input, env)
+  })
+  await withReviewRepo(
+    root,
+    policy.source,
+    executor.githubTokenFile,
+    tip,
+    true,
+    vi.fn(),
+    async (repo) => {
+      const pack = repo.ownerPack?.(previous)
+      expect(pack).toBeDefined()
+      local(guest, ['index-pack', '--strict', '--stdin'], pack)
+      expect(local(guest, ['rev-parse', `${tip}^1^1`]).trim()).toBe(sha)
+      expect(local(guest, ['rev-parse', 'HEAD']).trim()).toBe(previous)
+    },
+  )
+})
+
 it('pins Nate’s native workflow, refuses divergence and uses only its scanned source push', async () => {
   const { root, ctx, executor, out, err } = fixture()
   ctx.actor = 'nate'
