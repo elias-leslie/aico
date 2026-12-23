@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import config from '../data/deploy.json' with { type: 'json' }
-import { DeploymentError, type ReviewSourceRepo } from './deploy-source'
+import { DeploymentError, type ReviewSourceRepo, ReviewTipChanged } from './deploy-source'
 
 export type { ReviewSourceRepo } from './deploy-source'
 
@@ -41,7 +41,7 @@ function invalid() {
 }
 
 function stale() {
-  return new DeploymentError(
+  return new ReviewTipChanged(
     'The guest and current Review tip have different shared files. Refresh the guest checkout before publishing.',
   )
 }
@@ -182,8 +182,8 @@ export async function publishReviewSource(options: ReviewSource) {
     remote('rev-parse', '--verify', guestBase + '^{commit}'),
     listGuest(guestBase),
   ])
+  if (guestTip.toString('ascii').trim() !== revision) throw stale()
   if (
-    guestTip.toString('ascii').trim() !== revision ||
     toplevel.toString('utf8').trimEnd() !== checkout ||
     baseIdentity.toString('ascii').trim() !== guestBase
   )
@@ -216,21 +216,47 @@ export async function publishReviewSource(options: ReviewSource) {
         throw stale()
     }
 
-    for (const path of paths(current, before, after)) {
+    const canEdit = (path: string) =>
+      (policy.files.includes(path) ||
+        policy.directories.some((folder) => path.startsWith(`${folder}/`))) &&
+      path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
+      assetExtension.test(path) &&
+      (!original.has(path) || baseline.has(path))
+
+    // A sync need not produce a hub commit. Prove one complete shared snapshot
+    // on this guest's own line of work before diffing later edits against it.
+    const matches = (snapshot: Manifest) => {
+      for (const path of paths(current, snapshot)) {
+        if (local.has(path) || retained.has(path)) continue
+        if ((baseline.has(path) || canEdit(path)) && !same(snapshot.get(path), current.get(path)))
+          return false
+      }
+      return true
+    }
+    if (!matches(before) && !matches(after)) {
+      const history = await remote(
+        'rev-list',
+        '--first-parent',
+        '--ancestry-path',
+        `${previous}..${revision}`,
+      )
+      let synced = false
+      for (const oid of history.toString('ascii').trim().split('\n').slice(1)) {
+        if (!sha.test(oid)) throw invalid()
+        if (matches(await listGuest(oid))) {
+          synced = true
+          break
+        }
+      }
+      if (!synced) throw stale()
+    }
+    for (const path of paths(current, after, baseline)) {
       if (local.has(path) || retained.has(path)) continue
-      const old = before.get(path)
+      const editable = canEdit(path)
+      const old = current.get(path)
       const next = after.get(path)
-      const upstreamEntry = current.get(path)
-      const editable =
-        (policy.files.includes(path) ||
-          policy.directories.some((folder) => path.startsWith(`${folder}/`))) &&
-        path
-          .split('/')
-          .every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
-        assetExtension.test(path) &&
-        (!original.has(path) || baseline.has(path))
-      if ((editable || baseline.has(path)) && !same(old, upstreamEntry)) throw stale()
       if (!editable && !same(next, baseline.get(path))) throw invalid()
+      if (!editable && !baseline.has(path)) continue
       if (same(old, next)) continue
       if (!editable || (old && !regular(old)) || (next && next.mode !== '100644')) throw invalid()
       changes.set(path, next)
@@ -239,6 +265,8 @@ export async function publishReviewSource(options: ReviewSource) {
     }
 
     if (!changes.size) {
+      if ((await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision)
+        throw stale()
       recheck()
       return { revision: upstream, guestRevision: revision }
     }

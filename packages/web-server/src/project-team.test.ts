@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { ReviewTipChanged } from '@aico/checks/review'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
 import { blobPath, sha256 } from '@aico/notes/blobs'
 import { type SessionDescriptor, TetherError, TetherUnavailable } from '@aico/tether-client'
@@ -2694,6 +2695,14 @@ it('allows Review from a dedicated collaborator without a Team grant', async () 
     alpha.team.guestTeam(peer, 'collaborator', { ...review, actor: 'alex' }),
   ).rejects.toMatchObject({ status: 403 })
   expect(dedicatedReviewActor).toHaveBeenCalledTimes(1)
+  reviewDelivery.mockRejectedValueOnce(new ReviewTipChanged('shared files changed'))
+  await expect(
+    alpha.team.guestTeam(peer, 'collaborator', {
+      ...review,
+      action: 'check',
+      revision: 'a'.repeat(40),
+    }),
+  ).rejects.toMatchObject({ status: 409 })
 })
 
 it('rechecks dedicated Review access and rejects fallback to the owner guest', async () => {

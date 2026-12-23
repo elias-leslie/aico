@@ -13,6 +13,7 @@ import {
   type DeployTarget,
   previewSourceStatus,
   pushPreview,
+  ReviewTipChanged,
   withReviewRepo,
 } from './deploy-source'
 import { publishReviewSource, type ReviewProjection } from './review-source'
@@ -190,7 +191,7 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
   return { id: Number(id), url }
 }
 
-export class ReviewTipChanged extends DeploymentError {}
+export { ReviewTipChanged }
 
 /** A standard guest selects a published tip. A dedicated checkout can contribute
  * the approved Review files. The executor only receives the verified upstream revision. */

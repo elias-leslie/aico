@@ -321,6 +321,24 @@ it('checks the guest checkout and exact published Review tip before using the hu
   ])
 })
 
+it('distinguishes an out-of-date shared Review copy from missing access on the guest', async () => {
+  const { root } = fixture()
+  checkout(root, 'preview/review', undefined, true).check('acceptance')
+  const { project, source } = policy
+  const preview = () =>
+    guestReview(
+      ['preview', '--target', 'review', '--dry-run'],
+      project,
+      { source },
+      () => root,
+      'http://localhost',
+    )
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 409 }))
+  await expect(preview()).rejects.toThrow('exact published preview/review tip')
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }))
+  await expect(preview()).rejects.toThrow('cannot deliver Review')
+})
+
 it('sends the selected Review component from the guest for checks and deployments', async () => {
   const { root } = fixture()
   const { sha, check } = checkout(root, 'preview/review', undefined, true)

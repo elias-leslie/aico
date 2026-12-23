@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { ReviewTipChanged } from './deploy'
 import { git } from './git'
 import { publishReviewSource, type ReviewSourceRepo } from './review-source'
 
@@ -93,6 +94,7 @@ function fixture() {
     opts,
     checkout,
     sourcePath,
+    candidatePath,
     source,
     candidate,
     push,
@@ -172,6 +174,81 @@ it('fast-forwards the exact public projection repeatedly and retains private fil
     ).revision,
   ).toBe(repeated.revision)
   expect(push).toHaveBeenCalledTimes(3)
+})
+
+it('recognizes a shared refresh after an import and publishes only subsequent edits', async () => {
+  const {
+    opts,
+    put,
+    checkout,
+    publicFile,
+    privateFile,
+    commit,
+    guest,
+    sourcePath,
+    source,
+    candidate,
+    candidatePath,
+    push,
+  } = fixture()
+  const removed = 'web/preview/old.ts'
+  const added = 'web/preview/new.ts'
+  put(checkout, removed, 'previous contribution')
+  const first = await publishReviewSource({
+    ...opts,
+    upstream: opts.projection.sourceBase,
+    revision: commit(guest),
+    dryRun: false,
+  })
+  source(['fetch', '-q', candidatePath, first.revision])
+  source(['merge', '--ff-only', 'FETCH_HEAD'])
+  for (const dir of [sourcePath, checkout]) {
+    rmSync(join(dir, removed))
+    put(dir, publicFile, 'editor update')
+    put(dir, added, 'new shared file')
+  }
+  put(sourcePath, privateFile, 'upstream only')
+  const upstream = commit(source)
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  const sync = commit(guest)
+  push.mockClear()
+  for (const dryRun of [true, false]) {
+    await expect(
+      publishReviewSource({ ...opts, upstream, revision: sync, dryRun }),
+    ).resolves.toEqual({
+      revision: upstream,
+      guestRevision: sync,
+    })
+  }
+  expect(push).not.toHaveBeenCalled()
+
+  put(checkout, publicFile, 'first edit after refresh')
+  commit(guest)
+  put(checkout, publicFile, 'second edit after refresh')
+  const revision = commit(guest)
+  const result = await publishReviewSource({ ...opts, upstream, revision, dryRun: false })
+  expect(push).toHaveBeenCalledExactlyOnceWith(result.revision, upstream, false)
+  expect(candidate(['diff', '--name-only', upstream, result.revision]).trim()).toBe(publicFile)
+  expect(candidate(['show', `${result.revision}:${privateFile}`])).toBe('upstream only')
+  expect(candidate(['show', `${result.revision}:${publicFile}`])).toBe('second edit after refresh')
+})
+
+it('rejects a partial refresh or conflicting edit without a complete shared snapshot', async () => {
+  const { opts, put, checkout, publicFile, commit, guest, sourcePath, source, candidate, push } =
+    fixture()
+  const added = 'web/preview/other.ts'
+  put(sourcePath, added, 'new shared file')
+  put(sourcePath, publicFile, 'upstream')
+  const upstream = commit(source)
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  put(checkout, added, 'new shared file')
+  commit(guest)
+  put(checkout, publicFile, 'conflicting guest edit')
+  const revision = commit(guest)
+  await expect(
+    publishReviewSource({ ...opts, upstream, revision, dryRun: true }),
+  ).rejects.toBeInstanceOf(ReviewTipChanged)
+  expect(push).not.toHaveBeenCalled()
 })
 
 it('refuses a stale whole projection even when the guest and upstream changed different sites', async () => {

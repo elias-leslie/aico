@@ -118,7 +118,9 @@ Only `verified` supplies live counts. Report `inspection.listings` with `observe
 
 For a filtered checkout, configure the hub executor's `reviewSources` entry for each dedicated VM. Set `checkout` to the absolute guest project path, `guestBase` to its verified starting commit and `sourceBase` to the full Review commit it came from. The hub compares the approved files and published tip, checks the proposed commit and sends eligible changes to `preview/review` when publishing. A guest needs no repository token. If another editor changed shared files, reconcile the checkout before submitting. A backup VM has its own working copy.
 
-Commit the edits and run `st check --acceptance` on the guest. Use the preview command above for each component you intend to deploy. With no component it targets the site. The private executor's directory policy must separately authorize the editor for the remaining operations.
+When another editor changes shared files, save local work first. Sync only the approved files from the current `preview/review` revision, including additions and removals. Keep guest configuration and private files separate. Commit the exact sync on the guest before applying local edits in later commits. Repeat on any backup VM you use. The hub checks the shared files and modes in the guest history. A matching sync reuses the published revision without an extra push. A partial sync or conflict returns 409. Preserve local edits and reconcile against the latest shared version before retrying. A 403 means the hub rejected access or the proposed files.
+
+Run `st check --acceptance` and `st -P seeyousunday delivery preview --target review --dry-run` on the guest after the sync and again after committing edits. Use the preview command above for each component you intend to deploy. With no component it targets the site. The private executor's directory policy must separately authorize the editor for the remaining operations.
 
 | Option | Operation |
 | --- | --- |

@@ -25,6 +25,7 @@ export interface ReviewSourceRepo {
 }
 
 export class DeploymentError extends Error {}
+export class ReviewTipChanged extends DeploymentError {}
 
 export interface DeployTarget {
   branch: string
@@ -384,7 +385,9 @@ export async function withReviewRepo<T>(
   try {
     const verify = (sha: string) => {
       if (run('ls-remote', '--refs', url, ref).trim() !== `${sha}\t${ref}`)
-        throw new DeploymentError('Review changed. Check the published revision before continuing.')
+        throw new ReviewTipChanged(
+          'Review changed. Check the published revision before continuing.',
+        )
     }
     verify(upstream)
     for (const key of ['user.name', 'user.email']) {
@@ -394,7 +397,7 @@ export async function withReviewRepo<T>(
     }
     run('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', url, ref)
     if (run('rev-parse', 'FETCH_HEAD').trim() !== upstream)
-      throw new DeploymentError('The remote Review branch changed during fetch.')
+      throw new ReviewTipChanged('The remote Review branch changed during fetch.')
     let submitted = false
     const repo: ReviewSourceRepo = {
       git(args, input) {
