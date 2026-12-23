@@ -19,14 +19,18 @@ import {
 import { publishReviewSource, type ReviewProjection } from './review-source'
 
 export type ReviewComponent = 'directory' | 'schema' | 'data'
-export type ReviewRequest = {
+type ReviewRoute = {
   op: 'review-preview'
   project: string
   source: string
-} & (
-  | { action: 'status' }
-  | { action: 'check' | 'preview'; revision: string; component?: ReviewComponent }
-)
+}
+export type ReviewBackupRequest = ReviewRoute & { action: 'backup' | 'backup-status' }
+export type ReviewPreviewRequest = ReviewRoute &
+  (
+    | { action: 'status' }
+    | { action: 'check' | 'preview'; revision: string; component?: ReviewComponent }
+  )
+export type ReviewRequest = ReviewPreviewRequest | ReviewBackupRequest
 
 interface DispatchExecutor {
   sourceGithubCli?: false
@@ -193,29 +197,99 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
 
 export { ReviewTipChanged }
 
-/** A standard guest selects a published tip. A dedicated checkout can contribute
- * the approved Review files. The executor only receives the verified upstream revision. */
-export async function hubPreview(
-  ctx: DeployContext & { executor: DispatchExecutor },
-  actor: string,
-  call: ReviewRequest,
-  recheck: () => void,
-  peer: string,
-) {
-  const { executor, project, root } = ctx
-  const { branch, hostname, worker, workflowSha256 } = targetFor(ctx, 'review')
+async function publishedReview(source: string, branch: string, key: string) {
+  const ref = await github(key, `/repos/${source}/git/ref/heads/${branch}`)
+  const { sha, type } = row(ref.object)
   if (
-    !executor.sourceTokenFile ||
-    workflowSha256 ||
-    !slug.test(actor) ||
-    ['production', 'review', 'mine'].includes(actor)
+    ref.ref !== `refs/heads/${branch}` ||
+    type !== 'commit' ||
+    typeof sha !== 'string' ||
+    !commit.test(sha)
   )
-    throw new DeploymentError('Invalid Review route.')
+    throw new DeploymentError('Could not verify the published Review branch.')
+  return sha
+}
+
+/** Source-only connection. This never requests Actions, a Worker or a database inspection. */
+export async function reviewReader(ctx: DeployContext & { executor: DispatchExecutor }) {
+  const { executor, root } = ctx
+  const { branch, workflowSha256 } = targetFor(ctx, 'review')
+  if (branch !== 'preview/review' || !executor.sourceTokenFile || workflowSha256)
+    throw new DeploymentError('No shared Review source configured on this hub.')
   const source = await authorized(
     root,
     executor.sourceLogin ?? executor.login,
     executor.source,
     executor.sourceTokenFile,
+  )
+  if (!source.defaultBranch || source.defaultBranch === branch)
+    throw new DeploymentError('Invalid Review branch.')
+  return () => publishedReview(executor.source, branch, source.key)
+}
+
+function reviewRoute(ctx: DeployContext & { executor: DispatchExecutor }, actor: string) {
+  const target = targetFor(ctx, 'review')
+  const file = ctx.executor.sourceTokenFile
+  if (
+    !file ||
+    target.workflowSha256 ||
+    !slug.test(actor) ||
+    ['production', 'review', 'mine'].includes(actor)
+  )
+    throw new DeploymentError('Invalid Review route.')
+  return { target, file }
+}
+
+function dedicatedSource(executor: DispatchExecutor, actor: string, peer: string) {
+  if (
+    !own(executor.reviewSources, peer) ||
+    !own(executor.reviewMembers, actor) ||
+    executor.reviewPeers?.[peer] !== actor ||
+    !executor.reviewMembers?.[actor]
+  )
+    throw new DeploymentError('Dedicated Review source unavailable.')
+}
+
+/** Check the dedicated editor's installed policy without opening a credential or using GitHub. */
+export function reviewBackupRoute(
+  ctx: DeployContext & { executor: DispatchExecutor },
+  actor: string,
+  peer: string,
+) {
+  reviewRoute(ctx, actor)
+  dedicatedSource(ctx.executor, actor, peer)
+  const projection = ctx.executor.reviewSources?.[peer]
+  if (
+    actor === ctx.actor ||
+    !projection ||
+    typeof projection.checkout !== 'string' ||
+    !isAbsolute(projection.checkout) ||
+    !commit.test(projection.guestBase) ||
+    !commit.test(projection.sourceBase) ||
+    !config.reviewProjections.some((row) => row.source === ctx.executor.source)
+  )
+    throw new DeploymentError('Invalid Review backup route.')
+}
+
+/** A standard guest selects a published tip. A dedicated checkout can contribute
+ * the approved Review files. The executor only receives the verified upstream revision. */
+export async function hubPreview(
+  ctx: DeployContext & { executor: DispatchExecutor },
+  actor: string,
+  call: ReviewPreviewRequest,
+  recheck: () => void,
+  peer: string,
+) {
+  if (call.action !== 'status' && call.action !== 'check' && call.action !== 'preview')
+    throw new DeploymentError('Invalid Review action.')
+  const { executor, project, root } = ctx
+  const { target, file } = reviewRoute(ctx, actor)
+  const { branch, hostname, worker } = target
+  const source = await authorized(
+    root,
+    executor.sourceLogin ?? executor.login,
+    executor.source,
+    file,
   )
   const transport = await authorized(
     root,
@@ -229,29 +303,14 @@ export async function hubPreview(
     transport.defaultBranch !== executor.ref
   )
     throw new DeploymentError('Invalid Review branch.')
-  const ref = await github(source.key, `/repos/${executor.source}/git/ref/heads/${branch}`)
-  const { sha, type } = row(ref.object)
-  if (
-    ref.ref !== `refs/heads/${branch}` ||
-    type !== 'commit' ||
-    typeof sha !== 'string' ||
-    !commit.test(sha)
-  )
-    throw new DeploymentError('Could not verify the published Review branch.')
+  const sha = await publishedReview(executor.source, branch, source.key)
   const projection = executor.reviewSources?.[peer]
   const component = call.action === 'status' ? undefined : call.component
-  const file = executor.sourceTokenFile
   let revision = sha
   let guestRevision: string | undefined
   if (call.action !== 'status') {
     if (projection) {
-      if (
-        !Object.hasOwn(executor.reviewSources ?? {}, peer) ||
-        !Object.hasOwn(executor.reviewMembers ?? {}, actor) ||
-        executor.reviewPeers?.[peer] !== actor ||
-        !executor.reviewMembers?.[actor]
-      )
-        throw new DeploymentError('Dedicated Review source unavailable.')
+      dedicatedSource(executor, actor, peer)
       const dryRun = call.action === 'check'
       recheck()
       const output = await publishReviewSource({

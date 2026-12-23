@@ -307,6 +307,17 @@ function readLiveSyncPolicies(
   }
 }
 
+export function liveTeamRole(config: WebConfig, peer: string): FleetRole | undefined {
+  const policy = readLiveSyncPolicies(config).peerPolicies.get(peer)
+  if (
+    !policy?.role ||
+    (policy.role === 'collaborator' &&
+      (!policy.peerHub || !policy.wan || policy.personal || policy.databases?.length !== 0))
+  )
+    return
+  return policy.role
+}
+
 // An approved incoming peer has a Fleet sync channel even on an isolated hub
 // with no terminal host registry. It must never become a shell destination.
 export function discoverSyncPeers(
@@ -426,14 +437,9 @@ export function startSync(options: {
     guestTeam:
       options.guestTeam &&
       (async (peer, body) => {
-        const policy = readLiveSyncPolicies(config).peerPolicies.get(peer)
-        if (
-          !policy?.role ||
-          (policy.role === 'collaborator' &&
-            (!policy.peerHub || !policy.wan || policy.personal || policy.databases?.length !== 0))
-        )
-          throw new HttpError(403, 'Team peer unavailable.')
-        return options.guestTeam?.(peer, policy.role, body)
+        const role = liveTeamRole(config, peer)
+        if (!role) throw new HttpError(403, 'Team peer unavailable.')
+        return options.guestTeam?.(peer, role, body)
       }),
     team:
       options.team &&

@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { ReviewTipChanged } from './deploy'
 import { git } from './git'
-import { publishReviewSource, type ReviewSourceRepo } from './review-source'
+import { planReviewSync, publishReviewSource, type ReviewSourceRepo } from './review-source'
 
 vi.mock('node:child_process', async (original) => {
   const real = await original<typeof import('node:child_process')>()
@@ -52,9 +52,9 @@ function fixture() {
     mkdirSync(dirname(target), { recursive: true })
     writeFileSync(target, content)
   }
-  const commit = (run: ReviewSourceRepo['git']) => {
+  const commit = (run: ReviewSourceRepo['git'], subject = 'Fixture update') => {
     run(['add', '--all'])
-    run(['-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'Fixture update'])
+    run(['-c', 'core.hooksPath=/dev/null', 'commit', '-qm', subject])
     return run(['rev-parse', 'HEAD']).trim()
   }
   const publicFile = 'web/preview/app/page.tsx'
@@ -76,7 +76,7 @@ function fixture() {
   const guestBase = commit(guest)
   put(checkout, retained, 'reviewed test')
   put(checkout, localFile, 'guest-only config')
-  commit(guest)
+  commit(guest, `Sync shared Review website and tests from ${sourceBase}`)
   git(dir, ['clone', '-q', '--bare', sourcePath, candidatePath], undefined, env)
 
   const push = vi.fn((next: string, old: string, dryRun: boolean) => {
@@ -94,6 +94,7 @@ function fixture() {
   }
   return {
     opts,
+    plan: (upstream: string) => planReviewSync({ ...opts, upstream, repo: { git: source, push } }),
     checkout,
     sourcePath,
     candidatePath,
@@ -108,6 +109,133 @@ function fixture() {
     put,
   }
 }
+
+it('plans a literal, filtered guest refresh with binary additions and removals, then recognizes the result', async () => {
+  const {
+    opts,
+    source,
+    guest,
+    plan,
+    sourcePath,
+    put,
+    commit,
+    privateFile,
+    publicFile,
+    localFile,
+    push,
+  } = fixture()
+  const from = opts.projection.sourceBase
+  const revision = guest(['rev-parse', 'HEAD']).trim()
+  expect(await plan(from)).toEqual({ state: 'current', revision })
+  const asset = 'web/preview/[id]/picture.png'
+  put(sourcePath, asset, Buffer.from([0, 255, 1, 254]))
+  put(sourcePath, privateFile, 'hidden source')
+  put(sourcePath, 'web/preview/.internal.txt', 'hidden source')
+  put(sourcePath, localFile, 'hub configuration')
+  rmSync(join(sourcePath, publicFile))
+  const upstream = commit(source)
+  const result = await plan(upstream)
+  if (result.state !== 'ready') throw new Error(result.state)
+  expect(result.from).toBe(from)
+  expect(result.revision).toBe(revision)
+  expect(result.paths.sort()).toEqual([asset, publicFile].sort())
+  expect(result.expected).toEqual([
+    { path: asset, mode: '100644', hash: source(['rev-parse', `${upstream}:${asset}`]).trim() },
+  ])
+  expect(result.patch).toContain('GIT binary patch')
+  expect(result.patch).not.toMatch(/hidden source|private\.ts|\.internal|wrangler/)
+  expect(guest(['status', '--porcelain'])).toBe('')
+  guest(['apply', '--index', '-'], result.patch)
+  commit(guest, `Sync Hunt’s shared Review website and tests from ${upstream}`)
+  expect(guest(['rev-parse', `HEAD:${asset}`])).toBe(source(['rev-parse', `${upstream}:${asset}`]))
+  expect(guest(['ls-tree', 'HEAD', '--', publicFile])).toBe('')
+  expect(guest(['show', `HEAD:${localFile}`])).toBe('guest-only config')
+  expect((await plan(upstream)).state).toBe('current')
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('uses the last imported guest tip as the exact base for later inbound changes', async () => {
+  const {
+    opts,
+    source,
+    candidatePath,
+    guest,
+    plan,
+    sourcePath,
+    checkout,
+    publicFile,
+    put,
+    commit,
+  } = fixture()
+  put(checkout, publicFile, 'guest contribution')
+  const revision = commit(guest)
+  const imported = await publishReviewSource({
+    ...opts,
+    upstream: opts.projection.sourceBase,
+    revision,
+    dryRun: false,
+  })
+  source(['fetch', '-q', candidatePath, imported.revision])
+  source(['merge', '--ff-only', 'FETCH_HEAD'])
+  put(sourcePath, publicFile, 'other contributor')
+  const upstream = commit(source)
+  expect(await plan(upstream)).toMatchObject({
+    state: 'ready',
+    from: imported.revision,
+    revision,
+    paths: [publicFile],
+  })
+})
+
+it('does not replace unpublished commits even with a forged sync subject or historical match', async () => {
+  const { source, guest, plan, sourcePath, checkout, publicFile, put, commit, opts } = fixture()
+  put(sourcePath, publicFile, 'intermediate')
+  commit(source)
+  put(sourcePath, publicFile, 'latest')
+  const upstream = commit(source)
+  put(checkout, publicFile, 'intermediate')
+  let revision = commit(guest)
+  expect(await plan(upstream)).toEqual({ state: 'diverged', revision })
+  put(checkout, publicFile, 'unpublished')
+  revision = commit(
+    guest,
+    `Sync shared Review website and tests from ${opts.projection.sourceBase}`,
+  )
+  expect(await plan(upstream)).toEqual({ state: 'diverged', revision })
+  expect(guest(['show', `HEAD:${publicFile}`])).toBe('unpublished')
+})
+
+it('refuses a matching but unrelated sync even when the asserted source exists locally', async () => {
+  const { source, guest, plan, sourcePath, publicFile, put, commit } = fixture()
+  source(['switch', '-q', '-c', 'unpublished'])
+  source(['commit', '--allow-empty', '-qm', 'unpublished'])
+  const other = source(['rev-parse', 'HEAD']).trim()
+  source(['switch', '-q', 'preview/review'])
+  put(sourcePath, publicFile, 'shared work')
+  const upstream = commit(source)
+  guest(['commit', '--allow-empty', '-qm', `Sync shared Review website and tests from ${other}`])
+  expect((await plan(upstream)).state).toBe('diverged')
+})
+
+it.each(['protected build', 'retained', 'symlink', 'private move', 'private descendant'])(
+  'does not generate a patch for unsafe deltas: %s',
+  async (kind) => {
+    const { source, guest, plan, sourcePath, publicFile, privateFile, put, commit } = fixture()
+    if (kind === 'protected build') put(sourcePath, 'web/package.json', '{"changed":true}')
+    if (kind === 'retained') put(sourcePath, 'web/tests/preview.test.mjs', 'changed')
+    if (kind === 'symlink') symlinkSync('/private/file', join(sourcePath, 'web/preview/link.ts'))
+    if (kind === 'private move') source(['mv', privateFile, 'web/preview/moved.ts'])
+    if (kind === 'private descendant') {
+      rmSync(join(sourcePath, publicFile))
+      put(sourcePath, `${publicFile}/.excluded`, 'excluded private file')
+    }
+    const upstream = commit(source)
+    expect(await plan(upstream)).toEqual({
+      state: 'protected',
+      revision: guest(['rev-parse', 'HEAD']).trim(),
+    })
+  },
+)
 
 it('fast-forwards the exact public projection repeatedly and retains private files', async () => {
   const {

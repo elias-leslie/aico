@@ -42,7 +42,7 @@ const ADD = [
   'Nightly school check',
 ]
 
-function harness() {
+function harness(machine = 'ws') {
   const dir = scratch()
   const store = new JobStore(':memory:')
   const file = jobsFile(dir)
@@ -57,7 +57,7 @@ function harness() {
       {
         jobs: loadJobs(file, store),
         store,
-        machine: 'ws',
+        machine,
         env: {},
         dataDir: dir,
         postRows: async (r) => void rows.push(r),
@@ -103,6 +103,51 @@ describe('registering a routine', () => {
 })
 
 describe('aico routines', () => {
+  it('requests one scheduled run, retaining a pause even between request and pickup', async () => {
+    const h = harness()
+    const at = h.clock.now
+    h.store.ensure('export', at + 60_000)
+    expect(await h.run('request', 'export')).toBe(0)
+    expect(h.store.get('export')).toMatchObject({ nextRun: at, runNow: false })
+    h.clock.now++
+    expect(await h.run('request', 'export')).toBe(0)
+    expect(h.store.get('export')?.nextRun).toBe(at)
+    h.store.setPaused('export', true, h.clock.now)
+    expect(await h.run('request', 'export')).toBe(1)
+    expect(h.lines).toEqual(['queued', 'already-due', 'inactive'])
+    expect(h.store.claim('export', { holder: 'w', machine: 'ws' }, h.clock.now, 1000)).toBeNull()
+  })
+
+  it('leaves a due, leased or manually queued run alone', async () => {
+    const h = harness()
+    const at = h.clock.now
+    h.store.ensure('export', at)
+    expect(await h.run('request', 'export')).toBe(0)
+    const lease = h.store.claim('export', { holder: 'w', machine: 'ws' }, at, 1000)
+    if (!lease) throw new Error('no lease')
+    const held = h.store.get('export')
+    expect(await h.run('request', 'export')).toBe(0)
+    expect(h.store.get('export')).toEqual(held)
+    h.store.release(lease, at + 60_000)
+    h.store.runNow('export', at + 1)
+    expect(await h.run('request', 'export')).toBe(0)
+    expect(h.store.get('export')).toMatchObject({ nextRun: at + 1, runNow: true })
+    expect(h.lines).toEqual(['already-due', 'running', 'already-due'])
+  })
+
+  it('declines requests without a known local authority and scheduled state', async () => {
+    const h = harness()
+    expect(await h.run('request', 'export')).toBe(1)
+    h.store.ensure('removed', h.clock.now + 1000)
+    expect(await h.run('request', 'removed')).toBe(1)
+    expect(h.lines).toEqual(['unavailable', 'unavailable'])
+    const peer = harness('peer')
+    peer.store.ensure('export', peer.clock.now + 1000)
+    expect(await peer.run('request', 'export')).toBe(1)
+    expect(peer.lines).toEqual(['unavailable'])
+    expect(peer.store.get('export')?.nextRun).toBe(peer.clock.now + 1000)
+  })
+
   it('run during a run says so and asks for nothing, because finishing would clear it', async () => {
     const h = harness()
     expect(await h.run('add', ...ADD, '--at', '19:00', '--command', 'true')).toBe(0)

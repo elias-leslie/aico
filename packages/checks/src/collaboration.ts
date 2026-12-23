@@ -9,6 +9,7 @@ import { DeploymentError } from './deploy-source'
 import { commonDir, repoRoot } from './git'
 import { planningHelp, planningRequest } from './project-planning'
 import { deliveryPolicy, guestReview } from './review'
+import { reviewSync } from './review-sync'
 import { webUrl } from './status'
 import {
   agentThreadContext,
@@ -34,7 +35,12 @@ Use --until-blocked to stay available through progress. Returns all reports on a
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
-st -P PROJECT delivery preview --target review --dry-run (project hub route)
+st -P PROJECT delivery preview --target review [--component directory|schema|data] --dry-run
+st -P PROJECT delivery backup --target review [--status]
+On a dedicated Review guest, --status reads backup evidence. Omit --status to request a fresh copy of the writable Review database. Check for a verified copy before a migration.
+st -P PROJECT delivery sync --target review [--peer HOST] [--dry-run] (owner hub)
+Sync only updates clean, idle Review workspaces. Keep local edits and reconcile diverged copies.
+Preview without --dry-run publishes. Use it only when explicitly requested.
 st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
 st -P PROJECT delivery rollback --target mine|review|production --version VERSION
@@ -310,6 +316,20 @@ export async function collaborationCli(
     return 2
   }
   try {
+    if (args[0] === 'sync') {
+      try {
+        const result = await reviewSync(selected.id, selected.root, args.slice(1), env)
+        console.log(JSON.stringify(result))
+        return result.results.some((row) => row.state === 'failed') ? 1 : 0
+      } catch (error) {
+        console.error(
+          error instanceof DeploymentError
+            ? error.message
+            : 'Could not check Review sync. Verify the hub and its source connection.',
+        )
+        return 1
+      }
+    }
     const policy = deliveryPolicy(selected.id)
     if (policy.reviewHub) {
       const result = await guestReview(
@@ -321,9 +341,15 @@ export async function collaborationCli(
       )
       if (result !== undefined) {
         console.log(JSON.stringify(result))
+        if (result.state === 'backup') {
+          const { request } = result.recovery as { request: string }
+          if (request === 'inactive' || request === 'unavailable') return 1
+        }
         return 0
       }
     }
+    if (args[0] === 'backup')
+      throw new DeploymentError('Use delivery backup --target review on a dedicated Review guest.')
     if (!policy.executor)
       throw new DeploymentError('Only the shared Review preview is configured here.')
     const intent = policy.productionGate && productionIntent(args)

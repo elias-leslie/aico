@@ -40,6 +40,8 @@ const ROUTINES_USAGE = `Usage: aico routines <command>
   pause KIND         stop its scheduled runs (Run now still works)
   resume KIND        schedule it again
   run KIND           run it now; its worker starts it within seconds
+  request KIND       on the lease host, bring forward an idle scheduled job and respect pauses
+                     prints queued, running or already-due (exit 0), inactive or unavailable (exit 1)
   log KIND           the output of its last run
 --at is the local time of the machine it runs on (--hosts either: the zone jobs.json names for the pair).
 --on DAY picks the day for --at: mon (every Monday), 1st-sat (the first Saturday of each month; 1st, 2nd,
@@ -518,8 +520,21 @@ export async function routinesCommand(
   }
   const kind = args[0]
   const timer = ctx.timers?.timers.find((candidate) => timerKind(candidate) === kind)
-  if (timer && ctx.timers) return timerCommand(verb, timer, ctx.timers, ctx, out, err)
   const job = ctx.jobs.find((candidate) => candidate.kind === kind)
+  if (verb === 'request') {
+    if (!kind || args.length !== 1) {
+      err('Usage: aico routines request KIND')
+      return 2
+    }
+    // Only the lease authority can decide and schedule atomically. Never use manual run.
+    const status =
+      job && !timer && (job.lease_host ?? job.home) === ctx.machine
+        ? ctx.store.requestRun(job.kind, now())
+        : 'unavailable'
+    out(status)
+    return status === 'inactive' || status === 'unavailable' ? 1 : 0
+  }
+  if (timer && ctx.timers) return timerCommand(verb, timer, ctx.timers, ctx, out, err)
   if (!job) {
     err(
       `aico routines ${verb}: no routine '${kind ?? ''}' (aico routines list shows them: ${[...ctx.jobs.map((j) => j.kind), ...(ctx.timers?.timers.map(timerKind) ?? [])].join(', ')})`,

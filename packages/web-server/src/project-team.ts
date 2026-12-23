@@ -3,8 +3,10 @@
 // reference text and can reply to the post they were explicitly asked about.
 import { createHash, randomUUID } from 'node:crypto'
 import {
+  authorizeReviewBackup,
   DeploymentError,
   dedicatedReviewActor,
+  isReviewBackup,
   ReviewTipChanged,
   reviewDelivery,
   reviewRequest,
@@ -34,6 +36,8 @@ import type { NoticeSink } from './notice'
 import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
+import { reviewRecovery } from './review-recovery'
+import { recoveryProject } from './status-recovery-config'
 import { cursorHost } from './sync/peer'
 import type { Sync } from './sync/start'
 import { teamAgentCaller } from './team-agent-caller'
@@ -91,7 +95,10 @@ interface Deps {
   agentTether?: TeamAgentTether
   sessionControl?: Parameters<typeof teamAgents>[4]
   guestClient?: GuestTeamClient
+  teamPeerRole?: (peer: string) => FleetRole | undefined
   reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
+  reviewRecovery?: typeof reviewRecovery
+  authorizeReviewBackup?: typeof authorizeReviewBackup
   dedicatedReviewActor?: typeof dedicatedReviewActor
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
@@ -1035,6 +1042,37 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return deps.guestClient.send(call)
   })
 
+  router.on('POST', '/api/projects/:id/delivery/review-sync/authorize', async (ctx) => {
+    if (
+      deps.guestClient ||
+      collabGuest.test(hostName) ||
+      !localTool(ctx) ||
+      ctx.req.headers.authorization !== undefined
+    )
+      throw denied()
+    const body = objectBody(await ctx.body())
+    const { peer } = body
+    const { id } = ctx.params
+    const project = registry.get(id)
+    if (
+      Object.keys(body).length !== 1 ||
+      typeof peer !== 'string' ||
+      !collabGuest.test(peer) ||
+      !project ||
+      project.archived ||
+      project.retired_at != null ||
+      deps.teamPeerRole?.(peer) !== 'collaborator'
+    )
+      throw denied()
+    const grant = guestAccess(id, peer, 'collaborator').review().authorize()
+    if (
+      !/^[a-z][a-z0-9-]*$/.test(grant.actor) ||
+      ['production', 'review', 'mine'].includes(grant.actor)
+    )
+      throw denied()
+    return grant
+  })
+
   // A missing and a replaced session both fail the proof. Never expose
   // Tether's underlying diagnostic or try another signing identity.
   function proofFailed(error: unknown): never {
@@ -1334,9 +1372,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   // Resolve each machine against the live project. An owner's managed guest
   // may read shared records but holds neither a signing key nor a hub account.
-  async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
-    const call = objectBody(input)
-    const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
+  function guestAccess(id: string, peer: string, role: FleetRole) {
     function ownerReader() {
       const directory = users()
       if (role !== 'collaborator' || !collabGuest.test(peer) || directory.dedicatedHosts[peer])
@@ -1375,17 +1411,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw denied()
       return { user, team }
     }
-    if (call.op === 'review-preview') {
-      const request = reviewRequest(call)
+    function review() {
       const root = registry.get(id)?.root_path
-      if (!root || !request || !collabGuest.test(peer)) throw denied()
+      if (!root || !collabGuest.test(peer)) throw denied()
       const dedicatedEmail = role === 'collaborator' ? users().dedicatedHosts[peer] : undefined
-      const actor = () => {
+      const authorize = () => {
         if (registry.get(id)?.root_path !== root) throw denied()
         if (role === 'worker') {
           const { team } = dedicatedMember()
           if (!team.canSend) throw denied()
-          return team.me
+          return { actor: team.me, dedicated: true }
         }
         if (role !== 'collaborator') throw denied()
         const directory = users()
@@ -1396,13 +1431,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           dedicatedUser(directory, email)
           const reviewActor = (deps.dedicatedReviewActor ?? dedicatedReviewActor)(id, peer, email)
           if (!reviewActor) throw denied()
-          return reviewActor
+          return { actor: reviewActor, dedicated: true }
         }
         const team = room(id)
         if (team.config?.ownerGuest === peer) {
           const current = ownerReader().team
           if (!current.canSend) throw denied()
-          return current.me
+          return { actor: current.me, dedicated: false, ownerGuest: true }
         }
         const device = team.config?.devices.get(peer)
         if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
@@ -1414,10 +1449,78 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (!member.ok || member.user.role !== 'collaborator') throw denied()
         const current = room(id, member.user)
         if (current.me !== author || !current.canSend) throw denied()
-        return author
+        return { actor: author, dedicated: false }
       }
+      return { root, authorize }
+    }
+    return { ownerReader, dedicatedMember, review }
+  }
+
+  async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
+    const call = objectBody(input)
+    const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
+    const { ownerReader, dedicatedMember, review } = guestAccess(id, peer, role)
+    if (call.op === 'review-preview') {
+      const request = reviewRequest(call)
+      if (!request) throw denied()
+      const { root, authorize } = review()
       try {
-        return await (deps.reviewDelivery ?? reviewDelivery)(request, peer, root, actor)
+        const backup = isReviewBackup(request)
+        const receipt = backup
+          ? undefined
+          : await (deps.reviewDelivery ?? reviewDelivery)(
+              request,
+              peer,
+              root,
+              () => authorize().actor,
+            )
+        if (id !== recoveryProject || role !== 'collaborator' || request.action === 'preview') {
+          if (backup) throw denied()
+          return receipt
+        }
+        // Older guests can read recovery evidence on their existing receipts.
+        // No check or status operation schedules work. A backup request never
+        // enters the delivery executor or needs the guest's checkout.
+        let recheck: () => void
+        try {
+          recheck = (deps.authorizeReviewBackup ?? authorizeReviewBackup)(
+            {
+              op: 'review-preview',
+              project: id,
+              source: request.source,
+              action: backup ? request.action : 'backup-status',
+            },
+            peer,
+            root,
+            () => {
+              const grant = authorize()
+              if (!grant.dedicated || deps.teamPeerRole?.(peer) !== 'collaborator') throw denied()
+              return grant.actor
+            },
+          )
+        } catch (error) {
+          if (backup) throw error
+          return receipt
+        }
+        const recovery = await (deps.reviewRecovery ?? reviewRecovery)(
+          id,
+          request.action === 'backup',
+          async () => recheck(),
+        )
+        recheck()
+        if (backup) {
+          if (!recovery) throw new Error('Recovery unavailable.')
+          return {
+            project: id,
+            source: request.source,
+            target: 'review',
+            state: request.action,
+            recovery,
+          }
+        }
+        return recovery && receipt && typeof receipt === 'object'
+          ? { ...receipt, recovery }
+          : receipt
       } catch (error) {
         if (error instanceof ReviewTipChanged)
           throw new HttpError(409, 'The Review branch changed.')

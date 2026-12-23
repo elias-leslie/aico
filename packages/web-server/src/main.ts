@@ -120,7 +120,7 @@ import {
 } from './status-actions'
 import { registerStatusAssets } from './status-assets'
 import { discoverInventory } from './status-inventory'
-import { registerSyncRoutes, startSync } from './sync/start'
+import { liveTeamRole, registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { listTools } from './tether'
 import { ThermalGuardDelivery } from './thermal-guard'
@@ -557,6 +557,7 @@ function serve(): void {
   })
   const team = registerProjectTeam(api, {
     guestClient,
+    teamPeerRole: config.ownerTether && !standby ? (peer) => liveTeamRole(config, peer) : undefined,
     records: projectRecords,
     registry,
     store,

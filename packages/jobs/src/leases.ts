@@ -373,6 +373,21 @@ export class JobStore {
     )
   }
 
+  /** Bring the scheduled run forward once. A pause before pickup still takes effect. */
+  requestRun(
+    kind: string,
+    now: number,
+  ): 'queued' | 'running' | 'already-due' | 'inactive' | 'unavailable' {
+    return transaction(this.db, () => {
+      const job = this.get(kind)
+      if (!job) return 'unavailable'
+      if (job.paused) return 'inactive'
+      if (job.leaseId && (job.leaseExpires ?? 0) > now) return 'running'
+      if (job.runNow || job.nextRun <= now) return 'already-due'
+      return this.reschedule(kind, now, now) ? 'queued' : 'unavailable'
+    })
+  }
+
   /** Pauses the job's scheduled runs, or resumes them with the next due time `resumeAt`. */
   setPaused(kind: string, paused: boolean, resumeAt: number): boolean {
     return (

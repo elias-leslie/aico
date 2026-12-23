@@ -165,15 +165,16 @@ async function readBlobs(
   if (offset !== data.length) throw invalid()
 }
 
-export async function publishReviewSource(options: ReviewSource) {
-  const { root, peer, source, upstream, revision, projection, dryRun, recheck, withSourceRepo } =
-    options
+type ReviewWorkspace = Pick<ReviewSource, 'root' | 'peer' | 'source' | 'upstream' | 'projection'>
+
+async function reviewCheckout(options: ReviewWorkspace, expected?: string) {
+  const { root, peer, source, upstream, projection } = options
   const { checkout, guestBase, sourceBase } = projection
   const policy = config.reviewProjections.find((row) => row.source === source)
   if (
     !policy ||
     !guest.test(peer) ||
-    ![upstream, revision, guestBase, sourceBase].every((oid) => sha.test(oid)) ||
+    ![upstream, guestBase, sourceBase].every((oid) => sha.test(oid)) ||
     !isAbsolute(checkout) ||
     normalize(checkout) !== checkout ||
     /[\p{C}]/u.test(checkout)
@@ -188,27 +189,155 @@ export async function publishReviewSource(options: ReviewSource) {
     remote('rev-parse', '--verify', guestBase + '^{commit}'),
     listGuest(guestBase),
   ])
-  if (guestTip.toString('ascii').trim() !== revision) throw stale()
+  const revision = guestTip.toString('ascii').trim()
+  if (expected !== undefined && expected !== revision) throw stale()
   if (
+    !sha.test(revision) ||
     toplevel.toString('utf8').trimEnd() !== checkout ||
     baseIdentity.toString('ascii').trim() !== guestBase
   )
     throw invalid()
 
+  return { remote, listGuest, revision, baseline, policy }
+}
+
+function projectionRules(
+  policy: (typeof config.reviewProjections)[number],
+  original: Manifest,
+  baseline: Manifest,
+) {
+  for (const [path, entry] of baseline) {
+    if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
+  }
+  const retained = new Set(policy.retained)
+  const local = new Set(policy.guestOnly)
+  const canEdit = (path: string) =>
+    (policy.files.includes(path) ||
+      policy.directories.some((folder) => path.startsWith(`${folder}/`))) &&
+    path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
+    assetExtension.test(path) &&
+    (!original.has(path) || baseline.has(path))
+  return { retained, local, canEdit }
+}
+
+export type ReviewSyncPlan =
+  | { state: 'current' | 'diverged' | 'protected'; revision: string }
+  | {
+      state: 'ready'
+      revision: string
+      from: string
+      patch: string
+      paths: string[]
+      expected: (Entry & { path: string })[]
+    }
+
+/** Read-only. The caller must still check for local work and compare the branch
+ * with revision at apply time. Never send the guest an unfiltered Git history. */
+export async function planReviewSync(
+  options: ReviewWorkspace & { repo: ReviewSourceRepo },
+): Promise<ReviewSyncPlan> {
+  const { repo, peer, projection, upstream } = options
+  const { sourceBase, guestBase } = projection
+  const { remote, listGuest, baseline, policy, revision } = await reviewCheckout(options)
+  const diverged = { state: 'diverged', revision } as const
+  const blocked = { state: 'protected', revision } as const
+  const { guestTip, hubTip } = previousGuest(repo, peer, projection, upstream)
+  const [head, subject, actual] = await Promise.all([
+    remote('rev-parse', '--symbolic-full-name', 'HEAD'),
+    remote('log', '-1', '--format=%s', revision),
+    listGuest(revision),
+  ])
+  if (head.toString('utf8').trimEnd() !== branch) return diverged
+
+  // Only an actual import or a sync at HEAD can be a starting point. A local
+  // commit coincidentally matching an older Review tree is still local work.
+  const from =
+    revision === guestTip
+      ? hubTip
+      : /^Sync .+ from ([0-9a-f]{40})$/.exec(subject.toString('utf8').trimEnd())?.[1]
+  if (!from) return diverged
+  try {
+    repo.git(['merge-base', '--is-ancestor', sourceBase, hubTip])
+    repo.git(['merge-base', '--is-ancestor', hubTip, from])
+    repo.git(['merge-base', '--is-ancestor', from, upstream])
+    await remote('merge-base', '--is-ancestor', guestBase, guestTip)
+    await remote('merge-base', '--is-ancestor', guestTip, revision)
+  } catch {
+    return diverged
+  }
+
+  const list = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
+  const original = list(sourceBase)
+  const before = from === sourceBase ? original : list(from)
+  const current = from === upstream ? before : list(upstream)
+  const { retained, local, canEdit } = projectionRules(policy, original, baseline)
+  for (const path of retained) if (!original.has(path)) return blocked
+  const changed = new Set<string>()
+  const expected: (Entry & { path: string })[] = []
+  const excluded = new Set<string>()
+  for (const path of paths(before, current, baseline, actual, original)) {
+    const old = before.get(path)
+    const next = current.get(path)
+    const existing = actual.get(path)
+    if (existing && !regular(existing)) return blocked
+    if (local.has(path)) {
+      if (old && !same(old, next)) excluded.add(old.hash)
+      continue
+    }
+    if (retained.has(path) || !canEdit(path)) {
+      const pinned = retained.has(path) ? original.get(path) : baseline.get(path)
+      if (!same(existing, pinned)) return blocked
+      if (pinned && (!same(old, pinned) || !same(next, pinned))) return blocked
+      if (old && !pinned && !same(old, next)) excluded.add(old.hash)
+      continue
+    }
+    if (!same(existing, old)) return diverged
+    if (same(old, next)) continue
+    if (next && (!regular(next) || (next.mode === '100755' && old?.mode !== '100755')))
+      return blocked
+    changed.add(path)
+    if (next) expected.push({ path, ...next })
+  }
+  if (!changed.size) return { state: 'current', revision }
+  // An excluded blob must not cross the boundary via a rename.
+  if (expected.some(({ hash }) => excluded.has(hash))) return blocked
+  const files = [...changed].sort()
+  const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
+  const spec = [from, upstream, '--', ...files.map((path) => `:(literal)${path}`)]
+  // Even a literal pathspec can match private descendants when a file turns
+  // into a directory. Check names before requesting any content.
+  const names = repo
+    .git([...diff, '--name-only', '-z', ...spec])
+    .split('\0')
+    .filter(Boolean)
+  if (names.length !== files.length || names.some((path) => !changed.has(path))) return blocked
+  const patch = repo.git([
+    ...diff,
+    '--binary',
+    '--full-index',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    ...spec,
+  ])
+  if (!patch || patch.includes('\uFFFD')) return blocked
+  return { state: 'ready', revision, from, patch, paths: files, expected }
+}
+
+export async function publishReviewSource(options: ReviewSource) {
+  const { root, peer, upstream, revision, projection, dryRun, recheck, withSourceRepo } = options
+  const { checkout, guestBase, sourceBase } = projection
+  if (!sha.test(revision)) throw invalid()
+  const { remote, listGuest, baseline, policy } = await reviewCheckout(options, revision)
   return withSourceRepo(async (repo) => {
     const listSource = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
     repo.git(['merge-base', '--is-ancestor', sourceBase, upstream])
     const original = listSource(sourceBase)
     const current = listSource(upstream)
-    for (const [path, entry] of baseline) {
-      if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
-    }
+    const { retained, local, canEdit } = projectionRules(policy, original, baseline)
     const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream)
     await remote('merge-base', '--is-ancestor', guestBase, previous)
     await remote('merge-base', '--is-ancestor', previous, revision)
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
-    const retained = new Set(policy.retained)
-    const local = new Set(policy.guestOnly)
     const wanted = new Map(current)
     const changes = new Map<string, Entry | undefined>()
     for (const path of retained) {
@@ -216,13 +345,6 @@ export async function publishReviewSource(options: ReviewSource) {
       if (!same(original.get(path), current.get(path))) throw stale()
       if (!entry || !regular(entry) || !same(entry, original.get(path))) throw invalid()
     }
-
-    const canEdit = (path: string) =>
-      (policy.files.includes(path) ||
-        policy.directories.some((folder) => path.startsWith(`${folder}/`))) &&
-      path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
-      assetExtension.test(path) &&
-      (!original.has(path) || baseline.has(path))
 
     for (const [path, entry] of baseline) {
       if (!local.has(path) && !canEdit(path) && !same(entry, current.get(path))) throw stale()

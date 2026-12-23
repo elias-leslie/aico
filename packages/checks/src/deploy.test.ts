@@ -20,7 +20,14 @@ import { approved, authorize, staticDigest } from './deploy-executor'
 import { DeploymentError, pushPreview, withReviewRepo } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
-import { dedicatedReviewActor, guestReview, reviewDelivery, reviewRequest } from './review'
+import {
+  authorizeReviewBackup,
+  dedicatedReviewActor,
+  guestReview,
+  isReviewBackup,
+  reviewDelivery,
+  reviewRequest,
+} from './review'
 import * as dedicated from './review-source'
 
 // Never let a fixture reach the developer's active GitHub CLI or transport.
@@ -241,7 +248,7 @@ it('checks the guest checkout and exact published Review tip before using the hu
     if (!url.startsWith('http://localhost/') && !url.startsWith('http://127.0.0.1:4040/'))
       return api(url, init)
     const call = reviewRequest(JSON.parse(String(init.body)))
-    if (!call) throw new Error('invalid request')
+    if (!call || isReviewBackup(call)) throw new Error('invalid request')
     return Response.json(await reviewDelivery(call, peer, root, () => 'nate', home))
   })
   await expect(command('status', '--target', 'review')).resolves.toMatchObject({
@@ -346,7 +353,7 @@ it('sends the selected Review component from the guest for checks and deployment
   const { project, source } = policy
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     const call = reviewRequest(JSON.parse(String(init.body)))
-    if (!call || call.action === 'status') throw new Error('invalid request')
+    if (!call || !('revision' in call)) throw new Error('invalid request')
     return Response.json({
       project,
       source,
@@ -404,7 +411,8 @@ it('restricts backend and database deployments to a dedicated guest and the veri
     reviewRequest({ op: 'review-preview', project, source, component: 'data', action: 'status' }),
   ).toBeUndefined()
   for (const component of ['directory', 'schema', 'data'] as const) {
-    const request = reviewRequest({ ...base, component })!
+    const request = reviewRequest({ ...base, component })
+    if (!request || isReviewBackup(request)) throw new Error('Expected Review preview.')
     await expect(
       reviewDelivery(request, 'collab-standard', root, () => 'other', home),
     ).rejects.toThrow()
@@ -504,6 +512,208 @@ it('collects one verified, aggregate-only directory inspection for the opted-in 
   await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
   mockHub({ reviewTip: revision, inspection: { ...inspection, directoryWorker }, corrupt: true })
   await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+})
+
+it('sends only fixed Review backup actions without opening a checkout or dispatching a preview', async () => {
+  const { project, source } = policy
+  const base = { op: 'review-preview', project, source }
+  const db = { state: 'ok' }
+  const evidence = (action: string) => (action === 'backup' ? { db, request: 'queued' } : { db })
+  const send = vi.fn(async (_url: string, init: RequestInit) => {
+    const { action } = JSON.parse(String(init.body))
+    return Response.json({
+      project,
+      source,
+      state: action,
+      target: 'review',
+      recovery: evidence(action),
+    })
+  })
+  vi.stubGlobal('fetch', send)
+  const checkout = vi.fn()
+  const command = (...args: string[]) =>
+    guestReview(args, project, { source }, checkout, 'http://localhost')
+  for (const action of ['backup-status', 'backup']) {
+    const request = { ...base, action }
+    expect(reviewRequest(request)).toEqual(request)
+    const flags = action === 'backup-status' ? ['--status'] : []
+    await expect(command('backup', '--target', 'review', ...flags)).resolves.toEqual({
+      project,
+      source,
+      target: 'review',
+      state: action,
+      recovery: evidence(action),
+    })
+    const [url, init] = send.mock.calls.at(-1)!
+    expect(url).toBe(`http://localhost/api/projects/${project}/delivery/review`)
+    expect(JSON.parse(String(init.body))).toEqual(request)
+    for (const extra of [
+      { target: 'production' },
+      { revision },
+      { revision: null },
+      { component: 'schema' },
+      { actor: 'elias' },
+      { peer: 'collab-other' },
+      { job: 'other' },
+      { action: 'restore' },
+    ])
+      expect(reviewRequest({ ...request, ...extra })).toBeUndefined()
+  }
+  for (const args of [
+    ['backup'],
+    ['backup', '--target', 'mine'],
+    ['backup', '--target', 'production'],
+    ['backup', '--target', 'review', '--dry-run'],
+    ['backup', '--target', 'review', '--component', 'data'],
+    ['backup', '--target', 'review', '--status', '--status'],
+    ['backup', '--target', 'review', '--job', 'other'],
+    ['backup', '--target', 'review', '--target', 'review'],
+    ['preview', '--target', 'review', '--status'],
+  ])
+    await expect(command(...args)).rejects.toThrow()
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(checkout).not.toHaveBeenCalled()
+  expect(gh).not.toHaveBeenCalled()
+})
+
+it('rejects ambiguous backup responses and never resubmits on an uncertain result', async () => {
+  const { project, source } = policy
+  const request = () =>
+    guestReview(['backup', '--target', 'review'], project, { source }, vi.fn(), 'http://localhost')
+  const db = { state: 'ok' }
+  const good = {
+    project,
+    source,
+    target: 'review',
+    state: 'backup',
+    recovery: { db, request: 'queued' },
+  }
+  const send = vi.fn()
+  vi.stubGlobal('fetch', send)
+  for (const extra of [
+    { project: 'other' },
+    { source: 'other/source' },
+    { target: 'production' },
+    { state: 'backup-status' },
+    { state: 'submitted' },
+    { recovery: null },
+    { recovery: [] },
+    { recovery: {} },
+    { recovery: { db } },
+    { recovery: { db, request: 'submitted' } },
+    { recovery: { request: 'queued' } },
+  ]) {
+    send.mockResolvedValueOnce(Response.json({ ...good, ...extra }))
+    await expect(request()).rejects.toThrow('unconfirmed')
+  }
+  send.mockClear().mockRejectedValueOnce(new Error('offline'))
+  await expect(request()).rejects.toThrow('--status')
+  expect(send).toHaveBeenCalledOnce()
+  send.mockResolvedValueOnce(new Response(null, { status: 403 }))
+  await expect(request()).rejects.toThrow('did not authorize')
+})
+
+it('prints the hub receipt and reports unsuccessful backup requests on the guest CLI', async () => {
+  const { project, source } = policy
+  const { root } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({
+      projects: { [project]: { actor: 'builder', reviewHub: { source } } },
+    }),
+    { mode: 0o600 },
+  )
+  vi.stubEnv('HOME', home)
+  const { openTasksDb, Registry } = await import('@aico/tasks')
+  const dbFile = join(home, 'tasks.db')
+  const db = openTasksDb(dbFile)
+  new Registry(db).register({ id: project, root })
+  db.close()
+  const env = { AICO_PROJECT_ID: project, AICO_TASKS_DB: dbFile, AICO_WEB_PORT: '4040' }
+  const printed = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const send = vi.fn()
+  vi.stubGlobal('fetch', send)
+  for (const request of ['queued', 'already-due', 'running', 'inactive', 'unavailable']) {
+    const receipt = {
+      project,
+      source,
+      target: 'review',
+      state: 'backup',
+      recovery: { db: { state: 'ok' }, request },
+    }
+    send.mockResolvedValueOnce(Response.json(receipt))
+    expect(await collaborationCli('delivery', ['backup', '--target', 'review'], env)).toBe(
+      request === 'inactive' || request === 'unavailable' ? 1 : 0,
+    )
+    expect(JSON.parse(printed.mock.calls.at(-1)![0])).toEqual(receipt)
+  }
+  expect(send).toHaveBeenCalledTimes(5)
+})
+
+it('authorizes backup with the live dedicated Review policy without GitHub or source access', async () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const peer = 'collab-dedicated'
+  const { project, source } = policy
+  const installed = {
+    ...executor,
+    reviewPeers: { [peer]: 'builder', 'collab-standard': 'builder' },
+    reviewMembers: { builder: 'builder@example.org' },
+    reviewSources: { [peer]: { checkout: '/guest', guestBase: revision, sourceBase: revision } },
+    sourceTokenFile: join(home, 'absent'),
+  }
+  const save = (changes = {}) =>
+    writeFileSync(
+      join(dir, 'delivery.json'),
+      JSON.stringify({
+        projects: { [project]: { actor: 'elias', executor: { ...installed, ...changes } } },
+      }),
+      { mode: 0o600 },
+    )
+  const request = { op: 'review-preview', project, source, action: 'backup' } as const
+  const resolve = vi.fn(() => 'builder')
+  const grant = () => authorizeReviewBackup(request, peer, root, resolve, home)
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  const publish = vi.spyOn(dedicated, 'publishReviewSource')
+  save()
+  const recheck = grant()
+  recheck()
+  authorizeReviewBackup({ ...request, action: 'backup-status' }, peer, root, resolve, home)()
+  expect(() => authorizeReviewBackup(request, 'collab-standard', root, resolve, home)).toThrow()
+  expect(() =>
+    authorizeReviewBackup({ ...request, source: 'other/app' }, peer, root, resolve, home),
+  ).toThrow()
+  expect(() =>
+    authorizeReviewBackup({ ...request, project: 'other' }, peer, root, resolve, home),
+  ).toThrow()
+  resolve.mockReturnValueOnce('another')
+  expect(recheck).toThrow('changed')
+  // A misrouted request must still fail before any GitHub call.
+  await expect(reviewDelivery(request as never, peer, root, resolve, home)).rejects.toThrow(
+    'Invalid Review action',
+  )
+  for (const changes of [
+    { reviewPeers: {} },
+    { reviewMembers: {} },
+    { reviewSources: {} },
+    { reviewSources: { [peer]: {} } },
+    { targets: { ...targets, review: { ...targets.review, branch: 'main' } } },
+    { sourceTokenFile: undefined },
+    { sourceGithubCli: true },
+  ]) {
+    save(changes)
+    expect(grant).toThrow()
+    expect(recheck).toThrow()
+  }
+  expect(fetch).not.toHaveBeenCalled()
+  expect(publish).not.toHaveBeenCalled()
+  expect(gh).not.toHaveBeenCalled()
 })
 
 it('matches the current dedicated guest, collaborator and Review project on every request', () => {

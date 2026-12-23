@@ -93,7 +93,10 @@ function fixture(alphaMachine = 'alpha') {
       relayPort?: number
       agentTether?: TeamAgentTether
       guestClient?: Parameters<typeof registerProjectTeam>[1]['guestClient']
+      teamPeerRole?: Parameters<typeof registerProjectTeam>[1]['teamPeerRole']
       reviewDelivery?: Parameters<typeof registerProjectTeam>[1]['reviewDelivery']
+      reviewRecovery?: Parameters<typeof registerProjectTeam>[1]['reviewRecovery']
+      authorizeReviewBackup?: Parameters<typeof registerProjectTeam>[1]['authorizeReviewBackup']
       dedicatedReviewActor?: Parameters<typeof registerProjectTeam>[1]['dedicatedReviewActor']
       agentCaller?: typeof teamAgentCaller
       project?: {
@@ -195,7 +198,10 @@ function fixture(alphaMachine = 'alpha') {
       tether: options.agentTether ?? { listSessions: async () => [] as SessionDescriptor[] },
       agentTether: options.agentTether,
       guestClient: options.guestClient,
+      teamPeerRole: options.teamPeerRole ?? (() => 'collaborator'),
       reviewDelivery: options.reviewDelivery,
+      reviewRecovery: options.reviewRecovery,
+      authorizeReviewBackup: options.authorizeReviewBackup,
       dedicatedReviewActor: options.dedicatedReviewActor,
       agentCaller: options.agentCaller,
     })
@@ -2648,6 +2654,11 @@ it('binds shared Review to the dedicated editor or named editor device and reche
     devices: { alpha: devices.alpha, [device]: { ...devices.beta, authors: ['ali'] } },
   })
   expect(await call(device, 'collaborator')).toMatchObject({ actor: 'ali' })
+  const sync = '/projects/app/delivery/review-sync/authorize'
+  expect(await alpha.request({ peer: device }, localOwner, 200, sync, 'POST')).toEqual({
+    actor: 'ali',
+    dedicated: false,
+  })
   await expect(call(device, 'worker')).rejects.toMatchObject({ status: 403 })
   await expect(call(worker, 'collaborator')).rejects.toMatchObject({ status: 403 })
   await expect(call(worker, 'worker', { ...input, actor: 'owner' })).rejects.toMatchObject({
@@ -2703,6 +2714,146 @@ it('allows Review from a dedicated collaborator without a Team grant', async () 
       revision: 'a'.repeat(40),
     }),
   ).rejects.toMatchObject({ status: 409 })
+})
+
+it('returns scoped backup receipts without dispatching or treating dry runs as backup requests', async () => {
+  const { hub } = fixture()
+  const peer = 'collab-review'
+  const id = 'seeyousunday'
+  const project = { id, name: 'App', root_path: '/project' }
+  const member = {
+    ...stranger,
+    email: stranger.email!,
+    permissions: resolvePermissions('collaborator', {
+      projects: [id],
+      hosts: [peer],
+      interactiveTerminals: true,
+    }),
+  }
+  const users = new UserDirectory({
+    users: [{ ...owner, email: owner.email! }, member],
+    dedicatedHosts: { [peer]: member.email },
+  })
+  let permitted = true
+  const dedicatedReviewActor = () => (permitted ? 'reviewer' : undefined)
+  const reviewDelivery = vi.fn(async () => ({ state: 'dry_run' }))
+  const authorizeReviewBackup = vi.fn((_call, _peer, _root, actor: () => string) => {
+    actor()
+    return () => {
+      actor()
+    }
+  })
+  const recovery = { db: { state: 'verified', tables: 9 } }
+  const reviewRecovery = vi.fn(
+    async (_project: string, request: boolean, check: () => Promise<void>) => {
+      if (request) await check()
+      return recovery
+    },
+  )
+  const alpha = await hub('alpha', {
+    project,
+    users,
+    dedicatedReviewActor,
+    reviewDelivery,
+    authorizeReviewBackup,
+    reviewRecovery,
+  })
+  const run = (action: string, extra = {}) =>
+    alpha.team.guestTeam(peer, 'collaborator', {
+      op: 'review-preview',
+      project: id,
+      source: 'org/project',
+      action,
+      ...extra,
+    })
+  await expect(run('backup', { revision: 'a'.repeat(40) })).rejects.toMatchObject({ status: 403 })
+  await expect(run('backup-status')).resolves.toMatchObject({ state: 'backup-status', recovery })
+  await expect(run('backup')).resolves.toEqual({
+    state: 'backup',
+    target: 'review',
+    project: id,
+    source: 'org/project',
+    recovery,
+  })
+  expect(reviewDelivery).not.toHaveBeenCalled()
+  await expect(run('check', { revision: 'a'.repeat(40) })).resolves.toMatchObject({ recovery })
+  await expect(run('status')).resolves.toMatchObject({ recovery })
+  await run('preview', { revision: 'a'.repeat(40) })
+  expect(reviewRecovery.mock.calls.map((c) => c[1])).toEqual([false, true, false, false])
+  reviewRecovery.mockImplementationOnce(async () => {
+    permitted = false
+    return recovery
+  })
+  await expect(run('backup-status')).rejects.toMatchObject({ status: 403 })
+  await expect(run('backup')).rejects.toMatchObject({ status: 403 })
+  expect(reviewRecovery).toHaveBeenCalledTimes(5)
+})
+
+it('checks Review sync authority only for local hub tools and rechecks live grants', async () => {
+  const { hub } = fixture()
+  const peer = 'collab-review'
+  const project = { id: 'app', name: 'App', root_path: '/project', archived: false }
+  const member = {
+    ...stranger,
+    email: stranger.email!,
+    permissions: { ...stranger.permissions, hosts: [peer], interactiveTerminals: true },
+  }
+  const ownerRecord = { ...owner, email: owner.email! }
+  const current = { users: [ownerRecord, member], dedicatedHosts: { [peer]: member.email } }
+  const users = new UserDirectory(current)
+  const dedicatedReviewActor = vi.fn((): string | undefined => 'reviewer')
+  const reviewDelivery = vi.fn()
+  const teamPeerRole = vi.fn((): 'collaborator' | 'worker' | 'full' | undefined => 'collaborator')
+  const alpha = await hub('alpha', {
+    project,
+    users,
+    dedicatedReviewActor,
+    reviewDelivery,
+    teamPeerRole,
+  })
+  const path = '/projects/app/delivery/review-sync/authorize'
+  const authorize = (status = 200) => alpha.request({ peer }, localOwner, status, path, 'POST')
+  expect(await authorize()).toEqual({ actor: 'reviewer', dedicated: true })
+  expect(dedicatedReviewActor).toHaveBeenCalledWith('app', peer, member.email)
+  for (const user of [owner, editor]) await alpha.request({ peer }, user, 403, path, 'POST')
+  await alpha.request({ peer, actor: 'alex' }, localOwner, 403, path, 'POST')
+  await alpha.request({ peer: 'collab-unknown' }, localOwner, 403, path, 'POST')
+  await alpha.request({ peer }, localOwner, 403, path.replace('/app/', '/unknown/'), 'POST')
+  const deniedHeaders: Record<string, string>[] = [
+    { authorization: 'Bearer fixture' },
+    { origin: 'http://localhost' },
+  ]
+  for (const headers of deniedHeaders) {
+    const response = await fetch(alpha.base + path, {
+      method: 'POST',
+      body: JSON.stringify({ peer }),
+      headers,
+    })
+    expect(response.status).toBe(403)
+  }
+  const send = vi.fn()
+  const beta = await hub('beta', {
+    project,
+    users,
+    dedicatedReviewActor,
+    guestClient: { hosted: true, send },
+  })
+  await beta.request({ peer }, localOwner, 403, path, 'POST')
+  expect(send).not.toHaveBeenCalled()
+  project.archived = true
+  await authorize(403)
+  project.archived = false
+  for (const role of ['worker', 'full', undefined] as const) {
+    teamPeerRole.mockReturnValueOnce(role)
+    await authorize(403)
+  }
+  for (const actor of [member.email, 'production', undefined]) {
+    dedicatedReviewActor.mockReturnValueOnce(actor)
+    await authorize(403)
+  }
+  users.replace({ ...current, users: [ownerRecord] })
+  await authorize(403)
+  expect(reviewDelivery).not.toHaveBeenCalled()
 })
 
 it('rechecks dedicated Review access and rejects fallback to the owner guest', async () => {
@@ -2788,6 +2939,19 @@ it('limits the project owner guest to shared reads and separately authorized Rev
   await expect(call('requests', { project: 'other' })).rejects.toMatchObject({ status: 403 })
   await expect(call('requests', {}, 'collab-elsewhere')).rejects.toMatchObject({ status: 403 })
   expect(await call('review-preview', review)).toBe('alex')
+  expect(
+    await alpha.request(
+      { peer: ownerGuest },
+      localOwner,
+      200,
+      '/projects/app/delivery/review-sync/authorize',
+      'POST',
+    ),
+  ).toEqual({
+    actor: 'alex',
+    dedicated: false,
+    ownerGuest: true,
+  })
   await expect(call('review-preview', { ...review, actor: 'ali' })).rejects.toMatchObject({
     status: 403,
   })

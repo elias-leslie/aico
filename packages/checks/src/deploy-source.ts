@@ -21,6 +21,7 @@ import { git } from './git'
 import { localCheck } from './local-check'
 export interface ReviewSourceRepo {
   git(args: string[], input?: string | Buffer): string
+  ownerPack?(previous: string): Buffer
   push(candidate: string, parent: string, dryRun: boolean): void | Promise<void>
 }
 
@@ -403,6 +404,19 @@ export async function withReviewRepo<T>(
     const repo: ReviewSourceRepo = {
       git(args, input) {
         return git(bare, args, input, env)
+      },
+      ownerPack(previous) {
+        if (!/^[0-9a-f]{40}$/.test(previous)) throw new DeploymentError('Invalid starting commit.')
+        run('merge-base', '--is-ancestor', previous, upstream)
+        const pack = spawnSync('git', ['pack-objects', '--stdout', '--revs'], {
+          cwd: bare,
+          env,
+          input: `${upstream}\n^${previous}\n`,
+          maxBuffer: 256 * 1024 * 1024,
+        })
+        if (pack.status !== 0)
+          throw new DeploymentError('Could not prepare the owner Review update.')
+        return pack.stdout
       },
       push(candidate, parent, rehearsal) {
         if (

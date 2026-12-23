@@ -1,0 +1,149 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { reviewSync } from './review-sync'
+
+const f = vi.hoisted(() => ({
+  policy: vi.fn(),
+  read: vi.fn(),
+  tip: vi.fn(),
+  plan: vi.fn(),
+  work: vi.fn(),
+  apply: vi.fn(),
+  ff: vi.fn(),
+  pack: vi.fn(),
+  git: vi.fn(),
+}))
+vi.mock('./review', () => ({ deliveryPolicy: f.policy }))
+vi.mock('./deploy', () => ({ reviewReader: f.read }))
+vi.mock('./review-source', () => ({ planReviewSync: f.plan }))
+vi.mock('./review-apply', () => ({ applyReviewSync: f.apply, fastForwardReview: f.ff }))
+vi.mock('./team-work', () => ({ teamWork: f.work }))
+vi.mock('./deploy-source', () => ({
+  DeploymentError: Error,
+  withReviewRepo: async (...args: unknown[]) => {
+    const run = args.at(-1) as (repo: unknown) => Promise<void>
+    await run({ ownerPack: f.pack, git: f.git })
+  },
+}))
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.resetAllMocks()
+})
+const peer = 'collab-test'
+const upstream = 'a'.repeat(40)
+const base = 'b'.repeat(40)
+function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
+  const owner = kind === 'owner'
+  const actor = owner ? 'owner' : 'editor'
+  const dedicated = kind === 'guest'
+  const executor = {
+    source: 'org/app',
+    sourceTokenFile: '/private',
+    reviewPeers: { [peer]: actor },
+    reviewSources: dedicated ? { [peer]: { checkout: '/guest' } } : {},
+  }
+  f.policy.mockReturnValue({ actor: 'owner', executor })
+  const grant = vi.fn(async () =>
+    Response.json({ actor, dedicated, ...(owner && { ownerGuest: true }) }),
+  )
+  vi.stubGlobal('fetch', grant)
+  f.read.mockResolvedValue(f.tip)
+  f.tip.mockResolvedValue(upstream)
+  f.plan.mockResolvedValue({ state: 'ready', paths: ['web/a'], patch: 'public', revision: base })
+  f.git.mockReturnValue('web/a\0')
+  f.pack.mockReturnValue(Buffer.from('pack'))
+  f.ff.mockResolvedValue('updated')
+  f.apply.mockImplementation(async ({ recheck }) => {
+    await recheck()
+    return 'updated'
+  })
+  let claimed = false
+  const actions: string[] = []
+  f.work.mockImplementation(async (_project, [action], _env, _fetch, emit) => {
+    actions.push(action)
+    if (action === 'start') claimed = true
+    if (action === 'finish') claimed = false
+    emit(
+      JSON.stringify({
+        id: 'claim',
+        confirmed: true,
+        clear: !claimed,
+        overlaps: claimed ? [{ id: 'claim' }] : [],
+      }),
+    )
+    return 0
+  })
+  const remote = vi.fn(async (_root: string, args: string[], _input?: string | Buffer) => {
+    if (args[2] === 'list') return JSON.stringify([{ host: peer, state: 'connected', exec: true }])
+    if (args.includes('/usr/bin/python3') || args.includes('--show-toplevel')) return '/editor'
+    if (args.includes('--show-current')) return 'preview/review'
+    if (args.includes('get-url')) return 'https://github.com/org/app.git'
+    if (args.includes('HEAD')) return base
+    return ''
+  })
+  const run = (...args: string[]) =>
+    reviewSync('app', '/hub', ['--target', 'review', ...args], { AICO_WEB_PORT: '4040' }, remote)
+  return { run, grant, remote, actions }
+}
+
+it('leaves offline guests alone without fetching the source', async () => {
+  const { run, remote } = fixture()
+  remote.mockResolvedValueOnce('[]')
+  expect((await run()).results).toEqual([{ peer, state: 'offline' }])
+  expect(f.read).not.toHaveBeenCalled()
+})
+it('does not transfer data or claim work on a dry run or diverged guest', async () => {
+  const { run, actions } = fixture()
+  expect((await run('--dry-run')).results[0].state).toBe('ready')
+  f.plan.mockResolvedValue({ state: 'diverged' })
+  expect((await run()).results[0].state).toBe('diverged')
+  expect(actions).toEqual([])
+  expect(f.apply).not.toHaveBeenCalled()
+})
+it('restricts the guest to its approved projection and closes the claim', async () => {
+  const { run, actions } = fixture()
+  expect((await run()).results).toEqual([{ peer, state: 'updated' }])
+  expect(actions).toEqual(['list', 'check', 'start', 'check', 'finish'])
+  expect(f.apply).toHaveBeenCalledWith(
+    expect.objectContaining({ patch: 'public', checkout: '/guest' }),
+  )
+  expect(f.pack).not.toHaveBeenCalled()
+  expect(f.ff).not.toHaveBeenCalled()
+})
+it('refuses a mismatched live grant before inspecting the guest', async () => {
+  const { run, grant } = fixture()
+  grant.mockResolvedValueOnce(Response.json({ actor: 'editor', dedicated: false }))
+  expect((await run()).results[0].state).toBe('not-authorized')
+  expect(f.plan).not.toHaveBeenCalled()
+})
+it('fails closed and finishes the claim if access changes during transfer', async () => {
+  const { run, grant, actions } = fixture()
+  grant
+    .mockResolvedValueOnce(Response.json({ actor: 'editor', dedicated: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+  expect((await run()).results[0]).toMatchObject({ state: 'failed', step: 'transfer' })
+  expect(actions.at(-1)).toBe('finish')
+})
+it.each(['editor', 'owner'] as const)(
+  'uses only authorized full source transport for %s',
+  async (kind) => {
+    const { run, remote } = fixture(kind)
+    expect((await run()).results[0].state).toBe('updated')
+    const owner = kind === 'owner'
+    expect(f.pack).toHaveBeenCalledTimes(owner ? 1 : 0)
+    expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(!owner)
+    expect(
+      remote.mock.calls.some(
+        ([, args, input]) => args.includes('index-pack') && Buffer.isBuffer(input),
+      ),
+    ).toBe(owner)
+    expect(f.ff).toHaveBeenCalledOnce()
+    expect(f.apply).not.toHaveBeenCalled()
+  },
+)
+it('refuses a different target or unknown guest before reading the fleet', async () => {
+  const { run, remote } = fixture()
+  await expect(run('--peer', 'collab-other')).rejects.toThrow()
+  await expect(run('--target', 'production')).rejects.toThrow()
+  expect(remote).not.toHaveBeenCalled()
+})

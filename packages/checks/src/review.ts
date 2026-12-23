@@ -3,7 +3,14 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { type DeployExecutor, hubPreview, type ReviewRequest } from './deploy'
+import {
+  type DeployExecutor,
+  hubPreview,
+  type ReviewBackupRequest,
+  type ReviewPreviewRequest,
+  type ReviewRequest,
+  reviewBackupRoute,
+} from './deploy'
 import { checkedPreview, DeploymentError } from './deploy-source'
 
 export function deliveryPolicy(project: string, home = homedir()) {
@@ -70,6 +77,10 @@ export function reviewRequest(input: unknown): ReviewRequest | undefined {
     )
   )
     return
+  if (action === 'backup' || action === 'backup-status') {
+    if ('revision' in input || 'component' in input) return
+    return { op, project, source, action }
+  }
   if (
     component !== undefined &&
     component !== 'directory' &&
@@ -87,6 +98,21 @@ export function reviewRequest(input: unknown): ReviewRequest | undefined {
     return { op, project, source, action, revision, ...(component && { component }) }
 }
 
+export function isReviewBackup(call: ReviewRequest): call is ReviewBackupRequest {
+  return call.action === 'backup' || call.action === 'backup-status'
+}
+
+function backupEvidence(value: unknown, action: ReviewBackupRequest['action']) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const { db, request } = value as { db?: { state?: unknown }; request?: unknown }
+  if (typeof db?.state !== 'string' || !db.state) return false
+  if (action === 'backup-status') return request === undefined
+  return (
+    typeof request === 'string' &&
+    ['queued', 'running', 'already-due', 'inactive', 'unavailable'].includes(request)
+  )
+}
+
 export async function guestReview(
   [action, ...args]: string[],
   project: string,
@@ -94,7 +120,7 @@ export async function guestReview(
   checkout: () => string,
   origin: string | null,
 ) {
-  if (action !== 'preview' && action !== 'status') return
+  if (action !== 'preview' && action !== 'status' && action !== 'backup') return
   const { values, tokens } = parseArgs({
     args,
     tokens: true,
@@ -102,14 +128,18 @@ export async function guestReview(
       target: { type: 'string' },
       component: { type: 'string' },
       json: { type: 'boolean' },
+      status: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
     },
   })
+  if (action === 'backup' && values.target !== 'review')
+    throw new DeploymentError('Use delivery backup --target review [--status].')
   if (values.target !== 'review') return
   if (
     !origin ||
     Object.keys(values).length !== tokens.length ||
-    (action === 'status' && (values['dry-run'] || values.component !== undefined)) ||
+    (action !== 'backup' && values.status) ||
+    (action !== 'preview' && (values['dry-run'] || values.component !== undefined)) ||
     (values.component !== undefined &&
       !['directory', 'schema', 'data'].includes(values.component)) ||
     (hub.checkout !== undefined && !isAbsolute(hub.checkout))
@@ -120,7 +150,7 @@ export async function guestReview(
     op: 'review-preview',
     project,
     source: hub.source,
-    action: action === 'status' ? action : values['dry-run'] ? 'check' : 'preview',
+    action: values.status ? 'backup-status' : values['dry-run'] ? 'check' : action,
     ...(values.component && { component: values.component }),
     ...(action === 'preview' && { revision: checkedPreview(checkout(), target, hub.source) }),
   })
@@ -132,6 +162,28 @@ export async function guestReview(
     body: JSON.stringify(request),
   }).catch(() => null)
   const data = (await response?.json().catch(() => null)) as Record<string, unknown> | null
+  if (isReviewBackup(request)) {
+    if (
+      !response?.ok ||
+      data?.project !== project ||
+      data.target !== 'review' ||
+      data.source !== request.source ||
+      data.state !== request.action ||
+      !backupEvidence(data.recovery, request.action)
+    )
+      throw new DeploymentError(
+        response?.status === 403
+          ? 'The hub did not authorize this Review backup request. Check the guest’s Review route and the hub version.'
+          : 'Review backup unconfirmed. Check delivery backup --target review --status before requesting another copy.',
+      )
+    return {
+      project,
+      target: 'review',
+      source: request.source,
+      state: request.action,
+      recovery: data.recovery,
+    }
+  }
   if (
     !response?.ok ||
     data?.project !== project ||
@@ -157,12 +209,12 @@ export async function guestReview(
   return data
 }
 
-export async function reviewDelivery(
+function reviewAccess(
   call: ReviewRequest,
   peer: string,
   root: string,
   resolveActor: () => string,
-  home = homedir(),
+  home: string,
 ) {
   const actor = resolveActor()
   function policy() {
@@ -179,17 +231,40 @@ export async function reviewDelivery(
     return { project: call.project, actor: owner, root, executor }
   }
   const ctx = policy()
-  return hubPreview(
-    ctx,
-    actor,
-    call,
-    () => {
-      if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
-        throw new DeploymentError('Review access changed.')
-    },
-    peer,
-  )
+  function recheck() {
+    if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
+      throw new DeploymentError('Review access changed.')
+  }
+  return { ctx, actor, recheck }
 }
 
-export { type ReviewRequest, ReviewTipChanged } from './deploy'
+export function authorizeReviewBackup(
+  call: ReviewBackupRequest,
+  peer: string,
+  root: string,
+  resolveActor: () => string,
+  home = homedir(),
+) {
+  const { ctx, actor, recheck } = reviewAccess(call, peer, root, resolveActor, home)
+  reviewBackupRoute(ctx, actor, peer)
+  return recheck
+}
+
+export async function reviewDelivery(
+  call: ReviewPreviewRequest,
+  peer: string,
+  root: string,
+  resolveActor: () => string,
+  home = homedir(),
+) {
+  const { ctx, actor, recheck } = reviewAccess(call, peer, root, resolveActor, home)
+  return hubPreview(ctx, actor, call, recheck, peer)
+}
+
+export {
+  type ReviewBackupRequest,
+  type ReviewPreviewRequest,
+  type ReviewRequest,
+  ReviewTipChanged,
+} from './deploy'
 export { DeploymentError }

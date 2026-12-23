@@ -98,6 +98,7 @@ export async function teamWork(
   args: string[],
   env: NodeJS.ProcessEnv,
   request = fetch,
+  output: (line: string) => void = console.log,
 ) {
   let cmd: ReturnType<typeof parseWork>
   try {
@@ -119,7 +120,7 @@ export async function teamWork(
     return 2
   }
   const route = checking ? 'team/work/check' : reading ? 'team/work' : 'records'
-  const url = `${origin}/api/projects/${project}/${route}${session ? '?session=' + session : ''}`
+  const url = `${origin}/api/projects/${project}/${route}${session ? `?session=${session}` : ''}`
   async function records(body?: object): Promise<Snapshot> {
     const res = await request(url, {
       redirect: 'error',
@@ -138,7 +139,7 @@ export async function teamWork(
   const synced = (s: Snapshot) =>
     s.enabled && ['published', 'applied'].includes(s.state) && s.pending === 0
   const report = (s: Snapshot, result: object, ok: boolean) => {
-    console.log(
+    output(
       JSON.stringify({
         project,
         untrusted: true,
