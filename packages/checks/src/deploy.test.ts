@@ -17,7 +17,7 @@ import config from '../data/deploy.json' with { type: 'json' }
 import { collaborationCli } from './collaboration'
 import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
-import { pushPreview } from './deploy-source'
+import { DeploymentError, pushPreview, withReviewRepo } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
 import { dedicatedReviewActor, guestReview, reviewDelivery, reviewRequest } from './review'
@@ -607,6 +607,36 @@ it('stops before sending a checked review branch that predates the preview build
   expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(1)
   expect(err.mock.calls[0][0]).toContain('missing its preview build')
   expect(fetch).not.toHaveBeenCalled()
+})
+
+it('does not report an unsent change or an access denial if Review advances after the push', async () => {
+  const { root, executor } = fixture()
+  const { sha } = checkout(root, 'preview/review')
+  const local = vcs.git
+  let pushed = false
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    if (args[0] === 'ls-remote')
+      return `${pushed ? prior.revision : sha}\trefs/heads/preview/review\n`
+    if (args[0] === 'fetch') return ''
+    if (args[0] === 'config' && args[1] === '--get') return 'fixture'
+    if (args[0] === 'show' || args.includes('FETCH_HEAD')) return sha
+    if (args[0] === 'push') {
+      pushed = true
+      return ''
+    }
+    return local(cwd, args, input, env)
+  })
+  const result = withReviewRepo(
+    root,
+    policy.source,
+    executor.githubTokenFile,
+    sha,
+    false,
+    vi.fn(),
+    async (repo) => repo.push(revision, sha, false),
+  )
+  await expect(result).rejects.not.toBeInstanceOf(DeploymentError)
+  expect(pushed).toBe(true)
 })
 
 it('pins Nate’s native workflow, refuses divergence and uses only its scanned source push', async () => {

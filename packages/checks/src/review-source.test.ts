@@ -64,6 +64,7 @@ function fixture() {
   mkdirSync(sourcePath)
   source(['init', '-qb', 'preview/review', '--template='])
   put(sourcePath, publicFile, 'original')
+  put(sourcePath, 'web/package.json', '{}')
   put(sourcePath, retained, 'reviewed test')
   put(sourcePath, privateFile, 'retained private code')
   put(sourcePath, '.github/workflows/preview.yml', 'trusted workflow')
@@ -71,6 +72,7 @@ function fixture() {
   mkdirSync(checkout)
   guest(['init', '-qb', 'preview/review', '--template='])
   put(checkout, publicFile, 'original')
+  put(checkout, 'web/package.json', '{}')
   const guestBase = commit(guest)
   put(checkout, retained, 'reviewed test')
   put(checkout, localFile, 'guest-only config')
@@ -233,6 +235,55 @@ it('recognizes a shared refresh after an import and publishes only subsequent ed
   expect(candidate(['show', `${result.revision}:${publicFile}`])).toBe('second edit after refresh')
 })
 
+it.each([false, true])(
+  'never restores an upstream revert from an older match (prior sync: %s)',
+  async (priorSync) => {
+    const { opts, put, checkout, publicFile, commit, guest, sourcePath, source, candidate, push } =
+      fixture()
+    if (priorSync) {
+      for (const dir of [sourcePath, checkout]) put(dir, publicFile, 'shared update')
+      commit(source)
+      commit(guest)
+    }
+    const removed = 'web/preview/withdrawn.ts'
+    for (const dir of [sourcePath, checkout]) put(dir, removed, 'discontinued')
+    commit(source)
+    commit(guest)
+    rmSync(join(sourcePath, removed))
+    const upstream = commit(source)
+    candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+    put(checkout, publicFile, 'independent guest work')
+    const revision = commit(guest)
+    await expect(
+      publishReviewSource({ ...opts, upstream, revision, dryRun: false }),
+    ).rejects.toBeInstanceOf(ReviewTipChanged)
+    expect(push).not.toHaveBeenCalled()
+  },
+)
+
+it('recognizes a complete refresh merged into local work and matches the exact peer name', async () => {
+  const { opts, put, checkout, publicFile, commit, guest, sourcePath, source, candidate, push } =
+    fixture()
+  const added = 'web/preview/refresh.ts'
+  put(sourcePath, added, 'shared')
+  commit(source)
+  source(['commit', '--allow-empty', '-qm', 'Aico-Review-Peer: collab-test-backup'])
+  const upstream = source(['rev-parse', 'HEAD']).trim()
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  guest(['branch', 'sync'])
+  put(checkout, publicFile, 'independent work')
+  commit(guest)
+  guest(['switch', '-q', 'sync'])
+  put(checkout, added, 'shared')
+  commit(guest)
+  guest(['switch', '-q', 'preview/review'])
+  guest(['merge', '--no-edit', 'sync'])
+  const revision = guest(['rev-parse', 'HEAD']).trim()
+  const result = await publishReviewSource({ ...opts, upstream, revision, dryRun: true })
+  expect(push).toHaveBeenCalledExactlyOnceWith(result.revision, upstream, true)
+  expect(candidate(['diff', '--name-only', upstream, result.revision]).trim()).toBe(publicFile)
+})
+
 it('rejects a partial refresh or conflicting edit without a complete shared snapshot', async () => {
   const { opts, put, checkout, publicFile, commit, guest, sourcePath, source, candidate, push } =
     fixture()
@@ -265,13 +316,26 @@ it('refuses a stale whole projection even when the guest and upstream changed di
   expect(push).not.toHaveBeenCalled()
 })
 
-it.each(['private', 'hidden', 'config', 'symlink'])(
+it('treats upstream changes to pinned build files as stale even after a guest copies them', async () => {
+  const { opts, put, checkout, commit, guest, sourcePath, source, candidate, push } = fixture()
+  for (const dir of [sourcePath, checkout]) put(dir, 'web/package.json', '{"private":true}')
+  const upstream = commit(source)
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  const revision = commit(guest)
+  await expect(
+    publishReviewSource({ ...opts, upstream, revision, dryRun: true }),
+  ).rejects.toBeInstanceOf(ReviewTipChanged)
+  expect(push).not.toHaveBeenCalled()
+})
+
+it.each(['private', 'hidden', 'config', 'symlink', 'retained'])(
   'refuses %s changes before reading guest blobs',
   async (kind) => {
     const { opts, put, checkout, privateFile, commit, guest, push } = fixture()
     const remote = vi.mocked(execFile)
     remote.mockClear()
     if (kind === 'symlink') symlinkSync('/private/file', join(checkout, 'web/preview/app/leak.ts'))
+    else if (kind === 'retained') put(checkout, 'web/tests/preview.test.mjs', 'altered')
     else
       put(
         checkout,

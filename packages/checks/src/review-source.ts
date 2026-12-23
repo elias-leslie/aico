@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import config from '../data/deploy.json' with { type: 'json' }
@@ -121,17 +122,22 @@ function previousGuest(
     .git([
       'log',
       '-1',
-      '--first-parent',
-      '--fixed-strings',
-      `--grep=Aico-Review-Peer: ${peer}`,
-      '--format=%B',
+      '--topo-order',
+      `--grep=^Aico-Review-Peer: ${peer}$`,
+      '--format=%H%n%B',
       `${sourceBase}..${upstream}`,
     ])
     .trimEnd()
-  if (!previous) return guestBase
+  if (!previous) return { guestTip: guestBase, hubTip: sourceBase }
+  const hubTip = previous.split('\n', 1)[0]
   const revision = /\nAico-Review-Guest-Revision: ([0-9a-f]{40})$/.exec(previous)?.[1]
-  if (!revision || message(peer, projection, revision) !== previous) throw stale()
-  return revision
+  if (
+    !sha.test(hubTip) ||
+    !revision ||
+    `${hubTip}\n${message(peer, projection, revision)}` !== previous
+  )
+    throw stale()
+  return { guestTip: revision, hubTip }
 }
 
 async function readBlobs(
@@ -197,7 +203,7 @@ export async function publishReviewSource(options: ReviewSource) {
     for (const [path, entry] of baseline) {
       if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
     }
-    const previous = previousGuest(repo, peer, projection, upstream)
+    const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream)
     await remote('merge-base', '--is-ancestor', guestBase, previous)
     await remote('merge-base', '--is-ancestor', previous, revision)
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
@@ -207,13 +213,8 @@ export async function publishReviewSource(options: ReviewSource) {
     const changes = new Map<string, Entry | undefined>()
     for (const path of retained) {
       const entry = after.get(path)
-      if (
-        !entry ||
-        !regular(entry) ||
-        !same(entry, original.get(path)) ||
-        !same(entry, current.get(path))
-      )
-        throw stale()
+      if (!same(original.get(path), current.get(path))) throw stale()
+      if (!entry || !regular(entry) || !same(entry, original.get(path))) throw invalid()
     }
 
     const canEdit = (path: string) =>
@@ -223,33 +224,49 @@ export async function publishReviewSource(options: ReviewSource) {
       assetExtension.test(path) &&
       (!original.has(path) || baseline.has(path))
 
-    // A sync need not produce a hub commit. Prove one complete shared snapshot
-    // on this guest's own line of work before diffing later edits against it.
-    const matches = (snapshot: Manifest) => {
-      for (const path of paths(current, snapshot)) {
-        if (local.has(path) || retained.has(path)) continue
-        if ((baseline.has(path) || canEdit(path)) && !same(snapshot.get(path), current.get(path)))
-          return false
-      }
-      return true
+    for (const [path, entry] of baseline) {
+      if (!local.has(path) && !canEdit(path) && !same(entry, current.get(path))) throw stale()
     }
-    if (!matches(before) && !matches(after)) {
-      const history = await remote(
-        'rev-list',
-        '--first-parent',
-        '--ancestry-path',
-        `${previous}..${revision}`,
+
+    // A sync need not produce a hub commit. Compare paths, modes and blob IDs
+    // in Git tree order, ignoring private and guest-local files.
+    const snapshot = (manifest: Manifest) => {
+      const shared = [...manifest].filter(
+        ([path]) =>
+          !local.has(path) && !retained.has(path) && (baseline.has(path) || canEdit(path)),
       )
-      let synced = false
-      for (const oid of history.toString('ascii').trim().split('\n').slice(1)) {
-        if (!sha.test(oid)) throw invalid()
-        if (matches(await listGuest(oid))) {
-          synced = true
-          break
-        }
-      }
-      if (!synced) throw stale()
+      return createHash('sha256').update(JSON.stringify(shared)).digest('hex')
     }
+    const latest = snapshot(current)
+    const approved = snapshot(before)
+    const proposed = snapshot(after)
+    const synced = async () => {
+      if (proposed === latest) return true
+      if (hubTip === upstream) return approved === latest
+      // Stop at the newest recognizable sync. Searching past a superseded
+      // snapshot could reintroduce changes that another editor reverted.
+      const superseded = new Set<string>()
+      const range = ['rev-list', '--topo-order', '--ancestry-path']
+      for (const oid of repo
+        .git([...range, `${hubTip}..${upstream}`])
+        .trim()
+        .split('\n')) {
+        if (oid !== upstream) superseded.add(snapshot(listSource(oid)))
+      }
+      superseded.delete(latest)
+      if (superseded.has(proposed)) return false
+      if (!superseded.size && approved === latest) return true
+      const history = await remote(...range, `${previous}..${revision}`)
+      for (const oid of history.toString('ascii').trim().split('\n')) {
+        if (!oid || oid === revision) continue
+        if (!sha.test(oid)) throw invalid()
+        const prior = snapshot(await listGuest(oid))
+        if (prior === latest) return true
+        if (superseded.has(prior)) return false
+      }
+      return approved === latest
+    }
+    if (!(await synced())) throw stale()
     for (const path of paths(current, after, baseline)) {
       if (local.has(path) || retained.has(path)) continue
       const editable = canEdit(path)

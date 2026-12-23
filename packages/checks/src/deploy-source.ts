@@ -382,6 +382,7 @@ export async function withReviewRepo<T>(
 ): Promise<T> {
   const target = { branch: 'preview/review', hostname: '', worker: '' }
   const { bare, run, env, url, ref, hook } = openPreviewRepo(root, target, source, credential)
+  let pushStarted = false
   try {
     const verify = (sha: string) => {
       if (run('ls-remote', '--refs', url, ref).trim() !== `${sha}\t${ref}`)
@@ -426,6 +427,7 @@ export async function withReviewRepo<T>(
           if (result.status !== 0) throw new DeploymentError('Review outgoing history scan failed.')
           return
         }
+        pushStarted = true
         run(
           'push',
           '--porcelain',
@@ -439,6 +441,10 @@ export async function withReviewRepo<T>(
     }
     return await use(repo)
   } catch (error) {
+    // The guest treats 409 as proof that no source was sent. Once a push
+    // starts, use the hub's unconfirmed outcome (503) until it is verified.
+    if (pushStarted)
+      throw new Error('Could not confirm the Review push. Check the remote before retrying.')
     if (error instanceof DeploymentError) throw error
     throw new DeploymentError('Could not verify the Review source, outgoing scan or remote tip.')
   } finally {
