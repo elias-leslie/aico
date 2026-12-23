@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { ShownRow } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { reviewRecovery } from './review-recovery'
+import { reviewRecovery as readReview } from './review-recovery'
+import { projectRecovery } from './status-recovery'
 
 const run = vi.hoisted(() => vi.fn<(args: string[]) => [number, string]>())
 vi.mock('node:child_process', () => ({
@@ -30,8 +32,7 @@ const messages: Record<string, string> = {
   [kind]: 'Encrypted and verified 2 tables. Match with confidential.',
   'seeyousunday-national-restore':
     'Rebuilt pinned search SQL byte-for-byte offline, 12345 listings and 123 counties.',
-  'seeyousunday-git-recovery':
-    'Verified private assets (1) and Review changes (6) including 0 NATIONAL. Unverified attempts (0).',
+  'seeyousunday-git-recovery': 'Verified signed guest installer 20.',
   'seeyousunday-sites':
     'Verified 4 branch archives and release ZIP, 13 DNS records, 3 Access apps, 5 Workers, 2 routes, 0 R2 buckets and 3 Vercel projects. Cloudflare settings captured 2026-01-01T12:10:10.100000+00:00.',
 }
@@ -39,6 +40,30 @@ let root: string
 let folder: string
 let db: Record<string, unknown>
 let reply: [number, string]
+function rows(): ShownRow[] {
+  return Object.entries(messages).map(([id, meaning]) => {
+    const patched = id === kind ? db : {}
+    const state = patched.lastState === 'failed' ? 'failed' : 'ok'
+    const at = new Date(Number(patched.lastRun ?? started)).toISOString()
+    return {
+      id: 'jobs/' + id,
+      project,
+      kind: 'job',
+      machine: 'confidential',
+      what: 'private',
+      last_run: at,
+      updated_at: at,
+      meaning,
+      state,
+      shown: state,
+      shown_since: null,
+      actions: [],
+    }
+  })
+}
+function reviewRecovery(projectId: string, request: boolean, check: () => Promise<void>) {
+  return readReview(projectId, request, check, rows())
+}
 const recheck = vi.fn(async () => {})
 const calls = () => run.mock.calls.filter(([args]) => args[0] === 'routines')
 
@@ -65,33 +90,54 @@ describe('Review recovery for a delegated guest', () => {
     folder = join(root, 'directory')
     await mkdir(folder)
     vi.stubEnv('AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT', root)
+    await mkdir(join(root, 'delivery'))
+    const journal = '20260102T030405123456Z.zip.age'
+    await writeFile(join(root, 'delivery', journal), 'journal ciphertext')
+    await writeFile(
+      join(root, 'delivery', 'current.json'),
+      JSON.stringify({
+        archive: journal,
+        sha256: createHash('sha256').update('journal ciphertext').digest('hex'),
+        captured: capture,
+        runs: 6,
+        national: 0,
+        unverified: 0,
+        builds: 2,
+        recipients: 'confidential',
+      }),
+    )
+    await mkdir(join(root, 'sites'))
+    const settings = JSON.stringify({ cloudflareCaptured: capture, private: 'confidential' })
+    await writeFile(join(root, 'sites', 'hosting.json'), settings)
+    await writeFile(
+      join(root, 'sites', 'manifest.json'),
+      JSON.stringify({
+        captured: capture,
+        files: { 'hosting.json': createHash('sha256').update(settings).digest('hex') },
+      }),
+    )
     db = {}
     reply = [0, 'queued\n']
     run.mockImplementation((args) => {
       if (args[0] === 'routines') return reply
-      const key = args[2]
-      if (args.join(' ') !== `jobs list ${key} --json` || !messages[key])
-        throw new Error('Unexpected query')
-      const state = {
+      if (args.join(' ') !== 'jobs list seeyousunday- --json') throw new Error('Unexpected query')
+      const jobs = Object.keys(messages).map((key) => ({
         kind: key,
-        paused: false,
-        runNow: false,
-        leaseId: null,
-        leaseExpires: null,
-        nextRun: Date.now() + 60_000,
-        lastState: 'ok',
-        lastRun: started,
-        lastMeaning: messages[key],
-        lastMachine: 'confidential',
-        ...(key === kind ? db : {}),
-      }
-      return [
-        0,
-        JSON.stringify([
-          { kind: `${key}-other`, state: null },
-          { kind: key, state },
-        ]),
-      ]
+        state: {
+          kind: key,
+          paused: false,
+          runNow: false,
+          leaseId: null,
+          leaseExpires: null,
+          nextRun: Date.now() + 60_000,
+          lastState: 'ok',
+          lastRun: started,
+          lastMeaning: messages[key],
+          lastMachine: 'confidential',
+          ...(key === kind ? db : {}),
+        },
+      }))
+      return [0, JSON.stringify([{ kind: kind + '-other', state: null }, ...jobs])]
     })
   })
 
@@ -115,7 +161,7 @@ describe('Review recovery for a delegated guest', () => {
       },
       national: { state: 'ok', listings: 12345, counties: 123 },
       git: { state: 'ok', changes: 6, nationalChanges: 0, unverified: 0 },
-      settings: { state: 'ok', capturedAt: '2026-01-01T12:10:10.100Z' },
+      settings: { state: 'ok', capturedAt: new Date(capture).toISOString() },
     })
     expect(JSON.stringify(result)).not.toMatch(
       /confidential|internal|\.sqlite|sha256|assets|lastMeaning/i,
@@ -123,6 +169,66 @@ describe('Review recovery for a delegated guest', () => {
     expect(result).not.toHaveProperty('request')
     expect(result?.national).not.toHaveProperty('capturedAt')
     expect(calls()).toEqual([])
+  })
+
+  it('uses the same verified DB, delivery journal and settings times in Status and guest reads', async () => {
+    await pair()
+    const result = await reviewRecovery(project, false, recheck)
+    expect(run).toHaveBeenCalledTimes(1)
+    const assets = await projectRecovery(project, rows(), 'project')
+    const capturedAt = new Date(capture).toISOString()
+    for (const id of ['review-d1', 'source', 'sites']) {
+      expect(assets.find((a) => a.id === project + '/' + id)).toMatchObject({
+        state: 'ok',
+        lastCapture: capturedAt,
+      })
+    }
+    expect(result).toMatchObject({
+      db: { capturedAt, tables: 2 },
+      git: { capturedAt, builds: 2, changes: 6 },
+      settings: { capturedAt },
+    })
+    expect(JSON.stringify(assets)).not.toContain('confidential')
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not call a good job result a verified copy after the file changes', async () => {
+    await pair()
+    await writeFile(join(folder, archive + '.age'), 'bad')
+    const assets = await projectRecovery(project, rows(), 'owner')
+    expect(assets.find((a) => a.id === project + '/review-d1')).toMatchObject({ state: 'unknown' })
+    expect((await reviewRecovery(project, false, recheck))?.db).toMatchObject({
+      receipt: 'unavailable',
+      state: 'unknown',
+    })
+  })
+
+  it('rejects altered journal and hosting evidence without hiding the independent DB copy', async () => {
+    await pair()
+    await writeFile(
+      join(root, 'sites', 'hosting.json'),
+      JSON.stringify({ cloudflareCaptured: capture }),
+    )
+    await writeFile(join(root, 'delivery', '20260102T030405123456Z.zip.age'), 'corrupt')
+    const result = await reviewRecovery(project, false, recheck)
+    expect(result?.settings).toMatchObject({ state: 'unknown' })
+    expect(result?.settings).not.toHaveProperty('capturedAt')
+    expect(result?.git).toMatchObject({ state: 'unknown' })
+    expect(result?.git).not.toHaveProperty('changes')
+    expect(result?.db).toMatchObject({ state: 'ok', receipt: 'verified' })
+  })
+
+  it('keeps prior capture evidence distinct from an unproved later success and from a late job', async () => {
+    await pair()
+    db.lastRun = started + 60_000
+    const result = await reviewRecovery(project, false, recheck)
+    expect(result?.db).toMatchObject({
+      state: 'unknown',
+      receipt: 'verified',
+      capturedAt: new Date(capture).toISOString(),
+    })
+    const late = rows().map((row) => ({ ...row, shown: 'late' as const }))
+    expect((await readReview(project, false, recheck, late))?.db).toMatchObject({ state: 'late' })
   })
 
   it('retains the prior copy after a failed run without returning provider diagnostics', async () => {

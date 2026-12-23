@@ -64,6 +64,10 @@ describe('SeeYouSunday recovery projection', () => {
     )
   }
 
+  it('does not invent hub backup rows on a VM with only its own workspace routine', async () => {
+    expect(await projectRecovery('seeyousunday', [job('workspace')], 'owner')).toEqual([])
+  })
+
   it('uses the approved checks and limits collaborator receipts to authorized workspaces', async () => {
     await workspace('allowed-device', at, [hidden])
     await workspace('other-device', failure, ['other-file', hidden])

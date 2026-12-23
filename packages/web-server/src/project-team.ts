@@ -36,7 +36,6 @@ import type { NoticeSink } from './notice'
 import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
-import { reviewRecovery } from './review-recovery'
 import { recoveryProject } from './status-recovery-config'
 import { cursorHost } from './sync/peer'
 import type { Sync } from './sync/start'
@@ -97,7 +96,11 @@ interface Deps {
   guestClient?: GuestTeamClient
   teamPeerRole?: (peer: string) => FleetRole | undefined
   reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
-  reviewRecovery?: typeof reviewRecovery
+  reviewRecovery?: (
+    project: string,
+    request: boolean,
+    recheck: () => Promise<void>,
+  ) => Promise<Record<string, unknown> | undefined>
   authorizeReviewBackup?: typeof authorizeReviewBackup
   dedicatedReviewActor?: typeof dedicatedReviewActor
   agentCaller?: typeof teamAgentCaller
@@ -1502,10 +1505,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           if (backup) throw error
           return receipt
         }
-        const recovery = await (deps.reviewRecovery ?? reviewRecovery)(
-          id,
-          request.action === 'backup',
-          async () => recheck(),
+        const recovery = await deps.reviewRecovery?.(id, request.action === 'backup', async () =>
+          recheck(),
         )
         recheck()
         if (backup) {

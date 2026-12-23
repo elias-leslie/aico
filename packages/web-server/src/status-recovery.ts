@@ -1,9 +1,8 @@
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AssetState, RecoveryStep, StatusAsset } from '@aico/shared/status-assets'
 import type { ShownRow } from '@aico/status'
 import {
-  defaultRecoveryRoot,
   type RecoveryCheck,
   recoveryChecks,
   recoveryProject,
@@ -12,14 +11,18 @@ import {
 
 type Audience = 'owner' | 'project'
 type Evidence = NonNullable<NonNullable<StatusAsset['recovery']>['evidence']>[number]
-type Reading = { state: AssetState; at?: string; passedAt?: string; failedAt?: string }
 
-const checkIds = Object.keys(recoveryChecks) as RecoveryCheck[]
-const rowIds = new Map(checkIds.map((check) => [`jobs/${recoveryProject}-${check}`, check]))
+import {
+  checkIds,
+  count,
+  iso,
+  object,
+  type Reading,
+  readRecord,
+  recoveryEvidence,
+} from './status-recovery-evidence'
 
-export function isProjectRecoveryCheck(row: ShownRow): boolean {
-  return row.project === recoveryProject && row.kind === 'job' && rowIds.has(row.id)
-}
+export { isProjectRecoveryCheck } from './status-recovery-evidence'
 
 const stateDetail: Record<AssetState, string> = {
   ok: 'Check passed',
@@ -31,57 +34,6 @@ const stateDetail: Record<AssetState, string> = {
   unknown: 'Current report unavailable',
   running: 'Check is in progress',
   uncovered: 'Evidence is missing',
-}
-
-function iso(value: unknown): string | undefined {
-  if (
-    typeof value !== 'string' ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)
-  )
-    return undefined
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
-}
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined
-}
-
-async function readRecord(path: string): Promise<Record<string, unknown> | undefined> {
-  try {
-    return object(JSON.parse(await readFile(path, 'utf8')))
-  } catch {
-    return undefined
-  }
-}
-
-function count(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
-}
-
-function readCheck(row: ShownRow | undefined, running: Set<string>): Reading {
-  if (!row) return { state: 'pending' }
-  const at = iso(row.last_run)
-  // These routines sometimes exit successfully without taking or testing a copy.
-  const skipped =
-    row.meaning ===
-      'Recovery disk is offline. Existing copies retained, no new verification claimed.' ||
-    row.meaning === 'SeeYouSunday coverage offline'
-  const retrying = row.shown === 'failed' && row.meaning.startsWith('Retrying. Last run failed: ')
-  const waiting =
-    (row.shown === 'unknown' && row.unknown_why === 'back') || (row.shown === 'ok' && !at)
-  let state: AssetState = row.shown
-  if (running.has(row.id) || retrying) state = 'running'
-  else if (row.shown === 'off' || (row.shown === 'ok' && skipped)) state = 'off'
-  else if (waiting) state = 'pending'
-  return {
-    state,
-    at,
-    passedAt: row.state === 'ok' && !skipped ? at : undefined,
-    failedAt: row.state === 'failed' ? at : undefined,
-  }
 }
 
 function asset(
@@ -237,15 +189,9 @@ export async function projectRecovery(
   allowedHosts: readonly string[] = [],
 ): Promise<StatusAsset[]> {
   if (project !== recoveryProject) return []
-  const running = new Set(active)
-  const jobs = new Map<RecoveryCheck, ShownRow>()
-  for (const row of rows) {
-    const check = rowIds.get(row.id)
-    if (check && isProjectRecoveryCheck(row)) jobs.set(check, row)
-  }
-  if (!jobs.size && !rows.some((row) => row.project === recoveryProject)) return []
-  const reading = (check: RecoveryCheck) => readCheck(jobs.get(check), running)
-  const root = process.env.AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT?.trim() || defaultRecoveryRoot
+  const source = await recoveryEvidence(rows, active)
+  if (!source) return []
+  const { root, jobs, reading, db, git, sites } = source
   const [report, workspace] = await Promise.all([
     readRecord(join(root, 'coverage.json')),
     workspaceEvidence(
@@ -276,6 +222,37 @@ export async function projectRecovery(
   const diskId = `${recoveryProject}/disk`
   const driveId = `${recoveryProject}/drive`
 
+  const captures: Record<string, string | undefined> = {
+    workspaces: workspace?.captured,
+    'review-d1': db?.capturedAt,
+    source: git?.capturedAt,
+    sites,
+  }
+  const receipts: Record<string, Evidence[]> = {
+    workspaces: workspace?.evidence ?? [],
+    'review-d1': db
+      ? [
+          {
+            label: db.tables + ' tables in verified encrypted copy',
+            state: 'ok',
+            at: db.capturedAt,
+          },
+        ]
+      : [],
+    source: git
+      ? [
+          {
+            label: [
+              git.changes + ' managed Review changes',
+              ...(git.builds === undefined ? [] : [git.builds + ' builds']),
+              git.unverified + ' unverified attempts',
+            ].join(', '),
+            state: git.unverified ? 'warn' : 'ok',
+            at: git.capturedAt,
+          },
+        ]
+      : [],
+  }
   const paths = recoveryRoutes
     .filter((route) => audience === 'owner' || !route.owner)
     .map((route) => {
@@ -289,7 +266,7 @@ export async function projectRecovery(
         ...asset(route.id, route.label, route.kind, report, route.check),
         detail: report.state === 'ok' ? route.evidence : stateDetail[report.state],
         ...(route.diskAndDrive ? { dependsOn: [diskId, driveId] } : {}),
-        lastCapture: isWorkspace ? workspace?.captured : undefined,
+        lastCapture: captures[route.id],
         lastRestore: isWorkspace
           ? workspace?.verified
           : route.restored
@@ -303,7 +280,7 @@ export async function projectRecovery(
           steps,
           evidence: [
             ...evidence(route.label, report, route.evidence),
-            ...(isWorkspace ? (workspace?.evidence ?? []) : []),
+            ...(receipts[route.id] ?? []),
           ],
         },
       } satisfies StatusAsset

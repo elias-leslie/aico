@@ -97,6 +97,7 @@ import { registerProjectWorkflows } from './project-workflows'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
 import { registerRecoveryLogins } from './recovery-logins'
+import { reviewRecovery } from './review-recovery'
 import { registerRoutineRoutes } from './routines'
 import { createWebServer } from './server'
 import { createServiceAppsServer } from './service-apps'
@@ -556,6 +557,8 @@ function serve(): void {
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
+    reviewRecovery: (project, request, recheck) =>
+      reviewRecovery(project, request, recheck, status.read().rows, runs.ids()),
     guestClient,
     teamPeerRole: config.ownerTether && !standby ? (peer) => liveTeamRole(config, peer) : undefined,
     records: projectRecords,
