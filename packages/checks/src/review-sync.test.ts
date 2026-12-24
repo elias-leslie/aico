@@ -4,6 +4,10 @@ import { reviewSync } from './review-sync'
 const f = vi.hoisted(() => ({
   policy: vi.fn(),
   read: vi.fn(),
+  production: vi.fn(),
+  destination: vi.fn(),
+  provision: vi.fn(),
+  branch: vi.fn(),
   tip: vi.fn(),
   plan: vi.fn(),
   work: vi.fn(),
@@ -13,14 +17,19 @@ const f = vi.hoisted(() => ({
   git: vi.fn(),
 }))
 vi.mock('./review', () => ({ deliveryPolicy: f.policy }))
-vi.mock('./deploy', () => ({ reviewReader: f.read }))
+vi.mock('./deploy', () => ({ reviewReader: f.read, productionReader: f.production }))
+vi.mock('./production-sync', () => ({
+  productionDestination: f.destination,
+  provisionProduction: f.provision,
+}))
 vi.mock('./review-source', () => ({ planReviewSync: f.plan }))
 vi.mock('./review-apply', () => ({ applyReviewSync: f.apply, fastForwardReview: f.ff }))
 vi.mock('./team-work', () => ({ teamWork: f.work }))
 vi.mock('./deploy-source', () => ({
   DeploymentError: Error,
   withReviewRepo: async (...args: unknown[]) => {
-    const run = args.at(-1) as (repo: unknown) => Promise<void>
+    f.branch(args.at(-1))
+    const run = args.at(-2) as (repo: unknown) => Promise<void>
     await run({ ownerPack: f.pack, git: f.git })
   },
 }))
@@ -86,7 +95,35 @@ function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
   })
   const run = (...args: string[]) =>
     reviewSync('app', '/hub', ['--target', 'review', ...args], { AICO_WEB_PORT: '4040' }, remote)
-  return { run, grant, remote, actions }
+  const production = (...args: string[]) =>
+    reviewSync(
+      'app',
+      '/hub',
+      ['--target', 'production', ...args],
+      { AICO_WEB_PORT: '4040' },
+      remote,
+    )
+  const configure = (
+    projection = { checkout: '/production', guestBase: base, sourceBase: upstream } as Record<
+      string,
+      string
+    >,
+  ) => {
+    f.production.mockResolvedValue(f.tip)
+    f.policy.mockReturnValue({
+      actor: 'owner',
+      executor: {
+        ...executor,
+        production: {
+          branch: 'release/public',
+          actors: [actor],
+          sources: { [peer]: projection },
+          live: false,
+        },
+      },
+    })
+  }
+  return { run, grant, remote, actions, production, configure }
 }
 
 it('leaves offline guests alone without fetching the source', async () => {
@@ -152,4 +189,66 @@ it('refuses a different target or unknown guest before reading the fleet', async
   await expect(run('--peer', 'collab-other')).rejects.toThrow()
   await expect(run('--target', 'production')).rejects.toThrow()
   expect(remote).not.toHaveBeenCalled()
+})
+
+it.each(['guest', 'owner', 'editor'] as const)(
+  'only sends a filtered production delta to the %s',
+  async (kind) => {
+    const { production, configure, grant } = fixture(kind)
+    configure()
+    expect((await production()).results[0]).toEqual({ peer, state: 'updated' })
+    expect(f.branch).toHaveBeenCalledWith('release/public')
+    expect(f.read).not.toHaveBeenCalled()
+    expect(f.ff).not.toHaveBeenCalled()
+    expect(f.pack).not.toHaveBeenCalled()
+    expect(f.apply).toHaveBeenCalledWith(
+      expect.objectContaining({ checkout: '/production', branch: 'release/public' }),
+    )
+    expect(f.plan).toHaveBeenCalledWith(expect.objectContaining({ branch: 'release/public' }))
+    expect(f.work.mock.calls.find(([, args]) => args[0] === 'start')?.[1]).toContain(
+      'release/public',
+    )
+    expect(grant).toHaveBeenCalledWith(
+      expect.stringContaining('/production-sync/authorize'),
+      expect.anything(),
+    )
+  },
+)
+
+it('never provisions Review, an unpinned production sync, or an existing projection', async () => {
+  const { run, production, configure, remote } = fixture()
+  await expect(run('--provision', '--peer', peer)).rejects.toThrow()
+  await expect(production('--provision')).rejects.toThrow()
+  await expect(production('--peer', peer)).rejects.toThrow()
+  expect(remote).not.toHaveBeenCalled()
+  configure()
+  expect((await production('--provision', '--peer', peer)).results[0].state).toBe('protected')
+  configure({ checkout: '/production' })
+  expect((await production()).results[0].state).toBe('protected')
+  expect(f.provision).not.toHaveBeenCalled()
+  expect(f.plan).not.toHaveBeenCalled()
+})
+
+it('provisions a single authorized production sibling and returns its new source pins', async () => {
+  const { production, configure, grant } = fixture('editor')
+  configure({ checkout: '/production' })
+  f.destination.mockResolvedValue('ready')
+  f.provision.mockImplementation(async ({ recheck }) => {
+    await recheck()
+    return { guestBase: base, sourceBase: upstream }
+  })
+  const args = ['--peer', peer, '--provision']
+  expect((await production(...args, '--dry-run')).results[0].state).toBe('ready')
+  expect(f.work).not.toHaveBeenCalled()
+  expect(f.provision).not.toHaveBeenCalled()
+  expect((await production(...args)).results[0]).toEqual({
+    peer,
+    state: 'provisioned',
+    guestBase: base,
+    sourceBase: upstream,
+  })
+  grant.mockResolvedValueOnce(new Response(null, { status: 403 }))
+  expect((await production(...args)).results[0].state).toBe('not-authorized')
+  expect(f.provision).toHaveBeenCalledOnce()
+  expect(f.plan).not.toHaveBeenCalled()
 })

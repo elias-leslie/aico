@@ -2,8 +2,9 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import { parseArgs } from 'node:util'
-import { reviewReader } from './deploy'
+import { productionReader, reviewReader } from './deploy'
 import { DeploymentError, type ReviewSourceRepo, withReviewRepo } from './deploy-source'
+import { productionDestination, provisionProduction } from './production-sync'
 import { deliveryPolicy } from './review'
 import { applyReviewSync, fastForwardReview } from './review-apply'
 import { planReviewSync } from './review-source'
@@ -13,6 +14,7 @@ import { teamWork } from './team-work'
 const branch = 'preview/review'
 const oid = /^[a-f0-9]{40}$/
 const peerName = /^collab-[a-z0-9][a-z0-9-]{0,24}$/
+type Target = 'review' | 'production'
 type Grant = { actor: string; dedicated: boolean; ownerGuest?: true }
 type Fleet = { host: string; state: string; exec: boolean }[]
 type Run = (args: string[], input?: string | Buffer) => Promise<string>
@@ -21,13 +23,15 @@ type State =
   | 'current'
   | 'ready'
   | 'updated'
+  | 'provisioned'
   | 'busy'
   | 'offline'
   | 'diverged'
   | 'protected'
   | 'not-authorized'
   | 'failed'
-type Result = { peer: string; state: State; step?: Step }
+type Pins = { guestBase: string; sourceBase: string }
+type Result = { peer: string; state: State; step?: Step } & Partial<Pins>
 
 function managed(root: string, args: string[], input?: string | Buffer): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -45,8 +49,8 @@ function managed(root: string, args: string[], input?: string | Buffer): Promise
   })
 }
 
-async function authorize(origin: string, project: string, peer: string) {
-  const r = await fetch(`${origin}/api/projects/${project}/delivery/review-sync/authorize`, {
+async function authorize(origin: string, project: string, peer: string, target: Target) {
+  const r = await fetch(`${origin}/api/projects/${project}/delivery/${target}-sync/authorize`, {
     method: 'POST',
     redirect: 'error',
     headers: { 'content-type': 'application/json' },
@@ -142,6 +146,7 @@ type WorkResult = { id?: string; confirmed?: boolean; clear?: boolean; overlaps?
 async function coordinate(
   project: string,
   env: NodeJS.ProcessEnv,
+  target: Target,
   use: (ensure: () => Promise<void>) => Promise<State>,
 ): Promise<State> {
   const work = async (args: string[]) => {
@@ -153,13 +158,13 @@ async function coordinate(
   }
   // This is a whole-branch fast-forward. Never put private filenames or
   // route patterns (e.g. [slug]) into shared Team records.
-  const args = ['--branch', branch, '--path', '.']
+  const args = ['--branch', target === 'production' ? 'release/public' : branch, '--path', '.']
   if ((await work(['list'])).code) throw new Error('Team work unavailable.')
   if (!(await work(['check', ...args])).result.clear) return 'busy'
   const { result, code } = await work([
     'start',
     '--title',
-    'Sync the shared Review checkout',
+    target === 'production' ? 'Sync the production checkout' : 'Sync the shared Review checkout',
     ...args,
   ])
   const close = async () => {
@@ -192,25 +197,40 @@ export async function reviewSync(
     options: {
       target: { type: 'string' },
       peer: { type: 'string' },
+      provision: { type: 'boolean' },
       'dry-run': { type: 'boolean' },
     },
   })
+  const target = values.target
+  const production = target === 'production'
   const policy = deliveryPolicy(project)
   const { executor, actor } = policy
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (
-    values.target !== 'review' ||
+    (!production && target !== 'review') ||
+    (values.provision && (!production || !values.peer)) ||
     !origin ||
     !executor ||
     executor.sourceGithubCli ||
     !executor.sourceTokenFile ||
-    !executor.reviewPeers
+    !executor.reviewPeers ||
+    (production &&
+      (executor.production?.branch !== 'release/public' ||
+        !executor.production.sources ||
+        !Array.isArray(executor.production.actors)))
   )
-    throw new DeploymentError('Select sync --target review on the project hub.')
+    throw new DeploymentError(
+      'Select sync --target review or production on the project hub. Provision one production peer at a time.',
+    )
   const peers = Object.entries(executor.reviewPeers).filter(
-    ([p]) => peerName.test(p) && (!values.peer || values.peer === p),
+    ([p, name]) =>
+      peerName.test(p) &&
+      (!values.peer || values.peer === p) &&
+      (!production ||
+        (executor.production?.actors.includes(name) &&
+          Object.hasOwn(executor.production.sources, p))),
   )
-  if (!peers.length) throw new DeploymentError('No configured Review guest matches.')
+  if (!peers.length) throw new DeploymentError('No configured guest matches.')
   const online = async () => {
     const fleet: Fleet = JSON.parse(await command(root, ['aico', 'remote', 'list']))
     return new Set(
@@ -222,7 +242,12 @@ export async function reviewSync(
     .filter(([p]) => !initial.has(p))
     .map(([peer]) => ({ peer, state: 'offline' }))
   if (results.length === peers.length) return { results }
-  const tip = await reviewReader({ root, project, actor, executor })
+  const tip = await (production ? productionReader : reviewReader)({
+    root,
+    project,
+    actor,
+    executor,
+  })
   const upstream = await tip()
   const checkPolicy = () => {
     if (JSON.stringify(deliveryPolicy(project)) !== JSON.stringify(policy))
@@ -239,38 +264,66 @@ export async function reviewSync(
       for (const [peer, expectedActor] of peers) {
         if (!initial.has(peer)) continue
         let step: Step = 'authorize'
+        let pins: Pins | undefined
         const run: Run = (args, input) =>
           command(root, ['aico', 'remote', 'exec', peer, '--', ...args], input)
         const sync = async (): Promise<State> => {
           checkPolicy()
-          const grant = await authorize(origin, project, peer)
-          const projection = executor.reviewSources?.[peer]
+          const grant = await authorize(origin, project, peer, target)
+          const projection = production
+            ? executor.production?.sources[peer]
+            : executor.reviewSources?.[peer]
           if (
             !grant ||
             grant.actor !== expectedActor ||
-            grant.dedicated !== !!projection ||
+            (!production && grant.dedicated !== !!projection) ||
             (grant.ownerGuest === true) !== (expectedActor === actor) ||
-            (grant.ownerGuest && projection)
+            (!production && grant.ownerGuest && projection) ||
+            (production &&
+              (!projection?.checkout ||
+                projection.checkout === executor.reviewSources?.[peer]?.checkout))
           )
             return 'not-authorized'
           if (!(await online()).has(peer)) return 'offline'
           step = 'inspect'
-          const plan = projection
-            ? await planReviewSync({
-                root,
-                peer,
-                repo,
-                projection,
-                source: executor.source,
-                upstream,
-              })
-            : await fullPlan(project, expectedActor, executor.source, run, repo, upstream)
+          if (
+            production &&
+            projection &&
+            (values.provision
+              ? projection.guestBase || projection.sourceBase
+              : !oid.test(projection.guestBase) || !oid.test(projection.sourceBase))
+          )
+            return 'protected'
+          const setup =
+            values.provision && projection
+              ? {
+                  project,
+                  source: executor.source,
+                  checkout: projection.checkout,
+                  actor: expectedActor,
+                  run,
+                }
+              : undefined
+          const projectedBranch = production ? ('release/public' as const) : undefined
+          const plan = setup
+            ? ({ state: await productionDestination(setup) } as const)
+            : projection
+              ? await planReviewSync({
+                  root,
+                  peer,
+                  repo,
+                  projection,
+                  branch: projectedBranch,
+                  source: executor.source,
+                  upstream,
+                })
+              : await fullPlan(project, expectedActor, executor.source, run, repo, upstream)
           if (plan.state !== 'ready' || values['dry-run']) return plan.state
           step = 'coordinate'
-          return coordinate(project, env, async (ensure) => {
+          return coordinate(project, env, target, async (ensure) => {
             const recheck = async () => {
               checkPolicy()
-              const latest = await authorize(origin, project, peer)
+              const latest = await authorize(origin, project, peer, target)
               if (
                 JSON.stringify(latest) !== JSON.stringify(grant) ||
                 !(await online()).has(peer) ||
@@ -280,17 +333,22 @@ export async function reviewSync(
               await ensure()
             }
             step = 'transfer'
+            if (setup) {
+              pins = await provisionProduction({ ...setup, upstream, repo, recheck })
+              return pins ? 'provisioned' : 'protected'
+            }
             if ('patch' in plan && projection) {
               return applyReviewSync({
                 ...plan,
                 checkout: projection.checkout,
+                branch: projectedBranch,
                 project,
                 run,
                 upstream,
                 recheck,
               })
             }
-            if ('checkout' in plan && !projection) {
+            if ('checkout' in plan && !projection && !production) {
               return fastForwardReview({
                 ...plan,
                 project,
@@ -315,13 +373,14 @@ export async function reviewSync(
           })
         }
         try {
-          results.push({ peer, state: await sync() })
+          results.push({ peer, state: await sync(), ...pins })
         } catch {
           if (!(await online()).has(peer)) results.push({ peer, state: 'offline' })
           else results.push({ peer, state: 'failed', step })
         }
       }
     },
+    production ? 'release/public' : branch,
   )
   return { upstream, results }
 }
