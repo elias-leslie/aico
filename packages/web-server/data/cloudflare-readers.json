@@ -10,6 +10,12 @@
       "job": "seeyousunday-review-d1",
       "config": "ops/launch-recovery/review.json",
       "binding": "DB"
+    },
+    {
+      "project": "seeyousunday",
+      "job": "seeyousunday-production-d1",
+      "config": "ops/launch-recovery/production.json",
+      "binding": "DB"
     }
   ]
 }

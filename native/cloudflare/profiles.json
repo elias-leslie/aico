@@ -26,6 +26,10 @@
         {
           "job": "seeyousunday-review-d1",
           "name": "cloudflare-d1-backup-seeyousunday-review"
+        },
+        {
+          "job": "seeyousunday-production-d1",
+          "name": "cloudflare-d1-backup-seeyousunday-production"
         }
       ],
       "login": "cloudflare-mcp-oauth-seeyousunday",
