@@ -387,6 +387,77 @@ it('keeps a secondary database exclusive to its approved backup job', async () =
   env.AICO_JOB_KIND = job
   expect((await run(query)).code).toBe(0)
 })
+it('selects a single approved UUID for each database in the same job, independently of agent access', async () => {
+  configureHub()
+  await provision()
+  const selection = (suffix: string) => {
+    const selector = 'seeyousunday-development-' + suffix
+    return {
+      ...directory,
+      selector,
+      name: 'cloudflare-d1-backup-' + selector,
+      backupOnly: true as const,
+    }
+  }
+  const accounts = selection('hunt-accounts')
+  const national = selection('hunt-directory')
+  const second = database.replace('1', '8')
+  const third = database.replace('1', '9')
+  const read = (uuid: string) => [...query.slice(0, -1), uuid]
+  const setup = (profile: typeof accounts, uuid: string) => {
+    const grant = { profile: project, account_id: account, database_id: uuid, api_token: synthetic }
+    store.deposit(profile.name, Buffer.from(JSON.stringify(grant)), 'API key', owner, '', profile)
+  }
+  for (const profile of [accounts, national]) {
+    request.mockResolvedValueOnce(Response.json({ url: approval }))
+    expect((await run([...ask, '--reader', profile.selector], localAgent)).code).toBe(0)
+    expect(request.mock.calls.at(-1)?.[1].body).toBe(
+      JSON.stringify({ project, reader: profile.selector, enabled: true }),
+    )
+  }
+  request.mockClear()
+  expect(
+    (
+      await run(
+        [
+          'project-read',
+          accounts.name,
+          '--project',
+          project,
+          '--account',
+          account,
+          '--database',
+          second,
+        ],
+        { caller: owner },
+      )
+    ).code,
+  ).toBe(1)
+  setup(accounts, second)
+  expect((await run(read(third))).code).toBe(1)
+  setup(national, third)
+  const local = {
+    caller: { ...caller, session: 'local' },
+    localSession: () => true,
+    sessionProject: () => project,
+  }
+  expect((await run(read(second), local)).code).toBe(1)
+  expect((await run(read(third), local)).code).toBe(1)
+  expect((await run(read(second), { jobUnit: () => 'aico-job-another.service' })).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+  for (const uuid of [third, database, second]) {
+    expect((await run(read(uuid))).code).toBe(0)
+    expect(request.mock.calls.at(-1)?.[0]).toContain('/database/' + uuid + '/query')
+  }
+  store.projectRead(accounts, owner, false)
+  expect((await run(read(second))).code).toBe(1)
+  expect((await run(read(third))).code).toBe(0)
+  setup(selection('nate-accounts'), third)
+  expect((await run(read(third))).code).toBe(1)
+  expect(request).toHaveBeenCalledTimes(4)
+  expect((await run(query, local)).code).toBe(0)
+})
+
 it('denies wrong targets, write attempts, multiple statements, comments and command injection before transport', async () => {
   await provision()
   for (const bad of [

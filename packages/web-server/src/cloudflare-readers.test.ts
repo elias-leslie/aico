@@ -82,7 +82,7 @@ const provider = vi.fn(async (url: string, init: RequestInit) => {
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), 'aico-readers-'))
   config()
-  const env = { HOME: home }
+  const env = { HOME: home, AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT: join(home, 'trusted') }
   store = new LoginStore(env)
   user = { ...identity }
   hostname = host
@@ -473,6 +473,93 @@ it('binds a backup-only approval to its own database without changing standard r
   expect(await list()).toMatchObject({ jobs: [{ job, database: second, enabled: true }] })
   expect((await post({ ...d1, reader: job, database: second, enabled: false })).status).toBe(200)
   expect(await list()).toMatchObject({ jobs: [{ job, database: second, enabled: false }] })
+})
+
+it('requires a separate signed consent for each trusted development binding in the existing job', async () => {
+  const dir = join(home, 'trusted', 'directory')
+  mkdirSync(dir, { recursive: true })
+  const worker = 'seeyousunday-development-hunt'
+  const accounts = worker + '-accounts'
+  const national = worker + '-directory'
+  const db = database.replace('1', '8')
+  const index = database.replace('1', '7')
+  const catalog = {
+    workers: [worker],
+    development: { hunt: { db, national: index } },
+    databases: [
+      { name: accounts, uuid: db },
+      { name: national, uuid: index },
+    ],
+  }
+  const write = (version: string, data: unknown) =>
+    writeFileSync(join(dir, 'cloudflare-inventory-' + version + '.json'), JSON.stringify(data))
+  write('01', catalog)
+  async function ask(selector: string) {
+    user = { ...identity, mode: 'local' }
+    hostname = '127.0.0.1:3002'
+    try {
+      return await local(base + path + '/request', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ project, reader: selector, enabled: true }),
+      })
+    } finally {
+      hostname = host
+      user = identity
+    }
+  }
+  expect((await ask(accounts)).status).toBe(409)
+  const legacy = { profile: project, account_id: account, database_id: database, api_token: token }
+  store.deposit(reader.name, Buffer.from(JSON.stringify(legacy)), 'API key', owner, '', reader)
+  write('02', { ...catalog, workers: [] })
+  expect((await ask(accounts)).status).toBe(409)
+  write('02', { ...catalog, databases: [...catalog.databases, catalog.databases[0]] })
+  expect((await ask(national)).status).toBe(409)
+  write('02', { ...catalog, development: { hunt: { db: index, national: db } } })
+  expect((await ask(accounts)).status).toBe(409)
+  expect(hostCall).not.toHaveBeenCalled()
+  write('02', catalog)
+  expect((await post({ ...d1, reader: accounts, database: db })).status).toBe(400)
+  expect((await ask(accounts)).status).toBe(200)
+  write('02', {})
+  expect((await confirm('')).status).toBe(409)
+  expect(provider).not.toHaveBeenCalled()
+  expect(() => store.selectD1(project, reader.job, db, agent)).toThrow()
+  hostCall.mockClear()
+  write('02', catalog)
+  for (const [selector, uuid] of [
+    [accounts, db],
+    [national, index],
+  ]) {
+    expect((await ask(selector)).status).toBe(200)
+    const reason = hostCall.mock.calls.at(-1)?.[0].reason
+    expect(reason).toContain(reader.job)
+    expect(reason).toContain(selector)
+    expect(reason).toContain(uuid)
+    expect(reason).toContain('scheduled backups only')
+    const decision = await confirm('')
+    const auth = new URL(((await decision.json()) as { authorize: string }).authorize)
+    const result = await local(
+      base + callback + '?state=' + auth.searchParams.get('state') + '&code=mock',
+      {
+        headers: { cookie: decision.headers.get('set-cookie')!.split(';')[0]! },
+        redirect: 'manual',
+      },
+    )
+    expect(result.headers.get('location')).toBe('/grants?cloudflare=connected')
+    expect(store.selectD1(project, reader.job, uuid, agent)).toBe(
+      'cloudflare-d1-backup-' + selector,
+    )
+    if (selector === accounts)
+      expect(() => store.selectD1(project, reader.job, index, agent)).toThrow()
+  }
+  expect(hostCall.mock.calls.filter(([call]) => call.op === 'backup-approval')).toHaveLength(2)
+  write('03', {})
+  expect((await ask(accounts)).status).toBe(409)
+  expect((await post({ ...d1, reader: accounts, database: db, enabled: false })).status).toBe(200)
+  expect(() => store.selectD1(project, reader.job, db, agent)).toThrow()
+  expect(store.selectD1(project, reader.job, database, agent)).toBe(reader.name)
+  expect(store.selectD1(project, reader.job, index, agent)).toContain(national)
 })
 
 it('local ST requests only start a signed prompt, then the approving browser owns consent', async () => {

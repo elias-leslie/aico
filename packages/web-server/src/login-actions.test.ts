@@ -14,7 +14,7 @@ const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
 })
-async function fixture(guest = false) {
+async function fixture(guest = false, state = new Map<string, string>()) {
   const host = 'collab-test'
   const user = { email: 'guest@example.test', name: 'Guest' }
   const users = new UserDirectory({
@@ -60,14 +60,22 @@ async function fixture(guest = false) {
           state: 'pending',
           reason: body.reason,
         }
-      : { state: access.state },
+      : body.op === 'revoke'
+        ? { revoked: access.state === 'pending' ? 1 : 0 }
+        : { state: access.state },
   )
   let actions!: ReturnType<typeof registerLoginActions>
   const server = await serveRoutes((router) => {
     actions = registerLoginActions(router, {
       host: 'main',
       users: () => users,
-      store: { sessionOwner: () => (guest && access.stored ? user : null) },
+      store: {
+        sessionOwner: () => (guest && access.stored ? user : null),
+        meta: (key) => state.get(key) ?? null,
+        setSessionState: (key, value) => {
+          state.set('session_' + key, value)
+        },
+      },
       tether: {
         getSession: async () => live,
         listSessions: async () => [live],
@@ -142,6 +150,17 @@ it('issues a fresh challenge for session use, binds the same message and stops i
   expect(await (await run({ request })).json()).toMatchObject({ state: 'closed' })
   expect(logins.deliveryStatus).toHaveBeenCalledTimes(2)
 })
+it('cannot change duration after denial or revive a stale login', async () => {
+  const { access, run, post, grant, list } = await fixture()
+  const { request: id } = (await (await run()).json()) as { request: string }
+  access.state = 'denied'
+  expect((await post(local + '/scope', { id, scope: 'session' })).status).toBe(403)
+  expect(grant.mock.calls.filter(([r]) => r.op === 'login-approval')).toHaveLength(1)
+  access.state = 'pending'
+  await run()
+  access.revision = 'changed'
+  expect((await list()).actions).toEqual([])
+})
 it.each(['denied', 'rotated', 'generation', 'ended', 'project', 'role'] as const)(
   'stops access on %s',
   async (change) => {
@@ -180,3 +199,35 @@ it('binds Fleet requests to the authenticated peer, project, creator and live ge
   await expect(remote()).rejects.toThrow()
   expect(logins.deliveryStatus).not.toHaveBeenCalled()
 })
+
+it.each(['once', 'session'])(
+  'keeps a signed %s check on the same verified recovery only',
+  async (scope) => {
+    const state = new Map<string, string>()
+    const before = await fixture(false, state)
+    const { request } = (await (await before.run()).json()) as { request: string }
+    if (scope === 'session')
+      expect((await before.post(local + '/scope', { id: request, scope })).ok).toBe(true)
+    expect(state.size).toBe(0)
+    before.access.state = 'confirmed'
+    await before.actions.tick()
+    await before.actions.shutdown()
+    const after = await fixture(false, state)
+    after.live.continuityPending = true
+    after.live.generation = 'replacement'
+    await after.actions.tick()
+    expect((await after.run({ request })).status).toBe(403)
+    after.live.continuityPending = false
+    after.live.continuityGeneration = before.live.generation
+    expect(await (await after.run({ request })).json()).toMatchObject({ state: 'checked' })
+    expect(after.grant).not.toHaveBeenCalled()
+    await after.actions.shutdown()
+    const next = await fixture(false, state)
+    expect(await (await next.run({ request })).json()).toMatchObject({
+      state: scope === 'once' ? 'closed' : 'checked',
+    })
+    next.live.generation = 'replacement'
+    expect((await next.list()).actions).toHaveLength(0)
+    expect(state.get('session_actions')).toBe('[]')
+  },
+)

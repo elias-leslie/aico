@@ -70,7 +70,7 @@ export async function pendingGrants(run: GrantCall = grantCall) {
         minutes: r.minutes,
         expires: Math.floor(r.expires),
         approval_tier: r.approval_tier,
-        mobile_approval: r.mobile_approval === true,
+        mobile_approval: r.state === 'pending' && r.mobile_approval === true,
         url: `${result.public_url}?request=${r.id}`,
         expiresInS: Math.max(0, Math.ceil(r.expires - Date.now() / 1000)),
       }))

@@ -142,6 +142,8 @@ export interface ProjectReader {
   name: string
   d1: boolean
   backupOnly?: true
+  /** Distinct backup-only approvals may run inside one scheduled unit. */
+  selector?: string
 }
 interface RecoveryGrant {
   project: string
@@ -1241,6 +1243,59 @@ export class LoginStore {
     )
   }
 
+  private readerApproval(index: Index, reader: ProjectReader) {
+    const grant = index.projectReads?.[reader.name]
+    const entry = index.entries.find((item) => item.name === reader.name)
+    if (
+      !entry ||
+      !grant ||
+      grant.name !== reader.name ||
+      grant.created !== entry.created ||
+      grant.project !== reader.project ||
+      grant.job !== reader.job ||
+      grant.selector !== reader.selector ||
+      grant.backupOnly !== reader.backupOnly ||
+      grant.d1 !== reader.d1 ||
+      !this.eligibleReader(entry, reader)
+    )
+      return
+    return { entry, grant }
+  }
+
+  // Approved metadata only. Never open a credential to discover a target.
+  projectReadTargets(readers: ProjectReader[], caller: LoginCaller) {
+    this.owner(caller)
+    const index = this.read()
+    const targets = new Map<string, { account: string; database: string }>()
+    for (const reader of readers) {
+      const grant = this.readerApproval(index, reader)?.grant
+      if (grant?.d1 && grant.account && grant.database)
+        targets.set(reader.name, { account: grant.account, database: grant.database })
+    }
+    return targets
+  }
+
+  private approvedD1(index: Index, project: string, job: string, database: string) {
+    const matches = Object.values(index.projectReads ?? {}).filter(
+      (r) => r.project === project && r.job === job && r.d1 && r.database === database,
+    )
+    if (matches.length !== 1 || !matches[0].account)
+      throw new LoginError('Expected exactly one approved reader for this project database')
+    return matches[0].name
+  }
+
+  selectD1(project: string, job: string, database: string, caller: LoginCaller) {
+    if (
+      caller.session ||
+      caller.owner ||
+      caller.collaborator ||
+      caller.project !== project ||
+      caller.machine !== this.node
+    )
+      throw new LoginError('Wrong reader context')
+    return this.approvedD1(this.read(), project, job, database)
+  }
+
   projectReadState(
     reader: ProjectReader,
     caller: LoginCaller,
@@ -1269,16 +1324,7 @@ export class LoginStore {
           ((grant.account && grant.account !== target.account) ||
             (reader.d1 && grant.database && grant.database !== target.database)),
       ),
-      enabled: Boolean(
-        entry &&
-          grant &&
-          grant.created === entry.created &&
-          grant.project === reader.project &&
-          grant.job === reader.job &&
-          grant.backupOnly === reader.backupOnly &&
-          grant.d1 === reader.d1 &&
-          this.eligibleReader(entry, reader),
-      ),
+      enabled: !!this.readerApproval(index, reader),
     }
   }
 
@@ -1370,23 +1416,15 @@ export class LoginStore {
   }
 
   private readerEntry(index: Index, reader: ProjectReader, caller: LoginCaller): Login {
-    const { name, project, job, d1 } = reader
-    const grant = index.projectReads?.[name]
-    const entry = index.entries.find((e) => e.name === name)
+    const { project, d1 } = reader
+    const entry = this.readerApproval(index, reader)?.entry
     if (
       !entry ||
-      !grant ||
-      grant.project !== project ||
-      grant.job !== job ||
-      grant.backupOnly !== reader.backupOnly ||
-      (grant.backupOnly && caller.session) ||
-      grant.d1 !== d1 ||
-      grant.created !== entry.created ||
+      (reader.backupOnly && caller.session) ||
       caller.project !== project ||
       caller.collaborator ||
       caller.machine !== this.node ||
-      caller.owner ||
-      !this.eligibleReader(entry, reader)
+      caller.owner
     )
       throw new LoginError('Project reader is not enabled for this login on this hub')
     // This projection never reaches value(), run, the catalog, or peer delivery.
@@ -1399,11 +1437,17 @@ export class LoginStore {
   }
 
   /** Only the fixed in-process adapter consumes this. There is no RPC or raw CLI operation. */
-  projectValue(reader: ProjectReader, caller: LoginCaller): Buffer {
+  projectValue(reader: ProjectReader, caller: LoginCaller, database?: string): Buffer {
     let recorded = false
     return this.change(
       (index) => {
         const access = this.readerEntry(index, reader, caller)
+        if (
+          database &&
+          !caller.session &&
+          this.approvedD1(index, reader.project, reader.job, database) !== reader.name
+        )
+          throw new LoginError('Project reader binding changed')
         if (this.gaps(access, caller, index).length)
           throw new LoginError('Project reader access denied')
         const value = privateFile(join(this.folder, access.file))
@@ -1496,7 +1540,13 @@ export class LoginStore {
    * project, machine, identity, special-purpose login or restricted role. */
   deliveryBinding(name: string, caller: LoginCaller, index = this.read()) {
     const entry = this.existing(index, name, caller)
-    const gaps = this.gaps(entry, caller, index)
+    // The adapter runs here. A guest request never grants machine access
+    // to the key or copies it to Fleet. Project and personal scope still apply.
+    const gaps = this.gaps(
+      entry,
+      caller.collaborator ? { ...caller, machine: this.node } : caller,
+      index,
+    )
     if (
       !caller.session ||
       !caller.project ||
@@ -1509,13 +1559,12 @@ export class LoginStore {
       entry.recoveryOnly ||
       entry.verifierOnly ||
       entry.deniedRoles?.includes(caller.role) ||
-      (caller.collaborator && entry.localOnly) ||
       !/(^|[._-])resend([._-]|$)/i.test(entry.name) ||
       gaps.some((g) => g.kind !== 'role')
     )
       throw new LoginError('Check the Resend login, session and project.')
     return {
-      allowed: gaps.length === 0,
+      allowed: !caller.collaborator && gaps.length === 0,
       revision: JSON.stringify([
         entry.created,
         entry.rotated,

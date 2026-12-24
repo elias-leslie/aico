@@ -46,6 +46,21 @@ describe('grant taps', () => {
     expect(result).toHaveLength(1)
     expect(result?.[0]?.url).toBe(`https://aico.example.test/grants?request=${'a'.repeat(32)}`)
   })
+  it('offers setup instead of signing an approved backup twice on the phone', async () => {
+    const result = await pendingGrants(async () => ({
+      public_url: 'https://aico.example.test/grants',
+      requests: [
+        {
+          id: 'c'.repeat(32),
+          grant: 'cloudflare-backups',
+          state: 'signed',
+          expires: Date.now() / 1000 + 60,
+          mobile_approval: true,
+        },
+      ],
+    }))
+    expect(result).toMatchObject([{ finishBackup: true, mobile_approval: false }])
+  })
   it('reports unavailable separately from no pending taps', async () => {
     expect(
       await pendingGrants(async () => {

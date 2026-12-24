@@ -120,7 +120,7 @@
     "cmd": "st sessions coordinate list | request NAME_OR_ID[@HOST] | read LINK | send LINK < note.txt | stop LINK",
     "when": "ask the owner to link your agents on two managed guests in the same project, or link a hub coordinator to a guest. Once active, send a note and check read for a reply.",
     "precautions": [
-      "The link ends when a run ends or the hub restarts. A queued notice does not confirm receipt. Check read before resending. A note grants no permissions. Keep personal data and credentials out."
+      "Stop or session end closes the link. Verified recovery preserves it. A queued notice does not confirm receipt. Check read before resending. A note grants no permissions. Keep personal data and credentials out."
     ]
   },
   {

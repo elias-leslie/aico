@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { GrantRequest } from '@/lib/grants'
 import { api } from '@/lib/logins'
 import { Notice } from '../settings/kit'
@@ -35,6 +36,7 @@ export function ReaderConsent({
 }: {
   request?: Pick<GrantRequest, 'id' | 'state' | 'grant'>
 }) {
+  const client = useQueryClient()
   const claimed = useRef<string | null>(null)
   const [notice, setNotice] = useState<{ failed: boolean; text: string }>()
   useEffect(() => {
@@ -46,7 +48,7 @@ export function ReaderConsent({
     const text = outcomes.get(outcome)
     if (text) setNotice({ text, failed: outcome !== 'connected' })
   }, [])
-  useEffect(() => {
+  const confirm = useCallback(() => {
     if (
       request?.grant !== 'cloudflare-backups' ||
       request.state !== 'signed' ||
@@ -55,19 +57,28 @@ export function ReaderConsent({
       return
     claimed.current = request.id
     setNotice({ text: 'Finishing your approval…', failed: false })
-    void api<{ ok?: boolean; authorize?: string }>(
+    void api<{ ok?: boolean; authorize?: string; pending?: boolean }>(
       '/api/logins/cloudflare/readers/confirm',
       { id: request.id },
     )
       .then((reply) => {
+        if (claimed.current !== request.id) return
+        if (reply.pending) {
+          setNotice({
+            text: 'Waiting for the signed approval. Check again when it is ready.',
+            failed: true,
+          })
+          return
+        }
         if (reply.ok === true) {
+          for (const queryKey of [['owner-approvals'], ['grants']])
+            void client.invalidateQueries({ queryKey })
           setNotice({ text: 'Backup access updated.', failed: false })
           return
         }
-        const next = reply.authorize && URL.parse(reply.authorize)
+        const next = reply.authorize ? URL.parse(reply.authorize) : null
         if (
-          !next ||
-          next.origin !== 'https://mcp.cloudflare.com' ||
+          next?.origin !== 'https://mcp.cloudflare.com' ||
           next.pathname !== '/authorize' ||
           next.username ||
           next.password
@@ -75,12 +86,32 @@ export function ReaderConsent({
           throw new Error()
         window.location.assign(next.href)
       })
-      .catch(() =>
-        setNotice({
-          failed: true,
-          text: 'Aico could not finish this approval. Check its status in the requesting session.',
-        }),
-      )
-  }, [request])
-  return notice ? <Notice failed={notice.failed}>{notice.text}</Notice> : null
+      .catch(() => {
+        if (claimed.current === request.id)
+          setNotice({
+            failed: true,
+            text: 'Aico could not finish this approval. Check its status in the requesting session.',
+          })
+      })
+  }, [request, client])
+  useEffect(confirm, [confirm])
+  return notice ? (
+    <Notice failed={notice.failed}>
+      {notice.text}
+      {notice.failed &&
+        request?.state === 'signed' &&
+        request.id === claimed.current && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            onClick={() => {
+              claimed.current = null
+              confirm()
+            }}
+          >
+            Check again
+          </button>
+        )}
+    </Notice>
+  ) : null
 }

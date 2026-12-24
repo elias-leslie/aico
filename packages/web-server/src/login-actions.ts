@@ -1,6 +1,7 @@
 import { deliveryTarget, type LoginCaller, LoginStore } from '@aico/fleet/logins'
 import { agentName } from '@aico/shared/agent-name'
 import { DEFAULT_LOGIN_ROLE } from '@aico/shared/tool-login'
+import type { SessionDescriptor } from '@aico/tether-client'
 import { type AgentOptions, agentEndpoint, type Endpoint, same } from './agent-endpoint'
 import { grantCall, watchConsent } from './grants'
 import { fromThisMachine } from './guard'
@@ -20,7 +21,8 @@ type Approval = Action & {
   request: string
   reason: string
   active: boolean
-  claiming?: Promise<void>
+  claiming?: Promise<boolean | undefined>
+  changing?: Promise<Approval>
   stopWatching?: () => void
 }
 const denied = () => new HttpError(403, 'Check the live session, project and Resend login.')
@@ -44,6 +46,28 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
   const authority = () => opts.logins ?? new LoginStore()
   const requests = new Map<string, Approval>()
   const creating = new Map<string, Promise<Approval>>()
+  // Save only confirmed decisions. Neither the login value nor the provider
+  // response is part of the grant. Consumption commits before the lookup.
+  type Saved = Action & Pick<Approval, 'id' | 'request' | 'reason'>
+  const saved: Saved[] = JSON.parse(opts.store.meta?.('session_actions') ?? '[]')
+  for (const r of saved) requests.set(r.id, { ...r, active: true })
+  function persist() {
+    const rows: Saved[] = []
+    for (const {
+      active,
+      id,
+      request,
+      reason,
+      actor,
+      name,
+      revision,
+      target,
+      scope,
+    } of requests.values()) {
+      if (active) rows.push({ id, request, reason, actor, name, revision, target, scope })
+    }
+    opts.store.setSessionState?.('actions', JSON.stringify(rows))
+  }
   function binding(actor: Endpoint, name: string) {
     try {
       return authority().deliveryBinding(name, caller(actor))
@@ -51,46 +75,66 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       throw denied()
     }
   }
-  async function resolve(id: unknown, peer?: string) {
-    const session = await lookup(id)
+  function resolve(session: SessionDescriptor, peer?: string) {
+    if (session.continuityPending) throw denied()
     if ((session.host || undefined) !== peer || session.workRole === undefined) throw denied()
     const actor = endpoint(session, peer ? 'guest' : 'peer')
     if (!peer && actor.role !== 'owner') throw denied()
-    return actor
+    return { ...actor, generation: session.continuityGeneration ?? actor.generation }
   }
   async function remove(r: Approval) {
     if (!requests.delete(r.id)) return
     r.stopWatching?.()
-    if (!r.active) await grant({ op: 'revoke', id: r.id })
+    if (r.active) persist()
+    else await grant({ op: 'revoke', id: r.id })
   }
   async function verify(r: Approval) {
-    const actor = await resolve(r.actor.id, r.actor.host === opts.host ? undefined : r.actor.host)
+    const session = await opts.tether.getSession(r.actor.id).catch(() => null)
+    if (
+      !session ||
+      session.continuityPending ||
+      (session.status === 'running' && !session.available)
+    )
+      return false
+    const actor = resolve(session, r.actor.host === opts.host ? undefined : r.actor.host)
     if (!same(actor, r.actor) || binding(actor, r.name).revision !== r.revision) throw denied()
+    return true
   }
   async function refresh(r: Approval, observing = false) {
+    if (r.changing) return
     if (r.claiming) return r.claiming
     r.claiming = (async () => {
       if (!requests.has(r.id)) return
       if (!r.active) {
         const reply = objectBody(await grant({ op: 'login-confirm', id: r.id }))
-        if (requests.get(r.id) !== r || reply.state === 'pending') return
+        if (requests.get(r.id) !== r) return
+        if (reply.state === 'pending') {
+          try {
+            await verify(r)
+          } catch {
+            await remove(r).catch(() => undefined)
+          }
+          return
+        }
         r.stopWatching?.()
         if (reply.state !== 'confirmed') {
           requests.delete(r.id)
           return
         }
       }
+      let available: boolean
       try {
-        await verify(r)
+        available = await verify(r)
       } catch {
         await remove(r).catch(() => undefined)
         return
       }
-      if (requests.get(r.id) !== r || r.active) return
+      if (requests.get(r.id) !== r || r.active) return available
       r.active = true
+      persist()
       // Send a single actionable signal. No message content, addresses,
       // login names or provider data enter a wake.
-      if (observing)
+      if (observing && available)
         void opts.tether
           .request('POST', '/v1/sessions/' + r.actor.id + '/deliveries', {
             source: 'login-action:' + r.id,
@@ -100,6 +144,7 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
               '. No acknowledgment is needed.',
           })
           ?.catch(() => undefined)
+      return available
     })().finally(() => {
       r.claiming = undefined
     })
@@ -129,7 +174,7 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
           ? 'Once for message ' + target.message + '.'
           : 'Recheck message ' +
             target.message +
-            ' until you stop access, the session ends or the hub restarts.'
+            ' until you stop access or the session ends. Verified recovery keeps access.'
       const reason =
         'Resend · ' +
         name +
@@ -171,7 +216,7 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       }
       requests.set(r.id, r)
       try {
-        await verify(r)
+        if (!(await verify(r))) throw denied()
       } catch {
         await remove(r)
         throw denied()
@@ -179,7 +224,9 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       r.stopWatching = watchConsent(
         { expires: result.expires, minutes: result.minutes },
         () => !r.active && requests.get(r.id) === r,
-        () => refresh(r, true),
+        async () => {
+          await refresh(r, true)
+        },
         () => remove(r),
         opts.decisionIntervalMs,
       )
@@ -202,8 +249,9 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       Object.keys(body).some((k) => !['session', 'name', 'message', 'from', 'request'].includes(k))
     )
       throw new HttpError(422, 'Specify a Resend login, message ID and sender.')
-    const actor = await resolve(session, peer)
-    if (input && (input.generation !== actor.generation || input.project !== actor.project))
+    const current = await lookup(session)
+    const actor = resolve(current, peer)
+    if (input && (input.generation !== current.generation || input.project !== actor.project))
       throw denied()
     const { allowed, revision } = binding(actor, name)
     const existing = [...requests.values()].find(
@@ -217,12 +265,17 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
     )
     if (!existing && request !== undefined) return { state: 'closed' }
     if (!allowed || existing) {
-      const r = existing ?? (await propose({ actor, name, revision, target, scope: 'once' }))
-      await refresh(r)
+      const selected = existing ?? (await propose({ actor, name, revision, target, scope: 'once' }))
+      const r = selected.changing ? await selected.changing : selected
+      const available = await refresh(r)
       if (requests.get(r.id) !== r) return { state: 'closed' }
       if (!r.active) return { state: 'pending', request: r.request }
       // The last check and consumption are synchronous, including concurrent claims.
-      if (r.scope === 'once') requests.delete(r.id)
+      if (!available) throw denied()
+      if (r.scope === 'once') {
+        requests.delete(r.id)
+        persist()
+      }
     }
     try {
       const status = await authority().deliveryStatus(name, caller(actor), target, revision)
@@ -262,12 +315,33 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       const r = typeof id === 'string' && requests.get(id)
       if (!r || r.active || (scope !== 'once' && scope !== 'session') || r.scope === scope)
         throw denied()
-      await remove(r)
-      const next = await propose(
-        { actor: r.actor, name: r.name, revision: r.revision, target: r.target, scope },
-        r.request,
-      )
-      return { id: next.id }
+      await refresh(r)
+      if (r.active || r.changing || requests.get(r.id) !== r) throw denied()
+      // Keep the original request addressable while replacing its challenge.
+      // A decision that won the race cannot be replaced by an unsigned request.
+      r.changing = (async () => {
+        const result = objectBody(await grant({ op: 'revoke', id: r.id }))
+        if (result.revoked !== 1 || requests.get(r.id) !== r) throw denied()
+        r.stopWatching?.()
+        try {
+          const next = await propose(
+            { actor: r.actor, name: r.name, revision: r.revision, target: r.target, scope },
+            r.request,
+          )
+          if (requests.get(r.id) !== r) {
+            await remove(next)
+            throw denied()
+          }
+          return next
+        } finally {
+          requests.delete(r.id)
+        }
+      })()
+      try {
+        return { id: (await r.changing).id }
+      } finally {
+        r.changing = undefined
+      }
     },
     { ownerOnly: true },
   )
@@ -309,7 +383,7 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
           void remove(r).catch(() => undefined)
     },
     async shutdown() {
-      await Promise.allSettled([...requests.values()].map(remove))
+      await Promise.allSettled([...requests.values()].filter((r) => !r.active).map(remove))
     },
   }
 }

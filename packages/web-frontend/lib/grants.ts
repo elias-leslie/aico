@@ -86,7 +86,7 @@ function classify(
       return make(
         'open',
         'Connected',
-        'Messages only · until stopped, either session ends or the hub restarts',
+        'Messages only · until stopped or either session ends',
         true,
       )
     case 'applied':

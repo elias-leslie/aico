@@ -1,9 +1,13 @@
 // @vitest-environment-options {"url":"https://aico.example/grants"}
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ReaderConsent } from './ReaderConsent'
 
+const { invalidateQueries } = vi.hoisted(() => ({ invalidateQueries: vi.fn() }))
+vi.mock('@tanstack/react-query', () => ({
+  useQueryClient: () => ({ invalidateQueries }),
+}))
 const signed = {
   grant: 'cloudflare-backups',
   id: 'a'.repeat(32),
@@ -80,14 +84,26 @@ it.each([
   'failed-target',
   'failed-save',
 ])('explains %s on return and strips the result from the URL', async (code) => {
-  window.history.replaceState(
-    null,
-    '',
-    '/grants?cloudflare=' + code + '&keep=yes',
-  )
+  window.history.replaceState(null, '', `/grants?cloudflare=${code}&keep=yes`)
   render(<ReaderConsent />)
   expect(
     screen.getByRole(code === 'connected' ? 'status' : 'alert'),
   ).toBeVisible()
   expect(window.location.search).toBe('?keep=yes')
+})
+
+it('can finish a pending signed approval without another signature and clears both views', async () => {
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ pending: true }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+  vi.stubGlobal('fetch', fetcher)
+  render(<ReaderConsent request={signed} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Check again' }))
+  expect(await screen.findByText('Backup access updated.')).toBeVisible()
+  expect(invalidateQueries).toHaveBeenCalledWith({
+    queryKey: ['owner-approvals'],
+  })
+  expect(invalidateQueries).toHaveBeenCalledWith({ queryKey: ['grants'] })
+  expect(fetcher).toHaveBeenCalledTimes(2)
 })

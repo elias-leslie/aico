@@ -200,6 +200,40 @@ esac
     expect(readFileSync(calls, 'utf8').trim().split('\n')).toEqual([personal, named, named])
   })
 
+  it.each(['elias', 'nate', 'hunt'])(
+    'resolves only an intact %s development pair from the approved inventory',
+    (name) => {
+      const worker = 'seeyousunday-development-' + name
+      const db = '11111111-2222-3333-4444-555555555555'
+      const national = '11111111-2222-3333-4444-666666666666'
+      const databases = [
+        { name: worker + '-accounts', uuid: db },
+        { name: worker + '-directory', uuid: national },
+      ]
+      const catalog = { workers: [worker], databases, development: { [name]: { db, national } } }
+      expect(cf.developmentBindings('seeyousunday', catalog)).toEqual(
+        new Map(databases.map((d) => [d.name, d.uuid])),
+      )
+      expect(cf.developmentBindings('other', catalog).size).toBe(0)
+      expect(
+        cf.developmentBindings('seeyousunday', { ...catalog, databases: databases.slice(1) }).size,
+      ).toBe(0)
+      expect(
+        cf.developmentBindings('seeyousunday', {
+          ...catalog,
+          databases: [...databases, { name: 'other', uuid: db }],
+        }).size,
+      ).toBe(0)
+      for (const { name } of databases)
+        expect(cf.projectLogin('seeyousunday', 'cloudflare-d1-backup-' + name)).toMatchObject({
+          selector: name,
+          d1: true,
+          backupOnly: true,
+          job: 'seeyousunday-d1',
+        })
+    },
+  )
+
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
     const reader = d1.name
     expect(cf.readerProfiles()).toEqual(
@@ -333,7 +367,7 @@ esac
     const sql = `SELECT 'a;"--' AS value`
     const read = () => cf.main(query, false, () => `${sql};`, reader)
     await Promise.all([read(), read()])
-    expect(reader.load).toHaveBeenCalledWith(d1)
+    expect(reader.load).toHaveBeenCalledWith(d1, database)
     expect(reader.refresh).toHaveBeenCalledExactlyOnceWith(d1, stored)
     expect(JSON.parse(stored)).toEqual({
       ...grant,

@@ -1501,6 +1501,18 @@ it('limits managed delivery checks to Resend status, checks identity and revalid
   expect(() => store.deliveryBinding(name, { ...caller, machine: 'other' })).toThrow()
   expect(() => store.deliveryBinding(name, { ...caller, project: 'other' })).toThrow()
   expect(() => store.value(name, caller)).toThrow()
+  const guest = {
+    ...caller,
+    machine: 'collab-editor',
+    personalOwnerAgent: false,
+    collaborator: true,
+    userEmail: 'editor@example.test',
+  }
+  store.setScope(name, owner, { localOnly: true })
+  expect(store.deliveryBinding(name, guest).allowed).toBe(false)
+  expect(() => store.value(name, guest)).toThrow()
+  expect(() => store.deliveryBinding(name, { ...guest, project: 'another' })).toThrow()
+  expect(() => store.deliveryBinding(name, { ...guest, userEmail: undefined })).toThrow()
   const { revision, allowed } = store.deliveryBinding(name, caller)
   expect(allowed).toBe(false)
   const result = {

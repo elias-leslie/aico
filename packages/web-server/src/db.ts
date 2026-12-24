@@ -1071,7 +1071,7 @@ export class WebStore {
   }
 
   /** Local session state is never replicated among hubs. */
-  setSessionState(kind: 'work' | 'join' | 'coordination', serialized: string) {
+  setSessionState(kind: 'work' | 'join' | 'coordination' | 'actions', serialized: string) {
     this.setMeta('session_' + kind, serialized)
   }
 

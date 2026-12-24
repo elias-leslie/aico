@@ -141,10 +141,20 @@ function projectReader(profile, argv) {
   })
 }
 
+function backups(profile) {
+  const development = profile?.development
+  const extra = development?.targets.flatMap((target) =>
+    Object.values(development.bindings).map((suffix) => {
+      const selector = development.prefix + target + '-' + suffix
+      return { job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector }
+    })) ?? []
+  return [...(profile?.d1Backups ?? []), ...extra]
+}
+
 export function projectLogin(project, name) {
   const profile = profiles.named.find((p) => p.name === project)
-  const backup = profile?.d1Backups?.find((b) => b.name === name)
-  if (backup) return { name, project, job: backup.job, d1: true, backupOnly: true }
+  const backup = backups(profile).find((b) => b.name === name)
+  if (backup) return { ...backup, project, d1: true, backupOnly: true }
   if (profile && name && name === profile.d1Login && profile.d1Job)
     return { name, project, job: profile.d1Job, d1: true }
   if (profile && name && name === profile.login && profile.metadataJob)
@@ -156,7 +166,7 @@ export function readerProfiles() {
   return profiles.named.flatMap((p) => [
     ...(p.metadataJob ? [projectLogin(p.name, p.login)] : []),
     ...(p.d1Job ? [projectLogin(p.name, p.d1Login)] : []),
-    ...(p.d1Backups ?? []).map((b) => projectLogin(p.name, b.name)),
+    ...backups(p).map((b) => projectLogin(p.name, b.name)),
   ])
 }
 
@@ -164,11 +174,31 @@ export function d1Binding(account, database) {
   return accountId(account) && databaseId(database)
 }
 
-function d1Profile(project, job) {
-  const reader = readerProfiles().find((p) => p.project === project && p.d1 &&
-    (job ? p.job === job : !p.backupOnly))
-  if (!reader) throw new Error('No matching D1 reader.')
-  return { name: project, login: reader.name, d1: true }
+// Only named pairs in the coordinator's approved inventory are eligible
+// for an individual backup request. No checkout or caller selects a UUID.
+export function developmentBindings(project, catalog) {
+  const policy = profiles.named.find((p) => p.name === project)?.development
+  const bindings = new Map()
+  if (!policy || !Array.isArray(catalog?.workers) || !Array.isArray(catalog?.databases)) return bindings
+  const names = new Map(catalog.databases.map(({ name, uuid }) => [name, uuid]))
+  if (names.size !== catalog.databases.length || new Set(names.values()).size !== names.size) return bindings
+  for (const target of policy.targets) {
+    const worker = policy.prefix + target
+    const entry = catalog.development?.[target]
+    if (!entry || !catalog.workers.includes(worker)) continue
+    const pair = Object.entries(policy.bindings).map(([key, suffix]) => [worker + '-' + suffix, entry[key]])
+    if (pair.every(([name, uuid]) => databaseId(uuid) && uuid === uuid.toLowerCase() && names.get(name) === uuid))
+      for (const [name, uuid] of pair) bindings.set(name, uuid)
+  }
+  return bindings
+}
+
+function d1Profile(project, job, selected) {
+  const matching = readerProfiles().filter((p) => p.project === project && p.d1 &&
+    (job ? p.job === job : !p.backupOnly) &&
+    (selected ? p.name === selected : !p.selector))
+  if (matching.length !== 1) throw new Error('No matching D1 reader.')
+  return { name: project, login: matching[0].name, d1: true }
 }
 
 const opaque = (s) => typeof s === 'string' && /^[!-~]+$/.test(s)
@@ -578,7 +608,7 @@ function readerOutput(reader, output, ...grants) {
 
 async function readD1(profile, database, readInput, reader) {
   const login = projectLogin(profile.name, profile.login)
-  const value = reader.load(login)
+  const value = reader.load(login, database)
   let grant
   try { grant = readJson(value) } catch { throw d1Failure('grant') }
   if (grant?.profile !== profile.name) throw d1Failure('grant')
@@ -764,7 +794,7 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
       throw new Error('Use d1-read --profile NAME --database UUID with one SELECT on stdin.')
     if (launch) return projectReader(profile, argv)
     if (!reader) throw new Error('Use the Aico project reader.')
-    const d1 = d1Profile(profile.name, reader.job)
+    const d1 = d1Profile(profile.name, reader.job, reader.selectD1?.(profile.name, flags.database))
     return locked(d1, () => readD1(d1, flags.database, readInput, reader))
   }
   const job = process.env.AICO_JOB_KIND

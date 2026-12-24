@@ -22,6 +22,11 @@
       "metadataJob": "seeyousunday-sites",
       "d1Job": "seeyousunday-d1",
       "d1Login": "cloudflare-d1-read-seeyousunday",
+      "development": {
+        "prefix": "seeyousunday-development-",
+        "targets": ["elias", "nate", "hunt"],
+        "bindings": { "db": "accounts", "national": "directory" }
+      },
       "d1Backups": [
         {
           "job": "seeyousunday-review-d1",

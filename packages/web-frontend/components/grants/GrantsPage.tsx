@@ -13,6 +13,7 @@ import {
   splitGrants,
 } from '@/lib/grants'
 import { useClock } from '@/lib/hooks/use-clock'
+import { LoginScope } from '../LoginActions'
 import {
   Actions,
   type Chip,
@@ -229,6 +230,9 @@ function GrantRow({
       {used && <small>{used}</small>}
       {item.live ? (
         <Actions>
+          {item.kind === 'waiting' && request.grant === 'login-action' && (
+            <LoginScope id={request.id} />
+          )}
           {item.kind === 'waiting' && (
             <GrantDecision
               request={request}
