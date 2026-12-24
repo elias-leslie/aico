@@ -557,6 +557,7 @@ function serve(): void {
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
+    ownerLaunch: !!config.ownerTether && !standby,
     reviewRecovery: (project, request, recheck, target) =>
       reviewRecovery(project, request, recheck, status.read().rows, runs.ids(), target),
     guestClient,

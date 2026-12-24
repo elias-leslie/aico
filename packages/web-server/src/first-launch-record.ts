@@ -5,6 +5,8 @@ import {
   constants,
   existsSync,
   fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   openSync,
   readFileSync,
@@ -24,7 +26,7 @@ function objectBody(input: unknown): Record<string, unknown> {
 
 // These are the only public changes covered by a first launch decision.
 // The hub records intent. It has no deployment, routing or DNS operation here.
-export const launchMinutes = 10
+const launchMinutes = 10
 const launch = {
   preview: 'https://launch.seeyousunday.com/',
   canonical: 'https://seeyousunday.com/',
@@ -34,7 +36,7 @@ const launch = {
   scope: `Approval authorizes immediate launch. Work must start within ${launchMinutes} minutes of approval. Move only these two web addresses from Vercel to the site Worker. Redirect www to the main address, keeping the path and query. Require Access only on /directory/staff. Leave private Review, mail records and all other DNS settings unchanged. If checks fail in the first hour after launch starts, the team can restore today's site at both addresses.`,
 }
 
-function readPrivate(file: string): Record<string, unknown> {
+export function readPrivate(file: string): Record<string, unknown> {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const info = fstatSync(fd)
@@ -167,4 +169,51 @@ export function decision(folder: string, spec: Candidate, key: KeyObject) {
   const verified =
     choice === 'approve' ? { launch: checked('launch'), rollback: checked('rollback') } : undefined
   return { choice, by, at, actual: actual(spec, signature), proofs: verified } as const
+}
+
+/** Both the operator tool and the installed hub use these very same claims.
+ * The proof never needs a file, command argument, environment variable or log. */
+export function claim(
+  folder: string,
+  key: KeyObject,
+  expected: Record<string, unknown>,
+  action: 'verify' | 'consume' | 'launch' | 'rollback',
+) {
+  const vote = decision(folder, candidate(folder), key)
+  if (!vote?.proofs || vote.choice !== 'approve') throw stale()
+  const elapsed = Date.now() - Date.parse(vote.at)
+  // CI also enforces one hour from the actual launch start.
+  const latestMinute = launchMinutes + (action === 'rollback' ? 60 : 0)
+  if (
+    elapsed < 0 ||
+    elapsed > latestMinute * 60_000 ||
+    Object.keys(expected).length !== Object.keys(vote.actual).length ||
+    Object.entries(vote.actual).some(([name, value]) => expected[name] !== value)
+  )
+    throw stale()
+  const file = join(folder, 'decision.json')
+  const used = join(folder, 'consumed.json')
+  function mark(marker: string) {
+    linkSync(file, marker)
+    const fd = openSync(folder, 'r')
+    try {
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+  }
+  if (action === 'verify' || action === 'consume') {
+    if (existsSync(used)) throw stale()
+    if (action === 'consume') mark(used)
+    return
+  }
+  if (action !== 'launch' && action !== 'rollback') throw stale()
+  const receipt = lstatSync(file)
+  const prior = action === 'launch' ? [used] : [used, join(folder, 'issued-launch.json')]
+  for (const path of prior) {
+    const marker = lstatSync(path)
+    if (receipt.dev !== marker.dev || receipt.ino !== marker.ino) throw stale()
+  }
+  mark(join(folder, 'issued-' + action + '.json'))
+  return vote.proofs[action]
 }

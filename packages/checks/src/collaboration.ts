@@ -6,6 +6,7 @@ import { driveText } from '@aico/shared/team-drive-links'
 import { registryProjects } from '@aico/tasks'
 import { deployCli } from './deploy'
 import { DeploymentError } from './deploy-source'
+import { firstLaunchPreflight } from './first-launch-delivery'
 import { commonDir, repoRoot } from './git'
 import { productionCli } from './production-delivery'
 import { planningHelp, planningRequest } from './project-planning'
@@ -55,6 +56,7 @@ st -P PROJECT delivery backup --target production [--status]   (request or verif
 st -P PROJECT delivery production --revision FULL_SHA --version STAGED_SITE_UUID
 st -P PROJECT delivery rollback --target production --revision FULL_SHA --version PREVIOUS_SITE_UUID
 st -P PROJECT delivery production --schema --revision FULL_SHA
+st -P seeyousunday delivery first-launch-preflight --revision SHA --site-version UUID --directory-version UUID --delivery-revision SHA (owner hub, read only)
 Staging cannot attach public domains. Public release and schema changes use the project's live release setting.`,
   records: `st -P PROJECT records list|sync [--kind KIND] [--id ID] [--full | --history]
 st -P PROJECT records save|remove|share < record.json
@@ -340,6 +342,12 @@ export async function collaborationCli(
         )
         return 1
       }
+    }
+    if (args[0] === 'first-launch-preflight') {
+      console.log(
+        JSON.stringify(await firstLaunchPreflight(selected.root, selected.id, args.slice(1))),
+      )
+      return 0
     }
     const policy = deliveryPolicy(selected.id)
     const paired = await productionCli(

@@ -26,6 +26,7 @@ import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import { registerFirstLaunch } from './first-launch'
+import { firstLaunchRelay } from './first-launch-relay'
 import type { GuestTeamClient } from './guest-team'
 import {
   objectBody,
@@ -85,6 +86,7 @@ interface Project {
   retired_at?: number | null
 }
 interface Deps {
+  ownerLaunch?: boolean
   store: WebStore
   records: ReturnType<typeof registerProjectRecords>
   registry: { list(): Project[]; get(id: string): Project | null | undefined }
@@ -1931,6 +1933,36 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
+  const firstLaunch =
+    deps.ownerLaunch && !collabGuest.test(hostName)
+      ? firstLaunchRelay({
+          dataDir: deps.dataDir,
+          root() {
+            const path = registry.get('seeyousunday')?.root_path
+            if (!path) throw denied()
+            return path
+          },
+          current(actor, email, id, version) {
+            // Re-resolve the member recorded in the signed decision. This grants
+            // no browser session and cannot create or modify a decision.
+            const resolved = users().resolve({ viaCloudflare: true, email })
+            if (!resolved.ok || !resolved.user.multiUser || resolved.user.email !== email)
+              return false
+            const team = room('seeyousunday', resolved.user)
+            if (team.me !== actor || !team.canSend) return false
+            const thread = threadState(discussion(team, resolved.user)).byId.get(id)
+            return (
+              !!thread &&
+              thread.version === version &&
+              !thread.settled &&
+              !thread.conflict &&
+              (thread.requested.includes(actor) ||
+                (thread.root.author === actor && !thread.root.agent))
+            )
+          },
+        })
+      : undefined
+
   registerFirstLaunch(
     router,
     deps,
@@ -1944,7 +1976,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         thread: threadState(discussion(team, user)).byId.get(threadId),
       }
     },
-    (ctx) => events.notify(room(ctx.params.id, ctx.user).scope),
+    (ctx) => {
+      void firstLaunch?.start()
+      events.notify(room(ctx.params.id, ctx.user).scope)
+    },
   )
 
   // A session launched through another hub has its ownership record there.
@@ -2330,8 +2365,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         /* Keep the owner’s release controls usable if inventory is unavailable. */
       }
     },
-    start: () => relay.start(),
+    start() {
+      void firstLaunch?.start()
+      return relay.start()
+    },
     stop() {
+      firstLaunch?.stop()
       relay.stop()
       agents?.stop()
       events.stop()

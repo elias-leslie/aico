@@ -14,6 +14,7 @@ import {
 import { checkedPreview, DeploymentError } from './deploy-source'
 
 export { deliveryPolicy } from './delivery-policy'
+export { firstLaunchDelivery } from './first-launch-delivery'
 
 // Resolve the guest's current dedicated owner independently of Team history.
 // The user and machine permissions are checked by the hub on every call.

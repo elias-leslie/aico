@@ -437,12 +437,39 @@ async function inspectionReceipt(
     if (!wait) return null
     await delay(config.observeIntervalMs)
   }
-  const { artifacts } = await github(key, `${path}/artifacts`)
+  const data = await workflowEvidence(executor, key, id, 'worker-evidence')
+  if (
+    data.run !== String(id) ||
+    data.target !== inputs.target ||
+    data.actor !== inputs.actor ||
+    data.action !== inputs.action ||
+    data.revision !== inputs.revision ||
+    data.version !== inputs.version ||
+    data.worker !== inputs.worker ||
+    data.hostname !== inputs.hostname ||
+    data.project !== inputs.project ||
+    data.branch !== inputs.branch ||
+    data.source !== executor.source ||
+    typeof data.active !== 'string' ||
+    !versionId.test(data.active)
+  )
+    throw new DeploymentError('Worker evidence does not match the requested deployment.')
+  return data
+}
+
+async function workflowEvidence(
+  executor: DispatchExecutor,
+  key: string,
+  id: number,
+  name: 'worker-evidence' | 'first-launch-evidence',
+) {
+  const base = `/repos/${executor.repository}/actions`
+  const { artifacts } = await github(key, `${base}/runs/${id}/artifacts`)
   if (!Array.isArray(artifacts) || artifacts.length !== 1)
     throw new DeploymentError('No unique Worker inspection receipt.')
   const receipt = row(artifacts[0])
   if (
-    receipt.name !== 'worker-evidence' ||
+    receipt.name !== name ||
     receipt.expired !== false ||
     !Number.isSafeInteger(receipt.id) ||
     row(receipt.workflow_run).id !== id
@@ -462,29 +489,56 @@ async function inspectionReceipt(
     [
       '-I',
       '-c',
-      'import io,sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read("evidence.json"))',
+      'import io,sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())).read(sys.argv[1]))',
+      name === 'worker-evidence' ? 'evidence.json' : 'first-launch.json',
     ],
     { input: bytes, encoding: 'utf8', env: { PATH: process.env.PATH } },
   )
   if (read.status !== 0) throw new DeploymentError('Could not read Worker evidence.')
-  const data = row(JSON.parse(read.stdout))
+  return row(JSON.parse(read.stdout))
+}
+
+/** Narrow capability for the owner hub. No credentials or caller-selected GitHub routes leave this module. */
+export async function firstLaunchTransport(ctx: PairedContext, deliveryRevision: string) {
+  const target = productionTarget(ctx, ctx.actor)
+  const executor = { ...ctx.executor, workflow: 'first-launch.yml' }
   if (
-    data.run !== String(id) ||
-    data.target !== inputs.target ||
-    data.actor !== inputs.actor ||
-    data.action !== inputs.action ||
-    data.revision !== inputs.revision ||
-    data.version !== inputs.version ||
-    data.worker !== inputs.worker ||
-    data.hostname !== inputs.hostname ||
-    data.project !== inputs.project ||
-    data.branch !== inputs.branch ||
-    data.source !== executor.source ||
-    typeof data.active !== 'string' ||
-    !versionId.test(data.active)
+    ctx.project !== 'seeyousunday' ||
+    ctx.actor !== 'elias' ||
+    target.hostname !== 'seeyousunday.com' ||
+    target.worker !== 'seeyousunday-production' ||
+    executor.repository !== 'elias-leslie/seeyousunday-delivery' ||
+    executor.ref !== 'main' ||
+    executor.login !== 'elias-leslie' ||
+    !commit.test(deliveryRevision)
   )
-    throw new DeploymentError('Worker evidence does not match the requested deployment.')
-  return data
+    throw new DeploymentError('No first launch executor configured.')
+  const { key, defaultBranch } = await authorized(
+    ctx.root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  const verify = async () => {
+    if (
+      defaultBranch !== executor.ref ||
+      (await publishedReview(executor.repository, executor.ref, key)) !== deliveryRevision
+    )
+      throw new DeploymentError('First launch executor changed.')
+  }
+  await verify()
+  const base = `/repos/${executor.repository}/actions`
+  return {
+    verify,
+    submit: (inputs: Record<string, string>) => dispatch(executor, key, inputs),
+    status: (id: number) => github(key, `${base}/runs/${id}`),
+    recent: () =>
+      github(
+        key,
+        `${base}/workflows/${executor.workflow}/runs?event=workflow_dispatch&branch=main&head_sha=${deliveryRevision}`,
+      ),
+    evidence: (id: number) => workflowEvidence(executor, key, id, 'first-launch-evidence'),
+  }
 }
 
 // A private Actions run can outlast the Fleet request. Keep only its public
