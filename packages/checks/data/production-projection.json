@@ -40,6 +40,8 @@
     "web/package.json",
     "web/pnpm-lock.yaml",
     "web/pnpm-workspace.yaml",
+    "web/postcss.config.mjs",
+    "web/src/db/index.ts",
     "web/tsconfig.json",
     "web/preview/next.config.ts",
     "web/preview/postcss.config.mjs",

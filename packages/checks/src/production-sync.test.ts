@@ -39,6 +39,8 @@ const page = 'web/preview/app/page.tsx'
 const asset = 'coming-soon/public/assets/logo.png'
 const secret = 'ops/private.json'
 const lock = 'web/pnpm-lock.yaml'
+const cssConfig = 'web/postcss.config.mjs'
+const dbAdapter = 'web/src/db/index.ts'
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'production-sync-'))
@@ -77,6 +79,8 @@ function fixture() {
   put(root, page, 'Welcome')
   put(root, asset, Buffer.from([0, 1, 255]))
   put(root, lock, 'locked')
+  put(root, cssConfig, 'export default { plugins: {} }')
+  put(root, dbAdapter, 'export function getDb() {}')
   put(root, secret, 'private')
   put(root, 'web/src/lib/private.ts', 'private')
   put(root, 'web/preview/service/review-data.json', 'private')
@@ -165,7 +169,14 @@ it('seeds only approved files and never writes to an existing checkout or symlin
   expect(guest(['rev-list', '--count', 'HEAD']).trim()).toBe('1')
   expect(guest(['branch', '--show-current']).trim()).toBe(branch)
   expect(guest(['ls-tree', '-r', '--name-only', 'HEAD']).trim().split('\n')).toEqual(
-    [asset, page, lock, 'web/preview/service/wrangler.production.jsonc'].sort(),
+    [
+      asset,
+      page,
+      lock,
+      cssConfig,
+      dbAdapter,
+      'web/preview/service/wrangler.production.jsonc',
+    ].sort(),
   )
   expect(guest(['status', '--porcelain'])).toBe('')
   expect(readFileSync(join(review, 'work.txt'), 'utf8')).toBe('ongoing Review work')
@@ -208,6 +219,8 @@ it('round-trips guest edits, syncs a second editor and preserves private and unp
 
 it.each([
   lock,
+  cssConfig,
+  dbAdapter,
   secret,
   'web/preview/service/wrangler.production.jsonc',
   '.github/workflows/new.yml',
