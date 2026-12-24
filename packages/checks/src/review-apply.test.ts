@@ -30,6 +30,8 @@ case "$1 $2" in
     shift 4
     git --literal-pathspecs commit --only -qm "$subject" -- "$@" ;;
   'check --acceptance')
+    [[ $GIT_AUTHOR_NAME == Reviewer && $GIT_COMMITTER_NAME == Reviewer ]]
+    [[ $GIT_AUTHOR_EMAIL == reviewer@example.test && $GIT_COMMITTER_EMAIL == reviewer@example.test ]]
     [[ $3 == --sha && $(git rev-parse HEAD) != "$4" && ! -e "$HOME/held" ]]
     git rev-parse "$4^{tree}" > "$HOME/tested"
     test ! -f "$HOME/fail" ;;
@@ -134,8 +136,15 @@ it('never transfers full source to a busy checkout', async () => {
 
 it('checks and installs an exact filtered commit without pushing', async () => {
   const { repo, restricted, home, clean, recheck } = fixture()
+  repo('config', 'user.name', 'Personal Name')
+  repo('config', 'user.email', 'personal@example.test')
+  const before = repo('config', '--local', '--list')
   expect(await applyReviewSync(restricted)).toBe('updated')
+  expect(repo('config', '--local', '--list')).toBe(before)
   expect(recheck).toHaveBeenCalledTimes(2)
+  expect(repo('log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe(
+    'Aico <aico@localhost> / Aico <aico@localhost>',
+  )
   expect(repo('log', '-1', '--format=%s')).toBe(
     `Sync shared Review website and tests from ${restricted.upstream}`,
   )

@@ -45,12 +45,16 @@ const dbAdapter = 'web/src/db/index.ts'
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'production-sync-'))
   onTestFinished(() => rmSync(home, { recursive: true, force: true }))
-  const env = {
+  // Noninteractive managed sync runs without the editor's identity.
+  const syncEnv = {
     PATH: '/usr/bin:/bin',
     HOME: home,
     TMPDIR: home,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
+  }
+  const env = {
+    ...syncEnv,
     GIT_AUTHOR_NAME: 'Editor',
     GIT_AUTHOR_EMAIL: 'editor@example.test',
     GIT_COMMITTER_NAME: 'Editor',
@@ -98,7 +102,7 @@ function fixture() {
   const run = async ([file, ...args]: string[], input?: string) =>
     execFileSync(file, args, {
       cwd: home,
-      env,
+      env: syncEnv,
       input: input ?? '',
       encoding: 'utf8',
       stdio: 'pipe',
@@ -216,11 +220,18 @@ it('round-trips guest edits, syncs a second editor and preserves private and unp
   if (plan.state !== 'ready') throw new Error('Expected ready')
   expect(plan.patch).not.toContain('private')
   const sync = { ...plan, ...opts, branch: route.branch, upstream }
+  // Make absence of a configured identity deterministic even on machines
+  // where Git can guess a usable email from the hostname.
+  guest(['config', 'user.useConfigOnly', 'true'])
+  const configBefore = guest(['config', '--local', '--list'])
+  const identity = ['show', '-s', '--format=%an <%ae> / %cn <%ce>']
   put(checkout, page, 'Not committed')
   expect(await applyReviewSync(sync)).toBe('busy')
   expect(readFileSync(join(checkout, page), 'utf8')).toBe('Not committed')
   put(checkout, page, 'Editor')
   expect(await applyReviewSync(sync)).toBe('updated')
+  expect(guest(identity)).toBe(guest([...identity, route.projection.guestBase]))
+  expect(guest(['config', '--local', '--list'])).toBe(configBefore)
   expect(guest(['show', 'HEAD:' + page])).toBe('Other editor')
   expect(guest(['show', 'HEAD:' + lock])).toBe('new version')
   expect((await planReviewSync({ ...route, upstream })).state).toBe('current')

@@ -83,7 +83,10 @@ git worktree add -q --detach "$work" "$base"
   actual=$(git --literal-pathspecs ls-files --stage -z -- "$@" | sha256sum | cut -d' ' -f1)
   [[ $actual == "$digest" ]]
   tree=$(git write-tree)
-  "$st" commit -m "Sync shared $label website and tests from $target" --paths "$@" >/dev/null
+  # Match initial provisioning, even on a guest with no Git identity.
+  GIT_AUTHOR_NAME=Aico GIT_AUTHOR_EMAIL=aico@localhost \
+    GIT_COMMITTER_NAME=Aico GIT_COMMITTER_EMAIL=aico@localhost \
+    "$st" commit -m "Sync shared $label website and tests from $target" --paths "$@" >/dev/null
   [[ $(git rev-parse 'HEAD^{tree}') == "$tree" && $(git show -s --format=%P HEAD) == "$base" ]]
   git rev-parse HEAD
 )
