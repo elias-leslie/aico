@@ -100,6 +100,9 @@ export async function firstLaunchDelivery(root: string, versions: Versions) {
     async observe(action: Action, id: number, decisionId?: string, signal?: AbortSignal) {
       requireMatch(Number.isSafeInteger(id) && id > 0)
       for (;;) {
+        // Dispatch can return a run ID before Actions serves it (HTTP 404).
+        // Use the regular production observation cadence from the first read.
+        await delay(config.observeIntervalMs, undefined, { signal })
         signal?.throwIfAborted()
         recheck()
         const run = await transport.status(id)
@@ -111,7 +114,6 @@ export async function firstLaunchDelivery(root: string, versions: Versions) {
               String(run.status),
             ),
           )
-          await delay(config.observeIntervalMs, undefined, { signal })
           continue
         }
         const data = await transport.evidence(id)

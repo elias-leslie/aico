@@ -9,7 +9,8 @@ import { firstLaunchDelivery, firstLaunchPreflight } from './first-launch-delive
 
 const home = vi.hoisted(() => ({ dir: '/nonexistent' }))
 const gh = vi.hoisted(() => vi.fn())
-vi.mock('node:timers/promises', () => ({ setTimeout: async () => {} }))
+const observeTick = vi.hoisted(() => vi.fn(async () => {}))
+vi.mock('node:timers/promises', () => ({ setTimeout: observeTick }))
 vi.mock('node:child_process', async (original) => ({
   ...(await original<typeof import('node:child_process')>()),
   execFile: gh,
@@ -26,6 +27,7 @@ function fixture() {
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
     gh.mockReset()
+    observeTick.mockClear()
     rmSync(temp, { recursive: true })
   })
   const path = join(temp, '.config/aico/delivery.json')
@@ -194,6 +196,7 @@ function fixture() {
     response,
     posts,
     statuses,
+    fetcher,
     listings,
     policy,
     save,
@@ -207,6 +210,21 @@ const queued = {
   conclusion: null,
   display_title: 'Controlled first launch',
 }
+
+it('lets Actions index the acknowledged run before its first status read', async () => {
+  const f = fixture()
+  await firstLaunchPreflight(f.root, 'seeyousunday', f.args)
+  const requests = f.fetcher.mock.calls.map(([url]) => url)
+  const order = f.fetcher.mock.invocationCallOrder
+  const submit = requests.findIndex((url) => url.endsWith('/dispatches'))
+  const read = requests.findIndex((url) => url.endsWith(`/runs/${f.id}`))
+  expect(f.posts).toHaveLength(1)
+  expect(observeTick).toHaveBeenCalledWith(config.observeIntervalMs, undefined, {
+    signal: undefined,
+  })
+  expect(observeTick.mock.invocationCallOrder[0]).toBeGreaterThan(order[submit])
+  expect(observeTick.mock.invocationCallOrder[0]).toBeLessThan(order[read])
+})
 
 it('observes the queued workflow name until GitHub resolves the action without resubmitting', async () => {
   const f = fixture()
