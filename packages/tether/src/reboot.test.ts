@@ -7,6 +7,8 @@ import {
   insertWidget,
   removeWidget,
   reserveRootRequest,
+  setWidgetName,
+  setWidgetProject,
 } from '@aico/session-engine/catalog'
 import {
   type ContinuitySnapshot,
@@ -18,7 +20,9 @@ import {
 } from '@aico/session-engine/continuity'
 import type { AbandonedScope } from '@aico/session-engine/engine'
 import { rootLaunchEnvironment } from '@aico/session-engine/root-launch'
+import { generationOf } from '@aico/session-engine/running-session'
 import { initStore } from '@aico/session-engine/testing'
+import { agentName } from '@aico/shared/agent-name'
 import { AgentAdmissionDenied } from '@aico/shared/host-pressure'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LifecycleApiContext } from './lifecycle-api'
@@ -675,5 +679,71 @@ describe('reboot agent readiness', () => {
     expect(report?.restored).toMatchObject([{ id: ID, resumed: true }])
     expect(h.ensure).not.toHaveBeenCalled()
     expect(h.respawn).toHaveBeenCalledOnce()
+  })
+})
+
+describe('controlled maintenance', () => {
+  async function exited() {
+    h.status = 'running'
+    h.agent = true
+    setWidgetName(ID, 'Review copy')
+    setWidgetProject(ID, 'example', dir)
+    await service.restoreAfterStart()
+    await service.observe()
+    h.agent = false
+    h.exit = 0
+    const current = continuity()
+    await current.restoreAfterStart()
+    return { current, generation: generationOf(getWidget(ID)!) }
+  }
+
+  it('does not re-use a conversation from an earlier pane, an active process or a failed exit', async () => {
+    const { current, generation } = await exited()
+    await expect(current.resumeMaintenance(ID, 'earlier')).rejects.toThrow()
+    h.agent = true
+    await expect(current.resumeMaintenance(ID, generation)).rejects.toThrow()
+    h.agent = false
+    h.exit = 1
+    await expect(current.resumeMaintenance(ID, generation)).rejects.toThrow()
+    h.exit = 0
+    const snapshot = readJsonFile<ContinuitySnapshot>(join(dir, 'continuity.json'))!
+    snapshot.sessions[0].generation = 'earlier'
+    writeJsonFile(join(dir, 'continuity.json'), snapshot)
+    await current.observe()
+    await expect(current.resumeMaintenance(ID, generation)).rejects.toThrow()
+    expect(h.respawn).not.toHaveBeenCalled()
+  })
+
+  it('refuses to replace a busy fallback shell or follow an unverified launch', async () => {
+    const { current, generation } = await exited()
+    h.respawn.mockResolvedValueOnce({ status: 'blocked' })
+    await expect(current.resumeMaintenance(ID, generation)).rejects.toThrow()
+    expect(h.respawn).toHaveBeenCalledWith(
+      ID,
+      expect.anything(),
+      expect.objectContaining({
+        maintenance: true,
+        expectedGeneration: generation,
+        initialLaunch: true,
+      }),
+    )
+    expect(h.ensure).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original session, name, ownership, title and project after an update', async () => {
+    const { current, generation } = await exited()
+    const before = getWidget(ID)!
+    h.respawn.mockImplementationOnce(async () => {
+      h.agent = true
+      h.launches.push(rootLaunchEnvironment(ID).AICO_ROOT_RESUME_SESSION_ID ?? '')
+      return { status: 'replaced' }
+    })
+    expect(await current.resumeMaintenance(ID, generation)).toEqual({ id: ID, resumed: true })
+    expect(h.launches).toEqual([RESUME])
+    expect(getWidget(ID)).toEqual(before)
+    expect(agentName(getWidget(ID)!.id)).toEqual(agentName(before.id))
+    expect(getWidget(ID)).toMatchObject({ name: 'Review copy', projectId: 'example' })
+    await expect(current.resumeMaintenance(ID, generation)).rejects.toThrow()
+    expect(h.respawn).toHaveBeenCalledTimes(1)
   })
 })

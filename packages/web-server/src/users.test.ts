@@ -1625,7 +1625,12 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday', 'other-proj'],
-            hosts: ['davion-sidarli', 'collab-kasadis-gem'],
+            hosts: [
+              'davion-sidarli',
+              'collab-kasadis-gem',
+              'collab-editor-mac',
+              'collab-editor-gem',
+            ],
             interactiveTerminals: true,
             managePreviews: false,
             linkPeerHub: false,
@@ -1717,6 +1722,43 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
       vi.useRealTimers()
     }
   })
+
+  it.each(['collab-editor-mac', 'collab-editor-gem'])(
+    'keeps owned sessions discoverable and interactive after maintenance on %s',
+    async (host) => {
+      const id = '3333cccc'
+      const account = edgeHeaders(jwt({ email: 'hidden@gmail.com' }))
+      const original = { ...tether.sessions.get(id)!, host, name: 'Review copy' }
+      tether.sessions.set(id, original)
+      const before = await httpRequest(port, 'GET', '/api/sessions/' + id, account)
+      expect(before.status).toBe(200)
+      expect(before.json.agent_name).toBeTruthy()
+      tether.sessions.set(id, { ...original, generation: 'g2' })
+      // A new pane with the same title does not inherit access.
+      tether.sessions.set(
+        '0101aaaa',
+        descriptor({ ...original, id: '0101aaaa', ownershipId: 'another' }),
+      )
+      const result = await httpRequest(port, 'GET', '/api/sessions', account)
+      expect(result.json.items).toMatchObject([
+        {
+          id,
+          generation: 'g2',
+          agent_name: before.json.agent_name,
+          owner_email: 'hidden@gmail.com',
+          input_access: 'type',
+        },
+      ])
+      expect((await httpRequest(port, 'GET', '/api/sessions/0101aaaa', account)).status).toBe(403)
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/${id}`, {
+        headers: { ...account, origin: 'https://collab.example' },
+      })
+      openSockets.push(ws)
+      await once(ws, 'open')
+      ws.send('after maintenance')
+      await vi.waitFor(() => expect(links[0]?.written).toEqual(['after maintenance']))
+    },
+  )
 
   it('hides owner sessions when yourSessions is hidden while keeping collaborator own sessions visible', async () => {
     const hiddenJwt = jwt({ email: 'hidden@gmail.com' })

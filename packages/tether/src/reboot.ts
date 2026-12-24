@@ -32,12 +32,13 @@ import {
 import { ENTRY_RETRY_EXIT } from '@aico/session-engine/entries'
 import { probeEntryAgent } from '@aico/session-engine/entry-agent'
 import { nodeProcFs } from '@aico/session-engine/proc-fs'
-import { withRootPrompt } from '@aico/session-engine/root-launch'
-import { pasteIntoRunningSession } from '@aico/session-engine/running-session'
+import { holdResume, launchingResume, withRootPrompt } from '@aico/session-engine/root-launch'
+import { generationOf, pasteIntoRunningSession } from '@aico/session-engine/running-session'
 import { isResumeSessionId } from '@aico/session-engine/tui/launch'
 import { getTui } from '@aico/session-engine/tui/registry'
 import { AgentAdmissionDenied } from '@aico/shared/host-pressure'
 import { HttpError, type Router, readJsonObject, sendJson } from '@aico/shared/http'
+import { conversationHolder } from './conversation-holder'
 import type { LifecycleContext } from './lifecycle-context'
 import type { Recovery } from './recovery'
 import { MACHINE_DOWN, SERVER_LOST } from './recovery-facts'
@@ -285,7 +286,12 @@ export class Continuity {
         // have consumed its marker while this pass was probing shutdown.
         const snapshot = mergeSnapshot(
           readJsonFile<ContinuitySnapshot>(this.snapshotPath),
-          observed.map(({ row, resumeId }) => ({ id: row.id, tool: row.tool, resumeId })),
+          observed.map(({ row, resumeId }) => ({
+            id: row.id,
+            tool: row.tool,
+            resumeId,
+            generation: generationOf(row),
+          })),
           (id) =>
             skippedRestore.has(id) ||
             this.awaitingRestore.has(id) ||
@@ -509,6 +515,66 @@ export class Continuity {
     return { status: 'restored', resumed }
   }
 
+  // A controlled /exit leaves the original widget, owner and project in
+  // place. Only this pane's observed conversation may replace its empty shell.
+  // History Reopen, Continue and new sessions never enter this path.
+  async resumeMaintenance(id: string, generation: string) {
+    const check = () => {
+      const row = getWidget(id)
+      if (!row || generationOf(row) !== generation) throw new HttpError(409, 'stale_generation')
+      const session = readJsonFile<ContinuitySnapshot>(this.snapshotPath)?.sessions?.find(
+        (s) => s.id === id && s.tool === row.tool && s.generation === generation,
+      )
+      const exit = agentExitOf(row)
+      if (
+        !session?.resumeId ||
+        !isResumeSessionId(getTui(row.tool), session.resumeId) ||
+        exit?.state !== 'exit' ||
+        exit.status !== 0 ||
+        this.isAwaitingRestore(id) ||
+        this.recovery?.retains(id)
+      )
+        throw new HttpError(409, 'maintenance_exit_unverified')
+      return { row, native: session.resumeId }
+    }
+    await whenReady()
+    const { row, native } = check()
+    const holder = await conversationHolder(
+      { continuity: this, recovery: this.recovery ?? undefined },
+      native,
+    ).catch(() => {
+      throw new HttpError(503, 'conversation_unknown')
+    })
+    if (holder) throw new HttpError(409, 'conversation_open')
+    const reason = await restoreSessionReservation(this.context, id)
+    if (reason) throw new HttpError(409, 'reservation_unavailable', { reason })
+    if (
+      check().native !== native ||
+      launchingResume(native, '') ||
+      this.recovery?.resumeOwner(native)
+    )
+      throw new HttpError(409, 'conversation_changed')
+    const result = await withRootPrompt(
+      id,
+      'Aico resumed this same session after maintenance. Wait for the next message.',
+      () =>
+        respawnAndRelaunch(id, getTui(row.tool), {
+          initialLaunch: true,
+          maintenance: true,
+          expectedGeneration: generation,
+          generationOf,
+        }),
+      native,
+    )
+    if (result.status !== 'replaced')
+      throw new HttpError(409, 'maintenance_resume_unavailable', { status: result.status })
+    holdResume(id, native)
+    const confirmed = await this.confirmAgent(id, native)
+    if (confirmed.status !== 'restored' || !confirmed.resumed)
+      throw new HttpError(409, 'maintenance_resume_unconfirmed')
+    return { id, resumed: true }
+  }
+
   private async restoreOne(
     id: string,
     resumeId: string | null,
@@ -618,6 +684,17 @@ export class Continuity {
 
 export function registerRebootRoutes(router: Router, continuity: Continuity): void {
   router
+    .add('POST', '/v1/sessions/:id/resume-maintenance', async (req, res, params) => {
+      const body = await readJsonObject(req)
+      if (
+        !params.id ||
+        typeof body.generation !== 'string' ||
+        !body.generation ||
+        Object.keys(body).length !== 1
+      )
+        throw new HttpError(400, 'invalid_body')
+      sendJson(res, 200, await continuity.resumeMaintenance(params.id, body.generation))
+    })
     .add('POST', '/v1/reboot/prepare', async (req, res) => {
       const body = await readJsonObject(req)
       for (const key of Object.keys(body))

@@ -36,6 +36,7 @@ Commands:
   recovery status               crash recoveries: waiting, recovered or held
   recovery resume <id> [--mem-bytes N --cpus N]  resume a session that was cut short; give both
                                 numbers to set the memory and CPUs it needs
+  sessions resume-maintenance <id>  resume an observed agent after controlled /exit in its untouched fallback shell
   sessions end <id>             end one session
   sessions attach <id> [--print]
                                 attach this terminal (exec tmux); --print shows
@@ -615,12 +616,31 @@ export async function main(argv: string[], io: Io = consoleIo): Promise<number> 
           )
           return 2
         }
-        if (sub === 'end' && rest[0]) {
+        if ((sub === 'end' || sub === 'resume-maintenance') && rest[0]) {
+          if (
+            sub === 'resume-maintenance' &&
+            (rest.length !== 1 || !/^[a-f0-9]{8}$/.test(rest[0]))
+          ) {
+            io.err('Use tether sessions resume-maintenance ID on the original host.')
+            return 2
+          }
           const path = `/v1/sessions/${encodeURIComponent(rest[0])}`
           const current = await callSocket(paths.socket, 'GET', path, undefined, 15_000)
           const generation = (current.body as Record<string, unknown> | null)?.generation
           if (current.status !== 200 || typeof generation !== 'string')
             return sessionRefusal(io, json, rest[0], current)
+          if (sub === 'resume-maintenance') {
+            const answer = await callSocket(
+              paths.socket,
+              'POST',
+              `${path}/resume-maintenance`,
+              { generation },
+              0,
+            )
+            if (json || answer.status !== 200) return render(io, json, answer.status, answer.body)
+            io.out(`Resumed ${rest[0]} in the original session.`)
+            return 0
+          }
           const ended = await callSocket(paths.socket, 'POST', `${path}/end`, { generation })
           if (json || ended.status !== 200) return render(io, json, ended.status, ended.body)
           io.out(`Ended ${rest[0]}.`)
@@ -843,7 +863,17 @@ export async function main(argv: string[], io: Io = consoleIo): Promise<number> 
 
 /** Subcommands of the commands that have them. */
 const SUBCOMMANDS: Record<string, string[]> = {
-  sessions: ['list', 'get', 'create', 'new', 'attach', 'end', 'diagnostics', 'unpause'],
+  sessions: [
+    'list',
+    'get',
+    'create',
+    'new',
+    'attach',
+    'end',
+    'resume-maintenance',
+    'diagnostics',
+    'unpause',
+  ],
   reboot: ['prepare', 'status'],
   recovery: ['status', 'resume'],
   roots: ['list', 'show'],
@@ -854,6 +884,7 @@ const SUBCOMMANDS: Record<string, string[]> = {
 const NEEDS: Record<string, string> = {
   'sessions get': 'a session id (tether sessions list shows them)',
   'sessions attach': 'a session id (tether sessions list shows them)',
+  'sessions resume-maintenance': 'the original local session id after a controlled /exit',
   'sessions end': 'a session id (tether sessions list shows them)',
   'sessions diagnostics': 'a session id (tether sessions list shows them)',
   'sessions unpause': 'a session id (tether sessions list shows them)',

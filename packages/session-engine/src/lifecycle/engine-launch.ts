@@ -14,6 +14,7 @@ import {
   type WidgetRow,
 } from './catalog'
 import {
+  idleMaintenanceShell,
   launchUnavailable,
   managedEnvironment,
   paneSpawnClientEnv,
@@ -308,6 +309,7 @@ export async function respawnAndRelaunch(
     commitMetadata?: () => void
     /** Launch with the session's root prompt and resume ID (crash recovery). */
     initialLaunch?: boolean
+    maintenance?: boolean
     /** Tether: the generation the caller read; checked under the lock. */
     expectedGeneration?: string
     generationOf?: (row: WidgetRow) => string
@@ -424,7 +426,8 @@ export async function respawnAndRelaunch(
       if (!previous) return { status: 'not_found' }
     }
 
-    if (!(await verifiedCurrentManagedPane(previous))) {
+    const currentPane = await verifiedCurrentManagedPane(previous)
+    if (!currentPane) {
       console.error(
         `[tether:lifecycle] replacement blocked: current pane ownership is not exact for ${previous.sessionId}`,
       )
@@ -468,6 +471,8 @@ export async function respawnAndRelaunch(
     const launched = await withContextDelivery(launchTool, widgetId, deliveryOverrides)
     let result: RespawnResult = { status: 'replaced' }
     try {
+      if (options.maintenance && !idleMaintenanceShell(previous, currentPane))
+        return { status: 'blocked', reason: 'the original pane is not an idle maintenance shell' }
       if (
         !setWidgetPendingScope(
           widgetId,

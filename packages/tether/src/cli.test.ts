@@ -146,6 +146,7 @@ describe('main', () => {
     ['sessions', 'create'],
     ['sessions', 'show'],
     ['sessions', 'end'],
+    ['sessions', 'resume-maintenance'],
     ['sessions', 'attach'],
     ['reboot', 'prepare'],
     ['recovery', 'status'],

@@ -35,6 +35,8 @@ export const CHECKPOINT_PROMPT =
   'Tether will resume this session after the reboot.'
 
 export interface SnapshotSession {
+  /** Pane generation that supplied this exact conversation observation. */
+  generation?: string
   id: string
   tool: string
   /** Native resume ID, or null when none was observed (a shell, or an agent
@@ -182,7 +184,7 @@ export function currentBootId(fs: ProcFs = nodeProcFs): string {
  */
 export function mergeSnapshot(
   previous: ContinuitySnapshot | null,
-  running: { id: string; tool: string; resumeId: string | null }[],
+  running: { id: string; tool: string; resumeId: string | null; generation?: string }[],
   retain: (id: string) => boolean,
   bootId: string,
   now: number,
@@ -191,10 +193,12 @@ export function mergeSnapshot(
   const sessions: SnapshotSession[] = running.map((session) => {
     const before = known.get(session.id)
     const keep = before && before.tool === session.tool ? before : null
+    const generation = session.resumeId ? session.generation : keep?.generation
     return {
       id: session.id,
       tool: session.tool,
       resumeId: session.resumeId ?? keep?.resumeId ?? null,
+      ...(generation && { generation }),
       observedAt: session.resumeId ? now : (keep?.observedAt ?? now),
     }
   })

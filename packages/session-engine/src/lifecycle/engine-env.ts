@@ -1,7 +1,7 @@
 // Pane/server environment construction, supervisor inspection, context delivery
 // wiring, and executable readiness probes for the session lifecycle engine.
 
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import {
@@ -30,6 +30,12 @@ import {
 } from './catalog'
 import { cfg, getConfig, isDir, supervisorExitDir } from './engine-runtime'
 import { ownershipEnvironment } from './ownership'
+import {
+  cgroupProcessIds,
+  processControlGroup,
+  processEnvironment,
+  processStartTime,
+} from './procfs'
 import { rootLaunchEnvironment } from './root-launch'
 import { terminalClientEnv } from './terminal-env'
 import { resolveLauncher } from './tui/context-support'
@@ -40,6 +46,7 @@ import {
   deliveryDeps,
 } from './tui/delivery'
 import {
+  AGENT_EXIT_ENV,
   type AgentExitMarker,
   effectiveTuiPath,
   isExecutableFile,
@@ -148,6 +155,28 @@ export function agentExitOf(row: WidgetRow): AgentExitMarker | null {
     return parseAgentExitMarker(readFileSync(join(dir, row.scopeUnit), 'utf8'))
   } catch {
     return null
+  }
+}
+
+// Maintenance may replace only the supervisor's clean fallback shell. Check
+// again under the lifecycle lock after admission and context delivery.
+export function idleMaintenanceShell(row: WidgetRow, pane: { pid: number; startTime: string }) {
+  try {
+    const exit = agentExitOf(row)
+    if (exit?.state !== 'exit' || exit.status !== 0) return false
+    const { pid } = pane
+    const group = processControlGroup(pid)
+    if (!group || !row.scopeUnit || !group.endsWith('/' + row.scopeUnit)) return false
+    const pids = cgroupProcessIds(group)
+    if (pids?.length !== 1 || pids[0] !== pid) return false
+    const env = processEnvironment(pid)
+    return (
+      env?.get(AGENT_EXIT_ENV) === '0' &&
+      realpathSync('/proc/' + pid + '/exe') === realpathSync(env.get('SHELL') || '/bin/bash') &&
+      processStartTime(pid) === pane.startTime
+    )
+  } catch {
+    return false
   }
 }
 

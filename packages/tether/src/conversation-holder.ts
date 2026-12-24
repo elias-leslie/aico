@@ -3,8 +3,14 @@
 
 import { listWidgets } from '@aico/session-engine/catalog'
 import { launchingResume } from '@aico/session-engine/root-launch'
-import type { Continuity } from './reboot'
 import type { Recovery } from './recovery'
+
+interface ConversationObserver {
+  restorePlanned: Promise<void>
+  observe(): Promise<ReadonlyArray<{ row: { id: string }; resumeId: string | null }>>
+  isAwaitingRestore(id: string): boolean
+  resumeIdOf(id: string, tool: string): string | null
+}
 
 /** Nobody can say whether the conversation is free (no observer, or observing failed). */
 export class ConversationUnknown extends Error {}
@@ -15,13 +21,13 @@ export class ConversationUnknown extends Error {}
  * Throws ConversationUnknown when it can't look: a guess could put two agents on one transcript.
  */
 export async function conversationHolder(
-  context: { continuity?: Continuity; recovery?: Recovery },
+  context: { continuity?: ConversationObserver; recovery?: Recovery },
   resumeId: string,
 ): Promise<string | null> {
   const continuity = context.continuity
   if (!continuity) throw new ConversationUnknown('sessions are not observed here')
   await continuity.restorePlanned
-  let observed: Awaited<ReturnType<Continuity['observe']>>
+  let observed: Awaited<ReturnType<ConversationObserver['observe']>>
   try {
     observed = await continuity.observe()
   } catch (error) {
