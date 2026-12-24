@@ -1,6 +1,6 @@
 // Only the source repository's Git objects cross into the push process. Local Git
 // config, hooks, credentials, working files and push URLs stay in the checkout.
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   accessSync,
@@ -124,7 +124,7 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
   return sha
 }
 
-// Use only the guest's installed tools and saved account. Ignore caller PATH,
+// Use only the installed tools and saved account. Ignore caller PATH,
 // profile overrides, CI credentials, alternate hosts and debug settings.
 function githubCliEnvironment(): NodeJS.ProcessEnv {
   const dirs = config.githubCliDirectories
@@ -137,6 +137,33 @@ function githubCliEnvironment(): NodeJS.ProcessEnv {
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
     DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
   }
+}
+
+export const firstLaunchExecutor = Object.freeze({
+  login: 'elias-leslie',
+  repository: 'elias-leslie/seeyousunday-delivery',
+  ref: 'main',
+})
+
+// The hub's Actions connection cannot read Git objects. Keep this separate
+// CLI read fixed to the executor and asynchronous on the owner web server.
+export async function firstLaunchRef(): Promise<unknown> {
+  const { login, repository, ref } = firstLaunchExecutor
+  const options = { cwd: '/', env: githubCliEnvironment() }
+  const get = (path: string) =>
+    new Promise<string>((resolve, reject) => {
+      execFile('gh', ['api', '--hostname', 'github.com', path], options, (error, stdout) => {
+        if (error) reject(error)
+        else resolve(stdout)
+      })
+    })
+  try {
+    if (JSON.parse(await get('user'))?.login === login)
+      return JSON.parse(await get(`repos/${repository}/git/ref/heads/${ref}`))
+  } catch {
+    // GitHub CLI errors can include account details and command output.
+  }
+  throw new DeploymentError('Could not verify the first launch executor with GitHub CLI.')
 }
 
 /** Only source metadata and the workflow pin cross the GitHub CLI boundary. */

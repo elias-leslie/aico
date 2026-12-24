@@ -2,11 +2,17 @@ import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import config from '../data/deploy.json' with { type: 'json' }
 import { firstLaunchDelivery, firstLaunchPreflight } from './first-launch-delivery'
 
 const home = vi.hoisted(() => ({ dir: '/nonexistent' }))
+const gh = vi.hoisted(() => vi.fn())
+vi.mock('node:child_process', async (original) => ({
+  ...(await original<typeof import('node:child_process')>()),
+  execFile: gh,
+}))
 vi.mock('node:os', async (original) => ({
   ...(await original<typeof import('node:os')>()),
   homedir: () => home.dir,
@@ -17,6 +23,8 @@ function fixture() {
   home.dir = temp
   onTestFinished(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+    gh.mockReset()
     rmSync(temp, { recursive: true })
   })
   const path = join(temp, '.config/aico/delivery.json')
@@ -76,12 +84,29 @@ function fixture() {
   const id = 123
   const posts: Record<string, string>[] = []
   const response = {
+    login,
+    ref: 'refs/heads/main',
+    type: 'commit',
     sha: deliveryRevision,
     action: 'preflight',
     decisionId: 'c'.repeat(64),
     revision: pair.revision,
     attempt: 1,
   }
+  gh.mockImplementation((command, args, options, done) => {
+    const route = args[3]
+    if (
+      command !== 'gh' ||
+      args.length !== 4 ||
+      args.slice(0, 3).join(' ') !== 'api --hostname github.com'
+    )
+      return done(new Error('Unexpected command'))
+    if (route === 'user') return done(null, JSON.stringify({ login: response.login }))
+    if (route !== 'repos/' + repository + '/git/ref/heads/main')
+      return done(new Error('Unexpected repository or branch'))
+    const { ref, type, sha } = response
+    done(null, JSON.stringify({ ref, object: { type, sha } }))
+  })
   const fetcher = vi.fn(async (url: string, init: RequestInit) => {
     const route = new URL(url).pathname
     if (route === '/user') return Response.json({ login })
@@ -92,11 +117,8 @@ function fixture() {
         archived: false,
         default_branch: 'main',
       })
-    if (route.endsWith('/git/ref/heads/main'))
-      return Response.json({
-        ref: 'refs/heads/main',
-        object: { type: 'commit', sha: response.sha },
-      })
+    // The managed Actions connection has no Contents read permission.
+    if (route.includes('/git/')) return new Response(null, { status: 403 })
     if (route.endsWith('/first-launch.yml/dispatches')) {
       const data = JSON.parse(String(init.body))
       if (data.ref !== 'main') throw new Error('wrong branch')
@@ -175,6 +197,49 @@ it('dispatches only unsigned, fixed preflight from the CLI and verifies the pinn
   })
   expect(f.posts).toEqual([{ action: 'preflight', ...f.pair, proof: '' }])
   expect(f.policy()).toEqual(f.projects)
+})
+
+it('isolates the fixed executor read from caller credentials, tool paths and the checkout', async () => {
+  const f = fixture()
+  for (const key of ['PATH', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_CONFIG_DIR', 'GH_HOST', 'GH_DEBUG'])
+    vi.stubEnv(key, 'fixture-only')
+  await firstLaunchDelivery(f.root, f.versions)
+  expect(gh).toHaveBeenCalledTimes(2)
+  const dirs = config.githubCliDirectories
+  for (const [, , options] of gh.mock.calls) {
+    expect(options.cwd).toBe('/')
+    expect(options.env.PATH).toBe(
+      (process.platform === 'darwin' ? dirs.darwin : dirs.default).join(delimiter),
+    )
+    expect(options.env.GH_CONFIG_DIR).toBe(join(home.dir, '.config/gh'))
+    expect(options.env.GH_PROMPT_DISABLED).toBe('1')
+    for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_DEBUG'])
+      expect(options.env[key]).toBeUndefined()
+  }
+  expect(f.posts).toHaveLength(0)
+})
+
+it('rejects a wrong CLI login, malformed ref or failed read before issuing any proof', async () => {
+  const f = fixture()
+  const t = await firstLaunchDelivery(f.root, f.versions)
+  const authorize = vi.fn(() => 'fixture')
+  for (const change of [
+    { login: 'other' },
+    { ref: 'refs/heads/other' },
+    { type: 'tag' },
+    { sha: '' },
+  ]) {
+    const before = { ...f.response }
+    Object.assign(f.response, change)
+    await expect(t.submit('launch', authorize)).rejects.toThrow()
+    Object.assign(f.response, before)
+  }
+  gh.mockImplementationOnce((_cmd, _args, _options, done) => done(new Error('private detail')))
+  await expect(t.submit('launch', authorize)).rejects.toThrow(
+    'Could not verify the first launch executor with GitHub CLI.',
+  )
+  expect(authorize).not.toHaveBeenCalled()
+  expect(f.posts).toHaveLength(0)
 })
 
 it('rejects a changed executor before proof issue and mismatched or rerun CI evidence', async () => {

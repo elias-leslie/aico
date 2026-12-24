@@ -11,6 +11,8 @@ import {
   checkedPreview,
   DeploymentError,
   type DeployTarget,
+  firstLaunchExecutor,
+  firstLaunchRef,
   previewSourceStatus,
   pushPreview,
   ReviewTipChanged,
@@ -206,8 +208,8 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
 
 export { ReviewTipChanged }
 
-async function publishedReview(source: string, branch: string, key: string) {
-  const ref = await github(key, `/repos/${source}/git/ref/heads/${branch}`)
+function publishedRevision(value: unknown, branch: string) {
+  const ref = row(value)
   const { sha, type } = row(ref.object)
   if (
     ref.ref !== `refs/heads/${branch}` ||
@@ -215,8 +217,12 @@ async function publishedReview(source: string, branch: string, key: string) {
     typeof sha !== 'string' ||
     !commit.test(sha)
   )
-    throw new DeploymentError('Could not verify the published Review branch.')
+    throw new DeploymentError('Could not verify the published GitHub branch.')
   return sha
+}
+
+async function publishedReview(source: string, branch: string, key: string) {
+  return publishedRevision(await github(key, `/repos/${source}/git/ref/heads/${branch}`), branch)
 }
 
 /** Source-only connection. This never requests Actions, a Worker or a database inspection. */
@@ -512,9 +518,9 @@ export async function firstLaunchTransport(ctx: PairedContext, deliveryRevision:
     ctx.actor !== 'elias' ||
     target.hostname !== 'seeyousunday.com' ||
     target.worker !== 'seeyousunday-production' ||
-    executor.repository !== 'elias-leslie/seeyousunday-delivery' ||
-    executor.ref !== 'main' ||
-    executor.login !== 'elias-leslie' ||
+    executor.repository !== firstLaunchExecutor.repository ||
+    executor.ref !== firstLaunchExecutor.ref ||
+    executor.login !== firstLaunchExecutor.login ||
     !commit.test(deliveryRevision)
   )
     throw new DeploymentError('No first launch executor configured.')
@@ -527,7 +533,7 @@ export async function firstLaunchTransport(ctx: PairedContext, deliveryRevision:
   const verify = async () => {
     if (
       defaultBranch !== executor.ref ||
-      (await publishedReview(executor.repository, executor.ref, key)) !== deliveryRevision
+      publishedRevision(await firstLaunchRef(), executor.ref) !== deliveryRevision
     )
       throw new DeploymentError('First launch executor changed.')
   }
