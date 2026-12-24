@@ -82,6 +82,8 @@ export interface TeamRequest {
   title: string
   from: string
   at: number
+  /** Read-only link to a shared decision. It is never a Team reply or an approval. */
+  decision?: { kind: 'first-launch'; version: string; expiresAt: string }
 }
 
 /** Direct hub response only. Never attach a browser challenge to a Team record. */

@@ -10,10 +10,34 @@ vi.mock('@/lib/api-fetch', () => ({ apiFetch: vi.fn() }))
 vi.mock('@/lib/hooks/use-auth-session', () => ({
   useAuthSession: () => ({ status: 'ready', role: 'collaborator' }),
 }))
+const inbox = vi.hoisted(() => ({
+  open: true,
+  refresh: vi.fn(),
+  version: 'first',
+}))
+vi.mock('@/lib/hooks/use-team-requests', () => ({
+  useTeamRequests: () => ({
+    known: true,
+    refetch: inbox.refresh,
+    requests: inbox.open
+      ? ['root', 'thread'].map((threadId) => ({
+          project: 'seeyousunday',
+          threadId,
+          decision: {
+            version: inbox.version,
+            expiresAt: new Date(Date.now() + 3600000).toISOString(),
+          },
+        }))
+      : [],
+  }),
+}))
 const api = vi.mocked(apiFetch)
 afterEach(() => {
   cleanup()
   api.mockReset()
+  inbox.open = true
+  inbox.version = 'first'
+  inbox.refresh.mockReset()
 })
 
 const candidate = {
@@ -190,9 +214,57 @@ it.each([
 it('shows no success or retry control for a stale choice', async () => {
   api.mockResolvedValueOnce({ candidate, proof: 'test' })
   api.mockRejectedValueOnce(new Error('stale'))
+  api.mockRejectedValueOnce(new Error('unavailable'))
   render(<FirstLaunch {...props} />)
   fireEvent.click(await screen.findByRole('button', { name: 'Approve launch' }))
   fireEvent.click(screen.getByRole('button', { name: 'Confirm approval' }))
   expect((await screen.findByRole('alert')).textContent).toContain('Reopen')
   expect(screen.queryByRole('button')).toBeNull()
+})
+
+it('clears a competing open confirmation and displays the shared outcome', async () => {
+  api.mockResolvedValueOnce({ candidate, proof: 'fixture' })
+  const { rerender } = render(<FirstLaunch {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve launch' }))
+  api.mockResolvedValueOnce({
+    candidate,
+    decision: { choice: 'hold', by: 'nate', at: new Date().toISOString() },
+  })
+  inbox.open = false
+  rerender(<FirstLaunch {...props} />)
+  expect(screen.queryByRole('button')).toBeNull()
+  expect(await screen.findByRole('status')).toHaveTextContent('Launch on hold')
+  expect(api.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+})
+it('reads the winner of a competing submission without posting twice', async () => {
+  api
+    .mockResolvedValueOnce({ candidate, proof: 'fixture' })
+    .mockRejectedValueOnce(new Error('already decided'))
+    .mockResolvedValueOnce({
+      candidate,
+      decision: {
+        choice: 'approve',
+        by: 'elias',
+        at: new Date().toISOString(),
+      },
+    })
+  render(<FirstLaunch {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Hold launch' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm hold' }))
+  expect(await screen.findByRole('status')).toHaveTextContent('Launch approved')
+  expect(
+    api.mock.calls.filter(([, init]) => init?.method === 'POST'),
+  ).toHaveLength(1)
+  expect(inbox.refresh).toHaveBeenCalledOnce()
+})
+it('does not keep a chosen action across a release change', async () => {
+  api.mockResolvedValue({ candidate, proof: 'fixture' })
+  const { rerender } = render(<FirstLaunch {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Hold launch' }))
+  inbox.version = 'second'
+  rerender(<FirstLaunch {...props} />)
+  expect(
+    await screen.findByRole('button', { name: 'Hold launch' }),
+  ).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Confirm hold' })).toBeNull()
 })

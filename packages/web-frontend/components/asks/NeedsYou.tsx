@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Inbox,
   MessagesSquare,
 } from 'lucide-react'
@@ -179,11 +180,25 @@ function PriorityRows({
               if (frame && !frame.docked) frame.setSheetOpen(false)
             }}
           >
-            <span>
-              <MessagesSquare size={15} aria-hidden />
-              {request.projectName} · {request.from} asked for a reply
-            </span>
-            <strong>{request.title || 'Shared files'}</strong>
+            {request.decision?.kind === 'first-launch' ? (
+              <>
+                <span>
+                  <ClipboardCheck size={15} aria-hidden />
+                  {request.projectName} · Team decision
+                </span>
+                <strong>{request.title}</strong>
+                Elias, Nate or Hunt can confirm launch or put it on hold. The
+                first decision counts for everyone.
+              </>
+            ) : (
+              <>
+                <span>
+                  <MessagesSquare size={15} aria-hidden />
+                  {request.projectName} · {request.from} asked for a reply
+                </span>
+                <strong>{request.title || 'Shared files'}</strong>
+              </>
+            )}
           </TeamDiscussionLink>
         </li>
       ))}

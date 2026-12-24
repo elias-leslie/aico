@@ -5,10 +5,11 @@ import type { Approvals, OwnerAsk } from '@/lib/hooks/use-asks'
 import { NeedsYouLauncher, NeedsYouPage, NeedsYouSection } from './NeedsYou'
 
 vi.mock('@/lib/hooks/use-team-requests', () => ({
-  useTeamRequests: () => ({ requests: [], known: true }),
+  useTeamRequests: () => ({ requests: state.requests, known: true }),
 }))
 
 const state = vi.hoisted(() => ({
+  requests: [] as import('@aico/shared/team-threads').TeamRequest[],
   asks: [] as OwnerAsk[],
   teamAsks: [] as OwnerAsk[],
   canReview: false,
@@ -116,6 +117,7 @@ const makeAsk = (patch: Partial<OwnerAsk> = {}): OwnerAsk => ({
 
 beforeEach(() => {
   state.asks = []
+  state.requests = []
   state.teamAsks = []
   state.canReview = false
   state.approvalError = false
@@ -346,3 +348,43 @@ it('switches between Personal and read-only Team without promoting Unassigned qu
   expect(screen.queryByText('Teammate review?')).toBeNull()
   expect(screen.getByText('Drop the unused roles?')).toBeVisible()
 })
+
+it.each([NeedsYouSection, NeedsYouPage])(
+  'links to a shared choice without a second question in %p',
+  (View) => {
+    const ordinary = {
+      project: 'seeyousunday',
+      projectName: 'SeeYouSunday',
+      threadId: 'other',
+      from: 'Robin',
+      at: 1,
+      title: 'An ordinary question',
+    }
+    state.requests = [
+      ordinary,
+      {
+        ...ordinary,
+        threadId: 'launch',
+        title: 'Review public launch',
+        decision: {
+          kind: 'first-launch',
+          version: 'first',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+        },
+      },
+    ]
+    const { rerender } = render(<View />)
+    if (View === NeedsYouSection)
+      fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+    expect(
+      screen.getByRole('link', { name: /Review public launch/ }),
+    ).toHaveAttribute('href', '/team?project=seeyousunday&thread=launch')
+    expect(screen.getByText(/Elias, Nate or Hunt/)).toBeVisible()
+    expect(screen.getByText(/Robin asked for a reply/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: /approve|hold/i })).toBeNull()
+    state.requests = [ordinary]
+    rerender(<View />)
+    expect(screen.queryByText('Review public launch')).toBeNull()
+    expect(screen.getByText('An ordinary question')).toBeVisible()
+  },
+)

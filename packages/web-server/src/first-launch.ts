@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import type { FirstLaunchView, TeamThread } from '@aico/shared/team-threads'
+import type { FirstLaunchView, TeamRequest, TeamThread } from '@aico/shared/team-threads'
 import { candidate, decision, delivery, readPrivate, statement } from './first-launch-record'
 import { objectBody, type RequestContext, type Router } from './http'
 import { allowsProjectDecision } from './project-delegation'
@@ -65,6 +65,18 @@ export function matchesLaunchThread(
   )
 }
 
+function boundRelay(folder: string, candidateId: string) {
+  const relay = readPrivate(join(folder, 'relay.json'))
+  if (
+    relay.candidateId !== candidateId ||
+    typeof relay.deliveryRevision !== 'string' ||
+    !/^[0-9a-f]{40}$/.test(relay.deliveryRevision) ||
+    Object.keys(relay).length !== 2
+  )
+    return
+  return relay.deliveryRevision
+}
+
 // A signed approval is not evidence of a successful switch. Expose only a
 // coarse state from the private checkpoint for this exact decision and executor.
 function deliveryStatus(
@@ -72,21 +84,15 @@ function deliveryStatus(
   signed: NonNullable<ReturnType<typeof decision>>,
 ): FirstLaunchView['delivery'] {
   try {
-    const relay = readPrivate(join(folder, 'relay.json'))
+    const revision = boundRelay(folder, signed.actual.candidateId)
     const path = join(folder, 'relay-status.json')
-    if (
-      relay.candidateId !== signed.actual.candidateId ||
-      typeof relay.deliveryRevision !== 'string' ||
-      !/^[0-9a-f]{40}$/.test(relay.deliveryRevision) ||
-      Object.keys(relay).length !== 2
-    )
-      return 'attention'
+    if (!revision) return 'attention'
     if (!existsSync(path)) return 'pending'
     const { candidateId, decisionId, deliveryRevision, phase, runs } = readPrivate(path)
     if (
       candidateId !== signed.actual.candidateId ||
       decisionId !== signed.actual.decisionId ||
-      deliveryRevision !== relay.deliveryRevision ||
+      deliveryRevision !== revision ||
       !runs ||
       typeof runs !== 'object' ||
       Array.isArray(runs) ||
@@ -161,18 +167,33 @@ export function registerFirstLaunch(
 ) {
   const folder = join(deps.dataDir, 'first-launch', project)
   const file = join(folder, 'decision.json')
+  function browserEmail({ req, user }: RequestContext) {
+    return deps.publicHost &&
+      req.headers.host === deps.publicHost &&
+      req.headers['sec-fetch-site'] === 'same-origin' &&
+      req.headers['cf-access-jwt-assertion'] &&
+      user?.multiUser &&
+      user.mode === 'cloudflare-access'
+      ? user.email
+      : null
+  }
+  function eligible(spec: ReturnType<typeof candidate>, me: string, email: string, at: string) {
+    return allowsProjectDecision(spec.authority, {
+      project,
+      action: 'first-launch',
+      targetDigest: spec.id,
+      member: me,
+      email,
+      at,
+    })
+  }
   async function decide(ctx: RequestContext): Promise<FirstLaunchView | null> {
     const post = ctx.req.method === 'POST'
-    const { user, params, query } = ctx
+    const { params, query } = ctx
+    const email = browserEmail(ctx)
     const headers = ctx.req.headers
     if (
-      !deps.publicHost ||
-      headers.host !== deps.publicHost ||
-      headers['sec-fetch-site'] !== 'same-origin' ||
-      !headers['cf-access-jwt-assertion'] ||
-      !user?.multiUser ||
-      user.mode !== 'cloudflare-access' ||
-      !user.email ||
+      !email ||
       params.id !== project ||
       !hash.test(params.thread) ||
       query.size !== 2 ||
@@ -193,7 +214,7 @@ export function registerFirstLaunch(
         if (post) throw denied()
         return null
       }
-      const { thread, me, roomId, canSend } = resolve(user.email, params.thread)
+      const { thread, me, roomId, canSend } = resolve(email, params.thread)
       if (
         !canSend ||
         !matchesLaunchThread(thread, spec.threadId, spec.threadVersion) ||
@@ -201,7 +222,7 @@ export function registerFirstLaunch(
         roomId !== query.get('roomId')
       )
         throw stale()
-      if (!Object.hasOwn(spec.approvers, me) || spec.approvers[me] !== user.email) throw denied()
+      if (!Object.hasOwn(spec.approvers, me) || spec.approvers[me] !== email) throw denied()
       const result: FirstLaunchView = { candidate: spec.details }
       if (existsSync(file)) {
         if (post) throw stale()
@@ -219,17 +240,7 @@ export function registerFirstLaunch(
         }
       }
       const at = new Date().toISOString()
-      if (
-        !allowsProjectDecision(spec.authority, {
-          project: params.id,
-          action: 'first-launch',
-          targetDigest: spec.id,
-          member: me,
-          email: user.email,
-          at,
-        })
-      )
-        throw stale()
+      if (!eligible(spec, me, email, at)) throw stale()
       const value = headers.cookie
         ?.split(/;\s*/)
         .find((part) => part.startsWith(cookie + '='))
@@ -254,7 +265,7 @@ export function registerFirstLaunch(
         {
           ...vote,
           id: spec.id,
-          email: user.email,
+          email,
           threadId: thread.id,
           threadVersion: spec.threadVersion,
           candidate: spec.details,
@@ -271,4 +282,43 @@ export function registerFirstLaunch(
   }
   router.on('GET', path, decide, { collaborator: true })
   router.on('POST', path, decide, { collaborator: true })
+
+  // Reuse the authorized Team snapshot already loaded for Needs You. Never
+  // mint a challenge, notify the relay, or write to the discussion here.
+  return function pending(
+    ctx: RequestContext,
+    team: { id: string; me: string; canSend: boolean; emails: ReadonlyMap<string, string> },
+    name: string,
+    threads: ReadonlyMap<string, TeamThread>,
+  ): TeamRequest | undefined {
+    if (team.id !== project || !team.canSend) return
+    const email = browserEmail(ctx)
+    if (!email || team.emails.get(email) !== team.me || existsSync(file)) return
+    try {
+      const spec = candidate(folder)
+      const thread = threads.get(spec.threadId)
+      if (
+        !matchesLaunchThread(thread, spec.threadId, spec.threadVersion) ||
+        !eligible(spec, team.me, email, new Date().toISOString())
+      )
+        return
+      if (!boundRelay(folder, spec.id)) return
+      return {
+        project,
+        projectName: name,
+        threadId: thread.id,
+        title: 'Review public launch',
+        from: thread.root.name,
+        at: thread.root.at,
+        decision: {
+          kind: 'first-launch',
+          version: digest(spec.details),
+          expiresAt: spec.expiresAt,
+        },
+      }
+    } catch {
+      // Unavailable or invalid launch records must not hide ordinary requests.
+      return
+    }
+  }
 }

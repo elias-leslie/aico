@@ -2297,7 +2297,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         })
       : undefined
 
-  registerFirstLaunch(
+  const pendingLaunch = registerFirstLaunch(
     router,
     { ...deps, publicHost: firstLaunch ? deps.publicHost : null },
     launchMember,
@@ -2453,7 +2453,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           return []
         }
         if (!team.config || !team.canSend || !store.teamThreadRevision(team.scope)) return []
-        return threadState(discussion(team, user, false)).personal(project.name)
+        const state = threadState(discussion(team, user, false))
+        const items = state.personal(project.name)
+        const launch = pendingLaunch(ctx, team, project.name, state.byId)
+        if (!launch) return items
+        // One destination per thread. A separate request for an ordinary reply
+        // is still there when the team has reached its shared decision.
+        return [launch, ...items.filter((item) => item.threadId !== launch.threadId)]
       })
       return { requests: requests.sort((a, b) => b.at - a.at) }
     },

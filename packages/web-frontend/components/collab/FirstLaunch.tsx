@@ -1,6 +1,7 @@
 import type { FirstLaunchView } from '@aico/shared/team-threads'
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
+import { useTeamRequests } from '@/lib/hooks/use-team-requests'
 import css from './TeamThreads.module.css'
 
 type Choice = 'approve' | 'hold'
@@ -24,6 +25,32 @@ export function FirstLaunch({
   roomId: string
 }) {
   const endpoint = `/api/projects/seeyousunday/team/threads/${encodeURIComponent(threadId)}/first-launch?${new URLSearchParams({ roomId, version })}`
+  const team = useTeamRequests()
+  const pending = team.requests.find(
+    (r) => r.project === 'seeyousunday' && r.threadId === threadId,
+  )?.decision
+  if (!team.known && !team.failed) return null
+  // A different candidate or another person's decision invalidates an open
+  // confirmation. Re-read the original thread, including any signed outcome.
+  return (
+    <LaunchReview
+      key={pending?.version ?? 'status'}
+      endpoint={endpoint}
+      deadline={pending?.expiresAt}
+      refresh={team.refetch}
+    />
+  )
+}
+
+function LaunchReview({
+  endpoint,
+  deadline,
+  refresh,
+}: {
+  endpoint: string
+  deadline?: string
+  refresh: () => unknown
+}) {
   const [view, update] = useState<FirstLaunchView | null>(null)
   const [choice, choose] = useState<Choice>()
   const [busy, saving] = useState(false)
@@ -46,6 +73,11 @@ export function FirstLaunch({
 
   async function confirm() {
     if (!choice || !view?.proof || busy) return
+    if (!deadline || Date.parse(deadline) <= Date.now()) {
+      fail(true)
+      void refresh()
+      return
+    }
     saving(true)
     try {
       const response = await apiFetch<FirstLaunchView>(endpoint, {
@@ -56,13 +88,20 @@ export function FirstLaunch({
       if (response?.decision?.choice !== choice) throw new Error()
       update(response)
     } catch {
-      fail(true)
+      // A competing confirmation can win the exclusive write. Read the
+      // result once without repeating the action or reusing a new proof.
+      const current = await apiFetch<FirstLaunchView | null>(endpoint, {
+        cache: 'no-store',
+      }).catch(() => null)
+      if (current?.decision) update(current)
+      else fail(true)
     } finally {
+      void refresh()
       saving(false)
     }
   }
 
-  if (error)
+  if (error || (view?.proof && !deadline))
     return (
       <p role="alert">
         Launch status unavailable. Reopen this thread in Aico to check the
@@ -142,10 +181,10 @@ export function FirstLaunch({
         <>
           <div aria-live="polite">
             {choice === 'approve'
-              ? 'Authorize the team to make this version public at both addresses?'
+              ? 'Confirm to authorize immediate publication at both addresses for the whole team.'
               : choice === 'hold'
-                ? 'Keep both addresses on the current site?'
-                : 'One person can decide for the team. The first confirmed decision is final for this version. A reply only adds to the discussion.'}
+                ? 'Confirm to put this launch on hold and keep the current site at both addresses.'
+                : 'Elias, Nate or Hunt can decide for the team. The first confirmation is final for this version. Replies only add to the discussion.'}
           </div>
           <div className={css.tools} aria-busy={busy}>
             <button

@@ -16,6 +16,7 @@ import { Readable } from 'node:stream'
 import type { TeamThread } from '@aico/shared/team-threads'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { matchesLaunchThread, registerFirstLaunch } from './first-launch'
+import { candidate as readCandidate } from './first-launch-record'
 import { Router } from './http'
 import { type RequestUser, resolvePermissions } from './users'
 
@@ -84,14 +85,39 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
   const publicHost = 'hub.example.test'
   const router = new Router()
   const notify = vi.fn()
-  registerFirstLaunch(
+  const pending = registerFirstLaunch(
     router,
     { dataDir, publicHost, hostName: 'hub', identity: privateKey },
     () => team,
     notify,
   )
+  const room = {
+    ...team,
+    id: 'seeyousunday',
+    emails: new Map(Object.entries(candidate.approvers).map(([actor, email]) => [email, actor])),
+  }
+  router.on(
+    'GET',
+    '/api/team/requests',
+    (ctx) => {
+      const launch = pending(
+        ctx,
+        { ...room, me: team.me, canSend: team.canSend },
+        'SeeYouSunday',
+        new Map([[team.thread.id, team.thread]]),
+      )
+      return { requests: launch ? [launch] : [] }
+    },
+    { collaborator: true },
+  )
+  const pin = () =>
+    writeFileSync(
+      join(folder, 'relay.json'),
+      JSON.stringify({ candidateId: readCandidate(folder).id, deliveryRevision: 'c'.repeat(40) }),
+      { mode: 0o600 },
+    )
   let cookie = ''
-  async function request(body?: unknown, headers = {}, query = '') {
+  async function request(body?: unknown, headers = {}, query = '', inbox = false) {
     const url = new URL(
       'https://' +
         publicHost +
@@ -101,6 +127,10 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
         candidate.threadId +
         query,
     )
+    if (inbox) {
+      url.pathname = '/api/team/requests'
+      url.search = ''
+    }
     const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []) as IncomingMessage
     req.method = body ? 'POST' : 'GET'
     req.headers = {
@@ -115,6 +145,7 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
     const res = {
       setHeader(name: string, value: string) {
         if (name === 'Set-Cookie') {
+          expect(inbox).toBe(false)
           expect(value).toContain('Secure; HttpOnly; Path=/; SameSite=Strict')
           cookie = value.split(';')[0]
         }
@@ -138,7 +169,23 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
     expect(stdout).not.toContain('@gmail.com')
     return { status, data: stdout && JSON.parse(stdout) }
   }
-  return { config, configure, request, user, file, team, notify, run, candidate, publicKey }
+  const requests = async (headers = {}) =>
+    (await request(undefined, headers, '', true)).data.requests
+  return {
+    config,
+    configure,
+    request,
+    user,
+    file,
+    team,
+    notify,
+    run,
+    candidate,
+    publicKey,
+    requests,
+    room,
+    pin,
+  }
 }
 
 it('requires a private, configured candidate and active authenticated same-origin session', async () => {
@@ -381,4 +428,90 @@ it('reports only validated delivery status tied to this signed decision', async 
     save('relay-status.json', { ...state, ...invalid })
     expect((await request()).data.delivery).toBe('attention')
   }
+})
+
+it.each(['approve', 'hold'])(
+  'projects one shared request for each signed-in member and clears it for all on %s',
+  async (choice) => {
+    const { team, configure, pin, user, candidate, requests, notify, file, request } = setup()
+    team.thread.requested = []
+    configure()
+    expect(await requests()).toEqual([])
+    pin()
+    const members = ['elias', 'nate', 'hunt'] as const
+    function as(me: (typeof members)[number]) {
+      team.me = me
+      user.email = candidate.approvers[me]
+      user.role = me === 'elias' ? 'owner' : 'collaborator'
+    }
+    for (const me of members) {
+      as(me)
+      const rows = await requests()
+      expect(rows).toEqual([
+        {
+          project: 'seeyousunday',
+          projectName: 'SeeYouSunday',
+          threadId: team.thread.id,
+          title: 'Review public launch',
+          at: 1,
+          from: 'Author',
+          decision: {
+            kind: 'first-launch',
+            version: expect.any(String),
+            expiresAt: candidate.expiresAt,
+          },
+        },
+      ])
+    }
+    expect(notify).not.toHaveBeenCalled()
+    expect(existsSync(file)).toBe(false)
+    const { proof } = (await request()).data
+    const [winner, loser] = await Promise.all([
+      request({ choice, proof }),
+      request({ choice: choice === 'approve' ? 'hold' : 'approve', proof }),
+    ])
+    expect([winner.status, loser.status].sort()).toEqual([200, 409])
+    expect(notify).toHaveBeenCalledTimes(1)
+    for (const me of members) {
+      as(me)
+      expect(await requests()).toEqual([])
+      expect((await request()).data.decision).toEqual(
+        expect.objectContaining({ by: 'hunt', choice }),
+      )
+    }
+  },
+)
+
+it('omits shared decisions without current browser, room, release and signed authority', async () => {
+  const { team, configure, pin, user, candidate, requests, room, notify } = setup()
+  expect(await requests()).toEqual([])
+  configure()
+  pin()
+  expect(await requests()).toHaveLength(1)
+  expect(await requests({ 'cf-access-jwt-assertion': '' })).toEqual([])
+  expect(await requests({ 'sec-fetch-site': 'cross-site' })).toEqual([])
+  expect(await requests({ host: 'other.test' })).toEqual([])
+  user.mode = 'local'
+  expect(await requests()).toEqual([])
+  user.mode = 'cloudflare-access'
+  user.email = 'other@example.test'
+  expect(await requests()).toEqual([])
+  user.email = candidate.approvers.nate
+  room.id = 'other'
+  expect(await requests()).toEqual([])
+  room.id = 'seeyousunday'
+  team.canSend = false
+  expect(await requests()).toEqual([])
+  team.canSend = true
+  team.thread.root.text = 'New content'
+  expect(await requests()).toEqual([])
+  team.thread.root.text = 'Review'
+  configure({ revision: 'd'.repeat(40) })
+  expect(await requests()).toEqual([])
+  configure({ expiresAt: new Date(Date.now() - 1000).toISOString() })
+  pin()
+  expect(await requests()).toEqual([])
+  configure({ siteVersion: 'wrong' })
+  expect(await requests()).toEqual([])
+  expect(notify).not.toHaveBeenCalled()
 })

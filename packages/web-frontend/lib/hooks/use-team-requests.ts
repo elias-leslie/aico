@@ -4,7 +4,7 @@ import { isPermanentRefusal } from '@/lib/api-fetch'
 import { retryAuthSession, useAuthSession } from './use-auth-session'
 import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
-/** Only explicit outstanding requests for this viewer, across authorized rooms. */
+/** Personal replies and eligible shared decisions use the same refresh and count. */
 export function useTeamRequests() {
   const auth = useAuthSession()
   const enabled = auth.status === 'ready'
@@ -20,7 +20,13 @@ export function useTeamRequests() {
   const data =
     enabled && !isPermanentRefusal(query.error) ? query.data : undefined
   return {
-    requests: data ?? [],
+    // Never keep offering a cached decision after a failed refresh or deadline.
+    requests:
+      data?.filter(
+        (r) =>
+          !r.decision ||
+          (!query.isError && Date.parse(r.decision.expiresAt) > Date.now()),
+      ) ?? [],
     teamOnly: !enabled,
     isCollaborator: auth.isCollaborator,
     known: data !== undefined && !query.isError,
