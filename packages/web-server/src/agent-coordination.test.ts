@@ -71,7 +71,7 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
     return { body: { id: 'b'.repeat(12), sessionId: receiver.id, host: receiver.host } }
   })
   const otherOwner = { email: 'guest@example.test', name: 'Guest', machineScoped: false }
-  const access = { missingPeer: false, state: 'pending', prove: true, stored: true }
+  const access = { missingPeer: 0, state: 'pending', prove: true, stored: true }
   const grant = vi.fn(async (body: Record<string, unknown>) => {
     if (body.op === 'list') return { requests: [], uses: [] }
     return body.op === 'coordination-approval'
@@ -104,7 +104,12 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
       tether: {
         listSessions: async () => Object.values(sessions),
         getSession: async (key: string) => {
-          if (key === agent && access.missingPeer) throw new TetherError(404, 'missing', {})
+          if (key === agent && access.missingPeer)
+            throw new TetherError(
+              access.missingPeer,
+              access.missingPeer === 409 ? 'host_unavailable' : 'missing',
+              {},
+            )
           return sessions[key as keyof typeof sessions]
         },
         request: requests as unknown as TetherClient['request'],
@@ -161,11 +166,13 @@ describe('live agent message links', () => {
     await first.links.shutdown()
     expect(local.get('session_coordination')).not.toContain(message)
     const restored = await fixture(undefined, local)
-    restored.access.missingPeer = true
-    await restored.links.tick()
-    expect((await restored.call({ action: 'send', id, text: message })).status).toBe(403)
-    expect(restored.links.active()).toHaveLength(1)
-    restored.access.missingPeer = false
+    for (const status of [404, 409]) {
+      restored.access.missingPeer = status
+      await restored.links.tick()
+      expect((await restored.call({ action: 'send', id, text: message })).status).toBe(403)
+      expect(restored.links.active()).toHaveLength(1)
+    }
+    restored.access.missingPeer = 0
     const peer = restored.sessions[agent]
     peer.generation = 'new'
     peer.continuityPending = true

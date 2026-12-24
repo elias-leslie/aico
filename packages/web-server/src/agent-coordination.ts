@@ -99,12 +99,13 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
         try {
           return await opts.tether.getSession(side.id)
         } catch (error) {
-          // The hub only knows about a guest once Fleet has reconnected.
-          // A remote lookup miss cannot prove an end. An explicit end or
-          // changed identity still revokes the link.
+          // During startup Fleet can be missing the guest (404) or know it
+          // from cache but still be connecting (409 host_unavailable).
+          // Neither proves the run ended. Still block use until verified.
           if (
             error instanceof TetherError &&
-            (error.status === 409 || (error.status === 404 && side.host === opts.host))
+            ((error.status === 409 && error.code !== 'host_unavailable') ||
+              (error.status === 404 && side.host === opts.host))
           )
             void discard(p)
           throw denied()
