@@ -3,6 +3,7 @@
   "entry": [
     "packages/checks/src/guards.ts",
     "packages/web-server/src/caretaker-main.ts",
+    "packages/web-server/scripts/first-launch.mjs",
     "scripts/live/coordinator-context.mjs",
     "scripts/perf-bench.cjs",
     "scripts/team-relay/config.mjs",

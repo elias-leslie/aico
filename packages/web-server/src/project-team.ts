@@ -25,6 +25,7 @@ import {
 import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
+import { registerFirstLaunch } from './first-launch'
 import type { GuestTeamClient } from './guest-team'
 import {
   objectBody,
@@ -1929,6 +1930,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       },
     }
   }
+
+  registerFirstLaunch(
+    router,
+    deps,
+    (ctx, threadId) => {
+      const user = currentUser(ctx.user)
+      const team = room(ctx.params.id, user)
+      return {
+        me: team.me,
+        roomId: team.roomId,
+        canSend: team.canSend,
+        thread: threadState(discussion(team, user)).byId.get(threadId),
+      }
+    },
+    (ctx) => events.notify(room(ctx.params.id, ctx.user).scope),
+  )
 
   // A session launched through another hub has its ownership record there.
   // Let that local process read the same shared project as this VM's CLI.

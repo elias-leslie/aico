@@ -83,6 +83,26 @@ export interface TeamRequest {
   from: string
   at: number
 }
+
+/** Direct hub response only. Never attach a browser challenge to a Team record. */
+export interface FirstLaunchView {
+  candidate: {
+    revision: string
+    siteVersion: string
+    directoryVersion: string
+    emailStatus: string
+    accessStatus: string
+    limitations: string
+    preview: string
+    canonical: string
+    www: string
+    site: string
+    directory: string
+    scope: string
+  }
+  proof?: string
+  decision?: { choice: 'approve' | 'hold'; by: string; at: string }
+}
 export interface ThreadAction {
   action:
     | 'start'

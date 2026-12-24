@@ -8,6 +8,7 @@ import {
   UserRound,
 } from 'lucide-react'
 import { useLayoutEffect, useRef } from 'react'
+import { FirstLaunch } from './FirstLaunch'
 import { MessageText } from './TeamConversation'
 import { driveText } from './TeamDriveLinks'
 import css from './TeamThreads.module.css'
@@ -90,6 +91,16 @@ export function ThreadDetail({
             <MessageText text={revision?.text ?? title(root)} />
           </div>
           <small>{timestamp(root.at)}</small>
+          {snapshot.project === 'seeyousunday' &&
+            write &&
+            (needs || root.author === snapshot.me) && (
+              <FirstLaunch
+                key={snapshot.roomId + thread.version}
+                threadId={thread.id}
+                version={thread.version}
+                roomId={snapshot.roomId}
+              />
+            )}
           {revision && (
             <details>
               <summary>Edited {timestamp(revision.at)} · View history</summary>

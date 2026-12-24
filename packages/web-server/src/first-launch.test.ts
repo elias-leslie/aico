@@ -1,0 +1,245 @@
+import { spawnSync } from 'node:child_process'
+import { generateKeyPairSync, randomUUID, verify } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { TeamThread } from '@aico/shared/team-threads'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { registerFirstLaunch } from './first-launch'
+import { Router } from './http'
+import { type RequestUser, resolvePermissions } from './users'
+
+function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-first-launch-'))
+  onTestFinished(() => rmSync(dataDir, { recursive: true }))
+  const folder = join(dataDir, 'first-launch', 'seeyousunday')
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const config = join(folder, 'candidate.json')
+  const file = join(folder, 'decision.json')
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  writeFileSync(join(dataDir, 'fleet-cert.pem'), publicKey.export({ type: 'spki', format: 'pem' }))
+  const candidate = {
+    threadId: 'a'.repeat(64),
+    threadVersion: 'b'.repeat(64),
+    revision: 'c'.repeat(40),
+    siteVersion: randomUUID(),
+    directoryVersion: randomUUID(),
+    zoneId: 'd'.repeat(32),
+    emailStatus: 'Mail suspended',
+    accessStatus: 'Staff only',
+    limitations: 'Test version',
+    approvers: {
+      elias: 'test.one@gmail.com',
+      nate: 'test.two@gmail.com',
+      hunt: 'test.three@gmail.com',
+    },
+  }
+  function configure(changes = {}) {
+    writeFileSync(config, JSON.stringify({ ...candidate, ...changes }), { mode: 0o600 })
+  }
+  const thread: TeamThread = {
+    id: candidate.threadId,
+    version: candidate.threadVersion,
+    root: { id: candidate.threadId, author: 'elias', name: 'Author', text: 'Review', at: 1 },
+    requested: ['nate', 'hunt'],
+    planIds: [],
+    references: [],
+    replies: [],
+    updatedAt: 1,
+  }
+  const team = { me, roomId: 'test-room', canSend: true, thread }
+  const role = me === 'elias' ? 'owner' : 'collaborator'
+  const user: RequestUser = {
+    email: candidate.approvers[me],
+    mode: 'cloudflare-access',
+    multiUser: true,
+    name: me,
+    role,
+    permissions: resolvePermissions(role),
+  }
+  const publicHost = 'hub.example.test'
+  const router = new Router()
+  const notify = vi.fn()
+  registerFirstLaunch(
+    router,
+    { dataDir, publicHost, hostName: 'hub', identity: privateKey },
+    () => team,
+    notify,
+  )
+  let cookie = ''
+  async function request(body?: unknown, headers = {}, query = '') {
+    const url = new URL(
+      'https://' +
+        publicHost +
+        '/api/projects/seeyousunday/team/threads/' +
+        candidate.threadId +
+        '/first-launch?roomId=test-room&version=' +
+        candidate.threadVersion +
+        query,
+    )
+    const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []) as IncomingMessage
+    req.method = body ? 'POST' : 'GET'
+    req.headers = {
+      host: publicHost,
+      origin: url.origin,
+      'sec-fetch-site': 'same-origin',
+      'cf-access-jwt-assertion': 'test',
+      cookie,
+      ...headers,
+    }
+    let result = ''
+    const res = {
+      setHeader(name: string, value: string) {
+        if (name === 'Set-Cookie') {
+          expect(value).toContain('Secure; HttpOnly; Path=/; SameSite=Strict')
+          cookie = value.split(';')[0]
+        }
+      },
+      end(data: string) {
+        result = data
+      },
+    } as ServerResponse
+    expect(await router.handle(req, res, url, user)).toBe(true)
+    expect(result).not.toContain('@gmail.com')
+    expect(result).not.toContain('signature')
+    return { status: res.statusCode, data: JSON.parse(result) }
+  }
+  function run(action: string, expected?: unknown, intent?: string) {
+    const argv = [join(import.meta.dirname, '../scripts/first-launch.mjs'), action, dataDir]
+    if (intent) argv.push(intent)
+    const { stdout, status } = spawnSync(process.execPath, argv, {
+      input: JSON.stringify(expected),
+      encoding: 'utf8',
+    })
+    expect(stdout).not.toContain('@gmail.com')
+    return { status, data: stdout && JSON.parse(stdout) }
+  }
+  return { config, configure, request, user, file, team, notify, run, candidate, publicKey }
+}
+
+it('requires a private, configured candidate and active authenticated same-origin session', async () => {
+  const { config, configure, request, user, file, team } = setup()
+  expect((await request()).data).toBeNull()
+  configure()
+  chmodSync(config, 0o644)
+  expect((await request()).status).toBe(409)
+  chmodSync(config, 0o600)
+  const { proof } = (await request()).data
+  const vote = { proof, choice: 'approve' }
+  for (const headers of [
+    { host: 'localhost' },
+    { origin: 'https://another.example.test' },
+    { 'cf-access-jwt-assertion': '' },
+    { 'sec-fetch-site': 'cross-site' },
+    { cookie: '' },
+  ])
+    expect((await request(vote, headers)).status).toBe(403)
+  expect((await request(vote, {}, '&session=agent')).status).toBe(403)
+  expect((await request({ ...vote, session: 'agent' })).status).toBe(403)
+  expect((await request({ ...vote, proof: 'invalid' })).status).toBe(403)
+  expect((await request({ ...vote, choice: 'yes' })).status).toBe(403)
+  user.mode = 'local'
+  expect((await request(vote)).status).toBe(403)
+  user.mode = 'cloudflare-access'
+  user.multiUser = false
+  expect((await request(vote)).status).toBe(403)
+  user.multiUser = true
+  user.email = 'different@gmail.com'
+  expect((await request(vote)).status).toBe(403)
+  team.canSend = false
+  expect((await request(vote)).status).toBe(409)
+  expect(existsSync(file)).toBe(false)
+})
+
+it('rejects an altered candidate, audience, unresolved conflict or changed thread', async () => {
+  const { configure, team, request, file } = setup()
+  configure()
+  const vote = { choice: 'approve', proof: (await request()).data.proof }
+  configure({ siteVersion: randomUUID() })
+  expect((await request(vote)).status).toBe(403)
+  configure()
+  team.thread.requested = []
+  expect((await request(vote)).status).toBe(403)
+  team.thread.requested = ['nate']
+  team.thread.conflict = { by: 'hunt', at: 2, outcome: 'dismissed' }
+  expect((await request(vote)).status).toBe(409)
+  delete team.thread.conflict
+  team.thread.version = 'e'.repeat(64)
+  expect((await request(vote)).status).toBe(409)
+  expect(existsSync(file)).toBe(false)
+})
+
+it.each(['elias', 'nate', 'hunt'] as const)(
+  'lets %s decide once, including the human author',
+  async (me) => {
+    const { configure, request, file, notify, run } = setup(me)
+    configure()
+    const { proof } = (await request()).data
+    const answer = await request({ choice: 'hold', proof })
+    expect(answer.data.decision).toMatchObject({ by: me, choice: 'hold' })
+    expect(answer.data.proof).toBeUndefined()
+    expect((await request({ choice: 'approve', proof })).status).toBe(409)
+    expect((await request()).data).toEqual(answer.data)
+    expect(notify).toHaveBeenCalledOnce()
+    expect(JSON.parse(readFileSync(file, 'utf8')).proofs).toBeUndefined()
+    const inspected = run('inspect').data
+    expect(inspected.choice).toBe('hold')
+    expect(run('consume', inspected.actual).status).toBe(1)
+  },
+)
+
+it('only consumes a matching signed approval once and emits separate private delivery proofs', async () => {
+  const { configure, request, run, publicKey, file } = setup()
+  configure()
+  const { proof } = (await request()).data
+  expect((await request({ choice: 'approve', proof })).status).toBe(200)
+  const { actual, by, at } = run('inspect').data
+  expect(run('verify', actual).data).toMatchObject({ consumed: false, choice: 'approve' })
+  expect(run('proof', actual, 'launch').status).toBe(1)
+  for (const key of Object.keys(actual)) {
+    expect(run('consume', { ...actual, [key]: 'changed' }).status).toBe(1)
+  }
+  configure({ accessStatus: 'changed' })
+  expect(run('consume', actual).status).toBe(1)
+  configure()
+  expect(run('consume', actual).data.consumed).toBe(true)
+  expect(run('consume', actual).status).toBe(1)
+  expect(run('proof', actual, 'rollback').status).toBe(1)
+  for (const action of ['launch', 'rollback']) {
+    const { payload, signature } = run('proof', actual, action).data
+    expect(run('proof', actual, action).status).toBe(1)
+    expect(payload).toEqual({ action, by, at, ...actual })
+    expect(Object.keys(payload)).toEqual([
+      'action',
+      'by',
+      'at',
+      'candidateId',
+      'decisionId',
+      'threadId',
+      'threadVersion',
+      'revision',
+      'siteVersion',
+      'directoryVersion',
+      'zoneId',
+    ])
+    const bytes = Buffer.from(
+      JSON.stringify(['aico:first-launch:delivery:v1', 'seeyousunday', payload]),
+    )
+    expect(verify(null, bytes, publicKey, Buffer.from(signature, 'base64'))).toBe(true)
+  }
+  const record = JSON.parse(readFileSync(file, 'utf8'))
+  record.payload.by = 'hunt'
+  writeFileSync(file, JSON.stringify(record))
+  expect(run('proof', actual, 'launch').status).toBe(1)
+  expect((await request()).status).toBe(409)
+})
