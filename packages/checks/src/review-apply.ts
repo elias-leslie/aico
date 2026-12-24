@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, normalize } from 'node:path'
 
 type Guest = {
+  branch?: 'release/public'
   project: string
   checkout: string
   revision: string
@@ -28,7 +29,10 @@ st="$HOME/.local/bin/st"
 [[ $PWD == "$1" ]] || exit 1
 base=$2
 target=$3
-shift 3
+expected_branch=$4
+label=Review
+if [[ $expected_branch == release/public ]]; then label=Production; fi
+shift 4
 stop() { echo "$1"; exit 0; }
 `
 
@@ -55,7 +59,7 @@ dirty=$(git --no-optional-locks status --porcelain=v1 --untracked-files=all)
 [[ -z $dirty ]] || stop busy
 head=$(git rev-parse HEAD)
 branch=$(git branch --show-current)
-[[ $branch == preview/review && $head == "$base" ]] || stop diverged
+[[ $branch == "$expected_branch" && $head == "$base" ]] || stop diverged
 `
 
 const prepare = String.raw`
@@ -78,7 +82,7 @@ git worktree add -q --detach "$work" "$base"
   actual=$(git --literal-pathspecs ls-files --stage -z -- "$@" | sha256sum | cut -d' ' -f1)
   [[ $actual == "$digest" ]]
   tree=$(git write-tree)
-  "$st" commit -m "Sync shared Review website and tests from $target" --paths "$@" >/dev/null
+  "$st" commit -m "Sync shared $label website and tests from $target" --paths "$@" >/dev/null
   [[ $(git rev-parse 'HEAD^{tree}') == "$tree" && $(git show -s --format=%P HEAD) == "$base" ]]
   git rev-parse HEAD
 )
@@ -88,7 +92,7 @@ git worktree add -q --detach "$work" "$base"
 // editor for a dependency check, a hub round trip or the acceptance suite.
 const install =
   String.raw`
-notice=$("$st" lease --hold "Fast-forward shared Review files")
+notice=$("$st" lease --hold "Fast-forward shared $label files")
 [[ $notice =~ --release[[:space:]]([a-f0-9]+)$ ]]
 hold=$(printf '%s' "$notice" | awk '{print $NF}')
 trap '"$st" lease --release "$hold" >/dev/null' EXIT
@@ -99,7 +103,7 @@ git merge --ff-only --no-overwrite-ignore --no-autostash --no-edit -q "$target"
 [[ $(git rev-parse HEAD) == "$target" ]]
 # The owner's credential-free mirror imports verified objects without a fetch.
 # Advance only the old matching tracking ref and never rewind another fetch.
-tracking=refs/remotes/origin/preview/review
+tracking=refs/remotes/origin/$expected_branch
 if [[ $(git rev-parse --verify -q "$tracking") == "$base" ]]; then
   git update-ref "$tracking" "$target" "$base"
 fi
@@ -111,6 +115,8 @@ const oid = /^[0-9a-f]{40}$/
 async function apply(options: Guest | Restricted): Promise<Outcome> {
   const { checkout, project, revision, upstream, paths, recheck, run } = options
   if (
+    (options.branch !== undefined &&
+      (options.branch !== 'release/public' || !('patch' in options))) ||
     !isAbsolute(checkout) ||
     normalize(checkout) !== checkout ||
     !oid.test(revision) ||
@@ -139,6 +145,7 @@ async function apply(options: Guest | Restricted): Promise<Outcome> {
         checkout,
         revision,
         target,
+        options.branch ?? 'preview/review',
         ...args,
       ],
       input,

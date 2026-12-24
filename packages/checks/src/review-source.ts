@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import config from '../data/deploy.json' with { type: 'json' }
+import production from '../data/production-projection.json' with { type: 'json' }
 import { DeploymentError, type ReviewSourceRepo, ReviewTipChanged } from './deploy-source'
 
 export type { ReviewSourceRepo } from './deploy-source'
@@ -14,6 +15,7 @@ export interface ReviewProjection {
 }
 
 type ReviewSource = {
+  branch?: 'release/public'
   root: string
   peer: string
   source: string
@@ -27,7 +29,8 @@ type ReviewSource = {
 
 const sha = /^[0-9a-f]{40}$/
 const guest = /^collab-[a-z0-9][a-z0-9-]{0,24}$/
-const branch = 'refs/heads/preview/review'
+const guestBranch = (opts: Pick<ReviewSource, 'branch'>) =>
+  opts.branch === 'release/public' ? 'refs/heads/release/public' : 'refs/heads/preview/review'
 const pathSegment = /^[A-Za-z0-9_()[\]@-][A-Za-z0-9_.()[\]@-]*$/
 const assetExtension =
   /\.(?:avif|css|gif|html|ico|jpe?g|js|json|jsx|md|mjs|mts|png|svg|ts|tsx|txt|webp|woff2?)$/i
@@ -100,14 +103,14 @@ function guestGit(root: string, peer: string, checkout: string, args: string[], 
   })
 }
 
-function message(peer: string, baseline: ReviewProjection, revision: string) {
+function message(peer: string, baseline: ReviewProjection, revision: string, label: string) {
   return [
-    'Import dedicated guest Review source',
+    `Import dedicated guest ${label} source`,
     '',
-    `Aico-Review-Peer: ${peer}`,
-    `Aico-Review-Guest-Base: ${baseline.guestBase}`,
-    `Aico-Review-Source-Base: ${baseline.sourceBase}`,
-    `Aico-Review-Guest-Revision: ${revision}`,
+    `Aico-${label}-Peer: ${peer}`,
+    `Aico-${label}-Guest-Base: ${baseline.guestBase}`,
+    `Aico-${label}-Source-Base: ${baseline.sourceBase}`,
+    `Aico-${label}-Guest-Revision: ${revision}`,
   ].join('\n')
 }
 
@@ -116,6 +119,7 @@ function previousGuest(
   peer: string,
   projection: ReviewProjection,
   upstream: string,
+  label: string,
 ) {
   const { guestBase, sourceBase } = projection
   const previous = repo
@@ -123,18 +127,20 @@ function previousGuest(
       'log',
       '-1',
       '--topo-order',
-      `--grep=^Aico-Review-Peer: ${peer}$`,
+      `--grep=^Aico-${label}-Peer: ${peer}$`,
       '--format=%H%n%B',
       `${sourceBase}..${upstream}`,
     ])
     .trimEnd()
   if (!previous) return { guestTip: guestBase, hubTip: sourceBase }
   const hubTip = previous.split('\n', 1)[0]
-  const revision = /\nAico-Review-Guest-Revision: ([0-9a-f]{40})$/.exec(previous)?.[1]
+  const revision = /\nAico-(?:Review|Production)-Guest-Revision: ([0-9a-f]{40})$/.exec(
+    previous,
+  )?.[1]
   if (
     !sha.test(hubTip) ||
     !revision ||
-    `${hubTip}\n${message(peer, projection, revision)}` !== previous
+    `${hubTip}\n${message(peer, projection, revision, label)}` !== previous
   )
     throw stale()
   return { guestTip: revision, hubTip }
@@ -165,14 +171,22 @@ async function readBlobs(
   if (offset !== data.length) throw invalid()
 }
 
-type ReviewWorkspace = Pick<ReviewSource, 'root' | 'peer' | 'source' | 'upstream' | 'projection'>
+type ReviewWorkspace = Pick<
+  ReviewSource,
+  'root' | 'peer' | 'source' | 'upstream' | 'projection' | 'branch'
+>
 
 async function reviewCheckout(options: ReviewWorkspace, expected?: string) {
   const { root, peer, source, upstream, projection } = options
   const { checkout, guestBase, sourceBase } = projection
-  const policy = config.reviewProjections.find((row) => row.source === source)
+  const policy = options.branch
+    ? production
+    : config.reviewProjections.find((row) => row.source === source)
+  const branch = guestBranch(options)
+  const label = options.branch ? 'Production' : 'Review'
   if (
     !policy ||
+    policy.source !== source ||
     !guest.test(peer) ||
     ![upstream, guestBase, sourceBase].every((oid) => sha.test(oid)) ||
     !isAbsolute(checkout) ||
@@ -198,16 +212,77 @@ async function reviewCheckout(options: ReviewWorkspace, expected?: string) {
   )
     throw invalid()
 
-  return { remote, listGuest, revision, baseline, policy }
+  if (
+    options.branch &&
+    (await remote('rev-parse', '--symbolic-full-name', 'HEAD')).toString('utf8').trimEnd() !==
+      branch
+  )
+    throw invalid()
+  return { remote, listGuest, revision, baseline, policy, label, branch }
+}
+
+// Production starts from an explicit snapshot, never from Review or an
+// unfiltered upstream history. Only the hub may change build and data inputs.
+const readOnly = (path: string) =>
+  production.readOnly.includes(path) ||
+  /^web\/preview\/regions\/[A-Z]{2}\.json$/.test(path) ||
+  /^db\/migrations\/[0-9]+_[a-z0-9_]+\.sql$/.test(path)
+const editable = (path: string) =>
+  production.files.includes(path) ||
+  (!readOnly(path) &&
+    production.directories.some((dir) => path.startsWith(`${dir}/`)) &&
+    path.split('/').every((part) => pathSegment.test(part) && !fixedConfig.test(part)) &&
+    /\.(?:avif|css|gif|html|ico|jpe?g|js|jsx|mjs|mts|png|sql|svg|ts|tsx|txt|webp|woff2?)$/i.test(
+      path,
+    ))
+const visible = (path: string) => readOnly(path) || editable(path)
+
+export function productionSnapshot(repo: ReviewSourceRepo, source: string, upstream: string) {
+  if (source !== production.source || !sha.test(upstream)) throw invalid()
+  const entries = tree(repo.git(['ls-tree', '-rz', '--full-tree', upstream]))
+  const index: string[] = []
+  for (const [path, entry] of entries) {
+    if (!visible(path)) continue
+    if (entry.mode !== '100644') throw invalid()
+    index.push(`${entry.mode} ${entry.hash}\t${path}\0`)
+  }
+  if (!index.length) throw invalid()
+  // This is the disposable transport repo. Generate a patch from an empty
+  // tree so no removed private files or historical Git objects can travel.
+  repo.git(['read-tree', '--empty'])
+  const empty = repo.git(['write-tree']).trim()
+  repo.git(['update-index', '-z', '--index-info'], index.join(''))
+  const snapshot = repo.git(['write-tree']).trim()
+  const patch = repo.git([
+    'diff',
+    '--binary',
+    '--full-index',
+    '--no-renames',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--no-color',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    empty,
+    snapshot,
+  ])
+  if (!sha.test(snapshot) || !patch || patch.includes('\uFFFD')) throw invalid()
+  return { snapshot, patch }
 }
 
 function projectionRules(
-  policy: (typeof config.reviewProjections)[number],
+  policy: (typeof config.reviewProjections)[number] | typeof production,
   original: Manifest,
   baseline: Manifest,
 ) {
   for (const [path, entry] of baseline) {
     if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
+  }
+  if ('readOnly' in policy) {
+    for (const [path, entry] of original) {
+      if (visible(path) ? !same(entry, baseline.get(path)) : baseline.has(path)) throw invalid()
+    }
+    return { retained: new Set<string>(), local: new Set<string>(), canEdit: editable, readOnly }
   }
   const retained = new Set(policy.retained)
   const local = new Set(policy.guestOnly)
@@ -217,7 +292,7 @@ function projectionRules(
     path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
     assetExtension.test(path) &&
     (!original.has(path) || baseline.has(path))
-  return { retained, local, canEdit }
+  return { retained, local, canEdit, readOnly: (_path: string) => false }
 }
 
 export type ReviewSyncPlan =
@@ -238,10 +313,11 @@ export async function planReviewSync(
 ): Promise<ReviewSyncPlan> {
   const { repo, peer, projection, upstream } = options
   const { sourceBase, guestBase } = projection
-  const { remote, listGuest, baseline, policy, revision } = await reviewCheckout(options)
+  const { remote, listGuest, baseline, policy, revision, label, branch } =
+    await reviewCheckout(options)
   const diverged = { state: 'diverged', revision } as const
   const blocked = { state: 'protected', revision } as const
-  const { guestTip, hubTip } = previousGuest(repo, peer, projection, upstream)
+  const { guestTip, hubTip } = previousGuest(repo, peer, projection, upstream, label)
   const [head, subject, actual] = await Promise.all([
     remote('rev-parse', '--symbolic-full-name', 'HEAD'),
     remote('log', '-1', '--format=%s', revision),
@@ -270,7 +346,7 @@ export async function planReviewSync(
   const original = list(sourceBase)
   const before = from === sourceBase ? original : list(from)
   const current = from === upstream ? before : list(upstream)
-  const { retained, local, canEdit } = projectionRules(policy, original, baseline)
+  const { retained, local, canEdit, readOnly } = projectionRules(policy, original, baseline)
   for (const path of retained) if (!original.has(path)) return blocked
   const changed = new Set<string>()
   const expected: (Entry & { path: string })[] = []
@@ -286,7 +362,7 @@ export async function planReviewSync(
       if (next) excluded.add(next.hash)
       continue
     }
-    if (retained.has(path) || !canEdit(path)) {
+    if (retained.has(path) || (!canEdit(path) && !readOnly(path))) {
       const pinned = retained.has(path) ? original.get(path) : baseline.get(path)
       if (!same(existing, pinned)) return blocked
       if (pinned && (!same(old, pinned) || !same(next, pinned))) return blocked
@@ -335,14 +411,17 @@ export async function publishReviewSource(options: ReviewSource) {
   const { root, peer, upstream, revision, projection, dryRun, recheck, withSourceRepo } = options
   const { checkout, guestBase, sourceBase } = projection
   if (!sha.test(revision)) throw invalid()
-  const { remote, listGuest, baseline, policy } = await reviewCheckout(options, revision)
+  const { remote, listGuest, baseline, policy, label, branch } = await reviewCheckout(
+    options,
+    revision,
+  )
   return withSourceRepo(async (repo) => {
     const listSource = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
     repo.git(['merge-base', '--is-ancestor', sourceBase, upstream])
     const original = listSource(sourceBase)
     const current = listSource(upstream)
-    const { retained, local, canEdit } = projectionRules(policy, original, baseline)
-    const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream)
+    const { retained, local, canEdit, readOnly } = projectionRules(policy, original, baseline)
+    const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream, label)
     await remote('merge-base', '--is-ancestor', guestBase, previous)
     await remote('merge-base', '--is-ancestor', previous, revision)
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
@@ -355,7 +434,8 @@ export async function publishReviewSource(options: ReviewSource) {
     }
 
     for (const [path, entry] of baseline) {
-      if (!local.has(path) && !canEdit(path) && !same(entry, current.get(path))) throw stale()
+      if (!local.has(path) && !canEdit(path) && !readOnly(path) && !same(entry, current.get(path)))
+        throw stale()
     }
 
     // A sync need not produce a hub commit. Compare paths, modes and blob IDs
@@ -363,7 +443,9 @@ export async function publishReviewSource(options: ReviewSource) {
     const snapshot = (manifest: Manifest) => {
       const shared = [...manifest].filter(
         ([path]) =>
-          !local.has(path) && !retained.has(path) && (baseline.has(path) || canEdit(path)),
+          !local.has(path) &&
+          !retained.has(path) &&
+          (baseline.has(path) || canEdit(path) || readOnly(path)),
       )
       return createHash('sha256').update(JSON.stringify(shared)).digest('hex')
     }
@@ -402,6 +484,10 @@ export async function publishReviewSource(options: ReviewSource) {
       const editable = canEdit(path)
       const old = current.get(path)
       const next = after.get(path)
+      if (readOnly(path)) {
+        if (!same(next, old)) throw invalid()
+        continue
+      }
       if (!editable && !same(next, baseline.get(path))) throw invalid()
       if (!editable && !baseline.has(path)) continue
       if (same(old, next)) continue
@@ -438,7 +524,14 @@ export async function publishReviewSource(options: ReviewSource) {
       throw invalid()
 
     const candidate = repo
-      .git(['commit-tree', staged, '-p', upstream, '-m', message(peer, projection, revision)])
+      .git([
+        'commit-tree',
+        staged,
+        '-p',
+        upstream,
+        '-m',
+        message(peer, projection, revision, label),
+      ])
       .trim()
     if (!sha.test(candidate)) throw invalid()
     if ((await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision)
