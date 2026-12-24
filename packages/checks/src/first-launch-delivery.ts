@@ -34,16 +34,29 @@ export async function firstLaunchDelivery(root: string, versions: Versions) {
   let launched = false
   const transport = await firstLaunchTransport(ctx, deliveryRevision)
 
-  function matches(action: Action, data: Record<string, unknown>) {
+  function matchesExecutor(data: Record<string, unknown>) {
     return (
       data.event === 'workflow_dispatch' &&
       data.head_branch === 'main' &&
       data.head_sha === deliveryRevision &&
       data.path === '.github/workflows/first-launch.yml' &&
       data.run_attempt === 1 &&
-      (data.actor as { login?: string })?.login === ctx.executor.login &&
-      data.display_title === 'First launch (' + action + ')'
+      (data.actor as { login?: string })?.login === ctx.executor.login
     )
+  }
+
+  // GitHub initially reports the workflow name while it evaluates run-name.
+  // This placeholder can only defer a decision, never identify an action.
+  function awaitingTitle(data: Record<string, unknown>) {
+    return (
+      data.status === 'queued' &&
+      data.conclusion === null &&
+      data.display_title === 'Controlled first launch'
+    )
+  }
+
+  function matchesAction(action: Action, data: Record<string, unknown>) {
+    return data.display_title === 'First launch (' + action + ')'
   }
 
   return {
@@ -65,16 +78,24 @@ export async function firstLaunchDelivery(root: string, versions: Versions) {
     },
     // A restart may interrupt the HTTP acknowledgement. Never resend a write.
     // Use only a unique matching run, and still verify the exact artifact below.
-    async locate(action: Action, since: number) {
-      recheck()
-      const { workflow_runs } = await transport.recent()
-      requireMatch(Array.isArray(workflow_runs))
-      const found = workflow_runs.filter(
-        (run) =>
-          matches(action, run) && Date.parse(run.created_at) >= Math.floor(since / 1000) * 1000,
-      )
-      requireMatch(found.length === 1 && Number.isSafeInteger(found[0].id))
-      return Number(found[0].id)
+    async locate(action: Action, since: number, signal?: AbortSignal) {
+      for (;;) {
+        signal?.throwIfAborted()
+        recheck()
+        const { workflow_runs } = await transport.recent()
+        requireMatch(Array.isArray(workflow_runs))
+        const candidates = workflow_runs.filter(
+          (run) =>
+            matchesExecutor(run) && Date.parse(run.created_at) >= Math.floor(since / 1000) * 1000,
+        )
+        const found = candidates.filter((run) => matchesAction(action, run))
+        if (found.length < 2 && candidates.some(awaitingTitle)) {
+          await delay(config.observeIntervalMs, undefined, { signal })
+          continue
+        }
+        requireMatch(found.length === 1 && Number.isSafeInteger(found[0].id))
+        return Number(found[0].id)
+      }
     },
     async observe(action: Action, id: number, decisionId?: string, signal?: AbortSignal) {
       requireMatch(Number.isSafeInteger(id) && id > 0)
@@ -82,7 +103,8 @@ export async function firstLaunchDelivery(root: string, versions: Versions) {
         signal?.throwIfAborted()
         recheck()
         const run = await transport.status(id)
-        requireMatch(run.id === id && matches(action, run))
+        requireMatch(run.id === id && matchesExecutor(run))
+        requireMatch(matchesAction(action, run) || awaitingTitle(run))
         if (run.status !== 'completed') {
           requireMatch(
             ['queued', 'in_progress', 'requested', 'pending', 'waiting'].includes(

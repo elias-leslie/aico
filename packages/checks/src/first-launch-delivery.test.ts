@@ -9,6 +9,7 @@ import { firstLaunchDelivery, firstLaunchPreflight } from './first-launch-delive
 
 const home = vi.hoisted(() => ({ dir: '/nonexistent' }))
 const gh = vi.hoisted(() => vi.fn())
+vi.mock('node:timers/promises', () => ({ setTimeout: async () => {} }))
 vi.mock('node:child_process', async (original) => ({
   ...(await original<typeof import('node:child_process')>()),
   execFile: gh,
@@ -83,6 +84,8 @@ function fixture() {
   ]
   const id = 123
   const posts: Record<string, string>[] = []
+  const statuses: Record<string, unknown>[] = []
+  const listings: Record<string, unknown>[][] = []
   const response = {
     login,
     ref: 'refs/heads/main',
@@ -142,8 +145,11 @@ function fixture() {
       conclusion: 'success',
       created_at: new Date().toISOString(),
     }
-    if (route.endsWith('/runs/' + id)) return Response.json(run)
-    if (route.endsWith('/first-launch.yml/runs')) return Response.json({ workflow_runs: [run] })
+    if (route.endsWith('/runs/' + id)) return Response.json({ ...run, ...statuses.shift() })
+    if (route.endsWith('/first-launch.yml/runs'))
+      return Response.json({
+        workflow_runs: (listings.shift() ?? [{}]).map((entry) => ({ ...run, ...entry })),
+      })
     const evidence = {
       ...pair,
       revision,
@@ -180,8 +186,73 @@ function fixture() {
     throw new Error('Unexpected request')
   })
   vi.stubGlobal('fetch', fetcher)
-  return { root, args, pair, versions, response, posts, policy, save, projects, id }
+  return {
+    root,
+    args,
+    pair,
+    versions,
+    response,
+    posts,
+    statuses,
+    listings,
+    policy,
+    save,
+    projects,
+    id,
+  }
 }
+
+const queued = {
+  status: 'queued',
+  conclusion: null,
+  display_title: 'Controlled first launch',
+}
+
+it('observes the queued workflow name until GitHub resolves the action without resubmitting', async () => {
+  const f = fixture()
+  f.statuses.push(queued, { ...queued, display_title: 'First launch (preflight)' })
+  await expect(firstLaunchPreflight(f.root, 'seeyousunday', f.args)).resolves.toEqual({
+    state: 'verified',
+    run: f.id,
+    build: '11',
+  })
+  expect(f.posts).toEqual([{ action: 'preflight', ...f.pair, proof: '' }])
+  expect(f.policy()).toEqual(f.projects)
+})
+
+it('does not treat an unresolved title as proof or relax the pinned identity while queued', async () => {
+  const f = fixture()
+  f.response.action = 'launch'
+  const t = await firstLaunchDelivery(f.root, f.versions)
+  for (const bad of [
+    { ...queued, id: f.id + 1 },
+    { ...queued, run_attempt: 2 },
+    { ...queued, head_sha: 'e'.repeat(40) },
+    { ...queued, actor: { login: 'other' } },
+    { ...queued, display_title: 'First launch (rollback)' },
+    { ...queued, conclusion: 'success' },
+    { display_title: queued.display_title },
+  ]) {
+    f.statuses.push(bad)
+    await expect(t.observe('launch', f.id, f.response.decisionId)).rejects.toThrow()
+  }
+  f.statuses.push(queued, { display_title: 'First launch (preflight)' })
+  await expect(t.observe('launch', f.id, f.response.decisionId)).rejects.toThrow()
+  expect(() => t.enable()).toThrow()
+  expect(f.posts).toHaveLength(0)
+})
+
+it('requires a unique action after pending titles settle during restart recovery', async () => {
+  const f = fixture()
+  f.response.action = 'launch'
+  const t = await firstLaunchDelivery(f.root, f.versions)
+  const since = Date.now()
+  f.listings.push([queued])
+  await expect(t.locate('launch', since)).resolves.toBe(f.id)
+  f.listings.push([{}, { ...queued, id: f.id + 1 }], [{}, { id: f.id + 1 }])
+  await expect(t.locate('launch', since)).rejects.toThrow()
+  expect(f.posts).toHaveLength(0)
+})
 
 it('dispatches only unsigned, fixed preflight from the CLI and verifies the pinned zip digest and pair', async () => {
   const f = fixture()
