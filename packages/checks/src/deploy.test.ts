@@ -22,6 +22,7 @@ import {
   reconcileReviewDelivery,
 } from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
+import * as sourceTransport from './deploy-source'
 import { DeploymentError, pushPreview, ReviewTipChanged, withReviewRepo } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
@@ -103,7 +104,7 @@ function checkout(root: string, branch = 'preview/elias', workflow?: string, rev
     mkdirSync(join(root, '.github/workflows'), { recursive: true })
     writeFileSync(join(root, '.github/workflows/nate-preview.yml'), workflow)
   }
-  const build = config.builds.find((item) => item.branches.includes(branch))
+  const build = config.builds.find((item) => !item.personal && item.branches.includes(branch))
   if (build && (branch !== 'preview/review' || reviewBuild)) {
     for (const file of build.paths) {
       mkdirSync(dirname(join(root, file)), { recursive: true })
@@ -139,6 +140,7 @@ function mockHub(
     ambiguous?: boolean
     transient?: 'list' | 'zip' | 'run'
     tips?: string[]
+    sequence?: number
     misdirect?: boolean
   } = {},
 ) {
@@ -238,7 +240,7 @@ function mockHub(
       if (request && (path.includes('/actions/runs/') || path.endsWith('/deploy.yml/runs'))) {
         const run = {
           id: calls.length,
-          run_number: calls.length,
+          run_number: options.sequence ?? calls.length,
           display_title: [
             'aico-v1',
             request.action,
@@ -338,6 +340,7 @@ function reviewFixture(options: NonNullable<Parameters<typeof mockHub>[0]> = {})
     home,
     root,
     peer,
+    owner: { ...ctx, executor: installed },
     filtered,
     request,
     options,
@@ -519,6 +522,57 @@ it.each([{ absent: true }, { ambiguous: true }])(
   },
 )
 
+it('blocks other submissions while several candidate runs are still executing and clears ambiguity once resolved', async () => {
+  const f = reviewFixture({ lostAck: true, ambiguous: true, waiting: true })
+  await expect(f.submit()).rejects.toThrow('unconfirmed')
+  f.options.lostAck = false
+  await expect(f.submit(prior.revision)).rejects.toThrow()
+  expect(f.calls).toHaveLength(1)
+  f.options.ambiguous = false
+  f.options.waiting = false
+  f.options.failure = true
+  await f.sync()
+  expect(f.team()[0].status).toBe('failed')
+  f.options.failure = false
+  await expect(f.submit()).resolves.toMatchObject({ run: { id: 2 } })
+})
+
+it('recovers an unindexed guest request after an authenticated owner inspection with a nonconsecutive sequence', async () => {
+  const f = reviewFixture({ lostAck: true, absent: true })
+  await expect(f.submit()).rejects.toThrow('unconfirmed')
+  f.options.lostAck = false
+  f.options.absent = false
+  f.options.sequence = 19
+  expect(await deployCli(['status', '--target', 'review'], f.owner)).toBe(1)
+  expect(f.calls.at(-1)?.action).toBe('inspect')
+  await expect(f.submit(prior.revision)).resolves.toMatchObject({ run: { id: 3 } })
+})
+
+it('never shows a stale site proof or deduplicates after an unverified rollback', async () => {
+  const f = reviewFixture()
+  await f.submit()
+  await f.sync()
+  expect(await deployCli(['rollback', '--target', 'review', '--version', current], f.owner)).toBe(0)
+  // The fixture is still serving the original version, not the requested rollback.
+  const status = await f.status()
+  expect(status).toMatchObject({ deployment: 'unverified', delivery: { status: 'unverified' } })
+  expect(status).not.toHaveProperty('site')
+  expect(f.team().some((item) => item.status === 'verified')).toBe(false)
+  await expect(f.submit()).resolves.toMatchObject({ run: { id: 4 } })
+})
+
+it('deduplicates a verified deployment from a different actor after a rejected candidate', async () => {
+  const f = reviewFixture()
+  await f.submit()
+  await f.sync()
+  f.recheckGuest.mockRejectedValueOnce(new DeploymentError('Invalid checkout'))
+  await expect(f.submit(prior.revision)).rejects.toThrow()
+  await expect(
+    reviewDelivery(f.request, f.filtered, f.root, () => 'builder', f.home),
+  ).resolves.toMatchObject({ duplicate: true, run: { id: 1 } })
+  expect(f.calls).toHaveLength(1)
+})
+
 it.each(['list', 'zip', 'run'] as const)(
   'keeps a transient %s failure pending and reconciles on the existing sync',
   async (transient) => {
@@ -558,18 +612,56 @@ it('keeps the live proof visible after a rejected edit and deduplicates the orig
   expect(f.calls).toHaveLength(1)
 })
 
+it('records exactly the owner commits included in a checked fast-forward', async () => {
+  const { ctx, executor, root } = fixture()
+  const { sha: base, git } = checkout(root, 'preview/review', undefined, true)
+  const commits = ['one', 'two'].map((message) => {
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      'commit',
+      '--allow-empty',
+      '-qm',
+      message,
+    )
+    return git('rev-parse', 'HEAD')
+  })
+  recordLocalCheck(root, commits[1], { lane: 'acceptance', passed: true, results: [], ms: 1 })
+  executor.sourceTokenFile = executor.githubTokenFile
+  const options = { reviewTip: base }
+  mockHub(options)
+  vi.spyOn(sourceTransport, 'withReviewRepo').mockImplementation(
+    async (_root, _source, _file, _upstream, _dry, _check, use) =>
+      use({
+        git: (args) => vcs.git(root, args),
+        push: (revision) => {
+          options.reviewTip = revision
+        },
+      }),
+  )
+  expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(0)
+  await reconcileReviewDelivery({ ...ctx, executor }, () => {})
+  expect(teamDelivery(ctx.project, root)).toMatchObject([
+    { status: 'verified', includedRevisions: commits },
+  ])
+})
+
 it('checks an owner Review dry run without writing, inspecting or dispatching any target', async () => {
   const { ctx, root, executor, out } = fixture()
   const { sha, check } = checkout(root, 'preview/review', undefined, true)
   check('acceptance')
   executor.sourceTokenFile = executor.githubTokenFile
   const calls = mockHub({ reviewTip: sha })
+  ctx.reviewRecovery = vi.fn(async () => undefined)
   expect(await deployCli(['preview', '--target', 'review', '--dry-run'], ctx)).toBe(0)
   expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
     state: 'dry_run',
     revision: sha,
     upstream: sha,
   })
+  expect(ctx.reviewRecovery).not.toHaveBeenCalled()
   for (const target of ['mine', 'production'])
     expect(await deployCli(['preview', '--target', target, '--dry-run'], ctx)).toBe(1)
   expect(calls).toEqual([])

@@ -75,6 +75,9 @@ it('leaves legacy, Review and production paths untouched and refuses malformed p
     expect(await run(['preview', '--target', target])).toBeUndefined()
   for (const args of [
     ['preview', '--component', 'schema'],
+    ['preview'],
+    ['preview', '--dry-run'],
+    ['rollback', '--version', version],
     ['rollback'],
     ['history', '--dry-run'],
     ['status', '--version', version],

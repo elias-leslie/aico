@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   checkPreviewBuild,
+  ReviewBusy,
   ReviewCheckFailed,
   type ReviewSourceRepo,
   ReviewTipChanged,
@@ -14,19 +15,21 @@ import { git } from './git'
 import { localCheck } from './local-check'
 
 async function acceptance(root: string, revision: string) {
-  await new Promise<void>((resolve, reject) => {
-    const run = spawn(
-      join(homedir(), '.local/bin/st'),
-      ['check', '--acceptance', '--sha', revision],
-      { cwd: root, stdio: 'ignore' },
-    )
-    run.once('error', reject)
-    run.once('close', (code) =>
-      code === 0
-        ? resolve()
-        : reject(new ReviewCheckFailed('The combined Review changes did not pass acceptance.')),
-    )
-  })
+  const st = (args: string[]) =>
+    new Promise<boolean>((resolve, reject) => {
+      const run = spawn(join(homedir(), '.local/bin/st'), args, {
+        cwd: root,
+        stdio: 'ignore',
+        env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' },
+      })
+      run.once('error', reject)
+      run.once('close', (code) => resolve(code === 0))
+    })
+  if (!(await st(['check', '--acceptance', '--sha', revision]))) {
+    if (!(await st(['lease', '--guard', 'acceptance'])))
+      throw new ReviewBusy('A project hold is blocking Review checks.')
+    throw new ReviewCheckFailed('The combined Review changes did not pass acceptance.')
+  }
   const receipt = localCheck(root, revision)
   if (!receipt?.passed || !['full', 'acceptance'].includes(receipt.lane))
     throw new ReviewCheckFailed('The combined Review commit has no acceptance receipt.')

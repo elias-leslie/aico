@@ -267,6 +267,7 @@ it('keeps committed work separate from project deployment evidence and distingui
     snapshot([done], {
       deliveries: [
         { at, target: 'review', status: 'conflict', revision: 'b'.repeat(40) },
+        { at, target: 'review', status: 'verified', revision: 'c'.repeat(40) },
         {
           at,
           target: 'review',
@@ -279,6 +280,7 @@ it('keeps committed work separate from project deployment evidence and distingui
   )
   const list = await screen.findByRole('list', { name: 'Deployments' })
   expect(within(list).getByText('Conflict')).toBeVisible()
+  expect(within(list).getAllByText('Review · site')).toHaveLength(2)
   expect(within(list).getByText('Review · schema')).toBeVisible()
   expect(screen.getByText('No active work in this project.')).toBeVisible()
   fireEvent.click(screen.getByText('Commits without a matching deployment (1)'))

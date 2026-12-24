@@ -290,7 +290,9 @@ export async function reviewDelivery(
       call.project,
       root,
       ['--target', 'review', '--peer', peer],
-      process.env,
+      home === homedir()
+        ? process.env
+        : { ...process.env, HOME: home, AICO_DATA_DIR: aicoDataDir({ HOME: home }) },
       undefined,
       { peer, revision: call.revision, session: call.session, recheck },
     )

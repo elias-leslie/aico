@@ -153,22 +153,24 @@ async function receiveSource(
 }
 
 type WorkResult = { id?: string; confirmed?: boolean; clear?: boolean; overlaps?: { id: string }[] }
-async function coordinate(
+// Lock the checkout before inspecting HEAD. A concurrent preflight or scheduled
+// refresh can otherwise make the plan stale while it waits to install.
+function withSyncLock<T>(
   project: string,
   env: NodeJS.ProcessEnv,
-  target: Target,
-  use: (ensure: () => Promise<void>) => Promise<State>,
   peer: string,
+  use: () => Promise<T>,
+) {
+  if (!/^[a-z][a-z0-9-]*$/.test(project) || !(peerName.test(peer) || peer === 'owner'))
+    throw new DeploymentError('Invalid Review sync route.')
+  return withFileLock(join(aicoDataDir(env), 'delivery', project, 'sync-' + peer), use)
+}
+
+async function coordinateProduction(
+  project: string,
+  env: NodeJS.ProcessEnv,
+  use: (ensure: () => Promise<void>) => Promise<State>,
 ): Promise<State> {
-  // Refreshing one checkout is not an edit to the project. The target
-  // machine still guards its sessions, Tether leases and dirty files.
-  if (target === 'review') {
-    if (!/^[a-z][a-z0-9-]*$/.test(project) || !(peerName.test(peer) || peer === 'owner'))
-      throw new DeploymentError('Invalid Review sync route.')
-    return withFileLock(join(aicoDataDir(env), 'delivery', project, 'sync-' + peer), () =>
-      use(async () => {}),
-    )
-  }
   const work = async (args: string[]) => {
     let result: WorkResult = {}
     const code = await teamWork(project, args, env, fetch, (line) => {
@@ -219,7 +221,7 @@ export async function reviewSync(
   })
   const target = values.target
   const production = target === 'production'
-  const policy = deliveryPolicy(project)
+  const policy = deliveryPolicy(project, env.HOME)
   const { executor, actor } = policy
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (
@@ -256,7 +258,7 @@ export async function reviewSync(
   }
   const checkPolicy = () => {
     preparing?.recheck()
-    if (JSON.stringify(deliveryPolicy(project)) !== JSON.stringify(policy))
+    if (JSON.stringify(deliveryPolicy(project, env.HOME)) !== JSON.stringify(policy))
       throw new Error('Policy changed.')
   }
   if (!production && !preparing && !values['dry-run'])
@@ -339,74 +341,70 @@ export async function reviewSync(
                   upstream,
                 })
               : await fullPlan(project, expectedActor, executor.source, run, repo, upstream)
-          if (preparing && 'revision' in plan && plan.revision !== preparing.revision) return 'busy'
+          if (preparing && 'revision' in plan && plan.revision !== preparing.revision)
+            return plan.state === 'current' ? 'updated' : 'busy'
           if (plan.state === 'ahead') pending = plan.revision
           if (plan.state !== 'ready' || values['dry-run']) return plan.state
           step = 'coordinate'
-          return coordinate(
-            project,
-            env,
-            target,
-            async (ensure) => {
-              const recheck = async () => {
-                checkPolicy()
-                const latest = await authorize(origin, project, peer, target)
-                if (
-                  JSON.stringify(latest) !== JSON.stringify(grant) ||
-                  !(await online()).has(peer) ||
-                  (await tip()) !== upstream
-                )
-                  throw new Error('Review route changed.')
-                await ensure()
-              }
-              step = 'transfer'
-              if (setup) {
-                pins = await provisionProduction({ ...setup, upstream, repo, recheck })
-                return pins ? 'provisioned' : 'protected'
-              }
-              if ('patch' in plan && projection) {
-                return applyReviewSync({
-                  ...plan,
-                  checkout: projection.checkout,
-                  preparingSession: preparing?.session,
-                  branch: projectedBranch,
-                  project,
-                  run,
-                  upstream,
-                  recheck,
-                })
-              }
-              if ('checkout' in plan && !projection && !production) {
-                return fastForwardReview({
-                  ...plan,
-                  preparingSession: preparing?.session,
-                  project,
-                  run,
-                  upstream,
-                  recheck,
-                  receive: async () => {
-                    await recheck()
-                    await receiveSource(
-                      run,
-                      plan.checkout,
-                      upstream,
-                      plan.revision,
-                      repo,
-                      !!grant.ownerGuest,
-                    )
-                    step = 'verify'
-                  },
-                })
-              }
-              throw new Error('Review route mismatch.')
-            },
-            peer,
-          )
+          const transfer = async (ensure?: () => Promise<void>): Promise<State> => {
+            const recheck = async () => {
+              checkPolicy()
+              const latest = await authorize(origin, project, peer, target)
+              if (
+                JSON.stringify(latest) !== JSON.stringify(grant) ||
+                !(await online()).has(peer) ||
+                (await tip()) !== upstream
+              )
+                throw new Error('Review route changed.')
+              await ensure?.()
+            }
+            step = 'transfer'
+            if (setup) {
+              pins = await provisionProduction({ ...setup, upstream, repo, recheck })
+              return pins ? 'provisioned' : 'protected'
+            }
+            if ('patch' in plan && projection) {
+              return applyReviewSync({
+                ...plan,
+                checkout: projection.checkout,
+                preparingSession: preparing?.session,
+                branch: projectedBranch,
+                project,
+                run,
+                upstream,
+                recheck,
+              })
+            }
+            if ('checkout' in plan && !projection && !production) {
+              return fastForwardReview({
+                ...plan,
+                preparingSession: preparing?.session,
+                project,
+                run,
+                upstream,
+                recheck,
+                receive: async () => {
+                  await recheck()
+                  await receiveSource(
+                    run,
+                    plan.checkout,
+                    upstream,
+                    plan.revision,
+                    repo,
+                    !!grant.ownerGuest,
+                  )
+                  step = 'verify'
+                },
+              })
+            }
+            throw new Error('Review route mismatch.')
+          }
+          return production ? coordinateProduction(project, env, transfer) : transfer()
         }
         try {
           results.push({
             peer,
-            state: await sync(),
+            state: production ? await sync() : await withSyncLock(project, env, peer, sync),
             ...pins,
             ...(pending && { revision: pending }),
           })
@@ -431,7 +429,7 @@ export async function prepareReview(
 ) {
   let policy: ReturnType<typeof deliveryPolicy>
   try {
-    policy = deliveryPolicy(project)
+    policy = deliveryPolicy(project, env.HOME)
   } catch {
     return { state: 'unmanaged' }
   }
@@ -440,7 +438,7 @@ export async function prepareReview(
     return { state: 'unmanaged' }
   const source = reviewHub?.source ?? executor?.source
   const session = teamSession(env) || undefined
-  try {
+  const inspect = async () => {
     const checkout = select(reviewHub?.checkout ?? registered)
     const read = (...args: string[]) =>
       git(checkout, ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args]).trim()
@@ -500,7 +498,7 @@ export async function prepareReview(
       return { state: 'unmanaged' }
     const recheck = () => {
       if (
-        JSON.stringify(deliveryPolicy(project)) !== JSON.stringify(policy) ||
+        JSON.stringify(deliveryPolicy(project, env.HOME)) !== JSON.stringify(policy) ||
         read('branch', '--show-current') !== branch ||
         read('rev-parse', 'HEAD') !== revision
       )
@@ -524,31 +522,25 @@ export async function prepareReview(
           upstream,
         )
         if (plan.state !== 'ready') return plan.state
-        return coordinate(
+        const run: Run = ([cmd, ...args], input) => managed(checkout, args, input, cmd)
+        return fastForwardReview({
+          ...plan,
           project,
-          env,
-          'review',
-          async (ensure) => {
-            const run: Run = ([cmd, ...args], input) => managed(checkout, args, input, cmd)
-            return fastForwardReview({
-              ...plan,
-              project,
-              upstream,
-              run,
-              preparingSession: session,
-              receive: () => receiveSource(run, checkout, upstream, revision, repo, true),
-              recheck: async () => {
-                recheck()
-                if ((await tip()) !== upstream) throw new Error('Review source changed.')
-                await ensure()
-              },
-            })
+          upstream,
+          run,
+          preparingSession: session,
+          receive: () => receiveSource(run, checkout, upstream, revision, repo, true),
+          recheck: async () => {
+            recheck()
+            if ((await tip()) !== upstream) throw new Error('Review source changed.')
           },
-          'owner',
-        )
+        })
       },
     )
     return { state, revision, upstream }
+  }
+  try {
+    return await (reviewHub ? inspect() : withSyncLock(project, env, 'owner', inspect))
   } catch {
     return { state: 'failed' }
   }

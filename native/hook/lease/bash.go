@@ -451,12 +451,12 @@ func (h *Hook) BashPre(raw []byte) (blocked bool, text string) {
 	}
 	// A literal shell destination carries the same intent as a Write tool. Recording it before
 	// concurrent snapshots lets each shell retain its own files without claiming the other's.
-	for _, path := range shellOutputs(h.Payload, cwd) {
-		intent := &Hook{Cfg: h.Cfg, ID: h.ID, Payload: map[string]any{"tool_input": map[string]any{"file_path": path}}}
-		if stop, note := intent.Edit(); stop {
-			return true, note
-		} else if note != "" {
-			text = note
+	// Check every redirect together, before any lease. An overlap on the
+	// last destination must not leave an earlier denied write claimed.
+	if outputs := shellOutputs(h.Payload, cwd); len(outputs) > 0 {
+		blocked, text = h.edit(outputs)
+		if blocked {
+			return
 		}
 	}
 	dir := snapDir()
@@ -618,12 +618,12 @@ func (h *Hook) BashPost() string {
 	if !concurrent {
 		line = h.shellWriteWarning(own, start)
 	}
+	h.recordShellWrites(own, other, start, bg == "1", concurrent, dirty)
 	if !concurrent && bg != "1" {
 		if _, note := h.announce(own, false); note != "" {
 			line = strings.TrimSpace(line + "\n" + note)
 		}
 	}
-	h.recordShellWrites(own, other, start, bg == "1", concurrent, dirty)
 	return line
 }
 

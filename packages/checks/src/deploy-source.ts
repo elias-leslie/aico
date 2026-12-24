@@ -63,12 +63,16 @@ export function checkPreviewBuild(
   source: string,
   branch: string,
   sha: string,
+  personal = false,
 ) {
   // A valid acceptance of the base application does not prove that the
   // selected preview branch contains the build the runner will execute.
   const build = config.builds.find(
-    (item) => item.source === source && item.branches.includes(branch),
+    (item) =>
+      item.source === source && item.branches.includes(branch) && !!item.personal === personal,
   )
+  if (personal && !build)
+    throw new ReviewCheckFailed('The project has no registered personal preview build.')
   if (build) {
     const files = read('ls-tree', '-z', sha, '--', ...build.paths)
       .split('\0')
@@ -469,12 +473,12 @@ export async function withReviewRepo<T>(
   let pushStarted = false
   try {
     const review = 'refs/heads/preview/review'
-    const verify = (sha: string) => {
+    const verify = (sha: string, checkReview = personal) => {
       const expected = [
         ...(sha ? [`${sha}\t${ref}`] : []),
-        ...(personal ? [`${base}\t${review}`] : []),
+        ...(checkReview ? [`${base}\t${review}`] : []),
       ]
-      const tips = run('ls-remote', '--refs', url, ref, ...(personal ? [review] : []))
+      const tips = run('ls-remote', '--refs', url, ref, ...(checkReview ? [review] : []))
         .trim()
         .split('\n')
         .filter(Boolean)
@@ -562,7 +566,8 @@ export async function withReviewRepo<T>(
           url,
           `${candidate}:${ref}`,
         )
-        verify(candidate)
+        // A later Review push cannot change the committed private snapshot.
+        verify(candidate, false)
       },
     }
     return await use(repo)

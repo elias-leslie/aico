@@ -1,12 +1,14 @@
 package lease
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -20,6 +22,7 @@ type reviewWork struct {
 const reviewBranch = "preview/review"
 const freshness = "Review freshness is unconfirmed. Run st delivery prepare --target review and read changed files. Keep offline edits and recheck before sharing."
 const readOnlyTeam = "Team is read-only for this session. No shared edit was announced."
+const branchChanged = "Team still has work on a different branch. Check st team work list before sharing."
 const unconfirmed = "Team work is unconfirmed. Preserve local changes and check st team work list before sharing."
 
 func (h *Hook) reviewWork(p Project) *reviewWork {
@@ -82,7 +85,7 @@ func (w *reviewWork) relative(paths []string) []string {
 // Agy cannot render advisory context on a successful edit.
 func TeamAdvisory(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
-		if line != freshness && line != unconfirmed && line != readOnlyTeam {
+		if line != freshness && line != unconfirmed && line != readOnlyTeam && line != branchChanged {
 			return false
 		}
 	}
@@ -90,18 +93,33 @@ func TeamAdvisory(text string) bool {
 }
 
 type workReply struct {
-	ReadOnly bool
-	Confirmed bool
-	Overlaps []json.RawMessage
+	ReadOnly      bool
+	Confirmed     bool
+	BranchChanged bool
+	Overlaps      []json.RawMessage
 }
 
 func (w *reviewWork) run(args ...string) workReply {
-	cmd := exec.Command(w.st, append([]string{"-P", w.ID}, args...)...)
+	// A hook's optional Team lookup must fit the existing coordination
+	// budget. CLI commit/release have no hook deadline. Keep Tether's
+	// unused allowance for local ownership if the remote call is slow.
+	docMu.Lock()
+	until := deadline
+	docMu.Unlock()
+	ctx := context.Background()
+	if !until.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
+	cmd := exec.CommandContext(ctx, w.st, append([]string{"-P", w.ID}, args...)...)
+	if !until.IsZero() {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	}
 	cmd.Dir = w.Root
 	// A conflict exits nonzero with a structured receipt. Do not pass remote
 	// labels, messages or command output through a trusted hook prompt.
-	// A Git operation is outside the Tether store budget. Preserve the
-	// remaining allowance and any recorded outage across this command.
 	start := time.Now()
 	out, _ := cmd.Output()
 	docMu.Lock()
@@ -110,7 +128,7 @@ func (w *reviewWork) run(args ...string) workReply {
 	}
 	docMu.Unlock()
 	var result workReply
-	if json.Unmarshal(out, &result) != nil {
+	if ctx.Err() != nil || json.Unmarshal(out, &result) != nil {
 		return workReply{}
 	}
 	return result
@@ -133,13 +151,23 @@ func (w *reviewWork) send(action string, paths []string, all bool) string {
 			return unconfirmed
 		}
 		args = append(args, "--revision", revision)
+		if all {
+			args = append(args, "--clean")
+		}
 	}
 	for _, path := range paths {
+		if strings.HasPrefix(path, "-") {
+			args = append(args, "--path="+path)
+			continue
+		}
 		args = append(args, "--path", path)
 	}
 	result := w.run(args...)
 	if len(result.Overlaps) > 0 {
 		return "Team reports overlapping edits. Check st team work list and coordinate with the other editor before changing shared files."
+	}
+	if result.BranchChanged {
+		return branchChanged
 	}
 	if result.ReadOnly {
 		return readOnlyTeam
@@ -202,9 +230,34 @@ func (h *Hook) announce(paths []string, before bool) (bool, string) {
 	return false, strings.Join(lines, "\n")
 }
 
+// Only the final clean batch may clear a pending opaque unshared marker.
+// Committed has already released this batch's own local file leases.
+func (h *Hook) cleanCommit(p Project) bool {
+	dirty, err := exec.Command("git", "-C", p.Root, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
+	if err != nil || len(dirty) != 0 {
+		return false
+	}
+	store, err := h.storeFor(p.ID)
+	if err != nil {
+		return false
+	}
+	files, err := store.Active("file")
+	if err != nil {
+		return false
+	}
+	lin := h.lineage()
+	session := lin.SessionIDs(h.ID)
+	for _, l := range files {
+		if isMine(l, session, lin.Anchor) {
+			return false
+		}
+	}
+	return true
+}
+
 func (h *Hook) TeamCommit(p Project, paths []string) string {
 	if w := h.reviewWork(p); w != nil {
-		return w.send("commit", w.relative(paths), false)
+		return w.send("commit", w.relative(paths), h.cleanCommit(p))
 	}
 	return ""
 }

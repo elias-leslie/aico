@@ -16,7 +16,12 @@ import {
   ReviewUnavailable,
 } from './deploy-source'
 import { git } from './git'
-import { planReviewSync, publishReviewSource, type ReviewSourceRepo } from './review-source'
+import {
+  planReviewSync,
+  prepareReviewTask,
+  publishReviewSource,
+  type ReviewSourceRepo,
+} from './review-source'
 import { fullCheckout } from './review-source-guest'
 
 const fleet = vi.hoisted(() => ({
@@ -964,4 +969,113 @@ it('associates every approved full guest commit with the exact accepted tip', as
   const first = edit(publicFile, 'first')
   const revision = edit(publicFile, 'second')
   expect((await publish(revision)).includedRevisions).toEqual([first, revision])
+})
+
+it.each([false, true])(
+  'combines filtered tasks against their own approved lineage after another import (conflict %s)',
+  async (conflict) => {
+    const { opts, guest, checkout, publicFile, put, commit, push, candidate } = fixture()
+    guest(['branch', 'task/sibling'])
+    put(checkout, publicFile, 'merged on Review')
+    const first = commit(guest)
+    const imported = await publishReviewSource({
+      ...opts,
+      revision: first,
+      upstream: opts.projection.sourceBase,
+      dryRun: false,
+    })
+    guest(['switch', '-q', 'task/sibling'])
+    const sibling = 'web/preview/sibling.ts'
+    put(checkout, conflict ? publicFile : sibling, 'new task')
+    const revision = commit(guest)
+    const run = prepareReviewTask(
+      { ...opts, project: 'site', actor: 'editor', upstream: imported.revision, revision },
+      'task/sibling',
+      { git: candidate, push },
+    )
+    if (conflict) await expect(run).rejects.toBeInstanceOf(ReviewTipChanged)
+    else {
+      const result = await run
+      expect(candidate(['show', result.revision + ':' + publicFile])).toBe('merged on Review')
+      expect(candidate(['show', result.revision + ':' + sibling])).toBe('new task')
+      expect(guest(['show', result.checkedRevision + ':' + publicFile])).toBe('merged on Review')
+      expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+    }
+    expect(push).toHaveBeenCalledOnce()
+    expect(candidate(['rev-parse', 'preview/review']).trim()).toBe(imported.revision)
+  },
+)
+
+it('classifies a sync subject naming an unrelated source revision as a conflict', async () => {
+  const { opts, guest, source, checkout, sourcePath, put, commit, candidate, push, publicFile } =
+    fixture()
+  const added = 'web/preview/older.ts'
+  for (const root of [checkout, sourcePath]) put(root, added, 'older')
+  commit(source)
+  commit(guest, 'Sync shared Review website and tests from ' + '1'.repeat(40))
+  put(sourcePath, added, 'updated')
+  const upstream = commit(source)
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  put(checkout, publicFile, 'separate')
+  const revision = commit(guest)
+  await expect(
+    publishReviewSource({ ...opts, revision, upstream, dryRun: false }),
+  ).rejects.toBeInstanceOf(ReviewTipChanged)
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('preserves existing symlinks and submodules in a full checkout but will not edit them', async () => {
+  const {
+    sourcePath,
+    source,
+    guest,
+    checkout,
+    publicFile,
+    edit,
+    upstreamEdit,
+    publish,
+    push,
+    sourceBase,
+  } = fullFixture()
+  const path = 'web/preview/link.ts'
+  symlinkSync('app/page.tsx', join(sourcePath, path))
+  source(['update-index', '--add', '--cacheinfo', '160000,' + sourceBase + ',vendor/example'])
+  source(['add', path])
+  source(['commit', '-qm', 'existing symlink and gitlink'])
+  const upstream = upstreamEdit('private/file', 'unrelated')
+  guest(['fetch', '-q', sourcePath, upstream])
+  guest(['reset', '--hard', upstream])
+  const revision = edit(publicFile, 'permitted')
+  await expect(publish(revision, upstream, true)).resolves.toMatchObject({ revision })
+  rmSync(join(checkout, path))
+  await expect(publish(edit(path, 'changed mode'), upstream, true)).rejects.toBeInstanceOf(
+    ReviewDenied,
+  )
+  expect(push).toHaveBeenCalledOnce()
+})
+
+it('uses the newest shared import on a filtered task rather than the initial projection or a sibling', async () => {
+  const { opts, guest, checkout, publicFile, put, commit, push, candidate } = fixture()
+  const submit = async (upstream: string) =>
+    publishReviewSource({ ...opts, revision: commit(guest), upstream, dryRun: false })
+  put(checkout, publicFile, 'first shared change')
+  const first = await submit(opts.projection.sourceBase)
+  guest(['branch', 'task/parallel'])
+  const other = 'web/preview/another.ts'
+  put(checkout, other, 'second shared change')
+  const second = await submit(first.revision)
+  guest(['switch', '-q', 'task/parallel'])
+  put(checkout, publicFile, 'task edit over first shared change')
+  const revision = commit(guest)
+  const result = await prepareReviewTask(
+    { ...opts, project: 'site', actor: 'editor', upstream: second.revision, revision },
+    'task/parallel',
+    { git: candidate, push },
+  )
+  expect(candidate(['show', result.revision + ':' + publicFile])).toBe(
+    'task edit over first shared change',
+  )
+  expect(candidate(['show', result.revision + ':' + other])).toBe('second shared change')
+  expect(guest(['show', result.checkedRevision + ':' + other])).toBe('second shared change')
+  expect(push).toHaveBeenCalledTimes(2)
 })

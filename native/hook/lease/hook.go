@@ -135,10 +135,17 @@ func EditPaths(payload map[string]any) []string {
 // Edit is the PreToolUse edit hook: ("block", line) under a live op, else WARNING lines for foreign leases.
 // Every named path is leased to this agent and joins its writer set (advisory: the edit goes ahead).
 func (h *Hook) Edit() (blocked bool, text string) {
+	return h.edit(EditPaths(h.Payload))
+}
+
+// Antigravity cannot present a warning on an allowed write. Its denials
+// must happen before the local lease and writer records are created.
+func (h *Hook) agy() bool { return h.Payload["agy"] == true }
+
+func (h *Hook) edit(paths []string) (blocked bool, text string) {
 	h.beginCoordCache()
 	defer h.endCoordCache()
 	h.observe(false, false, false)
-	paths := EditPaths(h.Payload)
 	for _, p := range paths { // a blocked edit never happens: nothing is claimed before this pass
 		target := expandHome(p)
 		if proj, ok := ProjectFor(target); ok {
@@ -148,7 +155,7 @@ func (h *Hook) Edit() (blocked bool, text string) {
 		}
 	}
 	var lines, unleased []string
-	if stop, note := h.announce(paths, true); stop {
+	if stop, note := h.announce(paths, true); stop || (h.agy() && note != "" && !TeamAdvisory(note)) {
 		return true, note
 	} else if note != "" {
 		lines = append(lines, note)
@@ -176,11 +183,21 @@ func (h *Hook) opBlock(proj Project, real string) string {
 	if err != nil {
 		return ""
 	}
-	marks, err := s.Active("hold", "op")
+	kinds := []string{"hold", "op"}
+	if h.agy() {
+		kinds = append(kinds, "file")
+	}
+	marks, err := s.Active(kinds...)
 	if err != nil {
 		return ""
 	}
 	for _, m := range marks {
+		if m.Kind == "file" && m.Matches(real) {
+			lin := h.lineage()
+			if !isMine(m, lin.SessionIDs(h.ID), lin.Anchor) {
+				return h.holderLine(proj.ID, m, proj.Root) + "; coordinate with the current editor first"
+			}
+		}
 		if m.Kind == "op" {
 			if ignored(proj.Root, real) {
 				return ""
@@ -217,6 +234,9 @@ func (h *Hook) claim(path string) (string, error) {
 			l := d.leases[i]
 			if l.Kind == "file" && l.Matches(real) && !isMine(l, session, lin.Anchor) {
 				conflict = &l
+				if h.agy() {
+					return nil
+				}
 				break
 			}
 		}
@@ -249,6 +269,9 @@ func (h *Hook) claim(path string) (string, error) {
 	}
 	if conflict == nil {
 		return "", nil
+	}
+	if h.agy() {
+		return h.holderLine(proj.ID, *conflict, proj.Root) + "; coordinate with the current editor first", nil
 	}
 	return fmt.Sprintf("%s; edit allowed, both of you are now its writers and st commit refuses to sweep it; "+
 		`tell them: st sessions send %s "<what changed>" --delivery handshake`,

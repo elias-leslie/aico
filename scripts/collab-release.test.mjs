@@ -61,6 +61,8 @@ function fixture(omitBundle = '', reviewed = '', hasImporter = Boolean(reviewed)
     'systemctl',
     `[[ "$1 $2" == "--user --no-ask-password" ]]
 echo "$*" >> "$HOME/calls"
+if [[ "$3" == restart && -e "$HOME/resumed" ]]; then touch "$HOME/replaced"; fi
+if [[ "$3" == restart && -e "$HOME/start-on-restart" ]]; then touch "$HOME/busy"; fi
 if [[ "$3" == is-active && "$5" == aico-jobs.service && -f "$HOME/inactive-jobs" ]]; then
   rm "$HOME/inactive-jobs"
   echo "private diagnostic" >&2
@@ -77,14 +79,24 @@ if [[ -f "$HOME/fail" ]]; then rm "$HOME/fail"; exit 1; fi
 echo '{"service":"aico-web","status":"healthy","tether":{"status":"healthy"}}'`,
   )
   const tether = `#!/bin/bash
-if [[ "$*" == "--json sessions diagnostics abcd1234" ]]; then cat "$HOME/pane"; exit; fi
-current='{"id":"abcd1234","tool":"codex","status":"running","generation":"generation","ownershipId":"actor","tmux":{"serverId":"unit","sessionId":"$1","paneId":"%1"}}'
+if [[ "$*" == "--json sessions diagnostics abcd1234" ]]; then
+  if [[ -e "$HOME/replaced" ]]; then sed 's/%1/%2/g' "$HOME/pane"; else cat "$HOME/pane"; fi
+  exit
+fi
+current='{"id":"abcd1234","tool":"codex","status":"running","generation":"generation","ownershipId":"actor","lifecycleVersion":1,"tmux":{"serverId":"abcd5678","sessionId":"$1","paneId":"%1"}}'
 conversation=example
-report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":1,"restored":[]}'
-if [[ -e "$HOME/resumed" && -e "$HOME/.local/lib/aico/collab/current" ]]; then
+report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":1,"restore_finished_at":1,"restored":[],"pending":[],"failed":[]}'
+if [[ -e "$HOME/waiting-id" ]]; then conversation=''; fi
+if [[ -e "$HOME/replaced" ]]; then
   current=$(echo "$current" | sed 's/%1/%2/')
-  report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":2,"restored":[{"id":"abcd1234","resumed":true}]}'
+  report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":2,"restore_finished_at":3,"pending":[],"failed":[],"restored":[{"id":"abcd1234","resumed":true}]}'
+  if [[ -e "$HOME/recovering" ]]; then report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":2,"pending":[{"id":"abcd1234"}],"failed":[],"restored":[]}'; fi
+  if [[ -e "$HOME/stale" ]]; then report=$(echo "$report" | sed 's/started_at":2/started_at":1/'); fi
   if [[ -e "$HOME/wrong-session" ]]; then conversation=other; fi
+fi
+if [[ "$*" == "--json recovery status" ]]; then
+  if [[ -e "$HOME/held" ]]; then echo '{"sessions":[{"id":"abcd1234","state":"held"}]}'; else echo '{"sessions":[]}'; fi
+  exit
 fi
 if [[ "$*" == "--json reboot status" ]]; then echo "$report"; exit; fi
 if [[ "$*" == "--json sessions get abcd1234" ]]; then echo "$current" | sed 's/}$/,"resumeId":"'"$conversation"'"}/'; exit; fi
@@ -176,6 +188,7 @@ ln -s "$guard" "$HOME/.local/bin/aico-hook"`,
     'scripts/collab-team.sh',
     `[[ "$2" == "$PWD/team" && "$3" == --root && "$4" == "$PWD" ]] || exit 1
 echo "$1" >> "$HOME/calls"
+if [[ "$1" == --preflight && -f "$HOME/waiting-id" ]]; then rm "$HOME/waiting-id"; fi
 if [[ "$1" == --preflight && -f "$HOME/race" ]]; then touch "$HOME/busy"; fi
 if [[ "$1" == --preflight && -f "$HOME/no-snap" ]]; then exit 1; fi
 if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
@@ -522,19 +535,35 @@ it('defers both before and after building and recovers on failed health without 
   expect(run('update')).toMatchObject({ state: 'Offline', installed: first })
 }, 15000)
 
-function pane(home, scopeUnit) {
+const independent = 'tmux-spawn-01234567-89ab-4cde-9012-bcdef0123456.scope'
+
+function pane(home, scopeUnit = independent) {
   put(
     join(home, 'pane'),
     JSON.stringify({
-      ownership: { launchState: 'dispatched', scopeUnit },
+      supervisor: 'python',
+      ownership: {
+        launchState: 'dispatched',
+        scopeUnit,
+        scopeInvocationId: '1'.repeat(32),
+        widgetId: 'abcd1234',
+        sessionId: 'actor',
+        lifecycleVersion: 1,
+        paneId: '%1',
+      },
       tmux: {
         session: '$1',
         state: 'present',
+        pid: 41,
+        paneCount: 1,
         server: {
-          id: 'unit',
+          id: 'abcd5678',
+          pid: 40,
+          phase: 'active',
+          invocationId: '2'.repeat(32),
           kind: 'managed',
           runtimeState: 'reachable',
-          scopeUnit: 'aico-tmux-server-unit.service',
+          scopeUnit: 'aico-tmux-server-abcd5678.service',
         },
       },
     }),
@@ -547,7 +576,7 @@ it('keeps a verified bootstrap pane through first activation without sending or 
   enable('manual')
   pane(home, 'tether@default.service')
   expect(run('update').state).toBe('Deferred')
-  pane(home, 'tmux-spawn-example.scope')
+  pane(home)
   const { availableDigest } = run('check')
   expect(run('install-when-idle', '--digest', availableDigest).state).toBe('Deferred')
   expect(run('timer').state).toBe('Deferred')
@@ -561,17 +590,23 @@ it('keeps a verified bootstrap pane through first activation without sending or 
 it.each([false, true])(
   'requires a matching native session after Tether recovers a lost pane (wrong conversation %s)',
   (wrong) => {
-    const { run, pack, enable, home, state, current } = fixture()
+    const { run, pack, enable, home, state, current, log } = fixture()
     pack(1)
     enable('manual')
-    pane(home, 'tmux-spawn-example.scope')
+    pane(home)
     put(join(home, 'resumed'), '')
     if (wrong) put(join(home, 'wrong-session'), '')
     const result = run('update')
     expect(result.state).toBe(wrong ? 'Fault' : 'Current')
     if (wrong) {
-      expect(result.detail).toContain('Restored the previous installation')
-      expect(existsSync(current)).toBe(false)
+      expect(result.detail).toContain('recovery status')
+      expect(existsSync(current)).toBe(true)
+      expect(existsSync(join(state, 'pending.json'))).toBe(true)
+      expect(run('timer').state).toBe('Fault')
+      expect(read(log).match(/restart tether@default.service/g)).toHaveLength(1)
+      rmSync(join(home, 'wrong-session'))
+      expect(run('timer').state).toBe('Current')
+      expect(read(log).match(/restart tether@default.service/g)).toHaveLength(1)
     }
     expect(existsSync(join(state, 'pending.json'))).toBe(false)
   },
@@ -586,7 +621,7 @@ it('updates over independent tmux panes, rechecks before switching and respects 
   const { availableDigest } = run('check')
   pane(home, 'tether@default.service')
   expect(run('update')).toMatchObject({ state: 'Deferred', installed: first })
-  pane(home, 'tmux-spawn-example.scope')
+  pane(home)
   put(join(home, 'race'), '')
   expect(run('update').detail).toContain('during the build')
   rmSync(join(home, 'race'))
@@ -615,7 +650,7 @@ it('finishes only the selected signed switch after interruption with independent
   put(pending, read(active))
   put(active, previous)
   const before = read(log)
-  pane(home, 'tmux-spawn-example.scope')
+  pane(home)
   expect(run('timer').detail).toContain('deferred')
   expect(run('update', '--digest', '0'.repeat(64)).state).toBe('Fault')
   const manifest = join(current, 'collab-release.json')
@@ -630,7 +665,7 @@ it('finishes only the selected signed switch after interruption with independent
   })
   expect(read(log).slice(before.length)).not.toContain('restart')
   expect(existsSync(pending)).toBe(true)
-  pane(home, 'tmux-spawn-example.scope')
+  pane(home)
   expect(run('update', '--digest', availableDigest)).toMatchObject({
     state: 'Current',
     installed: next,
@@ -642,10 +677,10 @@ it('finishes only the selected signed switch after interruption with independent
 }, 15000)
 
 it('runs a Fleet CLI update outside the Tether service it restarts, with no inline fallback', () => {
-  const { home, repo, env, stub, log } = fixture()
+  const { home, repo, env, stub, log, pack, enableDefault, config } = fixture()
   const cgroup = join(home, 'cgroup')
   const digest = 'd'.repeat(64)
-  const invoke = () =>
+  const invoke = (...args) =>
     spawnSync(
       'python3',
       [
@@ -653,9 +688,7 @@ it('runs a Fleet CLI update outside the Tether service it restarts, with no inli
         'from pathlib import Path; import runpy, sys; main = runpy.run_path(sys.argv.pop(1))["main"]; sys.exit(main(Path(sys.argv.pop(1))))',
         updater,
         cgroup,
-        'update',
-        '--digest',
-        digest,
+        ...(args.length ? args : ['update', '--digest', digest]),
       ],
       { cwd: repo, env, encoding: 'utf8' },
     )
@@ -676,10 +709,29 @@ it('runs a Fleet CLI update outside the Tether service it restarts, with no inli
     '--digest',
     digest,
   ])
-  stub('systemd-run', 'exit 1')
-  expect(JSON.parse(invoke().stdout).state).toBe('Fault')
+  pack(1)
   put(cgroup, '0::/user.slice/app.slice/run-example.service\n')
   expect(JSON.parse(invoke().stdout).state).toBe('Disabled')
+  put(cgroup, '0::/user.slice/app.slice/tether@default.service\n')
+  const { availableDigest } = enableDefault()
+  expect(JSON.parse(invoke('install-when-idle').stdout).state).toBe('Started')
+  expect(read(log).trim().split('\n').slice(-3)).toEqual([
+    'install-when-idle',
+    '--digest',
+    availableDigest,
+  ])
+  expect(JSON.parse(invoke('enable', '--config', config, '--mode', 'auto').stdout).state).toBe(
+    'Started',
+  )
+  expect(read(log).trim().split('\n').slice(-5)).toEqual([
+    'enable',
+    '--mode',
+    'auto',
+    '--config',
+    config,
+  ])
+  stub('systemd-run', 'exit 1')
+  expect(JSON.parse(invoke().stdout).state).toBe('Fault')
 })
 
 it('names the inactive unit after healthy web and Tether checks and restores the original install', () => {
@@ -1127,3 +1179,123 @@ it('fails closed on corrupt release-pin.json, keeps rollback held separate from 
   pack(3)
   expect(run('update')).toMatchObject({ state: 'Current', installedSequence: 3 })
 }, 20000)
+
+it('waits for actual Tether recovery and verifies the same switch without a second restart', () => {
+  const { run, pack, enableDefault, home, log, state, current } = fixture()
+  pack(1)
+  enableDefault()
+  pane(home)
+  put(join(home, 'waiting-id'), '')
+  put(join(home, 'resumed'), '')
+  put(join(home, 'recovering'), '')
+  const pending = join(state, 'pending.json')
+  expect(run('update').state).toBe('Deferred')
+  expect(json(pending).checkingPanes).toBe(true)
+  expect(read(pending)).not.toContain('example')
+  expect(run('timer').state).toBe('Deferred')
+  rmSync(join(home, 'recovering'))
+  put(join(home, 'stale'), '')
+  expect(run('update').state).toBe('Fault')
+  rmSync(join(home, 'stale'))
+  put(join(home, 'held'), '')
+  expect(run('timer').state).toBe('Deferred')
+  rmSync(join(home, 'held'))
+  const manifest = join(current, 'collab-release.json')
+  const saved = read(manifest)
+  put(manifest, '{}')
+  expect(run('timer').state).toBe('Fault')
+  expect(existsSync(pending)).toBe(true)
+  put(manifest, saved)
+  expect(run('timer')).toMatchObject({ state: 'Current', installedSequence: 1 })
+  expect(existsSync(pending)).toBe(false)
+  expect(read(log).match(/restart tether@default.service/g)).toHaveLength(1)
+}, 15000)
+
+it('will not activate on a fallback shell or unverified pane and scope identities', () => {
+  const { run, pack, enableDefault, home, log } = fixture()
+  pack(1)
+  enableDefault()
+  pane(home)
+  const file = join(home, 'pane')
+  const valid = json(file)
+  for (const change of [
+    { supervisor: 'shell' },
+    { ownership: { ...valid.ownership, scopeUnit: 'other.service' } },
+    { tmux: { ...valid.tmux, paneCount: 2 } },
+    { tmux: { ...valid.tmux, pid: null } },
+    { tmux: { ...valid.tmux, server: { ...valid.tmux.server, invocationId: null } } },
+    { tmux: { ...valid.tmux, server: { ...valid.tmux.server, phase: 'dead' } } },
+  ]) {
+    put(file, JSON.stringify({ ...valid, ...change }))
+    expect(run('update').state).toBe('Deferred')
+  }
+  expect(read(log)).not.toContain('restart')
+})
+
+it('retires a committed receipt even when earlier sessions have since ended', () => {
+  const { pack, enable, run, state, log } = fixture()
+  pack(1)
+  enable()
+  const pending = join(state, 'pending.json')
+  put(pending, JSON.stringify({ ...json(join(state, 'active.json')), panes: { ended: {} } }))
+  const before = read(log)
+  expect(run('check').state).toBe('Current')
+  expect(existsSync(pending)).toBe(false)
+  expect(read(log)).toBe(before)
+})
+
+it('recovers an interrupted bootstrap with a missing CLI and obsolete panes before parsing a broken queue', () => {
+  const { pack, enableDefault, run, home, state } = fixture()
+  pack(1)
+  enableDefault()
+  const cli = join(home, '.local/bin/tether')
+  const backup = join(home, '.local/lib/aico/collab/original/.local/bin/tether')
+  mkdirSync(dirname(backup), { recursive: true })
+  renameSync(cli, backup)
+  const pending = join(state, 'pending.json')
+  put(pending, JSON.stringify({ current: { id: 'interrupted' }, panes: { ended: {} } }))
+  put(join(state, 'queued-install.json'), '{')
+  expect(run('timer').detail).toContain('Recovered the previous installation')
+  expect(existsSync(cli)).toBe(true)
+  expect(existsSync(pending)).toBe(false)
+  expect(run('cancel-install').canceled).toBe(true)
+  expect(run('check').state).toBe('Ready to update')
+})
+
+it('respects a session appearing during a failed switch and rolls back once idle', () => {
+  const { pack, enableDefault, run, home, state, log } = fixture()
+  pack(1)
+  enableDefault()
+  put(join(home, 'start-on-restart'), '')
+  put(join(home, 'fail-team'), '')
+  expect(run('update').state).toBe('Fault')
+  expect(run('timer').detail).toContain('deferred')
+  expect(read(log).match(/restart tether@default.service/g)).toHaveLength(1)
+  expect(existsSync(join(state, 'pending.json'))).toBe(true)
+  rmSync(join(home, 'start-on-restart'))
+  rmSync(join(home, 'busy'))
+  expect(run('timer').detail).toContain('Recovered')
+  expect(existsSync(join(state, 'pending.json'))).toBe(false)
+  expect(read(log).match(/restart tether@default.service/g)).toHaveLength(2)
+})
+
+it('retains an idle selection through build or rollback failure, clearing it after successful rollback', () => {
+  const { pack, enable, run, home } = fixture()
+  pack(1)
+  enable()
+  pack(2)
+  run('update')
+  pack(3)
+  const { availableDigest } = run('check')
+  put(join(home, 'no-snap'), '')
+  const expected = {
+    state: 'Fault',
+    installedSequence: 2,
+    queuedInstall: { digest: availableDigest },
+  }
+  expect(run('install-when-idle', '--digest', availableDigest)).toMatchObject(expected)
+  rmSync(join(home, 'no-snap'))
+  put(join(home, 'fail'), '')
+  expect(run('rollback')).toMatchObject(expected)
+  expect(run('rollback')).toMatchObject({ installedSequence: 1, queuedInstall: null })
+}, 15000)

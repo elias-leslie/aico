@@ -71,12 +71,21 @@ function fixture(filtered = false) {
     put(
       path,
       'web/package.json',
-      JSON.stringify({ scripts: { 'build:preview': 'build', 'verify:preview': 'verify' } }),
+      JSON.stringify({
+        scripts: {
+          'build:preview': 'build',
+          'verify:preview': 'verify',
+          'build:personal-preview': 'build',
+          'verify:personal-preview': 'verify',
+        },
+      }),
     )
     for (const file of [
       'web/pnpm-lock.yaml',
       'web/preview/app/layout.tsx',
       'web/preview/verify.mjs',
+      'web/preview/service/private-preview-worker.ts',
+      'web/preview/service/personalPreview.ts',
       'web/tests/preview.test.mjs',
     ])
       put(path, file, 'build')
@@ -144,6 +153,14 @@ function fixture(filtered = false) {
   return { options, root, guest, work, repo, accepted, push, advance }
 }
 
+it('rejects the older Review build before publishing even when the task passed acceptance', async () => {
+  const { options, advance, push } = fixture()
+  const reviewRevision = advance('web/package.json')
+  await expect(publishPreviewSource({ ...options, reviewRevision })).rejects.toThrow(
+    ReviewCheckFailed,
+  )
+  expect(push).not.toHaveBeenCalled()
+})
 it('accepts ordinary task names and excludes protected, delivery and malformed refs', () => {
   for (const name of ['copy', 'task/hero-v2', 'hunt/design', 'bugfix.2'])
     expect(previewTaskBranch(name)).toBe(true)
@@ -288,6 +305,7 @@ it('checks both remote tips and leases only the selected personal ref, including
   const pushes: string[][] = []
   vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, environment) => {
     if (args[0] === 'ls-remote') {
+      if (args.at(-1) === ref) return prior + '\t' + ref + '\n'
       expect(args.slice(-2)).toEqual([ref, review])
       return latest + '\t' + review + '\n' + (prior ? prior + '\t' + ref + '\n' : '')
     }

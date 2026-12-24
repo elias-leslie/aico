@@ -89,7 +89,7 @@ function DeliveryStatus({
         <ul aria-label="Deployments" className={styles.items}>
           {deliveries.map(
             ({ target, component, revision, status, at, recovery }) => (
-              <li key={target + '/' + (component ?? 'site')}>
+              <li key={`${target}/${component ?? 'site'}/${status}/${at}`}>
                 <div className={styles.itemTop}>
                   <strong>
                     {target === 'review' ? 'Review' : target} ·{' '}

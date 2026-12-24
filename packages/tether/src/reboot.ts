@@ -84,6 +84,7 @@ async function waitForDesktop(options: {
 }
 
 export interface ContinuityOptions {
+  changed?: (id: string) => void
   /** True once the desktop session's variables reach the user manager. */
   desktopReady?: () => boolean
   /** No desktop will ever come (TETHER_HEADLESS=1): restore at once. */
@@ -121,6 +122,7 @@ export class Continuity {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly log: (message: string) => void
+  private readonly changed: ContinuityOptions['changed']
   private readonly desktopReady: () => boolean
   private readonly headless: boolean
   private readonly hostStopping: () => Promise<boolean>
@@ -160,6 +162,7 @@ export class Continuity {
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.log = options.log ?? ((message) => console.log(`[tether:continuity] ${message}`))
+    this.changed = options.changed
     this.desktopReady = options.desktopReady ?? (() => true)
     this.headless = options.headless ?? false
     this.hostStopping =
@@ -484,6 +487,7 @@ export class Continuity {
           this.failedRestore.add(session.id)
           report.failed.push({ ...entry(row, session.id, session.tool), reason: outcome.reason })
         }
+        if (outcome.status !== 'retry' && row) this.changed?.(session.id)
         writeJsonFile(this.reportPath, report)
       }
       queue = retry
@@ -619,6 +623,7 @@ export class Continuity {
       return { id, resumed: true }
     } finally {
       this.maintenance.delete(id)
+      if (getWidget(id)) this.changed?.(id)
     }
   }
 

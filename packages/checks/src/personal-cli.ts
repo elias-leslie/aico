@@ -40,6 +40,7 @@ export async function personalCli(
       status: { type: 'boolean' },
     },
   })
+  if (!values.target && (action === 'preview' || action === 'rollback')) throw invalid()
   if ((values.target ?? 'mine') !== 'mine') return
   if (
     Object.keys(values).length !== tokens.length ||
@@ -80,7 +81,7 @@ export async function personalCli(
       throw new DeploymentError('This project has no authorized personal preview for this session.')
     if (response?.status === 409)
       throw new DeploymentError(
-        'The task or preview changed. Check its current version and reconcile the changes.',
+        'The task or preview changed. Check delivery history --target mine and reconcile the changes.',
       )
     if (response?.status === 422)
       throw new DeploymentError(

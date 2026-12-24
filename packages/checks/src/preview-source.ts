@@ -108,6 +108,11 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Revi
     throw new ReviewTipChanged('Select a checked task branch and refresh the current preview tips.')
   recheck()
   return options.withSourceRepo(async (repo) => {
+    // Neither an old Review base nor a task that drops the private entry
+    // point may be sent to the development executor.
+    const build = (sha: string) =>
+      checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', sha, true)
+    build(reviewRevision)
     const result =
       peer === undefined
         ? await localTask(options, repo)
@@ -135,7 +140,7 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Revi
       throw new ReviewCheckFailed(
         'The personal preview requires a checked tree without push workflows.',
       )
-    checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', result.revision)
+    build(result.revision)
     // A task forked from a disposable personal commit would carry old changes
     // into a new preview. Filtered guests never receive those commits.
     if (upstream && !projection) {

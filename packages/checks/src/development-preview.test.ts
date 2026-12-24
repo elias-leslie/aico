@@ -14,6 +14,7 @@ import {
 import { publishPreviewSource } from './preview-source'
 import { teamDelivery } from './review-receipt'
 
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => {}) }))
 vi.mock('./preview-source', async (original) => ({
   ...(await original<typeof import('./preview-source')>()),
   publishPreviewSource: vi.fn(),
@@ -92,6 +93,7 @@ function fixture(actor = 'nate') {
     tip: prior,
     review: shared,
     candidate: published,
+    queued: false,
     wrongEvidence: false,
     lost: false,
   }
@@ -111,7 +113,9 @@ function fixture(actor = 'nate') {
     if (!opts.dryRun) await opts.submit?.(output, push)
     return output
   })
+  const steps: string[] = []
   const inputs: Record<string, string>[] = []
+  let hideRequest = false
   const archives: Buffer[] = []
   const run = (input: Record<string, string>, idx: number) => ({
     id: idx + 1,
@@ -154,7 +158,22 @@ function fixture(actor = 'nate') {
       return Response.json({ ref: 'refs/heads/preview/' + target, object: { type: 'commit', sha } })
     }
     if (path.endsWith('/development.yml/runs'))
-      return Response.json({ workflow_runs: inputs.map(run) })
+      return Response.json({
+        workflow_runs:
+          hideRequest && inputs.length === 1
+            ? [
+                {
+                  ...run(inputs[0], 0),
+                  display_title:
+                    'aico-v1 inspect seeyousunday elias elias seeyousunday-development-elias elias.seeyousunday.com',
+                },
+              ]
+            : inputs.map((input, idx) =>
+                state.queued && idx === 0
+                  ? { ...run(input, idx), status: 'queued', display_title: 'Private preview' }
+                  : run(input, idx),
+              ),
+      })
     if (path.endsWith('/development.yml/dispatches')) {
       const request = JSON.parse(String(init.body))
       const input = request.inputs
@@ -208,13 +227,36 @@ function fixture(actor = 'nate') {
           },
         ],
       })
-    if (id) return Response.json(run(inputs[id - 1], id - 1))
+    if (id) {
+      const status = steps.shift()
+      if (status === 'missing') return new Response(null, { status: 404 })
+      return Response.json({
+        ...run(inputs[id - 1], id - 1),
+        ...(status && { status, display_title: 'Private preview', conclusion: null }),
+      })
+    }
     throw new Error('Unexpected transport request.')
   })
   vi.stubGlobal('fetch', network)
   const call = (request: PersonalPreviewRequest = task, local = false) =>
     runPersonalPreview(request, local ? undefined : peer, root, authorize, home)
-  return { call, peer, authorize, executor, save, push, inputs, state, network, root, recheckGuest }
+  return {
+    call,
+    peer,
+    authorize,
+    executor,
+    save,
+    push,
+    inputs,
+    state,
+    network,
+    root,
+    recheckGuest,
+    steps,
+    hide: () => {
+      hideRequest = true
+    },
+  }
 }
 
 it('accepts only task requests with no destination, identity or extra fields', () => {
@@ -250,10 +292,38 @@ it('requires explicit installed opt-in, the right peer, member and an unpinned t
   save()
   await expect(call()).rejects.toThrow(ReviewDenied)
   delete executor.targets.hunt.workflowSha256
-  executor.reviewSources = {}
+  executor.reviewMembers = {}
   save()
   await expect(call()).rejects.toThrow(ReviewDenied)
   executor.reviewPeers = {}
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  expect(network).not.toHaveBeenCalled()
+})
+
+it('preserves independently authorized full devices even when the same actor has a dedicated guest', async () => {
+  const { call, executor, save, authorize } = fixture('nate')
+  executor.reviewMembers = { nate: 'registered@example.org' }
+  save()
+  await expect(call()).resolves.toMatchObject({ state: 'submitted' })
+  expect(authorize).toHaveBeenCalledWith({ dedicated: false, ownerGuest: false })
+})
+
+it('ignores another actor’s completed inspection and refreshes this Worker after its own inspection', async () => {
+  const { call, state, hide, inputs } = fixture()
+  state.lost = true
+  await expect(call()).rejects.toThrow()
+  hide()
+  state.lost = false
+  await expect(call()).rejects.toThrow()
+  expect(inputs).toHaveLength(1)
+  expect(await call(inspect)).toMatchObject({ delivery: { status: 'verified' } })
+  expect(inputs.map((i) => i.action)).toEqual(['preview', 'inspect'])
+})
+
+it('rejects a private workflow shared with Review', async () => {
+  const { call, executor, save, network } = fixture()
+  executor.workflow = 'development.yml'
   save()
   await expect(call()).rejects.toThrow(ReviewDenied)
   expect(network).not.toHaveBeenCalled()
@@ -387,4 +457,73 @@ it('does not return another actor’s Worker evidence', async () => {
   const { call, state } = fixture()
   state.wrongEvidence = true
   await expect(call(inspect)).rejects.toThrow()
+})
+
+it('lets a queued inspection acquire its final title and verifies only the completed run', async () => {
+  const { steps, call, inputs } = fixture()
+  steps.push('missing', 'queued', 'waiting')
+  expect(await call(inspect)).toMatchObject({ state: 'observed' })
+  expect(inputs).toHaveLength(1)
+})
+
+it('does not use a previous rollback receipt when another version is now active', async () => {
+  const { call, inputs } = fixture()
+  const rollback = { ...inspect, action: 'rollback', version: old } as const
+  await call(rollback)
+  await call(rollback)
+  expect(inputs.map((item) => item.action)).toEqual(['inspect', 'rollback', 'inspect', 'rollback'])
+})
+
+it('will not route a personal action to a production or Review directory Worker', async () => {
+  const { executor, call, save, network } = fixture()
+  const target = executor.targets.nate
+  const production: NonNullable<DispatchExecutor['production']> = {
+    branch: 'release/public',
+    worker: 'live',
+    hostname: 'live.example.com',
+    workflow: 'prod.yml',
+    actors: [],
+    sources: {},
+    live: true,
+  }
+  for (const collision of [
+    { worker: target.worker },
+    { hostname: target.hostname },
+    { workflow: 'development.yml' },
+  ]) {
+    executor.production = { ...production, ...collision }
+    save()
+    await expect(call()).rejects.toThrow(ReviewDenied)
+  }
+  executor.production = production
+  target.worker = production.worker + '-directory'
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  target.worker = 'review-directory'
+  executor.reviewInspections = { hunt: target.worker }
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  expect(network).not.toHaveBeenCalled()
+})
+
+it('keeps a checked private snapshot when Review advances just after the push', async () => {
+  const { state, push, call } = fixture()
+  push.mockImplementationOnce(async () => {
+    state.tip = published
+    state.review = 'a'.repeat(40)
+  })
+  await expect(call()).resolves.toMatchObject({ revision: published, state: 'submitted' })
+})
+
+it('holds a lost dispatch with unresolved run-name across a later inspection', async () => {
+  const { state, call, inputs } = fixture()
+  state.lost = true
+  await expect(call()).rejects.toThrow()
+  state.lost = false
+  state.queued = true
+  expect(await call(inspect)).toMatchObject({ delivery: { status: 'deploying' } })
+  await expect(call()).rejects.toThrow()
+  state.queued = false
+  expect(await call()).toMatchObject({ duplicate: true, delivery: { status: 'verified' } })
+  expect(inputs.map((item) => item.action)).toEqual(['preview', 'inspect'])
 })

@@ -108,6 +108,11 @@ it.each(['review-preview', 'personal-preview'] as const)(
       ).rejects.toMatchObject({ status: 503 })
       expect(post).toHaveBeenCalledTimes(6)
       expect(post.mock.calls[5][4]).toBe(0)
+      for (const action of ['status', 'history'] as const) {
+        post.mockResolvedValueOnce({ status: 200, body: { state: 'observed' } })
+        await client.send({ op, project: 'seeyousunday', source: 'org/app', action })
+        expect(post.mock.calls.at(-1)?.[4]).toBe(0)
+      }
     }
   },
 )

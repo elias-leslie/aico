@@ -248,6 +248,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         pending: 0,
         records: [],
         lastSyncAt: null,
+        syncState: undefined,
         state: blocked ? 'blocked' : 'off',
         detail: blocked ? unavailable().message : 'Project sharing is off.',
       }
@@ -271,18 +272,22 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     const pending = rows.filter((row) => row.state === 'saved').length
     const lastSyncAt = store.projectCheckpoint(scope)?.at ?? null
     const conflict = records.some((r) => r.heads.length > 1)
-    const saved = { state: 'saved', detail: 'Saved here. Waiting to publish.' }
+    const fault = faults.get(scope)
+    const transport =
+      fault ??
+      (pending
+        ? { state: 'saved', detail: 'Saved here. Waiting to publish.' }
+        : lastSyncAt === null
+          ? { state: 'off', detail: 'Waiting for the first sync.' }
+          : rows.some((row) => row.state === 'applied')
+            ? { state: 'applied', detail: 'Team changes applied.' }
+            : { state: 'published', detail: rows.length ? 'Published.' : 'Up to date.' })
+    // A milestone fork needs resolution in Shared. It does not invalidate
+    // the last successful exchange or unrelated, unambiguous work notes.
     const state =
-      faults.get(scope) ??
-      (conflict
+      conflict && !fault
         ? { state: 'conflict', detail: 'Compare the versions and choose what to keep.' }
-        : pending
-          ? saved
-          : lastSyncAt === null
-            ? { state: 'off', detail: 'Waiting for the first sync.' }
-            : rows.some((row) => row.state === 'applied')
-              ? { state: 'applied', detail: 'Team changes applied.' }
-              : { state: 'published', detail: rows.length ? 'Published.' : 'Up to date.' })
+        : transport
     return {
       enabled: true,
       canEdit: current.canEdit,
@@ -290,6 +295,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       canReview: canReviewChanges(user) && canViewChanges(user),
       ...(activity?.length && { deliveries: activity }),
       ...state,
+      ...(conflict && !fault && { syncState: transport.state }),
       lastSyncAt,
       pending,
       records,
@@ -644,7 +650,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
           prior.branch === command.branch &&
           Array.isArray(files) &&
           command.paths.every((path) => files.includes(path)) &&
-          ['published', 'applied'].includes(snapshot.state) &&
+          ['published', 'applied'].includes(snapshot.syncState ?? snapshot.state) &&
           !snapshot.pending
         )
           return
@@ -694,7 +700,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     // optional metadata, signatures and every other kind on this hub.
     workSnapshot(id: string, user?: RequestUser) {
       const snapshot = status(id, user)
-      const { enabled, state, pending, lastSyncAt } = snapshot
+      const { enabled, pending, lastSyncAt } = snapshot
       const records = snapshot.records.flatMap(({ kind, id, heads }) => {
         if (kind !== 'work') return []
         const active = heads.flatMap(({ author, at, state, data }) => {
@@ -722,7 +728,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       const activity = 'deliveries' in snapshot ? snapshot.deliveries : undefined
       return {
         enabled,
-        state,
+        state: snapshot.syncState ?? snapshot.state,
         pending,
         lastSyncAt,
         canEdit: false,

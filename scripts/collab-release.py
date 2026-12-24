@@ -80,6 +80,10 @@ class Offline(Exception):
     pass
 
 
+class Recovering(Exception):
+    """Tether owns a pending restore. Never trigger another restart."""
+
+
 ERRORS = (Fault, OSError, ValueError, KeyError, AttributeError, IndexError, TypeError,
           OverflowError, tarfile.TarError, subprocess.SubprocessError, EOFError)
 
@@ -472,16 +476,26 @@ def independent_pane(row):
     server = pane["server"]
     scopes = [server["scopeUnit"], owner["scopeUnit"]]
     require(row["status"] == full["status"] == "running" and not full.get("host")
+            and sid == full["id"] == owner["widgetId"] and owner["sessionId"] == full["ownershipId"]
+            and row["lifecycleVersion"] == full["lifecycleVersion"] == owner["lifecycleVersion"] >= 1
             and all(full.get(k) and row.get(k) == full[k] for k in ("generation", "ownershipId", "tool"))
             and all(target.get(k) and row["tmux"].get(k) == target[k] for k in ("serverId", "sessionId", "paneId"))
             and pane["state"] == "present" and pane["session"] == target["sessionId"]
+            and pane["paneCount"] == 1 and pane["pid"] > 0 and owner["paneId"] == target["paneId"]
+            and (full["tool"] == "shell" or info["supervisor"] in ("python", "legacy"))
             and server["kind"] == "managed" and server["runtimeState"] == "reachable"
+            and server["phase"] == "active" and server["pid"] > 0
             and server["id"] == target["serverId"] and owner["launchState"] == "dispatched"
-            and all(unit and unit not in SERVICES for unit in scopes),
+            and re.fullmatch(r"[a-f0-9]{8,64}", server["id"])
+            and scopes[0] in (f"aico-tmux-server-{server['id']}.service", f"aico-tmux-server-{server['id']}.scope")
+            and re.fullmatch(r"tmux-spawn-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.scope", scopes[1], re.IGNORECASE)
+            and all(re.fullmatch(r"[0-9a-f]{32}", value, re.IGNORECASE)
+                    for value in (server["invocationId"], owner["scopeInvocationId"])),
             "Cannot confirm independent ownership of a running session.")
     native = full.get("resumeId")
     return {"owner": full["ownershipId"], "tool": full["tool"], "generation": full["generation"],
-            "pane": [*scopes, target["serverId"], target["sessionId"], target["paneId"], pane.get("pid")],
+            "pane": [*scopes, target["serverId"], target["sessionId"], target["paneId"], pane["pid"],
+                     server["pid"], server["invocationId"], owner["scopeInvocationId"]],
             "conversation": hashlib.sha256(native.encode()).hexdigest() if native else None}
 
 
@@ -493,7 +507,8 @@ def live_panes(allow_tmux):
         return None
     try:
         panes = {row["id"]: independent_pane(row) for row in active}
-        if len(panes) == len(active):
+        conversations = [pane["conversation"] for pane in panes.values() if pane["conversation"]]
+        if len(panes) == len(active) and len(set(conversations)) == len(conversations):
             return panes
     except ERRORS:
         pass
@@ -504,25 +519,41 @@ def busy():
     return live_panes(False) is None
 
 
+def recovering(expected=None):
+    report = tether("reboot", "status")
+    recovery = tether("recovery", "status")
+    return (any(expected is None or row["id"] in expected for row in report["pending"])
+            or any((row["state"] in ("waiting", "recovering") if expected is None
+                    else row["id"] in expected and row["state"] != "recovered")
+                   for row in recovery["sessions"]))
+
+
 def verify_panes(expected):
     if not expected:
         return
     actual = live_panes(True)
-    problem = "Cannot confirm all previous Tether sessions. Check their recovery status."
+    problem = ("Cannot confirm all previous Tether sessions. Check their recovery status. "
+               "If they have ended, rollback can restore the previous installation when idle.")
+    if recovering(expected):
+        raise Recovering
     require(actual is not None, problem)
     for sid, old in expected.items():
         current = actual.get(sid)
         require(current and current["owner"] == old["owner"] and current["tool"] == old["tool"], problem)
         if old["conversation"]:
             require(old["conversation"] == current["conversation"], problem)
-        if current["pane"] == old["pane"] and current["generation"] == old["generation"]:
+        # Earlier updaters recorded only the first six fields.
+        identity = current["pane"][:6] if len(old["pane"]) == 6 else current["pane"]
+        if identity == old["pane"] and current["generation"] == old["generation"]:
             continue
         # Tether alone resumes a missing pane. An unrelated new process, a
         # plain shell, an old restore report or a fresh conversation won't do.
         report = tether("reboot", "status")
         require(old["conversation"] and report.get("boot_id")
                 and report["boot_id"] == report.get("restore_boot_id")
-                and report.get("restore_started_at") != old.get("previousRestore")
+                and (report.get("restore_started_at") or 0) > (old.get("previousRestore") or 0)
+                and (report.get("restore_finished_at") or 0) >= report["restore_started_at"]
+                and report.get("failed") == [] and report.get("pending") == []
                 and any(r.get("id") == sid and r.get("resumed") is True for r in report.get("restored", [])),
                 problem)
 
@@ -537,6 +568,10 @@ def port():
 def restart():
     systemctl("daemon-reload")
     systemctl("restart", *SERVICES)
+    verify_health()
+
+
+def verify_health():
     health = json.loads(run(
         "curl", "--noproxy", "*", "--retry-connrefused", "--retry", "30", "--retry-delay", "1",
         "-fsS", f"http://127.0.0.1:{port()}/health", error="Web health check failed.",
@@ -671,11 +706,39 @@ def restore(active, interrupted):
     transition(interrupted.get("current"), active.get("current"), undo="held" not in interrupted)
 
 
-def activate(previous, updated, panes=None):
+def activation_record(root, release, previous):
+    sequence, commit = release["sequence"], release["commit"]
+    candidate = f"{sequence}-{commit[:12]}"
+    return {
+        "current": {"id": candidate, "folder": root.name, "commit": commit, "sequence": sequence},
+        "previous": previous,
+        "sequence": sequence,
+        "sha256": release["sha256"],
+        "id": candidate,
+    }
+
+
+def commit_activation(updated, pending, queued=False):
+    write(STATE / "active.json", updated)
+    sync_dir(STATE)
+    if "held" not in updated and CONFIG.is_file():
+        try:
+            ensure_timer_unit(reload_daemon=True)
+        except ERRORS:
+            pass
+    if queued or "held" in updated:
+        clear_queued_install()
+    pending.unlink()
+    sync_dir(STATE)
+
+
+def activate(previous, updated, panes=None, queued_digest=None):
     # Keep the accepted state as the recovery point until health and team
     # activation both pass. On a power loss recover it at the next run.
     pending = STATE / "pending.json"
     receipt = dict(updated)
+    if queued_digest:
+        receipt["queuedDigest"] = queued_digest
     if panes:
         prior = tether("reboot", "status").get("restore_started_at")
         receipt["panes"] = {sid: dict(pane, previousRestore=prior) for sid, pane in panes.items()}
@@ -683,23 +746,25 @@ def activate(previous, updated, panes=None):
     sync_dir(STATE)
     try:
         transition(previous.get("current"), updated["current"], undo="held" in updated)
-        verify_panes(receipt.get("panes"))
-        write(STATE / "active.json", updated)
-        if "held" not in updated and CONFIG.is_file():
-            try:
-                ensure_timer_unit(reload_daemon=True)
-            except ERRORS:
-                pass
     except ERRORS as exc:
+        # Another restart while a workload is running or being recovered
+        # could interrupt it twice. Keep the prior installation as the
+        # recovery point and leave this transaction pending instead.
         try:
+            require(not panes and not busy() and not recovering(), "Tether is still in use.")
             restore(previous, updated)
-            verify_panes(receipt.get("panes"))
         except ERRORS:
-            raise Fault("Update failed. Could not verify the previous version or its sessions. Check Tether recovery and the user units.") from None
+            raise Fault("Update failed. Check Tether recovery and the user units before restoring.") from None
         pending.unlink()
         reason = str(exc) if isinstance(exc, Fault) else "Activation failed."
         raise Fault(f"{reason} Restored the previous installation.") from None
-    pending.unlink()
+    if panes:
+        # Health can come up before Tether has finished recovery. From here
+        # another invocation only verifies the switch, never repeats it.
+        write(pending, dict(receipt, checkingPanes=True))
+        sync_dir(STATE)
+        verify_panes(receipt["panes"])
+    commit_activation(updated, pending, queued=bool(queued_digest))
 
 
 def install_schedule(config):
@@ -759,6 +824,16 @@ def clear_queued_install():
     sync_dir(STATE)
 
 
+def clear_interrupted_queue(recorded, selected):
+    # A partially written or unrelated selection must not prevent recovery.
+    try:
+        queued = queued_install()
+    except ERRORS:
+        return
+    if queued and queued["id"] == recorded.get("id") and (not selected or queued["digest"] == selected):
+        clear_queued_install()
+
+
 def verified_asset(asset, release):
     require(asset.is_file() and not asset.is_symlink() and asset.stat().st_size == release["size"]
             and digest(asset) == release["sha256"], "Downloaded release failed its size or SHA-256 check.")
@@ -770,12 +845,11 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
     if action == "rollback":
         enforce_pin_unlocked("rollback")
         require(current and "previous" in active, "There is no earlier release to restore.")
-        if busy():
+        if busy() or recovering():
             return "Deferred", {"available": installed}, "Close live Tether sessions before rollback."
         previous = active.get("previous")
         updated = dict(active, current=previous, held=installed)
         del updated["previous"]
-        clear_queued_install()
         activate(active, updated)
         return ("Ready to update", {"available": installed, "availableCommit": current.get("commit")},
                 "Previous version restored. Waiting for a newer release.")
@@ -863,7 +937,7 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
     # units. A queued idle install always keeps its original promise.
     live_update = action == "update" and not resume
     panes = live_panes(live_update)
-    if panes is None:
+    if panes is None or recovering():
         return "Deferred", available, ("Aico could not confirm every terminal can reconnect safely."
                                        if live_update else "Waiting for live Tether sessions to finish.")
     if interrupted is None:
@@ -879,38 +953,28 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
             build(root, release, guest=True)
             write(root / MANIFEST, envelope)
         except ERRORS:
-            if resume:
-                clear_queued_install()
             shutil.rmtree(root)
             raise
     try:
-        if live_panes(live_update) != panes:
-            return "Deferred", available, "A session started during the build. Update deferred."
+        latest = live_panes(live_update)
+        # A newly started agent may acquire its first native conversation ID
+        # while building, without changing its pane or identity.
+        if (latest is None or latest.keys() != panes.keys() or recovering()
+                or any(dict(old, conversation=old["conversation"] or latest[sid]["conversation"])
+                       != latest[sid] for sid, old in panes.items())):
+            return "Deferred", available, "A session changed during the build. Update deferred."
         # Re-check pin right before activation under the lock.
         if enforce_pin_unlocked("update") is not None:
             return "Pinned", available, "Updates were pinned during the build. Activation skipped."
-        updated = {
-            "current": {
-                "id": candidate,
-                "folder": root.name,
-                "commit": commit,
-                "sequence": sequence,
-            },
-            "previous": current,
-            "sequence": sequence,
-            "sha256": sha,
-            "id": candidate,
-        }
+        updated = activation_record(root, release, current)
         require(interrupted is None or interrupted == updated,
                 "The interrupted activation receipt does not match this update.")
         try:
-            activate(active, updated, panes)
+            activate(active, updated, latest, payload_digest if resume else None)
         except ERRORS:
             if resume and not (STATE / "pending.json").exists():
                 clear_queued_install()
             raise
-        if resume:
-            clear_queued_install()
     finally:
         if interrupted is None and root != CURRENT.resolve() and not (STATE / "pending.json").exists():
             shutil.rmtree(root)
@@ -1113,6 +1177,12 @@ def execute(args):
         return status()
     STATE.mkdir(parents=True, exist_ok=True)
     BASE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return execute_locked(args)
+
+
+def execute_locked(args):
     op_path = resolve_op_file(getattr(args, "op_file", None))
     op_record = None
     if op_path is not None:
@@ -1137,132 +1207,172 @@ def execute(args):
 
     result = None
     try:
-        with (STATE / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            active = read(STATE / "active.json")
-            checked_source = None
-            try:
-                if args.action == "disable":
-                    if enabled():
-                        systemctl("disable", "--now", *TRIGGERS)
-                        atomic(STATE / "disabled", b"")
-                        clear_queued_install()
-                        save_status(status())
-                    result = status()
-                    return result
-                if args.action == "mode":
-                    try:
-                        result = apply_mode(args.value, args.reason, active)
-                    except Fault as exc:
-                        result = {"state": "Fault", "detail": str(exc)}
-                    return result
-                if args.action == "rollback":
-                    pin = read_pin_state()
-                    if pin["pinned"] and not pin["corrupt"]:
-                        result = {
-                            "state": "Fault",
-                            "detail": "Updates are pinned. Unpin with 'mode manual' or 'mode auto' before rolling back.",
-                        }
-                        return result
-                effective_action = args.action
-                selected_digest = getattr(args, "digest", None)
-                if args.action == "cancel-install":
-                    require(QUEUED_INSTALL.is_file(), "There is no queued install to cancel.")
-                    if selected_digest:
-                        queued = queued_install() or {}
-                        require(queued.get("digest") == selected_digest,
-                                "The queued install changed. Refresh its status before canceling.")
+        active = read(STATE / "active.json")
+        checked_source = None
+        try:
+            if args.action == "disable":
+                if enabled():
+                    systemctl("disable", "--now", *TRIGGERS)
+                    atomic(STATE / "disabled", b"")
                     clear_queued_install()
-                    result = status()
-                    if result["state"] == "Deferred" and result["availableDigest"]:
-                        result["state"] = "Ready to update"
-                        result["detail"] = "Verified a newer signed manifest."
-                    save_status(result)
-                    result = dict(result, canceled=True, detail="Scheduled install canceled.")
+                    save_status(status())
+                result = status()
+                return result
+            if args.action == "mode":
+                try:
+                    result = apply_mode(args.value, args.reason, active)
+                except Fault as exc:
+                    result = {"state": "Fault", "detail": str(exc)}
+                return result
+            if args.action == "rollback":
+                pin = read_pin_state()
+                if pin["pinned"] and not pin["corrupt"]:
+                    result = {
+                        "state": "Fault",
+                        "detail": "Updates are pinned. Unpin with 'mode manual' or 'mode auto' before rolling back.",
+                    }
                     return result
-                if args.action == "install-when-idle":
-                    selected_digest = selected_digest or status()["availableDigest"]
-                    require(selected_digest, "Run check to select a signed release first.")
-                if args.action == "enable":
-                    enable_mode = getattr(args, "mode", "manual") or "manual"
-                    require(enable_mode in ("manual", "auto"), "Enable mode must be manual or auto.")
-                    pinned = enforce_pin_unlocked("enable")
-                    install_schedule(read(args.config))
-                    clear_queued_install()
-                    (STATE / "disabled").unlink(missing_ok=True)
-                    # Enrollment can change the channel. Only an explicit mode change can unpin.
-                    if pinned is None:
-                        write(MODE_FILE, {
-                            "mode": enable_mode,
-                            "pinnedVersion": None,
-                            "pinReason": None,
-                            "updatedAt": utc_now(),
-                        })
-                    effective_action = "update" if pinned is None and enable_mode == "auto" else "check"
-                elif args.action == "timer":
-                    if not enabled():
-                        result = status()
-                        return result
-                    pin = read_pin_state()
-                    if pin["corrupt"]:
-                        raise Fault("Release pin or mode state is unreadable or malformed.")
-                    if pin["pinned"] or pin["mode"] in ("pinned", "disabled"):
-                        result = status()
-                        return result
-                    if queued_install():
-                        effective_action = "install-queued"
-                    else:
-                        effective_action = "check" if pin["mode"] == "manual" else "update"
-
+            effective_action = args.action
+            selected_digest = getattr(args, "digest", None)
+            if args.action == "cancel-install":
+                require(QUEUED_INSTALL.is_file(), "There is no queued install to cancel.")
+                if selected_digest:
+                    queued = queued_install() or {}
+                    require(queued.get("digest") == selected_digest,
+                            "The queued install changed. Refresh its status before canceling.")
+                clear_queued_install()
+                result = status()
+                if result["state"] == "Deferred" and result["availableDigest"]:
+                    result["state"] = "Ready to update"
+                    result["detail"] = "Verified a newer signed manifest."
+                save_status(result)
+                result = dict(result, canceled=True, detail="Scheduled install canceled.")
+                return result
+            if args.action == "install-when-idle":
+                selected_digest = selected_digest or status()["availableDigest"]
+                require(selected_digest, "Run check to select a signed release first.")
+            if args.action == "enable":
+                enable_mode = getattr(args, "mode", "manual") or "manual"
+                require(enable_mode in ("manual", "auto"), "Enable mode must be manual or auto.")
+                pinned = enforce_pin_unlocked("enable")
+                install_schedule(read(args.config))
+                clear_queued_install()
+                (STATE / "disabled").unlink(missing_ok=True)
+                # Enrollment can change the channel. Only an explicit mode change can unpin.
+                if pinned is None:
+                    write(MODE_FILE, {
+                        "mode": enable_mode,
+                        "pinnedVersion": None,
+                        "pinReason": None,
+                        "updatedAt": utc_now(),
+                    })
+                effective_action = "update" if pinned is None and enable_mode == "auto" else "check"
+            elif args.action == "timer":
                 if not enabled():
                     result = status()
                     return result
-                port()
-                pending = STATE / "pending.json"
-                interrupted = None
-                if pending.exists():
-                    recorded = read(pending)
-                    previous_panes = recorded.pop("panes", None)
-                    if recorded == active:
-                        verify_panes(previous_panes)
-                        pending.unlink()
-                    elif (args.action == "update" and selected_digest and (active.get("current") or previous_panes)
-                          and "held" not in recorded and not queued_install()
-                          and CURRENT.resolve().name == recorded["current"].get("folder")):
-                        verify_panes(previous_panes)
-                        interrupted = recorded
-                    else:
-                        require(effective_action != "check" or args.action == "timer",
-                                "Interrupted activation. Run the updater to recover.")
-                        # An interrupted switch may have left Tether down. If it
-                        # came back up, respect sessions started in the meantime.
-                        service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
-                        if service not in (b"inactive", b"failed"):
-                            require(not busy(), "Recovery deferred until live Tether sessions finish.")
-                        restore(active, recorded)
-                        verify_panes(previous_panes)
-                        pending.unlink()
-                        raise Fault("Recovered the previous installation after an interrupted update.")
-                checked_source = source_info()
-                with tempfile.TemporaryDirectory(dir=STATE) as work:
-                    state, available, detail = follow(effective_action, active, Path(work), selected_digest, interrupted)
-            except Offline:
-                state, available, detail = (
-                    "Offline", {}, "Release source offline. Keeping the local installation."
-                )
-            except ERRORS as exc:
-                state, available = "Fault", {}
-                detail = str(exc) if isinstance(exc, Fault) else "Invalid release data or missing guest tools."
-            result = dict(
-                status(),
-                state=state,
-                detail=detail,
-                checkedAt=utc_now(),
+                pin = read_pin_state()
+                if pin["corrupt"]:
+                    raise Fault("Release pin or mode state is unreadable or malformed.")
+                if pin["pinned"] or pin["mode"] in ("pinned", "disabled"):
+                    result = status()
+                    return result
+                if QUEUED_INSTALL.exists():
+                    effective_action = "install-queued"
+                else:
+                    effective_action = "check" if pin["mode"] == "manual" else "update"
+
+            if not enabled():
+                result = status()
+                return result
+            port()
+            pending = STATE / "pending.json"
+            interrupted = None
+            if pending.exists():
+                recorded = read(pending)
+                previous_panes = recorded.pop("panes", None)
+                checking_panes = recorded.pop("checkingPanes", False)
+                queued_digest = recorded.pop("queuedDigest", None)
+                if recorded == active:
+                    # active.json is committed only after verification. A
+                    # session ending later cannot invalidate that commit.
+                    pending.unlink()
+                    if "held" in recorded or queued_digest:
+                        clear_queued_install()
+                        if effective_action == "install-queued":
+                            effective_action = "check"
+                elif checking_panes and args.action != "rollback":
+                    # Re-verify the switched release locally. The channel may
+                    # have moved on since this exact activation was selected.
+                    root = CURRENT.resolve(strict=True)
+                    require(previous_panes and CURRENT.is_symlink() and root.parent == BASE / "releases",
+                            "Cannot confirm the interrupted installation.")
+                    envelope = read(root / MANIFEST)
+                    with tempfile.TemporaryDirectory(dir=STATE) as work:
+                        release = verify(envelope, validate(read(CONFIG))["keys"], Path(work))
+                    require(release["sequence"] > active.get("sequence", 0)
+                            and recorded == activation_record(root, release, active.get("current"))
+                            and root.name.startswith(recorded["id"] + "-")
+                            and (not selected_digest or selected_digest == hashlib.sha256(envelope["payload"].encode()).hexdigest()),
+                            "The interrupted installation does not match the selected signed release.")
+                    verify_health()
+                    verify_panes(previous_panes)
+                    commit_activation(recorded, pending)
+                    result = dict(status(), state="Current", available=recorded["id"],
+                                  availableCommit=recorded["current"]["commit"], availableDigest=None,
+                                  checkedAt=utc_now(), detail="Verified the installed release and Tether sessions.")
+                    save_status(result)
+                    return result
+                elif (args.action == "update" and selected_digest and (active.get("current") or previous_panes)
+                      and "held" not in recorded and not QUEUED_INSTALL.exists()
+                      and CURRENT.resolve().name == recorded["current"].get("folder")):
+                    verify_panes(previous_panes)
+                    interrupted = recorded
+                else:
+                    require(effective_action != "check" or args.action == "timer",
+                            "Interrupted activation. Run the updater to recover.")
+                    # An interrupted switch may have left Tether down. If it
+                    # came back up, respect sessions started in the meantime.
+                    # A first switch may stop between backing up the
+                    # bootstrap CLI and installing its replacement.
+                    for name in LINKS:
+                        path, old = HOME / name, BASE / "original" / name
+                        if not path.exists() and not path.is_symlink() and (old.exists() or old.is_symlink()):
+                            old.rename(path)
+                    service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
+                    if previous_panes or service not in (b"inactive", b"failed"):
+                        require(not busy() and not recovering(), "Recovery deferred until live Tether sessions finish.")
+                    restore(active, recorded)
+                    # Recovery required an idle machine. Requiring old panes
+                    # to still exist here would make rollback impossible.
+                    if "held" not in recorded:
+                        clear_interrupted_queue(recorded, queued_digest)
+                    pending.unlink()
+                    raise Fault("Recovered the previous installation after an interrupted update.")
+            checked_source = source_info()
+            with tempfile.TemporaryDirectory(dir=STATE) as work:
+                state, available, detail = follow(effective_action, active, Path(work), selected_digest, interrupted)
+        except Recovering:
+            state, available, detail = (
+                "Deferred", {}, "Waiting for Tether to finish recovering sessions. The installation will be verified without restarting."
             )
-            result.update({"available": None, "availableCommit": None, "availableDigest": None})
-            result.update(available)
-            save_status(result, checked_source)
-            return result
+        except Offline:
+            state, available, detail = (
+                "Offline", {}, "Release source offline. Keeping the local installation."
+            )
+        except ERRORS as exc:
+            state, available = "Fault", {}
+            detail = str(exc) if isinstance(exc, Fault) else "Invalid release data or missing guest tools."
+        result = dict(
+            status(),
+            state=state,
+            detail=detail,
+            checkedAt=utc_now(),
+        )
+        result.update({"available": None, "availableCommit": None, "availableDigest": None})
+        result.update(available)
+        save_status(result, checked_source)
+        return result
     finally:
         if op_path is not None and op_record is not None:
             res_state = result.get("state") if isinstance(result, dict) else "Fault"
@@ -1287,13 +1397,19 @@ def cli_action(args, cgroup):
         return pack(args)
     # Fleet exec is a child of Tether. An activation would kill its own
     # updater on restart. A transient user service survives the disconnect.
-    if args.action in ("update", "rollback", "install-when-idle"):
+    if (args.action in ("update", "rollback", "install-when-idle")
+            or (args.action == "enable" and args.mode == "auto")):
         groups = cgroup.read_text().splitlines()
         if any(unit in line.split("/") for line in groups for unit in SERVICES):
             command = ["/usr/bin/python3", Path(__file__).resolve(), args.action]
-            if args.op_file:
+            if args.action == "enable":
+                command.extend(["--mode", args.mode, "--config", args.config.resolve(strict=True)])
+            if getattr(args, "op_file", None):
                 command.extend(["--op-file", resolve_op_file(args.op_file)])
             selected = getattr(args, "digest", None)
+            if args.action == "install-when-idle" and selected is None:
+                selected = status()["availableDigest"]
+                require(selected, "Run check to select a signed release first.")
             if selected is not None:
                 require(re.fullmatch("[0-9a-f]{64}", selected), "Choose a verified signed release.")
                 command.extend(["--digest", selected])

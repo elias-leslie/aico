@@ -108,6 +108,7 @@ function fixture(alphaMachine = 'alpha') {
       authorizeReviewBackup?: Parameters<typeof registerProjectTeam>[1]['authorizeReviewBackup']
       dedicatedReviewActor?: Parameters<typeof registerProjectTeam>[1]['dedicatedReviewActor']
       ownerReviewWork?: typeof ownerReviewWork
+      secondProject?: boolean
       agentCaller?: typeof teamAgentCaller
       project?: {
         id: string
@@ -130,7 +131,12 @@ function fixture(alphaMachine = 'alpha') {
       writeFileSync(
         path,
         JSON.stringify({
-          projects: { [options.project?.id ?? 'app']: { ...baseConfig, ...override } },
+          projects: {
+            [options.project?.id ?? 'app']: { ...baseConfig, ...override },
+            ...(options.secondProject && {
+              other: { ...baseConfig, repoId: 2345, repoUrl: join(root, 'other.git') },
+            }),
+          },
         }),
         {
           mode: 0o600,
@@ -143,12 +149,17 @@ function fixture(alphaMachine = 'alpha') {
     opened.add(store)
     const router = new Router()
     const project = options.project ?? { id: 'app', name: 'App', archived: false, retired_at: null }
+    const projects = options.secondProject ? [project, { ...project, id: 'other' }] : [project]
+    const registry = {
+      get: (id: string) => projects.find((p) => p.id === id) ?? null,
+      list: () => projects,
+    }
     let clock = identity === 'alpha' ? 200000 : 210000
     const records = registerProjectRecords(router, {
       dataDir,
       hostName,
       store,
-      registry: { get: (id) => (id === project.id ? project : null) },
+      registry,
       users: () => users,
       configPath: path,
       allowLocalRepo: true,
@@ -186,7 +197,7 @@ function fixture(alphaMachine = 'alpha') {
       maxBytes: 4096,
       records,
       users: () => users,
-      registry: { get: (id) => (id === project.id ? project : null), list: () => [project] },
+      registry,
       now: () => clock,
       publicHost: 'example.test',
       notifier: { receive },
@@ -2136,7 +2147,7 @@ it('keeps attachment carriers out of replies and atomically rolls back a failed 
   })
 })
 
-async function teamAgentHub(ownerAccess?: typeof ownerReviewWork) {
+async function teamAgentHub(ownerAccess?: typeof ownerReviewWork, secondProject = false) {
   const member = {
     ...editor,
     email: editor.email!,
@@ -2201,13 +2212,17 @@ async function teamAgentHub(ownerAccess?: typeof ownerReviewWork) {
     getSession: async (id) => sessions.find((s) => s.id === id)!,
     request: transport as unknown as TeamAgentTether['request'],
   }
-  const alpha = await fixture('workstation').hub('alpha', {
-    users: directory,
-    ownerReviewWork: ownerAccess,
-    ...(ownerAccess && { project: { id: 'app', name: 'App', root_path: '/project' } }),
-    agentTether,
-    agentCaller: async () => true,
-  })
+  const { hub } = fixture('workstation')
+  const open = () =>
+    hub('alpha', {
+      users: directory,
+      ownerReviewWork: ownerAccess,
+      secondProject,
+      ...(ownerAccess && { project: { id: 'app', name: 'App', root_path: '/project' } }),
+      agentTether,
+      agentCaller: async () => true,
+    })
+  const alpha = await open()
   for (const s of sessions) {
     const author = s.host ? member : owner
     alpha.store.setSessionOwner(s.id, author.email!, author.name)
@@ -2230,6 +2245,9 @@ async function teamAgentHub(ownerAccess?: typeof ownerReviewWork) {
   })
   return {
     alpha,
+    hub,
+    open,
+    agentTether,
     member,
     peer,
     transport,
@@ -2613,6 +2631,16 @@ it('checks shell membership and process proof before remote reads and rejects ad
     '/team/requests?project=app&session=' + session.id,
   )
   expect(send).toHaveBeenCalledWith({ op: 'requests', project: 'app' })
+  const prepare = {
+    op: 'review-preview',
+    project: 'app',
+    source: 'org/app',
+    action: 'prepare',
+    revision: 'a'.repeat(40),
+    session: session.id,
+  }
+  const review = '/projects/app/delivery/review'
+  await alpha.request(prepare, localOwner, 200, review, 'POST')
   await alpha.request(
     undefined,
     localOwner,
@@ -2627,11 +2655,12 @@ it('checks shell membership and process proof before remote reads and rejects ad
     'POST',
   )
   agentCaller.mockResolvedValue(false)
+  await alpha.request(prepare, localOwner, 403, review, 'POST')
   await alpha.request(undefined, localOwner, 403, base + 'threads' + query)
   agentCaller.mockResolvedValue(true)
   session.projectId = 'other'
   await alpha.request(undefined, localOwner, 403, base + 'work' + query)
-  expect(send).toHaveBeenCalledTimes(4)
+  expect(send).toHaveBeenCalledTimes(5)
 })
 
 it('uses the dedicated work snapshot for hosted tools, requiring proof for an agent', async () => {
@@ -3447,6 +3476,62 @@ it('keeps session claims independent, checks overlaps across branches, and relea
   expect((await alpha.read()).messages).toHaveLength(0)
 })
 
+it('releases each batch of the same commit but never removes a reclaimed path on a retry', async () => {
+  const { alpha, other, endpoint } = await teamAgentHub()
+  const work = (body: object) =>
+    alpha.request({ session: other.id, ...body }, localOwner, 200, endpoint + '/work/agent', 'POST')
+  const paths = Array.from({ length: 501 }, (_, index) => 'src/' + index)
+  const claim = { action: 'claim', branch: 'task', paths }
+  const revision = 'c'.repeat(40)
+  await work(claim)
+  const first = { action: 'commit', paths: paths.slice(0, 500), revision }
+  expect(await work(first)).toMatchObject({
+    confirmed: true,
+    records: [{ heads: [{ data: { status: 'active', files: ['src/500'] } }] }],
+  })
+  expect(await work({ ...first, paths: paths.slice(500) })).toMatchObject({
+    confirmed: true,
+    records: [{ heads: [{ data: { status: 'done', files: [], commit: revision } }] }],
+  })
+  await work({ ...claim, paths: [paths[0]] })
+  expect(await work(first)).toMatchObject({
+    confirmed: false,
+    records: [{ heads: [{ data: { status: 'active', files: [paths[0]] } }] }],
+  })
+})
+
+it('keeps a milestone conflict visible without blocking unrelated work', async () => {
+  const { alpha, hub, endpoint, other } = await teamAgentHub()
+  const beta = await hub('beta')
+  const id = randomUUID()
+  const save = (title: string) => ({
+    action: 'save',
+    kind: 'milestone',
+    id,
+    data: { title, target: null, confirmed: false, done: false },
+  })
+  const route = '/projects/app/records'
+  await alpha.request(save('First'), localOwner, 200, route, 'POST')
+  await beta.request(save('Second'), localOwner, 200, route, 'POST')
+  await beta.syncRecords()
+  expect(await alpha.syncRecords()).toMatchObject({
+    state: 'conflict',
+    syncState: 'applied',
+    pending: 0,
+  })
+  const input = { session: other.id, action: 'claim', branch: 'task', paths: ['app'] }
+  expect(
+    await alpha.request(input, localOwner, 200, endpoint + '/work/agent', 'POST'),
+  ).toMatchObject({
+    confirmed: true,
+    state: 'applied',
+    pending: 0,
+  })
+  expect(await alpha.request(undefined, localOwner, 200, route)).toMatchObject({
+    state: 'conflict',
+  })
+})
+
 it('includes only shared executor evidence for a project member with change visibility', async () => {
   const delivery = {
     target: 'review',
@@ -3505,6 +3590,66 @@ it('closes only the ended session’s work and publishes rapid additions without
   expect((await active()).records).toMatchObject([{ id: second.id }])
   alpha.team.end(coordinator.id)
   expect((await active()).records).toEqual([])
+})
+
+it('tracks all active projects for one session and closes them together only on the right host', async () => {
+  const { alpha, other } = await teamAgentHub(undefined, true)
+  const paths = ['/projects/app/team/work', '/projects/other/team/work']
+  for (const [index, path] of paths.entries()) {
+    other.projectId = index ? 'other' : 'app'
+    const result = await alpha.request(
+      {
+        session: other.id,
+        action: 'claim',
+        hook: true,
+        branch: 'task',
+        paths: ['web/preview/app/index.ts'],
+      },
+      localOwner,
+      200,
+      path + '/agent',
+      'POST',
+    )
+    expect(result.records).toHaveLength(1)
+  }
+  alpha.team.end(other.id, 'collab-other')
+  for (const path of paths)
+    expect((await alpha.request(undefined, localOwner, 200, path)).records).toHaveLength(1)
+  alpha.team.end(other.id)
+  for (const path of paths)
+    expect((await alpha.request(undefined, localOwner, 200, path)).records).toEqual([])
+})
+
+it('retains a recovered session, releases a verified replacement, and reconciles local ends after restart', async () => {
+  const { alpha, other, endpoint, open, agentTether } = await teamAgentHub()
+  const claim = { session: other.id, action: 'claim', branch: 'task', paths: ['app'] }
+  const send = () => alpha.request(claim, localOwner, 200, endpoint + '/work/agent', 'POST')
+  const first = await send()
+  other.generation = 'restored'
+  other.continuityPending = true
+  await alpha.team.reconcileWork()
+  other.continuityPending = false
+  other.continuityGeneration = 'g'
+  await alpha.team.reconcileWork()
+  expect(await send()).toMatchObject({ confirmed: true, id: first.id })
+  delete other.continuityGeneration
+  other.generation = 'new'
+  const second = await send()
+  expect(second.confirmed).toBe(true)
+  expect(second.id).not.toEqual(first.id)
+  expect(second.records).toHaveLength(1)
+  expect(JSON.stringify(second)).not.toContain(other.id)
+  alpha.stop()
+  const restored = await open()
+  const active = async () =>
+    (await restored.request(undefined, localOwner, 200, endpoint + '/work')).records
+  agentTether.listSessions = async () => []
+  agentTether.getSession = vi.fn().mockRejectedValue(new TetherUnavailable('Offline'))
+  await restored.team.reconcileWork(true)
+  expect(await active()).toMatchObject([{ id: second.id }])
+  agentTether.getSession = vi.fn().mockRejectedValue(new TetherError(410, 'ended', {}))
+  await restored.team.reconcileWork()
+  expect(await active()).toEqual([])
 })
 
 it('preserves concurrent saves and confirms a locally saved release only after reconnect', async () => {
@@ -3612,6 +3757,12 @@ it('shows only hub delivery evidence on an independent signer and keeps its own 
   send.mockClear()
   await guest.request(undefined, localOwner, 200, path + '/check', 'POST')
   expect(send).not.toHaveBeenCalled()
+  guest.configure({ devices: {} })
+  expect(await guest.request(undefined, localOwner, 200, '/projects/app/records')).toMatchObject({
+    state: 'blocked',
+    enabled: false,
+  })
+  expect(send).not.toHaveBeenCalled()
 })
 
 it('announces Review hook edits immediately, shares only projected paths and confirms after publication', async () => {
@@ -3652,6 +3803,40 @@ it('announces Review hook edits immediately, shares only projected paths and con
     confirmed: true,
     records: [{ heads: [{ data: { status: 'done', files: [] } }] }],
   })
+})
+
+it('does not treat hidden filenames as overlapping and clears the marker only on a clean commit', async () => {
+  const { alpha, other, coordinator, endpoint } = await teamAgentHub()
+  const work = (session: string, body: object) =>
+    alpha.request(
+      { session, branch: 'preview/review', ...body },
+      localOwner,
+      200,
+      endpoint + '/work/agent',
+      'POST',
+    )
+  const paths = ['ops/private-a']
+  const first = await work(other.id, { action: 'claim', paths })
+  const second = await work(coordinator.id, { action: 'claim', paths: ['ops/private-b'] })
+  expect(second.confirmed).toBe(true)
+  expect(second.records).toHaveLength(2)
+  expect(JSON.stringify(second)).not.toContain('ops/private')
+  const last = await work(other.id, {
+    action: 'commit',
+    revision: 'a'.repeat(40),
+    paths,
+    clean: true,
+  })
+  expect(last.confirmed).toBe(true)
+  expect(last.records).toContainEqual(
+    expect.objectContaining({
+      id: first.id,
+      heads: [
+        expect.objectContaining({ data: expect.objectContaining({ status: 'done', files: [] }) }),
+      ],
+    }),
+  )
+  expect(JSON.stringify(last)).not.toContain('ops/private')
 })
 
 it('limits owner guest work to a proven live owner on the exact installed Review route', async () => {

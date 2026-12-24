@@ -43,7 +43,10 @@ const valid = (value: unknown, pattern: RegExp) => typeof value === 'string' && 
 const actions = ['preview', 'rollback', 'directory-preview', 'directory-data', 'directory-schema']
 
 function path(project: string, data = aicoDataDir(), target = 'review') {
-  if (![project, target].every((name) => /^[a-z][a-z0-9-]*$/.test(name)))
+  if (
+    ['mine', 'production'].includes(target) ||
+    ![project, target].every((name) => /^[a-z][a-z0-9-]*$/.test(name))
+  )
     throw new DeploymentError('Invalid Review project.')
   return join(data, 'delivery', project, target + '.json')
 }
@@ -92,12 +95,29 @@ export function deliverySummary(entry: ReviewReceipt): TeamDelivery {
   }
 }
 
+// A rejected edit did not touch the Worker. Once a newer run may have
+// changed traffic, an older proof cannot establish what is currently live.
+export function lastSubmission(entries: ReviewReceipt[], component?: ReviewComponent) {
+  return entries.find(
+    (e) =>
+      e.component === component &&
+      e.status !== 'pending' &&
+      (e.run || (e.status !== 'failed' && e.status !== 'conflict')),
+  )
+}
+
 // No calls to Git, GitHub, Fleet, or the credentials store on Team reads.
 export function teamDelivery(project: string, root: string): TeamDelivery[] {
   try {
     const data = read(path(project))
     if (data?.root === root)
-      return data.entries.filter((e) => e.inputs.project === project).map(deliverySummary)
+      return data.entries
+        .filter(
+          (e) =>
+            e.inputs.project === project &&
+            (e.status !== 'verified' || lastSubmission(data.entries, e.component) === e),
+        )
+        .map(deliverySummary)
   } catch {
     return []
   }
@@ -138,11 +158,16 @@ export function lockedReview<T>(
     return use({
       entries,
       save(entry) {
-        // Keep the latest attempt and the last verified version per component.
+        // Keep evidence across a pre-dispatch rejection, never resurrect
+        // a superseded proof when a subsequent attempt fails its checks.
+        const prior = lastSubmission(entries, entry.component)
         const keep = entries.filter(
           (e) =>
             e.component !== entry.component ||
-            (e.status === 'verified' && entry.status !== 'verified'),
+            (e === prior &&
+              e.status === 'verified' &&
+              !entry.run &&
+              ['pending', 'deploying', 'failed', 'conflict'].includes(entry.status)),
         )
         const next = [{ ...entry, at: Date.now() }, ...keep]
         writeFileDurable(
@@ -195,15 +220,21 @@ export function matchingInputs(
     .join(' ')
     .trim()
   return (
+    matchingExecutor(executor, run) &&
+    typeof run.display_title === 'string' &&
+    run.display_title.trim() === title
+  )
+}
+
+export function matchingExecutor(executor: DispatchExecutor, run: Record<string, unknown>) {
+  return (
     Number.isSafeInteger(run.id) &&
     Number(run.id) > 0 &&
     run.head_branch === executor.ref &&
     run.event === 'workflow_dispatch' &&
     run.path === '.github/workflows/' + executor.workflow &&
     run.run_attempt === 1 &&
-    (run.actor as { login?: unknown })?.login === executor.login &&
-    typeof run.display_title === 'string' &&
-    run.display_title.trim() === title
+    (run.actor as { login?: unknown })?.login === executor.login
   )
 }
 

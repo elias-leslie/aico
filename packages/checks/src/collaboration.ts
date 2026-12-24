@@ -349,17 +349,23 @@ export async function collaborationCli(
       const session = teamSession(env)
       if (checkout && session) {
         // Local edit advice only. Publication always checks the actual remote again.
-        const head = git(checkout, ['rev-parse', 'HEAD']).trim()
+        let head: string | undefined
+        try {
+          head = git(checkout, ['rev-parse', '--verify', 'HEAD']).trim()
+        } catch {
+          // An unborn checkout still has a useful, unconfirmed prepare result.
+        }
         const state =
           result.state === 'updated' || !('revision' in result) || result.revision === head
             ? result.state
             : 'changed'
-        receiptStore(checkout).put('review-prepared-' + session, {
-          project: selected.id,
-          checkout: realpathSync(checkout),
-          head,
-          state,
-        })
+        if (head)
+          receiptStore(checkout).put('review-prepared-' + session, {
+            project: selected.id,
+            checkout: realpathSync(checkout),
+            head,
+            state,
+          })
       }
       console.log(JSON.stringify(result))
       return result.state === 'failed' ? 1 : 0

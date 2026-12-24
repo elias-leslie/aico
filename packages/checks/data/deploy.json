@@ -25,6 +25,19 @@
   "builds": [
     {
       "source": "SeeYouSundayOrg/seeyousunday",
+      "branches": ["preview/review"],
+      "personal": true,
+      "paths": [
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/preview/verify.mjs",
+        "web/preview/service/private-preview-worker.ts",
+        "web/preview/service/personalPreview.ts"
+      ],
+      "scripts": ["build:personal-preview", "verify:personal-preview"]
+    },
+    {
+      "source": "SeeYouSundayOrg/seeyousunday",
       "branches": ["release/public"],
       "paths": [
         "web/package.json",

@@ -24,7 +24,7 @@ import {
 } from '@aico/checks/review'
 import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
-import { workCommand } from '@aico/shared/team-work'
+import { unshared, type WorkCommand, workCommand } from '@aico/shared/team-work'
 import {
   type SessionDescriptor,
   type TetherClient,
@@ -49,6 +49,7 @@ import type { MachineReports, Report } from './machine-reports'
 import type { NoticeSink } from './notice'
 import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
+import { RecordsBlocked } from './project-record-git'
 import type { registerProjectRecords } from './project-records'
 import { agentWorkId, workPaths, workSource } from './project-team-work'
 import { recoveryProject } from './status-recovery-config'
@@ -224,8 +225,35 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const refreshMs = deps.refreshMs ?? 30000
   const pageSize = deps.pageSize ?? 50
   const live = new Map<string, Map<string, Pulse>>()
-  const workSessions = new Map<string, { project: string; user: RequestUser; id: string }>()
-  const workKey = (id: string, host?: string | null) => `${id}@${host || hostName}`
+  // Local-only reverse index. Signed work notes never carry a session address.
+  type Binding = {
+    project: string
+    author: string
+    session: string
+    host: string | null
+    generation: string
+  }
+  const workSessions = new Map<string, Binding>()
+  try {
+    for (const [id, binding] of JSON.parse(store.meta('session_work') ?? '[]'))
+      workSessions.set(id, binding)
+  } catch {
+    workSessions.clear()
+  }
+  function persistWork() {
+    store.setSessionState('work', JSON.stringify([...workSessions]))
+  }
+  function rememberWork(id: string, project: string, author: string, session: SessionDescriptor) {
+    if (workSessions.has(id)) return
+    workSessions.set(id, {
+      project,
+      author,
+      session: session.id,
+      host: session.host || null,
+      generation: session.continuityGeneration ?? session.generation,
+    })
+    persistWork()
+  }
   const refresh = new Map<string, number>()
   const peerReads = new Set<string>()
   const announcedTips = new Map<string, string>()
@@ -244,7 +272,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const independentDelivery =
     deps.guestClient && !deps.guestClient.hosted && collabGuest.test(hostName)
       ? async (id: string, user?: RequestUser) => {
-          if (!canViewChanges(user) || !records.actor(id, user)) return
+          if (!canViewChanges(user)) return
+          try {
+            if (!records.actor(id, user)) return
+          } catch (error) {
+            if (error instanceof RecordsBlocked) return
+            throw error
+          }
           const result = await deps.guestClient
             ?.send({ op: 'work-delivery', project: id })
             .catch(() => null)
@@ -1187,7 +1221,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         recovery,
       }
     }
-    if (call.action === 'prepare' && call.session) await proveGuest(ctx, call.session)
+    if (call.action === 'prepare' && call.session) await proveGuest(ctx, call.session, call.project)
     return deps.guestClient.send(call)
   })
 
@@ -1263,6 +1297,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return { ...records.guestPlan(project, user), canEdit: false }
   }
 
+  function announcedWork(project: string, command: WorkCommand) {
+    return command.action === 'claim' && (command.hook || command.branch === 'preview/review')
+      ? workPaths(command, (deps.workSource ?? workSource)(project))
+      : command
+  }
+
   // Choose one signing authority before any write. An independent editor VM
   // signs with its own device and syncs normally even when the hub is offline.
   type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread' | 'agent-work'
@@ -1292,7 +1332,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (op === 'agent-work' && body.action === 'claim' && body.hook !== true) {
         const command = workCommand(body)
         if (!command || !room(project, user).canSend) throw denied()
-        await records.syncWork(project, user, { session, command })
+        await records.syncWork(project, user, { session, command: announcedWork(project, command) })
       }
       const claim = await deps.agentTether
         .request<{ verified: boolean }>('POST', `/v1/sessions/${id}/verify-project-agent`, {
@@ -1849,7 +1889,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (!before.team.canSend || !command) throw denied()
         await records.syncWork(id, before.user, {
           session: { id: sessionId, generation, host: peer },
-          command,
+          command: announcedWork(id, command),
         })
       }
       const session = await agents.session(before.team, sessionId, generation, before.user, peer)
@@ -1919,26 +1959,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   ) {
     const input = workCommand(body)
     if (!input || !team.config || !team.canSend) throw denied()
-    const command =
-      input.action === 'claim' && (input.hook || input.branch === 'preview/review')
-        ? workPaths(input, (deps.workSource ?? workSource)(team.id))
-        : input
+    if (session.continuityPending) throw new HttpError(409, 'Wait for session recovery to finish.')
+    closeReplacedWork(session)
+    const command = announcedWork(team.id, input)
     const { id, confirmed, needsSync, branchChanged } = records.agentWork(
       team.id,
       user,
       session,
       command,
     )
-    const key = workKey(session.id, session.host)
-    if (confirmed && command.action === 'claim')
-      workSessions.set(key, { project: team.id, user, id })
+    if (confirmed && command.action === 'claim') rememberWork(id, team.id, team.me, session)
     if (needsSync && !command.hook) await records.syncWork(team.id, user)
     const current = currentUser(user)
     confirmAudience(room(team.id, current), team.roomId)
     const snapshot = records.workSnapshot(team.id, current)
     const own = snapshot.records.find((r) => r.id === id)
     const data = own?.heads[0]?.data
-    if (data?.status !== 'active' && workSessions.get(key)?.id === id) workSessions.delete(key)
+    if (data?.status !== 'active' && !own?.conflict && workSessions.delete(id)) persistWork()
     const files = Array.isArray(data?.files) ? data.files : []
     const applied =
       command.action === 'claim'
@@ -1946,7 +1983,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           data.branch === command.branch &&
           command.paths.every((path) => files.includes(path))
         : command.action === 'commit'
-          ? data?.commit === command.revision
+          ? data?.commit === command.revision &&
+            command.paths.every((path) => !files.includes(path)) &&
+            (!command.clean || !files.includes(unshared))
           : data?.status !== 'active' ||
             (command.paths.length > 0 && command.paths.every((path) => !files.includes(path)))
     return {
@@ -1977,7 +2016,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       if (
         !command ||
         Object.keys(body).some(
-          (k) => !['session', 'action', 'branch', 'paths', 'revision', 'hook'].includes(k),
+          (k) => !['session', 'action', 'branch', 'paths', 'revision', 'hook', 'clean'].includes(k),
         )
       )
         throw new HttpError(422, 'Check the working branch and project paths.')
@@ -1989,7 +2028,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const team = room(id, user)
       if (command.action === 'claim' && !command.hook) {
         if (!team.config || !team.canSend) throw denied()
-        await records.syncWork(id, user, { session, command })
+        await records.syncWork(id, user, { session, command: announcedWork(id, command) })
         const current = await posting(ctx, id, sessionId)
         if (current.session.generation !== session.generation || current.user.email !== user.email)
           throw denied()
@@ -2579,15 +2618,76 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     },
     access,
   )
-  // The end event carries just an ID and a host. Rebuild that index from
-  // signed claims on a web restart, without persisting session addresses.
-  async function restoreWorkSessions() {
+  function closeWork(id: string, binding: Binding) {
+    if (workSessions.get(id) !== binding) return
+    try {
+      const { project, author, session, generation, host } = binding
+      const cfg = records.actor(project)?.project
+      if (!cfg || agentWorkId(cfg.scope, author, { id: session, generation, host }) !== id) return
+      const email = [...cfg.members].find(([, member]) => member.author === author)?.[0]
+      if (!email && author !== cfg.owner) return
+      const result = users().resolve({ viaCloudflare: !!email, email: email ?? null })
+      if (!result.ok || records.actor(project, result.user)?.author !== author) return
+      records.endWork(project, result.user, id)
+      workSessions.delete(id)
+      persistWork()
+    } catch {
+      // Never resolve conflicting edits or sign as another member.
+      console.warn('[aico-web] Could not close the ended session’s Team work.')
+    }
+  }
+  function closeReplacedWork(
+    session: SessionDescriptor,
+    bindings: Iterable<[string, Binding]> = workSessions,
+  ) {
+    if (
+      session.status !== 'running' ||
+      !session.available ||
+      session.peer ||
+      !session.generation ||
+      session.continuityPending
+    )
+      return
+    for (const [id, binding] of bindings) {
+      if (
+        binding.session === session.id &&
+        binding.host === (session.host || null) &&
+        binding.generation !== (session.continuityGeneration ?? session.generation)
+      )
+        closeWork(id, binding)
+    }
+  }
+  async function reconcileWork(restore = false) {
     if (deps.guestClient?.hosted) return
-    const enrolled = registry
-      .list()
-      .filter((item) => !item.archived && item.retired_at == null && records.enrolled(item.id))
-    if (!enrolled.length) return
-    const sessions = await deps.tether.listSessions()
+    const enrolled = restore
+      ? registry
+          .list()
+          .filter((item) => !item.archived && item.retired_at == null && records.enrolled(item.id))
+      : []
+    if (!enrolled.length && !workSessions.size) return
+    const pending = [...workSessions]
+    const sessions = await deps.tether.listSessions().catch(() => null)
+    if (!sessions) return
+    // A peer can disappear while its work continues. Only a verified
+    // replacement on the same host or an explicit end can retire the note.
+    for (const [id, binding] of pending) {
+      if (workSessions.get(id) !== binding) continue
+      const run = sessions.find(
+        (s) => s.id === binding.session && (s.host || null) === binding.host,
+      )
+      if (run) {
+        closeReplacedWork(run, [[id, binding]])
+      } else if (!binding.host && deps.agentTether) {
+        try {
+          const current = await deps.agentTether.getSession(binding.session)
+          if (current && current.id === binding.session && !current.host)
+            closeReplacedWork(current, [[id, binding]])
+        } catch (error) {
+          if (error instanceof TetherError && error.status === 410) closeWork(id, binding)
+        }
+      }
+    }
+    // Index claims written by older versions on the first startup.
     for (const { id } of enrolled) {
       const runs = sessions.filter((s) => s.projectId === id && s.generation)
       if (!runs.length) continue
@@ -2599,15 +2699,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           if (row.conflict || data.status !== 'active') continue
           const run = runs.find((session) => agentWorkId(cfg.scope, author, session) === row.id)
           if (!run) continue
-          const email = [...cfg.members].find(([, member]) => member.author === author)?.[0]
-          if (!email && author !== cfg.owner) continue
-          const result = users().resolve({ viaCloudflare: !!email, email: email ?? null })
-          if (result.ok)
-            workSessions.set(workKey(run.id, run.host), {
-              project: id,
-              user: result.user,
-              id: row.id,
-            })
+          rememberWork(row.id, id, author, run)
         }
       } catch {
         // An unavailable project cannot authorize closure.
@@ -2616,18 +2708,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   }
   return {
     sessionUser,
+    reconcileWork,
     end(sessionId: string, host?: string | null) {
-      const key = workKey(sessionId, host)
-      const binding = workSessions.get(key)
-      if (!binding) return
-      workSessions.delete(key)
-      try {
-        const user = currentUser(binding.user)
-        if (user) records.endWork(binding.project, user, binding.id)
-      } catch {
-        // Never resolve conflicting edits or sign as another member.
-        console.warn('[aico-web] Could not close the ended session’s Team work.')
-      }
+      for (const [id, binding] of workSessions)
+        if (binding.session === sessionId && binding.host === (host || null)) closeWork(id, binding)
     },
     guestTeam,
     presence,
@@ -2709,7 +2793,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       }
     },
     start() {
-      void restoreWorkSessions().catch(() =>
+      void reconcileWork(true).catch(() =>
         console.warn('[aico-web] Could not match active sessions to Team work.'),
       )
       void firstLaunch?.start()

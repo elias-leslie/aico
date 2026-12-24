@@ -90,6 +90,16 @@ it('publishes the same signed note fields as the UI and finishes only the curren
   expect(await run(['finish', '--id', own])).toBe(0)
   expect(saves[1]).toMatchObject({ id: own, parents: ['next'], data: { status: 'done' } })
 })
+it('distinguishes a conflict in another record from pending work on this device', async () => {
+  const { run, saves, snapshot, result } = setup()
+  Object.assign(snapshot, { state: 'conflict', syncState: 'applied' })
+  expect(await run(start)).toBe(0)
+  const own = result().id
+  expect(await run(['finish', '--id', own])).toBe(0)
+  Object.assign(snapshot, { syncState: 'saved', pending: 1 })
+  expect(await run(start)).toBe(1)
+  expect(saves).toHaveLength(2)
+})
 it('reports a competing claim arriving during sync, including the new local ID', async () => {
   const { run, request, result, snapshot } = setup()
   const send = request.getMockImplementation()
@@ -200,6 +210,22 @@ it('binds claims, commits and partial releases to one proven session without fal
   expect(request).toHaveBeenCalledTimes(6)
 })
 
+it('accepts dash-prefixed paths and clean commit evidence without accepting clean on claims', async () => {
+  const { snapshot, request } = setup()
+  const env = { AICO_WEB_PORT: '4040', AICO_WIDGET_ID: 'aabb1234' }
+  request.mockImplementation(async () => Response.json({ ...snapshot, id, confirmed: true }))
+  const args = ['--path', '-example.ts', '--branch', ' task ', '--clean']
+  expect(await teamWork('app', ['claim', ...args], env, request)).toBe(2)
+  expect(
+    await teamWork('app', ['commit', '--revision', 'b'.repeat(40), ...args], env, request),
+  ).toBe(0)
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toMatchObject({
+    branch: 'task',
+    paths: ['-example.ts'],
+    clean: true,
+  })
+})
+
 it('distinguishes reported commits from exact, verified site deliveries in Team work list', async () => {
   const { request, run, snapshot, result } = setup()
   const commit = 'e'.repeat(40)
@@ -269,6 +295,6 @@ it('the native hook uses the raw widget, never treats a local save as published 
     }),
   )
   expect(await run()).toBe(1)
-  expect(result().overlaps).toHaveLength(1)
+  expect(result().overlaps).toEqual([])
   expect(JSON.stringify(result())).not.toContain('ops/private.ts')
 })

@@ -304,6 +304,10 @@ function serve(): void {
         for (const manager of [coordination, loginActions, team])
           manager.end(event.data.id, typeof event.data.host === 'string' ? event.data.host : null)
       if (event.type === 'peer.resync') void sessionControl.refreshMachines()
+      if (event.type === 'peer.resync' || event.type === 'gap')
+        void team
+          .reconcileWork()
+          .catch(() => console.warn('[aico-web] Could not reconcile Team work'))
       if (config.ownerTether && event.type === 'session.ended' && !event.data.host) {
         void wakeQueuedCollabInstall().catch(() =>
           console.warn('[aico-web] Could not wake the scheduled Aico install'),
@@ -417,7 +421,7 @@ function serve(): void {
       if (input && typeof input === 'object' && 'op' in input && input.op === 'coordinate')
         return coordination.remote(peer, input as Record<string, unknown>)
       if (
-        role === 'collaborator' &&
+        (role === 'collaborator' || role === 'worker') &&
         input &&
         typeof input === 'object' &&
         'op' in input &&

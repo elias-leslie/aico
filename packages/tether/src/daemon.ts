@@ -269,6 +269,7 @@ const NEW_SESSION_OBSERVE_MS = 15_000
 function startContinuity(context: DaemonContext, env: NodeJS.ProcessEnv): void {
   const graphical = () => userManagerGraphicalEnvironment()
   const continuity = new Continuity(context, {
+    changed: (id) => notifySessionChanged(id, { force: true }),
     // TETHER_HEADLESS=1: an instance with no desktop never waits for DISPLAY.
     headless: env.TETHER_HEADLESS === '1',
     desktopReady: () => Boolean(graphical().DISPLAY || graphical().WAYLAND_DISPLAY),

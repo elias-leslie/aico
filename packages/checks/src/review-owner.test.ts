@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { ReviewCheckFailed, ReviewTipChanged } from './deploy-source'
+import { ReviewBusy, ReviewCheckFailed, ReviewTipChanged } from './deploy-source'
 import { git } from './git'
 import { ownerCandidate } from './review-owner'
 
@@ -45,7 +45,7 @@ function fixture(otherPath = 'remote') {
     expect(git(root, ['status', '--porcelain'])).toBe('')
     expect(repo.push).not.toHaveBeenCalled()
   }
-  return { root, base, owner, upstream, candidate, check, unchanged }
+  return { root, base, owner, upstream, candidate, check, unchanged, repo }
 }
 
 it('keeps a checked fast-forward intact', async () => {
@@ -78,3 +78,33 @@ it('does not submit a combined commit that failed acceptance', async () => {
   await expect(candidate()).rejects.toThrow(ReviewCheckFailed)
   unchanged()
 })
+
+it.each([true, false])(
+  'distinguishes an owner acceptance hold (%s) with object replacements disabled',
+  async (held) => {
+    const { root, owner, upstream, repo } = fixture()
+    const home = mkdtempSync(join(tmpdir(), 'review-check-'))
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    })
+    mkdirSync(join(home, '.local/bin'), { recursive: true })
+    writeFileSync(
+      join(home, '.local/bin/st'),
+      `#!/bin/sh
+if [ "$1" = check ]; then
+  test "$GIT_NO_REPLACE_OBJECTS" = 1 && touch "$HOME/checked"
+  exit 1
+fi
+test "$*" = 'lease --guard acceptance' && test "$HELD" = no
+`,
+      { mode: 0o700 },
+    )
+    vi.stubEnv('HOME', home)
+    vi.stubEnv('HELD', held ? 'yes' : 'no')
+    await expect(ownerCandidate(root, 'example/app', repo, upstream, owner)).rejects.toThrow(
+      held ? ReviewBusy : ReviewCheckFailed,
+    )
+    expect(existsSync(join(home, 'checked'))).toBe(true)
+  },
+)

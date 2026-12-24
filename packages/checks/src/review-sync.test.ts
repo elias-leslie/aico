@@ -1,8 +1,12 @@
-import { afterEach, expect, it, vi } from 'vitest'
-import { reviewSync } from './review-sync'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { prepareReview, reviewSync } from './review-sync'
 
 const f = vi.hoisted(() => ({
   policy: vi.fn(),
+  local: vi.fn(),
   lock: vi.fn(),
   reconcile: vi.fn(),
   read: vi.fn(),
@@ -18,12 +22,16 @@ const f = vi.hoisted(() => ({
   pack: vi.fn(),
   git: vi.fn(),
 }))
-vi.mock('@aico/shared/durable-file', () => ({
-  withFileLock: (path: string, use: () => Promise<unknown>) => {
-    f.lock(path)
-    return use()
-  },
-}))
+vi.mock('@aico/shared/durable-file', async (original) => {
+  const { withFileLock } = await original<typeof import('@aico/shared/durable-file')>()
+  return {
+    withFileLock: (path: string, use: () => Promise<unknown>) => {
+      f.lock(path)
+      return withFileLock(path, use)
+    },
+  }
+})
+vi.mock('./git', () => ({ git: f.local }))
 vi.mock('./delivery-policy', () => ({ deliveryPolicy: f.policy }))
 vi.mock('./deploy', () => ({
   reviewReader: f.read,
@@ -42,8 +50,8 @@ vi.mock('./deploy-source', () => ({
   matchesReviewSource: (url: string, source: string) => url === `https://github.com/${source}.git`,
   withReviewRepo: async (...args: unknown[]) => {
     f.branch(args.at(-1))
-    const run = args.at(-2) as (repo: unknown) => Promise<void>
-    await run({ ownerPack: f.pack, git: f.git })
+    const run = args[6] as (repo: unknown) => Promise<void>
+    return run({ ownerPack: f.pack, git: f.git })
   },
 }))
 
@@ -55,12 +63,16 @@ const peer = 'collab-test'
 const upstream = 'a'.repeat(40)
 const base = 'b'.repeat(40)
 function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
+  const home = mkdtempSync(join(tmpdir(), 'review-sync-'))
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  const env = { AICO_WEB_PORT: '4040', HOME: home }
   const owner = kind === 'owner'
   const actor = owner ? 'owner' : 'editor'
   const dedicated = kind === 'guest'
   const executor = {
     source: 'org/app',
     sourceTokenFile: '/private',
+    targets: { review: {} },
     reviewPeers: { [peer]: actor },
     reviewSources: dedicated ? { [peer]: { checkout: '/guest' } } : {},
   }
@@ -107,15 +119,9 @@ function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
     return ''
   })
   const run = (...args: string[]) =>
-    reviewSync('app', '/hub', ['--target', 'review', ...args], { AICO_WEB_PORT: '4040' }, remote)
+    reviewSync('app', '/hub', ['--target', 'review', ...args], env, remote)
   const production = (...args: string[]) =>
-    reviewSync(
-      'app',
-      '/hub',
-      ['--target', 'production', ...args],
-      { AICO_WEB_PORT: '4040' },
-      remote,
-    )
+    reviewSync('app', '/hub', ['--target', 'production', ...args], env, remote)
   const configure = (
     projection = { checkout: '/production', guestBase: base, sourceBase: upstream } as Record<
       string,
@@ -136,7 +142,7 @@ function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
       },
     })
   }
-  return { run, grant, remote, actions, production, configure }
+  return { run, grant, remote, actions, production, configure, env }
 }
 
 it('leaves offline guests alone without fetching the source', async () => {
@@ -297,17 +303,15 @@ it('reconciles a pending submission on routine Review sync even when all guests 
 })
 
 it('refreshes only the caller’s matching Review checkout without posting a whole-branch claim', async () => {
-  const { remote, actions } = fixture()
+  const { remote, actions, env } = fixture()
   const recheck = vi.fn()
   const run = (revision: string, selected = peer) =>
-    reviewSync(
-      'app',
-      '/hub',
-      ['--target', 'review', '--peer', selected],
-      { AICO_WEB_PORT: '4040' },
-      remote,
-      { revision, peer, session: 'deadbeef', recheck },
-    )
+    reviewSync('app', '/hub', ['--target', 'review', '--peer', selected], env, remote, {
+      revision,
+      peer,
+      session: 'deadbeef',
+      recheck,
+    })
   await expect(run(base, 'collab-other')).rejects.toThrow()
   expect((await run('d'.repeat(40))).results).toEqual([{ peer, state: 'busy' }])
   expect(f.apply).not.toHaveBeenCalled()
@@ -316,13 +320,13 @@ it('refreshes only the caller’s matching Review checkout without posting a who
     expect.objectContaining({ checkout: '/guest', preparingSession: 'deadbeef' }),
   )
   expect(actions).toEqual([])
-  expect(f.lock).toHaveBeenCalledTimes(1)
+  expect(f.lock).toHaveBeenCalledTimes(2)
   expect(f.reconcile).not.toHaveBeenCalled()
   expect(recheck).toHaveBeenCalled()
 })
 
 it('preserves local work if the route is revoked during preflight', async () => {
-  const { remote, actions } = fixture()
+  const { remote, actions, env } = fixture()
   const recheck = vi.fn(() => {
     if (f.lock.mock.calls.length) throw new Error('Revoked.')
   })
@@ -330,10 +334,58 @@ it('preserves local work if the route is revoked during preflight', async () => 
     'app',
     '/hub',
     ['--target', 'review', '--peer', peer],
-    { AICO_WEB_PORT: '4040' },
+    env,
     remote,
     { revision: base, peer, recheck },
   )
   expect(result.results[0].state).toBe('failed')
   expect(actions).not.toContain('start')
+})
+
+it('serializes guest inspection with refresh, so preflight accepts a concurrent scheduled update', async () => {
+  const { run, remote, env } = fixture()
+  let head = base
+  f.plan.mockImplementation(async () =>
+    head === upstream
+      ? { state: 'current', revision: head }
+      : { state: 'ready', paths: ['web/a'], patch: 'public', revision: head },
+  )
+  f.apply.mockImplementation(async ({ revision }) => {
+    if (head !== revision) return 'diverged'
+    head = upstream
+    return 'updated'
+  })
+  const prepare = () =>
+    reviewSync('app', '/hub', ['--target', 'review', '--peer', peer], env, remote, {
+      peer,
+      revision: base,
+      recheck: vi.fn(),
+    })
+  const [scheduled, prepared] = await Promise.all([run(), prepare()])
+  expect(['current', 'updated']).toContain(scheduled.results[0].state)
+  expect(prepared.results[0].state).toBe('updated')
+  expect(f.apply).toHaveBeenCalledOnce()
+  expect((await prepare()).results[0].state).toBe('updated')
+  expect(f.policy.mock.calls.every(([, home]) => home === env.HOME)).toBe(true)
+})
+
+it('serializes owner checkout inspection with fast-forward across simultaneous preflights', async () => {
+  const { env } = fixture()
+  let head = base
+  f.local.mockImplementation((_root, args: string[]) => {
+    if (args.includes('branch')) return 'preview/review'
+    if (args.includes('config')) return 'https://github.com/org/app.git'
+    if (args.includes('rev-parse')) return head
+    return ''
+  })
+  f.ff.mockImplementation(async ({ recheck }) => {
+    await recheck()
+    head = upstream
+    return 'updated'
+  })
+  const prepare = () => prepareReview('app', '/hub', env, (root) => root)
+  const results = await Promise.all([prepare(), prepare()])
+  expect(results.map((r) => r.state).sort()).toEqual(['current', 'updated'])
+  expect(f.ff).toHaveBeenCalledOnce()
+  expect(f.policy.mock.calls.every(([, home]) => home === env.HOME)).toBe(true)
 })

@@ -17,13 +17,15 @@ export type WorkCommand = {
   branch?: string
   revision?: string
   hook?: true
+  clean?: true
 }
 
 export function workCommand(input: Record<string, unknown>): WorkCommand | undefined {
-  const { action, paths = [], branch, revision, hook } = input
+  const { action, paths = [], branch, revision, hook, clean } = input
   if (
     (action !== 'claim' && action !== 'release' && action !== 'commit') ||
     (hook !== undefined && (action !== 'claim' || hook !== true)) ||
+    (clean !== undefined && (action !== 'commit' || clean !== true)) ||
     !Array.isArray(paths) ||
     (action !== 'release' && !paths.length) ||
     !paths.every(
@@ -44,9 +46,10 @@ export function workCommand(input: Record<string, unknown>): WorkCommand | undef
   return {
     action,
     paths: [...new Set(paths.map(normalizeWorkPath))],
-    ...(typeof branch === 'string' && { branch }),
+    ...(typeof branch === 'string' && { branch: branch.trim() }),
     ...(typeof revision === 'string' && { revision }),
     ...(hook === true && { hook: true as const }),
+    ...(clean === true && { clean: true as const }),
   }
 }
 
@@ -92,8 +95,13 @@ function normalizeWorkPath(path: string) {
   return segments(path).join('/') || '.'
 }
 
+export const unshared = 'Unshared files'
+
 export function overlaps(first: string, second: string) {
   const a = segments(first)
   const b = segments(second)
+  // A coarse privacy label is not a shared path. A whole-tree operation
+  // still conflicts with every active claim, including hidden ones.
+  if (a.length && b.length && (first === unshared || second === unshared)) return false
   return a.slice(0, Math.min(a.length, b.length)).every((s, index) => s === b[index])
 }

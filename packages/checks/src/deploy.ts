@@ -28,6 +28,7 @@ import {
 import { ownerCandidate } from './review-owner'
 import {
   hasReviewRun,
+  lastSubmission,
   lockedReview,
   matchingInputs,
   type ReviewInputs,
@@ -323,7 +324,7 @@ export function reviewCandidate(
   component?: ReviewComponent,
   guestRevision?: string,
 ): ReviewReceipt {
-  const previous = log.entries.find((e) => e.component === component && e.status === 'verified')
+  const previous = lastSubmission(log.entries, component)
   const at = Date.now()
   return {
     inputs,
@@ -334,7 +335,8 @@ export function reviewCandidate(
     status: 'pending',
     at,
     before: 0,
-    ...(previous?.active &&
+    ...(previous?.status === 'verified' &&
+      previous.active &&
       previous.revision && { rollback: { version: previous.active, revision: previous.revision } }),
   }
 }
@@ -408,7 +410,8 @@ export async function hubPreview(
   if (call.action === 'status') {
     const inputs = { ...route, revision: upstream }
     const latest = entries[0]
-    const site = entries.find((e) => !e.component && e.status === 'verified')
+    const current = lastSubmission(entries)
+    const site = current?.status === 'verified' ? current : undefined
     const inspection =
       projection && own(executor.reviewInspections, actor) && directory && slug.test(directory)
         ? await directoryStatus(executor, transport.key, inputs, peer, directory)
@@ -427,15 +430,16 @@ export async function hubPreview(
   const guestRevision = call.revision
   const action = reviewAction(component)
   const prior = (items: ReviewReceipt[], current: string) => {
-    const existing = items.find(
-      (e) =>
-        (e.status === 'verified' || e.status === 'deploying') &&
-        e.inputs.actor === actor &&
-        e.inputs.action === action &&
-        e.guestRevision === guestRevision &&
-        e.revision === current,
+    const existing = lastSubmission(items, component)
+    if (
+      existing &&
+      (existing.status === 'verified' || existing.status === 'deploying') &&
+      existing.inputs.actor === actor &&
+      existing.inputs.action === action &&
+      existing.guestRevision === guestRevision &&
+      existing.revision === current
     )
-    if (existing) return existingSubmission(executor, existing)
+      return existingSubmission(executor, existing)
     if (
       items[0]?.awaitingIndex ||
       items.some(
@@ -573,15 +577,27 @@ async function inspectionReceipt(
 ) {
   const base = `/repos/${executor.repository}/actions`
   const path = `${base}/runs/${id}`
+  const personal = executor.development?.workflow === executor.workflow
+  let observed = false
   for (;;) {
-    const run = await github(key, path)
+    let run: Record<string, unknown>
+    try {
+      run = await github(key, path)
+    } catch (error) {
+      // The creation response can precede visibility on the runs API.
+      if (!(error instanceof MissingReference) || !personal || observed || !wait) throw error
+      observed = true
+      await delay(config.observeIntervalMs)
+      continue
+    }
+    observed = true
     if (
       run.id !== id ||
       run.head_branch !== executor.ref ||
       run.event !== 'workflow_dispatch' ||
       run.path !== `.github/workflows/${executor.workflow}` ||
       run.run_attempt !== 1 ||
-      (executor.workflow === 'development.yml' && !matchingInputs(executor, inputs, run))
+      (personal && run.status === 'completed' && !matchingInputs(executor, inputs, run))
     )
       throw new DeploymentError('Unexpected GitHub inspection run.')
     if (run.status === 'completed') {
@@ -589,7 +605,7 @@ async function inspectionReceipt(
         throw new DeploymentError(`The Worker inspection failed. ${url}`)
       break
     }
-    if (!['queued', 'in_progress', 'requested', 'pending'].includes(String(run.status)))
+    if (!['queued', 'in_progress', 'requested', 'pending', 'waiting'].includes(String(run.status)))
       throw new DeploymentError(`The Worker inspection could not complete. ${url}`)
     if (!wait) return null
     await delay(config.observeIntervalMs)
@@ -826,6 +842,12 @@ export async function developmentTransport(ctx: PairedContext, recheck: () => vo
     !file ||
     !executor.development ||
     executor.development.workflow !== executor.workflow ||
+    executor.production?.workflow === executor.workflow ||
+    executor.production?.worker === target.worker ||
+    (executor.production && executor.production.worker + '-directory' === target.worker) ||
+    executor.production?.hostname === target.hostname ||
+    executor.production?.branch === target.branch ||
+    Object.values(executor.reviewInspections ?? {}).includes(target.worker) ||
     target.workflowSha256 ||
     review.workflowSha256
   )
@@ -913,15 +935,16 @@ async function ownerReview(ctx: PairedContext, action: string, version?: string,
         throw new ReviewTipChanged('The checked Review checkout changed.')
     }
     const existing = (log: ReviewLog, current: string) => {
-      const prior = log.entries.find(
-        (e) =>
-          e.inputs.actor === actor &&
-          e.inputs.action === 'preview' &&
-          e.guestRevision === requested &&
-          e.revision === current &&
-          ['verified', 'deploying'].includes(e.status),
+      const prior = lastSubmission(log.entries)
+      if (
+        prior &&
+        prior.inputs.actor === actor &&
+        prior.inputs.action === 'preview' &&
+        prior.guestRevision === requested &&
+        prior.revision === current &&
+        ['verified', 'deploying'].includes(prior.status)
       )
-      if (prior) return { ...route, revision: current, ...existingSubmission(executor, prior) }
+        return { ...route, revision: current, ...existingSubmission(executor, prior) }
       if (
         log.entries[0]?.status === 'deploying' ||
         log.entries[0]?.awaitingIndex ||
@@ -937,10 +960,13 @@ async function ownerReview(ctx: PairedContext, action: string, version?: string,
       })
       if (prior) return prior
     }
-    const recovery = ctx.reviewRecovery
-      ? recoverySummary(await ctx.reviewRecovery(recheck))
-      : undefined
-    const finish = async (revision: string, push?: () => Promise<void>) => {
+    const recovery =
+      !dryRun && ctx.reviewRecovery ? recoverySummary(await ctx.reviewRecovery(recheck)) : undefined
+    const finish = async (
+      revision: string,
+      push?: () => Promise<void>,
+      includedRevisions?: string[],
+    ) => {
       exact()
       if (dryRun) {
         await push?.()
@@ -955,7 +981,11 @@ async function ownerReview(ctx: PairedContext, action: string, version?: string,
         const prior = existing(log, current)
         if (prior) return prior
         const inputs = { ...route, action, revision, version: '' }
-        const entry = { ...reviewCandidate(log, inputs, undefined, requested), recovery }
+        const entry = {
+          ...reviewCandidate(log, inputs, undefined, requested),
+          recovery,
+          includedRevisions,
+        }
         try {
           if (current !== upstream) throw new ReviewTipChanged('Review changed during checks.')
           entry.before = await reviewWatermark(executor, key)
@@ -995,7 +1025,18 @@ async function ownerReview(ctx: PairedContext, action: string, version?: string,
           })
         throw error
       }
-      return finish(candidate, async () => repo.push(candidate, upstream, dryRun, requested))
+      const included = repo
+        .git(['rev-list', '--reverse', upstream + '..' + requested])
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+      if (!included.every((id) => commit.test(id)))
+        throw new DeploymentError('Could not confirm submitted revisions.')
+      return finish(
+        candidate,
+        async () => repo.push(candidate, upstream, dryRun, requested),
+        included,
+      )
     })
   }
   if (dryRun) throw new DeploymentError('Select a checked Review preview for a dry run.')

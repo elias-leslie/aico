@@ -75,10 +75,12 @@ function continuity(
   sleep: (ms: number) => Promise<void> = async (ms) => {
     now += ms
   },
+  changed?: (id: string) => void,
 ) {
   return new Continuity({ paths: { stateDir: dir } } as LifecycleApiContext, {
     headless: true,
     now: () => now,
+    changed,
     sleep,
     log: () => {},
     hostStopping: async () => h.stopping,
@@ -683,7 +685,7 @@ describe('reboot agent readiness', () => {
 })
 
 describe('controlled maintenance', () => {
-  async function exited() {
+  async function exited(changed?: (id: string) => void) {
     h.status = 'running'
     h.agent = true
     setWidgetName(ID, 'Review copy')
@@ -692,7 +694,7 @@ describe('controlled maintenance', () => {
     await service.observe()
     h.agent = false
     h.exit = 0
-    const current = continuity()
+    const current = continuity(undefined, changed)
     await current.restoreAfterStart()
     return { current, generation: generationOf(getWidget(ID)!) }
   }
@@ -750,7 +752,11 @@ describe('controlled maintenance', () => {
   })
 
   it('keeps the original session, name, ownership, title and project after an update', async () => {
-    const { current, generation } = await exited()
+    const changed = vi.fn()
+    const { current, generation } = await exited(changed)
+    changed.mockImplementation((id) => {
+      expect(current.sessionContinuity(getWidget(id)!)).not.toHaveProperty('continuityPending')
+    })
     const before = getWidget(ID)!
     h.respawn.mockImplementationOnce(async () => {
       h.agent = true
@@ -758,6 +764,7 @@ describe('controlled maintenance', () => {
       return { status: 'replaced' }
     })
     expect(await current.resumeMaintenance(ID, generation)).toEqual({ id: ID, resumed: true })
+    expect(changed).toHaveBeenCalledWith(ID)
     expect(h.launches).toEqual([RESUME])
     expect(getWidget(ID)).toEqual(before)
     expect(agentName(getWidget(ID)!.id)).toEqual(agentName(before.id))

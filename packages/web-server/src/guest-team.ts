@@ -122,11 +122,10 @@ export function createGuestTeamClient(
           'POST',
           TEAM_AGENT_ROUTE,
           call,
-          // Checking a combined commit can outlast a sync metadata request.
-          // Fleet owns connection liveness. Disconnects still close the pipe.
+          // Every personal action, including status/history, can wait on the
+          // workflow. Fleet owns connection liveness and closes a lost pipe.
           (call.op === 'review-preview' && ['prepare', 'check', 'preview'].includes(call.action)) ||
-            (call.op === 'personal-preview' &&
-              ['check', 'preview', 'rollback'].includes(call.action))
+            call.op === 'personal-preview'
             ? 0
             : config.sync.idleMs,
           { maxResponseBytes: config.uploads.maxBytes },

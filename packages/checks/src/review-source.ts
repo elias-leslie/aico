@@ -117,30 +117,33 @@ function previousGuest(
   projection: ReviewProjection,
   upstream: string,
   label: string,
+  lineage?: Set<string>,
 ) {
   const { guestBase, sourceBase } = projection
-  const previous = repo
-    .git([
-      'log',
-      '-1',
-      '--topo-order',
-      `--grep=^Aico-${label}-Peer: ${peer}$`,
-      '--format=%H%n%B',
-      `${sourceBase}..${upstream}`,
-    ])
-    .trimEnd()
-  if (!previous) return { guestTip: guestBase, hubTip: sourceBase }
-  const hubTip = previous.split('\n', 1)[0]
-  const revision = /\nAico-(?:Review|Production)-Guest-Revision: ([0-9a-f]{40})$/.exec(
-    previous,
-  )?.[1]
-  if (
-    !sha.test(hubTip) ||
-    !revision ||
-    `${hubTip}\n${message(peer, projection, revision, label)}` !== previous
-  )
-    throw stale()
-  return { guestTip: revision, hubTip }
+  const imports = repo.git([
+    'log',
+    ...(lineage ? [] : ['-1']),
+    '--topo-order',
+    '-z',
+    `--grep=^Aico-${label}-Peer: ${peer}$`,
+    '--format=%H%n%B',
+    `${sourceBase}..${upstream}`,
+  ])
+  for (const record of imports.split('\0').filter(Boolean)) {
+    const previous = record.trimEnd()
+    const hubTip = previous.split('\n', 1)[0]
+    const revision = /\nAico-(?:Review|Production)-Guest-Revision: ([0-9a-f]{40})$/.exec(
+      previous,
+    )?.[1]
+    if (
+      !sha.test(hubTip) ||
+      !revision ||
+      `${hubTip}\n${message(peer, projection, revision, label)}` !== previous
+    )
+      throw stale()
+    if (!lineage || lineage.has(revision)) return { guestTip: revision, hubTip }
+  }
+  return { guestTip: guestBase, hubTip: sourceBase }
 }
 
 async function readBlobs(
@@ -595,9 +598,31 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
     const current = listSource(upstream)
     const rules = projectionRules(policy, original, baseline)
     const { retained, local, canEdit, readOnly } = rules
-    const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream, label)
-    await remote('merge-base', '--is-ancestor', guestBase, previous)
-    await remote('merge-base', '--is-ancestor', previous, revision)
+    // A personal task can fork before another task is imported. Find the
+    // latest verified import on this task's own ancestry. Shared Review and
+    // Production still require the latest import, regardless of branch.
+    const lineage = options.taskBranch
+      ? new Set([
+          guestBase,
+          ...(await remote('rev-list', '--ancestry-path', `${guestBase}..${revision}`))
+            .toString('ascii')
+            .trim()
+            .split('\n'),
+        ])
+      : undefined
+    if (lineage && !lineage.has(revision)) throw stale()
+    const { guestTip: previous, hubTip } = previousGuest(
+      repo,
+      peer,
+      projection,
+      upstream,
+      label,
+      lineage,
+    )
+    if (!lineage) {
+      await remote('merge-base', '--is-ancestor', guestBase, previous)
+      await remote('merge-base', '--is-ancestor', previous, revision)
+    }
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
     const recheckGuest = async () => {
       if (!options.branch) await recheckCheckout(remote, revision, options.taskBranch)
@@ -665,8 +690,12 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
           const matched = /^Sync .+ from ([0-9a-f]{40})$/.exec(subject)?.[1]
           if (!matched || options.branch) throw stale()
           from = matched
-          repo.git(['merge-base', '--is-ancestor', hubTip, from])
-          repo.git(['merge-base', '--is-ancestor', from, upstream])
+          try {
+            repo.git(['merge-base', '--is-ancestor', hubTip, from])
+            repo.git(['merge-base', '--is-ancestor', from, upstream])
+          } catch {
+            throw stale()
+          }
           if (snapshot(listSource(from)) !== prior) throw stale()
           return ancestor
         }
@@ -929,7 +958,9 @@ async function publishFull(options: Full): Promise<ReviewResult> {
     if (repo.git(['merge-base', '--all', upstream, revision]).trim() !== base) throw stale()
     const list = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
     const original = list(base)
-    const { canEdit, retained, local } = projectionRules(policy, original, original)
+    // Full guests have no filtered baseline. Validate modes on every changed
+    // path below, without rejecting unrelated symlinks or submodules.
+    const { canEdit, retained, local } = projectionRules(policy, new Map(), new Map())
     const changed = (from: string, to: string) =>
       repo.git(['diff', '--no-renames', '--name-only', '-z', from, to]).split('\0').filter(Boolean)
     // Apply the approved Review path policy to *every* outgoing commit,

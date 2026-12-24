@@ -86,7 +86,7 @@ func agyInject(text string) string {
 
 // agyPayload is the Claude-style payload for one agy call. A file tool's path reaches the lease hook as file_path.
 func agyPayload(event string, in map[string]any) map[string]any {
-	out := map[string]any{"hook_event_name": event, "session_id": str(in["conversationId"]), "cwd": agyCwd(in),
+	out := map[string]any{"hook_event_name": event, "session_id": str(in["conversationId"]), "agy": true, "cwd": agyCwd(in),
 		"transcript_path": str(in["transcriptPath"])}
 	if src := str(in["source"]); src != "" {
 		out["source"] = src
@@ -147,7 +147,7 @@ func agyPreTool(in map[string]any) string {
 	if out.Deny != "" {
 		return agyDeny(out.Deny)
 	}
-	if name := str(payload["tool_name"]); name == "Write" || name == "Edit" {
+	if name := str(payload["tool_name"]); name == "Write" || name == "Edit" || name == "Bash" {
 		for _, line := range out.Context {
 			if !lease.TeamAdvisory(line) {
 				return agyDeny(line)

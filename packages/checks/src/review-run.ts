@@ -4,6 +4,9 @@ import type { DispatchExecutor } from './delivery-types'
 import { DeploymentError, ReviewBusy } from './deploy-source'
 import {
   deliverySummary,
+  lastSubmission,
+  matchingExecutor,
+  matchingInputs,
   matchingRun,
   type ReviewLog,
   type ReviewReceipt,
@@ -36,38 +39,83 @@ export async function observeReview(
   read: (path: string) => Promise<Record<string, unknown>>,
   evidence: (id: number) => Promise<Record<string, unknown>>,
 ) {
-  const entry = log.entries[0]
+  let entry = log.entries[0]
   if (!entry || (entry.status !== 'deploying' && !(entry.status === 'unverified' && !entry.run)))
     return
   recheck()
   let id = entry.run
   if (!id) {
-    const { workflow_runs: runs } = await read(reviewRunsPath(executor))
+    const path = reviewRunsPath(executor)
+    const { workflow_runs: runs, total_count: count } = await read(path)
     if (!Array.isArray(runs)) throw new Error('Review run listing unavailable.')
+    // A busy workflow can have more than one page since the saved sequence.
+    for (
+      let page = 2;
+      runs.length &&
+      runs.length < Number(count) &&
+      runs.every((run) => run.run_number > entry.before);
+      page++
+    ) {
+      recheck()
+      const next = (await read(path + '&page=' + page)).workflow_runs
+      if (!Array.isArray(next) || !next.length)
+        throw new ReviewReadUnavailable('Incomplete run listing.')
+      runs.push(...next)
+    }
     const later = runs.filter(
       (run) => Number.isSafeInteger(run.run_number) && run.run_number > entry.before,
     )
+    // Until GitHub resolves a queued run-name, a concurrent inspection or
+    // another matching title is not enough to decide which run was ours.
+    if (
+      later.some(
+        (run) =>
+          run.status !== 'completed' &&
+          matchingExecutor(executor, run) &&
+          !String(run.display_title).startsWith('aico-v1 '),
+      )
+    ) {
+      recheck()
+      if (!entry.awaitingIndex || entry.status !== 'deploying')
+        log.save({ ...entry, status: 'deploying', awaitingIndex: true })
+      return
+    }
     const candidates = later.filter((run) => matchingRun(executor, entry, run))
     if (candidates.length !== 1) {
-      // An empty or incomplete list cannot prove the submission was lost.
-      // Wait for the workflow sequence to advance (an owner inspection also
-      // advances it), never use a clock or elapsed time to authorize a retry.
-      const next = later.find((run) => run.run_number === entry.before + 1)
+      // Only a completed inspection of this same destination can establish a
+      // later boundary. Workflow sequence numbers include unrelated branches,
+      // events, and other people's personal Workers.
+      const inspected = later.some((run) => {
+        const actor =
+          entry.target === 'review' ? String(run.display_title).split(' ')[3] : entry.inputs.actor
+        return (
+          run.status === 'completed' &&
+          run.conclusion === 'success' &&
+          actor &&
+          matchingInputs(
+            executor,
+            { ...entry.inputs, actor, action: 'inspect', revision: '', version: '' },
+            run,
+          )
+        )
+      })
       const ambiguous = candidates.length > 1
-      const awaitingIndex = !ambiguous && (!next || next.status !== 'completed')
+      const active = ambiguous && candidates.some((run) => run.status !== 'completed')
+      const awaitingIndex = ambiguous ? active : !inspected
+      const status = active ? 'deploying' : 'unverified'
       recheck()
       if (
-        entry.status !== 'unverified' ||
+        entry.status !== status ||
         entry.awaitingIndex !== awaitingIndex ||
         entry.ambiguous !== ambiguous
       )
-        log.save({ ...entry, status: 'unverified', awaitingIndex, ambiguous })
+        log.save({ ...entry, status, awaitingIndex, ambiguous })
       return
     }
     id = Number(candidates[0].id)
     recheck()
-    entry.awaitingIndex = false
-    log.save({ ...entry, run: id, status: 'deploying' })
+    entry = { ...entry, run: id, status: 'deploying', awaitingIndex: false, ambiguous: false }
+    log.save(entry)
   }
   const run = await read(`/repos/${executor.repository}/actions/runs/${id}`)
   if (run.status !== 'completed') return
@@ -99,14 +147,15 @@ export async function observeReview(
 
 function priorSubmission(log: ReviewLog, candidate: ReviewReceipt) {
   const { revision, action, version } = candidate.inputs
-  const previous = log.entries.find(
-    (e) => e.component === candidate.component && e.status !== 'pending',
-  )
+  const previous = lastSubmission(log.entries, candidate.component)
   if (
     previous &&
     previous.inputs.revision === revision &&
     previous.inputs.action === action &&
     previous.inputs.version === version &&
+    (action !== 'rollback' ||
+      previous.status === 'deploying' ||
+      candidate.rollback?.version === version) &&
     ['verified', 'deploying'].includes(previous.status)
   )
     return previous
@@ -137,15 +186,22 @@ export async function submitReview(
   recheck: () => void,
   send: () => Promise<{ id: number; url: string }>,
 ) {
+  try {
+    recheck()
+  } catch (error) {
+    if (log.entries[0]?.status !== 'pending') throw error
+    log.save({ ...candidate, status: 'failed' })
+    throw new Error(
+      'Delivery access changed after source preparation. Check the published revision.',
+    )
+  }
   const existing = priorSubmission(log, candidate)
   if (existing) {
-    recheck()
     if (log.entries[0]?.status === 'pending') log.save(existing)
     return existingSubmission(executor, existing)
   }
   const now = Date.now()
   const intent: ReviewReceipt = { ...candidate, status: 'deploying', at: now }
-  recheck()
   log.save(intent)
   try {
     const run = await send()
@@ -160,7 +216,8 @@ export async function submitReview(
 }
 
 export function recoverySummary(recovery?: Record<string, unknown>) {
-  const db = recovery?.db as { state?: unknown; receipt?: unknown } | undefined
+  if (!recovery) return
+  const db = recovery.db as { state?: unknown; receipt?: unknown } | undefined
   const git = recovery?.git as { state?: unknown; unverified?: unknown } | undefined
   const database = db?.receipt === 'verified' && db.state === 'ok' ? 'verified' : 'unconfirmed'
   return (

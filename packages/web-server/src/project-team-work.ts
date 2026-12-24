@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { deliveryPolicy, sharedReviewPath } from '@aico/checks/review'
-import { overlaps, teamWorkNote, type WorkCommand } from '@aico/shared/team-work'
+import { overlaps, teamWorkNote, unshared, type WorkCommand } from '@aico/shared/team-work'
 import type { SessionDescriptor } from '@aico/tether-client'
 import type { Change } from './project-record-format'
 import { teamAgentIdentity } from './team-agents'
@@ -13,9 +13,8 @@ type RecordItem = {
   kind: string
   id: string
   heads: { version: string; author: string; data: Change['data'] }[]
+  history: { data: Change['data'] }[]
 }
-
-const unshared = 'Unshared files'
 
 export function workSource(project: string) {
   try {
@@ -39,12 +38,22 @@ export function workPaths(command: WorkCommand, source?: string) {
   return { ...command, paths }
 }
 
-export type WorkSession = Pick<SessionDescriptor, 'id' | 'generation' | 'host'>
+export type WorkSession = Pick<
+  SessionDescriptor,
+  'id' | 'generation' | 'host' | 'continuityGeneration'
+>
 
 export function agentWorkId(scope: string, author: string, session: WorkSession) {
   const key = createHash('sha256')
     .update(
-      JSON.stringify(['team-work', scope, author, session.host, session.id, session.generation]),
+      JSON.stringify([
+        'team-work',
+        scope,
+        author,
+        session.host,
+        session.id,
+        session.continuityGeneration ?? session.generation,
+      ]),
     )
     .digest('hex')
   return `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`
@@ -59,7 +68,8 @@ export function agentWorkUpdate(
 ) {
   const id = agentWorkId(scope, author, session)
   const work = records.filter((row) => row.kind === 'work')
-  const heads = work.find((item) => item.id === id)?.heads ?? []
+  const record = work.find((item) => item.id === id)
+  const heads = record?.heads ?? []
   const head = heads[0]
   const prior = head?.data
   if (head && (heads.length !== 1 || head.author !== author || prior?.source !== 'team-work'))
@@ -68,7 +78,6 @@ export function agentWorkUpdate(
   const files = active && Array.isArray(prior?.files) ? (prior.files as string[]) : []
   const { action, paths } = command
   if (action === 'release' && !active) return { id }
-  if (action === 'commit' && prior?.commit === command.revision) return { id }
   if (active && command.branch && command.branch !== prior?.branch)
     return { id, branchChanged: true }
   if (
@@ -89,12 +98,23 @@ export function agentWorkUpdate(
   const branch = command.branch ?? prior?.branch
   if (!branch || typeof branch !== 'string')
     throw new HttpError(409, 'Check the working branch and release prior claims before switching.')
+  // A large commit arrives in batches with one revision. Remove each batch,
+  // but don't release a path that was reclaimed after it was committed.
+  const earlier =
+    action === 'commit' && prior?.commit === command.revision
+      ? (record?.history.filter((h) => h.data?.commit === command.revision) ?? [])
+      : []
   const remaining =
     action === 'claim'
       ? [...new Set([...files, ...paths])]
-      : // One opaque marker can cover several paths. Only a full release or
-        // the end of the verified session can safely clear it.
-        files.filter((file) => paths.length && (file === unshared || !paths.includes(file)))
+      : files.filter(
+          (file) =>
+            paths.length &&
+            ((file === unshared ? !command.clean : !paths.includes(file)) ||
+              earlier.some(
+                ({ data }) => !Array.isArray(data?.files) || !data.files.includes(file),
+              )),
+        )
   const { agent, agentRole } = teamAgentIdentity(session, scope)
   const commit = command.revision ?? (prior?.branch === branch ? prior.commit : undefined)
   const data = {

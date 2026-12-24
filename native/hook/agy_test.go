@@ -1,12 +1,15 @@
 package main
 
 import (
+	"aico/hook/lease"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // One agy PreToolUse call through the real binary's logic, in a scratch project with real data/*.json.
@@ -171,5 +174,46 @@ func TestAgyStartDeduplicatesDeliveredContextAcrossReentry(t *testing.T) {
 	third := agyStart(in)
 	if !strings.Contains(third, "# Delivered Rules v2") {
 		t.Fatalf("updated hash agyStart did not deliver v2 context: %q", third)
+	}
+}
+
+func TestAgyDeniedTeamWritesDoNotClaimLocalFiles(t *testing.T) {
+	root := sandbox(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AICO_WIDGET_ID", "abcd1234")
+	t.Setenv("AICO_PROJECT_ID", "demo")
+	t.Setenv("ST_COORD_SENSITIVE", "")
+	for _, dir := range []string{".local/bin", ".config/aico"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config/aico/delivery.json"), []byte(`{"projects":{"demo":{"executor":{}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".local/bin/st"), []byte(`#!/bin/sh
+echo '{"overlaps":[{}]}'
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("git", "-C", root, "switch", "-c", "preview/review").Run(); err != nil {
+		t.Fatal(err)
+	}
+	before := started
+	started = time.Now()
+	t.Cleanup(func() { started = before })
+	for name, args := range map[string]map[string]any{
+		"edit_file":   {"Path": filepath.Join(root, "a.txt")},
+		"run_command": {"CommandLine": "echo hello > b.txt 2> c.txt"},
+	} {
+		if why := agyCheck(t, root, name, args); !strings.Contains(why, "overlap") {
+			t.Errorf("expected a Team overlap for %s, got %q", name, why)
+		}
+	}
+	other := lease.New(lease.Config{}, map[string]any{"session_id": "other"})
+	paths := []string{filepath.Join(root, "a.txt"), filepath.Join(root, "b.txt"), filepath.Join(root, "c.txt")}
+	if foreign, err := other.Foreign("demo", paths); err != nil || len(foreign) != 0 {
+		t.Fatalf("denied command left writers or leases: %v %v", foreign, err)
 	}
 }

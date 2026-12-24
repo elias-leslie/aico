@@ -12,7 +12,7 @@ import {
 } from './deploy-source'
 import { previewTaskBranch, publishPreviewSource } from './preview-source'
 import { type ReviewActor, reviewAccess } from './review-access'
-import { lockedReview, type ReviewLog } from './review-receipt'
+import { lastSubmission, lockedReview, type ReviewLog } from './review-receipt'
 import { deliveryResult, existingSubmission, submitReview } from './review-run'
 import type { ReviewResult } from './review-source'
 
@@ -75,7 +75,7 @@ export async function runPersonalPreview(
   const projection = peer ? installed.reviewSources?.[peer] : undefined
   if (
     installed.development?.workflow !== 'development.yml' ||
-    !!projection !== Object.hasOwn(installed.reviewMembers ?? {}, actor) ||
+    installed.workflow === installed.development.workflow ||
     (projection && (!installed.reviewMembers?.[actor] || actor === owner.actor))
   )
     throw new ReviewDenied('No private preview route is configured for this actor.')
@@ -112,11 +112,13 @@ export async function runPersonalPreview(
       throw new ReviewBusy('Check the current personal preview delivery before submitting.')
   }
   if (!('revision' in call)) {
-    const latest = await locked(async (log) => log.entries[0])
+    const snapshot =
+      call.action === 'rollback' ? await locked(async (log) => log.entries[0]) : undefined
     recheck()
     const evidence = await transport.inspect()
     recheck()
-    if (call.action !== 'rollback')
+    if (call.action !== 'rollback') {
+      const latest = await locked(async (log) => log.entries[0])
       return {
         ...route,
         state: 'observed',
@@ -125,9 +127,10 @@ export async function runPersonalPreview(
         ...(latest && { delivery: deliveryResult(latest) }),
         ...(call.action === 'history' && { versions: evidence.versions }),
       }
+    }
     const choice = evidence.versions.find((item) => item.version === call.version)
     if (!choice?.revision || !choice.sha256)
-      throw new ReviewDenied('Select a verified version from your own Worker history.')
+      throw new ReviewTipChanged('Select a verified version from your own Worker history.')
     const inputs = {
       ...route,
       action: 'rollback',
@@ -139,11 +142,12 @@ export async function runPersonalPreview(
       if (
         prior?.inputs.action === 'rollback' &&
         prior.inputs.version === call.version &&
-        ['deploying', 'verified'].includes(prior.status)
+        (prior.status === 'deploying' ||
+          (prior.status === 'verified' && evidence.active.version === call.version))
       )
         return { ...inputs, ...existingSubmission(executor, prior) }
       available(log)
-      if (latest?.run !== prior?.run || latest?.status !== prior?.status)
+      if (snapshot?.run !== prior?.run || snapshot?.status !== prior?.status)
         throw new ReviewTipChanged('Preview changed during inspection. Check history again.')
       const entry = reviewCandidate(log, inputs)
       entry.before = await transport.watermark()
@@ -162,7 +166,7 @@ export async function runPersonalPreview(
   const [upstream, reviewRevision] = await Promise.all([tip(), reviewTip()])
   recheck()
   const prior = (log: ReviewLog, current: string) => {
-    const previous = log.entries[0]
+    const previous = lastSubmission(log.entries)
     if (
       previous?.inputs.action === 'preview' &&
       previous.guestRevision === guestRevision &&
@@ -188,7 +192,12 @@ export async function runPersonalPreview(
     )
       throw new ReviewUnavailable('Cannot confirm the checked preview revision.')
     await output.recheckGuest()
-    const [personal, shared] = await Promise.all([tip(), reviewTip()])
+    // The private commit is immutable once published. A later Review edit
+    // belongs to the next preview and cannot invalidate this checked tree.
+    const [personal, shared] = await Promise.all([
+      tip(),
+      expected === upstream ? reviewTip() : reviewRevision,
+    ])
     recheck()
     if (personal !== expected || shared !== reviewRevision)
       throw new ReviewTipChanged('The preview source changed during checks.')
