@@ -50,7 +50,7 @@ export function GrantDecision({
   onDecision,
 }: {
   request: Request
-  onDecision?: () => void
+  onDecision?: (decision: 'approve' | 'deny') => void
 }) {
   const hardware = request.approval_tier === 'hardware_key'
   const query = useKeys(request.mobile_approval === true || hardware)
@@ -103,7 +103,7 @@ export function GrantDecision({
     setBusy(decision)
     try {
       await decideInBrowser(rp, keys, prompt, decision)
-      onDecision?.()
+      onDecision?.(decision)
     } catch (e) {
       setError(failure(e))
     } finally {
@@ -132,7 +132,9 @@ export function GrantDecision({
           ? 'Checking key…'
           : hardware
             ? 'Approve with YubiKey'
-            : 'Approve with key'}
+            : grant === 'login-action'
+              ? 'Allow with key'
+              : 'Approve with key'}
       </button>
       <button
         type="button"

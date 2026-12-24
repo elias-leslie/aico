@@ -1476,3 +1476,62 @@ it('edit by a caller the login is not open to still prints the fix', async () =>
     notes: 'fixed',
   })
 })
+
+it('limits managed delivery checks to Resend status, checks identity and revalidates the login', async () => {
+  const caller = {
+    role: 'agent',
+    machine: owner.machine,
+    personalOwnerAgent: true,
+    project: 'example',
+    session: 'abc12345',
+  }
+  const name = 'resend-demo'
+  const target = { message: '00000000-0000-0000-0000-000000000001', from: 'sender@example.test' }
+  const metadata = {
+    kind: 'API key' as const,
+    machines: [owner.machine],
+    roles: [],
+    projects: ['example'],
+  }
+  store.set(name, 're_example', metadata, owner)
+  store.setScope(name, owner, { projects: ['example'] })
+  store.set('another', 'other', metadata, owner)
+  expect(() => store.deliveryBinding('another', caller)).toThrow()
+  expect(() => store.deliveryBinding(name, { ...caller, role: hunter.role })).toThrow()
+  expect(() => store.deliveryBinding(name, { ...caller, machine: 'other' })).toThrow()
+  expect(() => store.deliveryBinding(name, { ...caller, project: 'other' })).toThrow()
+  expect(() => store.value(name, caller)).toThrow()
+  const { revision, allowed } = store.deliveryBinding(name, caller)
+  expect(allowed).toBe(false)
+  const result = {
+    id: target.message,
+    from: 'Sender <Sender@example.test>',
+    last_event: 'delivered',
+    html: 'private content',
+  }
+  const request = vi.fn()
+  vi.stubGlobal('fetch', request)
+  try {
+    request.mockResolvedValueOnce(Response.json(result))
+    expect(await store.deliveryStatus(name, caller, target, revision)).toBe('delivered')
+    expect(request).toHaveBeenCalledWith(
+      'https://api.resend.com/emails/' + target.message,
+      expect.objectContaining({ redirect: 'error' }),
+    )
+    for (const changes of [
+      { id: 'different' },
+      { from: 'other@example.test' },
+      { last_event: 'private data' },
+    ]) {
+      request.mockResolvedValueOnce(Response.json({ ...result, ...changes }))
+      await expect(store.deliveryStatus(name, caller, target, revision)).rejects.toThrow('verify')
+    }
+    store.set(name, 're_other', metadata, owner, true)
+    await expect(store.deliveryStatus(name, caller, target, revision)).rejects.toThrow('changed')
+    expect(request).toHaveBeenCalledTimes(4)
+    expect(JSON.stringify(store.audit(owner))).not.toMatch(/re_example|private content/)
+    expect(() => store.value(name, caller)).toThrow()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})

@@ -257,3 +257,82 @@ it.each([409, 422, 503])(
     )
   },
 )
+
+it('keeps committed work separate from project deployment evidence and distinguishes verified site changes from components', async () => {
+  const commit = 'a'.repeat(40)
+  const note = { ...peerNote, status: 'done', commit, deployment: 'verified' }
+  const done = work('one', 'nate', note)
+  const at = 1797444000000
+  const { get } = fixture(
+    snapshot([done], {
+      deliveries: [
+        { at, target: 'review', status: 'conflict', revision: 'b'.repeat(40) },
+        {
+          at,
+          target: 'review',
+          status: 'verified',
+          component: 'schema',
+          revision: commit,
+        },
+      ],
+    }),
+  )
+  const list = await screen.findByRole('list', { name: 'Deployments' })
+  expect(within(list).getByText('Conflict')).toBeVisible()
+  expect(within(list).getByText('Review · schema')).toBeVisible()
+  expect(screen.getByText('No active work in this project.')).toBeVisible()
+  fireEvent.click(screen.getByText('Commits without a matching deployment (1)'))
+  expect(screen.getByText('aaaaaaaaaaaa · map')).toBeVisible()
+  get.mockReturnValueOnce(
+    Response.json(
+      snapshot([done], {
+        deliveries: [
+          {
+            at,
+            target: 'review',
+            status: 'verified',
+            guestRevision: commit,
+            revision: 'b'.repeat(40),
+            recovery: 'Rollback available',
+          },
+        ],
+      }),
+    ),
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(await screen.findByText('Rollback available')).toBeVisible()
+  expect(screen.queryByText(/Commits without/)).toBeNull()
+  expect(screen.queryByText('Conflict')).toBeNull()
+})
+
+it('marks included commits from a combined verified site build, and says when the hub is unavailable', async () => {
+  const included = 'f'.repeat(40)
+  const done = work('guest', 'collaborator', {
+    ...peerNote,
+    status: 'done',
+    ...{ commit: included },
+  })
+  const { get } = fixture(snapshot([done], { deliveryUnavailable: true }))
+  expect(
+    await screen.findByText('Couldn’t reach the hub to check deployments.'),
+  ).toBeVisible()
+  expect(screen.getByText('Reported commits (1)')).toBeVisible()
+  get.mockReturnValueOnce(
+    Response.json(
+      snapshot([done], {
+        deliveries: [
+          {
+            target: 'review',
+            status: 'verified',
+            at: 1797444000000,
+            revision: 'a'.repeat(40),
+            includedRevisions: [included],
+          },
+        ],
+      }),
+    ),
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+  expect(await screen.findByText('Verified')).toBeVisible()
+  expect(screen.queryByText(/Reported commits|Commits without/)).toBeNull()
+})

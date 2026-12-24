@@ -154,11 +154,21 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     async (ctx) => {
       if (!origin || !ctx.user?.multiUser || ctx.user.role !== 'owner') return { readers: [] }
       const flow = await adapter()
-      const items = targets(opts, flow).filter((t) => !t.job)
-      if (!items.length) return { readers: [] }
+      const all = targets(opts, flow)
+      const items = all.filter((t) => !t.job)
+      if (!all.length) return { readers: [] }
       if (!onHub(ctx)) return { ownerUrl: origin + '/grants', readers: [] }
       const logins = store()
       return {
+        jobs: all.flatMap((t) => {
+          if (!t.job) return []
+          const reader = flow
+            .readerProfiles()
+            .find((r) => r.backupOnly && r.project === t.project && r.job === t.job)
+          if (!reader) return []
+          const { enabled, changed } = logins.projectReadState(reader, owner, t)
+          return [{ ...t, enabled, changed, machine: owner.machine }]
+        }),
         localApproval: ctx.user.mode === 'local',
         readers: items.map((t) => {
           const status = (d1: boolean) => {
@@ -250,11 +260,12 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       : ['project', 'account', 'database', 'reader', 'enabled']
     const both = body.reader === 'both'
     const flow = await adapter()
-    const backup = fromAgent
-      ? flow
-          .readerProfiles()
-          .find((r) => r.backupOnly && r.project === body.project && r.job === body.reader)
-      : undefined
+    const backup =
+      fromAgent || body.enabled === false
+        ? flow
+            .readerProfiles()
+            .find((r) => r.backupOnly && r.project === body.project && r.job === body.reader)
+        : undefined
     if (
       Object.keys(body).some((k) => !allowed.includes(k)) ||
       (body.reader !== 'metadata' && body.reader !== 'd1' && !both && !backup) ||
@@ -263,7 +274,9 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     )
       throw new HttpError(400, 'Choose which backup access to change.')
     const target = targets(opts, flow).find((t) =>
-      fromAgent ? t.project === body.project && t.job === backup?.job : matches(t, body),
+      fromAgent
+        ? t.project === body.project && t.job === backup?.job
+        : matches(t, { ...body, job: backup?.job }),
     )
     const profile = (d1: boolean) =>
       flow
@@ -287,6 +300,25 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       })
     )
       return { ok: true }
+    const last = approvals.get(email)
+    if (
+      fromAgent &&
+      last?.fromAgent &&
+      last.id &&
+      last.enabled === change.enabled &&
+      last.reader.name === reader.name &&
+      last.metadata?.name === metadata?.name &&
+      matches(last.target, target) &&
+      last.target.databaseName === target.databaseName &&
+      last.target.label === target.label
+    ) {
+      const view = (await hostGrant({ op: 'list' })) as {
+        requests?: { id: string; state: string }[]
+      }
+      if (approvals.get(email) !== last) throw stale()
+      if (view.requests?.some((r) => r.id === last.id && ['pending', 'signed'].includes(r.state)))
+        return { url: origin + '/grants?request=' + last.id }
+    }
     // Claim this change before doing any asynchronous work. A later stop
     // by any owner supersedes a pending enable on the same reader.
     const replaced: string[] = []
@@ -318,7 +350,10 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
           ]
         : []),
     ].join(' and ')
-    const reason = `${target.label} · ${target.account.slice(0, 6)}…${target.account.slice(-4)}. ${change.enabled ? 'Allow' : 'Stop'} read-only access to ${subjects}.${change.enabled ? ' Until turned off.' : ''}`
+    const job = reader.backupOnly
+      ? 'Job ' + reader.job + ' · ' + target.project + ' on ' + owner.machine + '. '
+      : ''
+    const reason = `${job}${target.label} · ${target.account.slice(0, 6)}…${target.account.slice(-4)}. ${change.enabled ? 'Allow' : 'Stop'} read-only access to ${subjects}.${change.enabled ? ' Until turned off.' : ''}`
     try {
       const approval = (await hostGrant({ op: 'backup-approval', reason })) as {
         id: string

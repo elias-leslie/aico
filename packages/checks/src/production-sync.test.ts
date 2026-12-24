@@ -155,6 +155,15 @@ esac
   return { opts, prepare, review, local, root, commit, put, guest, push, bare, checkout }
 }
 
+it('rejects a full guest Review checkout collision even if the designated path does not yet exist', async () => {
+  const { opts, checkout, root } = fixture()
+  const policy = join(dirname(root), '.config/aico/delivery.json')
+  const data = JSON.parse(readFileSync(policy, 'utf8'))
+  data.projects.site.reviewHub.checkout = checkout
+  writeFileSync(policy, JSON.stringify(data))
+  expect(await productionDestination(opts)).toBe('protected')
+})
+
 it('seeds only approved files and never writes to an existing checkout or symlink', async () => {
   const { opts, checkout, review, prepare, guest } = fixture()
   expect(await productionDestination(opts)).toBe('ready')

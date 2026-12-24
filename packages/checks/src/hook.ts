@@ -14,7 +14,7 @@ export interface Coordination {
   /** The holder line refusing op, or null when nothing does. Throws when the store does not answer. */
   guard(root: string, op: 'commit' | 'acceptance', withAck?: string): string | null
   /** Drops the caller's leases on these committed paths and their writer sets; the hook's message. */
-  committed(root: string, paths: string[]): string
+  committed(root: string, paths: string[], revision: string): string
 }
 
 export class CoordinationError extends Error {}
@@ -28,10 +28,10 @@ function hookBinary(env: NodeJS.ProcessEnv): string {
 
 /** The live store through the installed aico-hook. */
 export function hookCoordination(env: NodeJS.ProcessEnv = process.env): Coordination {
-  const run = (root: string, args: string[]) => {
+  const run = (root: string, args: string[], revision?: string) => {
     const result = spawnSync(hookBinary(env), ['lease', ...args], {
       cwd: root,
-      env,
+      env: revision ? { ...env, AICO_COMMITTED_REVISION: revision } : env,
       encoding: 'utf8',
       timeout: 30_000,
     })
@@ -69,14 +69,18 @@ export function hookCoordination(env: NodeJS.ProcessEnv = process.env): Coordina
         `${op} refused: other agents' holds are unknown (${result.err || result.out || `exit ${result.code}`})`,
       )
     },
-    committed(root, paths) {
+    committed(root, paths, revision) {
+      const warnings = new Set<string>()
       let released = 0
       for (const chunk of chunks(paths)) {
-        const result = run(root, ['--committed', ...chunk])
+        const result = run(root, ['--committed', ...chunk], revision)
+        if (result.err) warnings.add(result.err)
         if (result.code !== 0) return `Leases not released: ${result.err || result.out}`
         released += Number(/Released (\d+)/.exec(result.out)?.[1] ?? 0)
       }
-      return released ? `Released ${released} lease(s).` : ''
+      return [released ? `Released ${released} lease(s).` : '', ...warnings]
+        .filter(Boolean)
+        .join('\n')
     },
   }
 }

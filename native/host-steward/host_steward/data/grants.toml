@@ -61,6 +61,16 @@ what = "one backup access change. Enabled readers stay on until you turn them of
 apply_minutes = 1
 env = []
 
+[kinds.login-action]
+approval_tier = "routine"
+label = "Login action"
+title = "Let this agent check email delivery?"
+agent = "Aico Logins"
+notice = "Review the account, action and duration in Aico."
+what = "Delivery status only. The agent never receives the key or message."
+apply_minutes = 1
+env = []
+
 [kinds.agent-coordination]
 approval_tier = "routine"
 label = "Agent coordination"

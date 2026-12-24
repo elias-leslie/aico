@@ -138,6 +138,17 @@ async function exchange(client: Client, params: Record<string, string>) {
   return token
 }
 
+async function verifiedSender(accessToken: string) {
+  const identity = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+    headers: { Authorization: 'Bearer ' + accessToken },
+    redirect: 'error',
+  })
+  const info = (await identity.json()) as { email?: unknown; email_verified?: boolean }
+  return identity.ok && info.email_verified === true && typeof info.email === 'string'
+    ? info.email.toLowerCase()
+    : null
+}
+
 export function registerMail(router: Router, host: string | null, env = process.env): Mail {
   const path = join(secretsDir(env), 'aico-mail.json')
   function readGrant<T>(file: string): T | null {
@@ -337,13 +348,9 @@ export function registerMail(router: Router, host: string | null, env = process.
         })
         if (!token.refresh_token) return finish('offline')
         phase = 'identity'
-        const identity = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-          headers: { Authorization: 'Bearer ' + token.access_token },
-          redirect: 'error',
-        })
-        const info = (await identity.json()) as { email: string; email_verified: boolean }
-        if (!identity.ok || info.email_verified !== true || !info.email) return finish('identity')
-        if (info.email.toLowerCase() !== grant.expected) return finish('account')
+        const email = await verifiedSender(token.access_token)
+        if (!email) return finish('identity')
+        if (email !== grant.expected) return finish('account')
         phase = 'storage'
         // A disconnect or newer consent can supersede an in-flight exchange.
         if (!pending.has(state)) return finish('cancelled')
@@ -397,6 +404,15 @@ export function registerMail(router: Router, host: string | null, env = process.
       refresh_token: connection.refresh_token,
       grant_type: 'refresh_token',
     })
+    const verified = await verifiedSender(access_token).catch(() => null)
+    if (!verified) throw new HttpError(502, 'Could not verify the Gmail sender. No email was sent.')
+    if (verified !== connection.sender.toLowerCase())
+      throw new HttpError(
+        409,
+        'The Google account changed. Reconnect ' +
+          connection.sender +
+          ' in Settings. No email was sent.',
+      )
     const sent = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
       method: 'POST',
       redirect: 'error',

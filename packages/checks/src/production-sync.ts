@@ -23,6 +23,7 @@ root = json.loads(subprocess.check_output([os.path.join(home, ".local/bin/st"), 
 parent = os.path.dirname(dest)
 if (route["actor"] != actor or route["reviewHub"]["source"] != source or
     route.get("productionCheckout") != dest or dest == root or
+    os.path.realpath(route["reviewHub"].get("checkout", root)) == dest or
     parent != os.path.dirname(root) or os.path.realpath(parent) != parent or
     os.path.lexists(dest)):
     print("protected")

@@ -7,82 +7,54 @@ import { isAbsolute, relative } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import config from '../data/deploy.json' with { type: 'json' }
+import type {
+  DeployContext,
+  DeployExecutor,
+  DispatchExecutor,
+  ReviewComponent,
+  ReviewPreviewRequest,
+} from './delivery-types'
 import {
   checkedPreview,
   DeploymentError,
-  type DeployTarget,
   firstLaunchExecutor,
   firstLaunchRef,
   previewSourceStatus,
   pushPreview,
+  ReviewDenied,
   ReviewTipChanged,
   withReviewRepo,
 } from './deploy-source'
-import { publishReviewSource, type ReviewProjection } from './review-source'
+import { ownerCandidate } from './review-owner'
+import {
+  hasReviewRun,
+  lockedReview,
+  type ReviewInputs,
+  type ReviewLog,
+  type ReviewReceipt,
+  reviewAction,
+} from './review-receipt'
+import {
+  deliveryResult,
+  existingSubmission,
+  observeReview,
+  ReviewBusy,
+  ReviewReadUnavailable,
+  ReviewRejected,
+  recoverySummary,
+  reviewRunsPath,
+  submitReview,
+} from './review-run'
+import { publishReviewSource, type ReviewResult } from './review-source'
 
-export type ReviewComponent = 'directory' | 'schema' | 'data'
-type ReviewRoute = {
-  op: 'review-preview'
-  project: string
-  source: string
-}
-export type ReviewBackupRequest = ReviewRoute & { action: 'backup' | 'backup-status' }
-export type ReviewPreviewRequest = ReviewRoute &
-  (
-    | { action: 'status' }
-    | { action: 'check' | 'preview'; revision: string; component?: ReviewComponent }
-  )
-export type ReviewRequest = ReviewPreviewRequest | ReviewBackupRequest
-
-export interface DispatchExecutor {
-  production?: {
-    branch: 'release/public'
-    worker: string
-    hostname: string
-    workflow: string
-    actors: string[]
-    sources: Record<string, ReviewProjection>
-    live: boolean
-  }
-  sourceGithubCli?: false
-  repository: string
-  workflow: string
-  ref: string
-  source: string
-  login: string
-  sourceLogin?: string
-  ownerLogin?: string
-  stageFromReview?: boolean
-  githubTokenFile: string
-  sourceTokenFile?: string
-  reviewPeers?: Record<string, string>
-  /** Dedicated Review guests also pin their actor to an active collaborator. */
-  reviewMembers?: Record<string, string>
-  reviewSources?: Record<string, ReviewProjection>
-  /** Opt in a dedicated actor to live, aggregate-only Review status. */
-  reviewInspections?: Record<string, string>
-  targets: Record<string, DeployTarget>
-}
-
-/** A signed-in guest can use its own push-triggered preview without an executor account. */
-export type DeployExecutor =
-  | DispatchExecutor
-  | {
-      sourceGithubCli: true
-      sourceLogin: string
-      source: string
-      sourceTokenFile?: never
-      targets: Record<string, DeployTarget>
-    }
-
-export interface DeployContext {
-  actor: string
-  project: string
-  root: string
-  executor: DeployExecutor
-  out?: (line: string) => void
-  err?: (line: string) => void
-}
+export type {
+  DeployContext,
+  DeployExecutor,
+  DispatchExecutor,
+  ReviewBackupRequest,
+  ReviewPreviewRequest,
+  ReviewRequest,
+} from './delivery-types'
 
 const commit = /^[0-9a-f]{40}$/
 const digest = /^[0-9a-f]{64}$/
@@ -171,6 +143,12 @@ async function github(key: string, path: string, body?: object) {
     },
     body: body ? JSON.stringify(body) : undefined,
   })
+  if (!body && (result.status === 429 || result.status >= 500 || result.status === 404))
+    throw new ReviewReadUnavailable('GitHub evidence is temporarily unavailable.')
+  if (body && result.status >= 400 && result.status < 500)
+    throw new ReviewRejected(
+      `GitHub refused the managed deployment request (HTTP ${result.status}).`,
+    )
   if (!result.ok)
     throw new DeploymentError(
       `GitHub refused the managed deployment request (HTTP ${result.status}).`,
@@ -199,7 +177,7 @@ async function dispatch(executor: DispatchExecutor, key: string, inputs: Record<
   const run = await github(key, path, { ref: executor.ref, inputs })
   const id = run.workflow_run_id
   const url = `https://github.com/${executor.repository}/actions/runs/${id}`
-  if (!Number.isSafeInteger(id) || run.html_url !== url)
+  if (!Number.isSafeInteger(id) || Number(id) < 1 || run.html_url !== url)
     throw new DeploymentError(
       'GitHub did not confirm the deployment run. Inspect Actions before submitting again.',
     )
@@ -251,7 +229,7 @@ function reviewRoute(ctx: DeployContext & { executor: DispatchExecutor }, actor:
     !slug.test(actor) ||
     ['production', 'review', 'mine'].includes(actor)
   )
-    throw new DeploymentError('Invalid Review route.')
+    throw new ReviewDenied('Invalid Review route.')
   return { target, file }
 }
 
@@ -262,7 +240,7 @@ function dedicatedSource(executor: DispatchExecutor, actor: string, peer: string
     executor.reviewPeers?.[peer] !== actor ||
     !executor.reviewMembers?.[actor]
   )
-    throw new DeploymentError('Dedicated Review source unavailable.')
+    throw new ReviewDenied('Dedicated Review source unavailable.')
 }
 
 /** Check the dedicated editor's installed policy without opening a credential or using GitHub. */
@@ -283,23 +261,105 @@ export function reviewBackupRoute(
     !commit.test(projection.sourceBase) ||
     !config.reviewProjections.some((row) => row.source === ctx.executor.source)
   )
-    throw new DeploymentError('Invalid Review backup route.')
+    throw new ReviewDenied('Invalid Review backup route.')
 }
 
-/** A standard guest selects a published tip. A dedicated checkout can contribute
- * the approved Review files. The executor only receives the verified upstream revision. */
+// Use GitHub's per-workflow sequence as the boundary for lost responses.
+// A host clock can be ahead of the runner and titles can repeat.
+async function reviewWatermark(executor: DispatchExecutor, key: string) {
+  const { workflow_runs: runs } = await github(key, reviewRunsPath(executor))
+  if (
+    !Array.isArray(runs) ||
+    !runs.every((run) => Number.isSafeInteger(run?.run_number) && run.run_number > 0)
+  )
+    throw new Error('Could not confirm the latest Review workflow.')
+  return Math.max(0, ...runs.map((run) => run.run_number))
+}
+
+async function collectReview(ctx: PairedContext, key: string, log: ReviewLog, recheck: () => void) {
+  await observeReview(
+    ctx.executor,
+    log,
+    recheck,
+    (path) => github(key, path),
+    (id) => workflowEvidence(ctx.executor, key, id, 'worker-evidence'),
+  ).catch((error) => {
+    if (!(error instanceof ReviewReadUnavailable)) throw error
+  })
+  recheck()
+}
+
+// The existing Review sync collects unfinished runs. A transient read failure
+// leaves the intent in place and must not prevent normal workspace refresh.
+export async function reconcileReviewDelivery(ctx: PairedContext, recheck: () => void) {
+  try {
+    if (!hasReviewRun(ctx)) return
+    reviewRoute(ctx, ctx.actor)
+    await lockedReview(ctx, async (log) => {
+      if (log.entries[0]?.status !== 'deploying' && !log.entries[0]?.awaitingIndex) return
+      recheck()
+      const { key, defaultBranch } = await authorized(
+        ctx.root,
+        ctx.executor.login,
+        ctx.executor.repository,
+        ctx.executor.githubTokenFile,
+      )
+      if (defaultBranch !== ctx.executor.ref) return
+      await collectReview(ctx, key, log, recheck)
+    })
+  } catch {
+    // Read-only observation retries on the next status or scheduled sync.
+  }
+}
+
+function reviewCandidate(
+  log: ReviewLog,
+  inputs: ReviewInputs,
+  component?: ReviewComponent,
+  guestRevision?: string,
+): ReviewReceipt {
+  const previous = log.entries.find((e) => e.component === component && e.status === 'verified')
+  const at = Date.now()
+  return {
+    inputs,
+    target: 'review',
+    component,
+    guestRevision,
+    revision: inputs.revision,
+    status: 'pending',
+    at,
+    before: 0,
+    ...(previous?.active &&
+      previous.revision && { rollback: { version: previous.active, revision: previous.revision } }),
+  }
+}
+
+/** Both full and filtered guests use the installed Review grant. The executor
+ * receives the checked upstream revision, never a caller-selected destination. */
 export async function hubPreview(
-  ctx: DeployContext & { executor: DispatchExecutor },
+  ctx: PairedContext,
   actor: string,
   call: ReviewPreviewRequest,
   recheck: () => void,
   peer: string,
 ) {
-  if (call.action !== 'status' && call.action !== 'check' && call.action !== 'preview')
-    throw new DeploymentError('Invalid Review action.')
   const { executor, project, root } = ctx
+  if (
+    call.project !== project ||
+    call.source !== executor.source ||
+    !own(executor.reviewPeers, peer) ||
+    executor.reviewPeers?.[peer] !== actor ||
+    (call.action !== 'status' && call.action !== 'check' && call.action !== 'preview')
+  )
+    throw new ReviewDenied('Invalid Review action.')
   const { target, file } = reviewRoute(ctx, actor)
   const { branch, hostname, worker } = target
+  const projection = executor.reviewSources?.[peer]
+  const component = call.action === 'status' ? undefined : call.component
+  if (projection) {
+    dedicatedSource(executor, actor, peer)
+    if (actor === ctx.actor) throw new ReviewDenied('Invalid dedicated Review actor.')
+  } else if (component) throw new ReviewDenied('No dedicated Review component access.')
   const source = await authorized(
     root,
     executor.sourceLogin ?? executor.login,
@@ -318,35 +378,8 @@ export async function hubPreview(
     transport.defaultBranch !== executor.ref
   )
     throw new DeploymentError('Invalid Review branch.')
-  const sha = await publishedReview(executor.source, branch, source.key)
-  const projection = executor.reviewSources?.[peer]
-  const component = call.action === 'status' ? undefined : call.component
-  let revision = sha
-  let guestRevision: string | undefined
-  if (call.action !== 'status') {
-    if (projection) {
-      dedicatedSource(executor, actor, peer)
-      const dryRun = call.action === 'check'
-      recheck()
-      const output = await publishReviewSource({
-        root,
-        peer,
-        source: executor.source,
-        upstream: sha,
-        revision: call.revision,
-        projection,
-        dryRun,
-        recheck,
-        withSourceRepo: (use) =>
-          withReviewRepo(root, executor.source, file, sha, dryRun, recheck, use),
-      })
-      if (output.guestRevision !== call.revision || !commit.test(output.revision))
-        throw new DeploymentError('Review source verification failed.')
-      revision = output.revision
-      guestRevision = output.guestRevision
-    } else if (component || call.revision !== sha) throw new ReviewTipChanged('Review tip changed.')
-  }
-  const inputs = {
+  const tip = () => publishedReview(executor.source, branch, source.key)
+  const route = {
     project,
     actor,
     source: executor.source,
@@ -354,43 +387,155 @@ export async function hubPreview(
     worker,
     hostname,
     target: 'review',
-    revision,
   }
-  const receipt = {
-    ...inputs,
-    ...(guestRevision && { guestRevision }),
-    ...(component && { component }),
-  }
-  recheck()
   const directory = executor.reviewInspections?.[actor]
-  if (
-    call.action === 'status' &&
-    projection &&
-    own(executor.reviewSources, peer) &&
-    own(executor.reviewInspections, actor) &&
-    own(executor.reviewMembers, actor) &&
-    executor.reviewPeers?.[peer] === actor &&
-    directory &&
-    slug.test(directory)
-  ) {
-    const inspection = await directoryStatus(executor, transport.key, inputs, peer, directory)
+  const dryRun = call.action === 'check'
+  // Read status and deduplicate before running costly acceptance on a guest.
+  // Do not hold the destination lock during acceptance or a live inspection.
+  const entries = dryRun
+    ? []
+    : await lockedReview(ctx, async (log) => {
+        await collectReview(ctx, transport.key, log, recheck)
+        return log.entries
+      })
+  const upstream = await tip()
+  recheck()
+  if (call.action === 'status') {
+    const inputs = { ...route, revision: upstream }
+    const latest = entries[0]
+    const site = entries.find((e) => !e.component && e.status === 'verified')
+    const inspection =
+      projection && own(executor.reviewInspections, actor) && directory && slug.test(directory)
+        ? await directoryStatus(executor, transport.key, inputs, peer, directory)
+        : undefined
     recheck()
-    return { ...receipt, state: 'source_verified', deployment: 'unverified', inspection }
-  }
-  if (call.action !== 'preview')
     return {
-      ...receipt,
-      state: call.action === 'check' ? 'dry_run' : 'source_verified',
-      deployment: 'unverified',
+      ...inputs,
+      state: 'source_verified',
+      deployment: site?.revision === upstream ? 'verified' : 'unverified',
+      ...(latest && { delivery: deliveryResult(latest) }),
+      ...(site && { site: deliveryResult(site) }),
+      ...(inspection && { inspection }),
     }
-  const action =
-    component === 'directory'
-      ? 'directory-preview'
-      : component
-        ? 'directory-' + component
-        : 'preview'
-  const run = await dispatch(executor, transport.key, { ...inputs, action, version: '' })
-  return { ...receipt, state: 'submitted', run }
+  }
+
+  const guestRevision = call.revision
+  const action = reviewAction(component)
+  const prior = (items: ReviewReceipt[], current: string) => {
+    const existing = items.find(
+      (e) =>
+        (e.status === 'verified' || e.status === 'deploying') &&
+        e.inputs.actor === actor &&
+        e.inputs.action === action &&
+        e.guestRevision === guestRevision &&
+        e.revision === current,
+    )
+    if (existing) return existingSubmission(executor, existing)
+    if (
+      items[0]?.awaitingIndex ||
+      items.some(
+        (e) => e.ambiguous && e.inputs.action === action && e.guestRevision === guestRevision,
+      )
+    )
+      throw new Error('Review submission unconfirmed. Check the workflow before submitting again.')
+    if (items[0]?.status === 'deploying')
+      throw new ReviewBusy('Check the current Review delivery before submitting.')
+  }
+  const duplicate = prior(entries, upstream)
+  if (duplicate) return { ...route, revision: upstream, guestRevision, component, ...duplicate }
+
+  const recovery =
+    !dryRun && ctx.reviewRecovery ? recoverySummary(await ctx.reviewRecovery(recheck)) : undefined
+  const validate = (output: ReviewResult) => {
+    if (
+      output.guestRevision !== guestRevision ||
+      !commit.test(output.revision) ||
+      (output.baseRevision !== undefined && output.baseRevision !== upstream)
+    )
+      throw new DeploymentError('Review source verification failed.')
+  }
+  const submit = (output: ReviewResult, push?: () => Promise<void>) =>
+    lockedReview(ctx, async (log) => {
+      validate(output)
+      recheck()
+      await collectReview(ctx, transport.key, log, recheck)
+      const { revision } = output
+      const current = await tip()
+      recheck()
+      const existing = prior(log.entries, current)
+      if (existing) return { revision: current, ...existing }
+      if (current !== upstream) throw new ReviewTipChanged('Review tip changed before submission.')
+      const inputs = { ...route, action, revision, version: '' }
+      const entry = {
+        ...reviewCandidate(log, inputs, component, guestRevision),
+        recovery,
+        includedRevisions: output.includedRevisions,
+      }
+      let pushed = false
+      log.save(entry)
+      try {
+        entry.before = await reviewWatermark(executor, transport.key)
+        await output.recheckGuest?.()
+        recheck()
+        if (push) {
+          await push()
+          pushed = true
+          await output.recheckGuest?.()
+        }
+        if ((await tip()) !== revision) throw new ReviewTipChanged('Review tip changed.')
+        recheck()
+      } catch (error) {
+        log.save({ ...entry, status: error instanceof ReviewTipChanged ? 'conflict' : 'failed' })
+        if (pushed)
+          throw new Error('Review source changed. Check the latest delivery before retrying.')
+        throw error
+      }
+      return {
+        revision,
+        ...(await submitReview(executor, log, entry, recheck, () =>
+          dispatch(executor, transport.key, inputs),
+        )),
+      }
+    })
+  let result: Awaited<ReturnType<typeof submit>> | undefined
+  recheck()
+  const output = await publishReviewSource({
+    project,
+    actor,
+    ownerGuest: actor === ctx.actor,
+    root,
+    peer,
+    source: executor.source,
+    upstream,
+    revision: guestRevision,
+    projection,
+    dryRun,
+    recheck,
+    submit: async (candidate, push) => {
+      result = await submit(candidate, push)
+    },
+    withSourceRepo: (use) =>
+      withReviewRepo(root, executor.source, file, upstream, dryRun, recheck, use),
+  })
+  validate(output)
+  const receipt = {
+    ...route,
+    guestRevision,
+    component,
+    ...(output.baseRevision && { baseRevision: output.baseRevision }),
+    ...(output.checkedRevision && { checkedRevision: output.checkedRevision }),
+    ...(output.changedPaths && { changedPaths: output.changedPaths }),
+  }
+  if (dryRun) {
+    await output.recheckGuest?.()
+    if ((await tip()) !== upstream)
+      throw new ReviewTipChanged('Review tip changed during the check.')
+    recheck()
+    return { ...receipt, revision: output.revision, state: 'dry_run', deployment: 'unverified' }
+  }
+  // An unchanged tree needs no source push, but still uses the same final
+  // tip, guest, route and authority checks as a newly assembled candidate.
+  return { ...receipt, ...(result ?? (await submit(output))) }
 }
 
 async function requireReviewer(executor: DispatchExecutor, key: string) {
@@ -489,6 +634,8 @@ async function workflowEvidence(
   const archive = await fetch(`${config.githubApi}${base}/artifacts/${receipt.id}/zip`, {
     headers: { authorization: `Bearer ${key}`, 'x-github-api-version': config.githubVersion },
   })
+  if (archive.status === 429 || archive.status >= 500 || archive.status === 404)
+    throw new ReviewReadUnavailable('The workflow receipt is not available yet.')
   const bytes = Buffer.from(await archive.arrayBuffer())
   if (
     !archive.ok ||
@@ -656,6 +803,189 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
   return { active, versions, url: run.url }
 }
 
+// The owner's CLI and Fleet requests share exactly the same Review journal.
+// The registered path stays stable even when the CLI selects a worktree.
+async function ownerReview(ctx: PairedContext, action: string, version?: string, dryRun = false) {
+  const { executor, project, root, actor } = ctx
+  const target = targetFor(ctx, 'review')
+  const { branch, worker, hostname } = target
+  const route = {
+    project,
+    actor,
+    target: 'review',
+    source: executor.source,
+    branch,
+    worker,
+    hostname,
+  }
+  const recheck = ctx.recheck ?? (() => {})
+  const requested = action === 'preview' ? checkedPreview(root, target, executor.source) : undefined
+  recheck()
+  const { key, defaultBranch } = await authorized(
+    root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  if (defaultBranch !== executor.ref)
+    throw new DeploymentError('Use the trusted delivery workflow.')
+  recheck()
+  if (requested) {
+    const tip = await reviewReader(ctx)
+    const upstream = await tip()
+    const { file } = reviewRoute(ctx, actor)
+    const exact = () => {
+      recheck()
+      if (checkedPreview(root, target, executor.source) !== requested)
+        throw new ReviewTipChanged('The checked Review checkout changed.')
+    }
+    const existing = (log: ReviewLog, current: string) => {
+      const prior = log.entries.find(
+        (e) =>
+          e.inputs.actor === actor &&
+          e.inputs.action === 'preview' &&
+          e.guestRevision === requested &&
+          e.revision === current &&
+          ['verified', 'deploying'].includes(e.status),
+      )
+      if (prior) return { ...route, revision: current, ...existingSubmission(executor, prior) }
+      if (
+        log.entries[0]?.status === 'deploying' ||
+        log.entries[0]?.awaitingIndex ||
+        log.entries.some((e) => e.ambiguous && !e.component && e.guestRevision === requested)
+      )
+        throw new ReviewBusy('Check the current Review delivery before submitting.')
+    }
+    exact()
+    if (!dryRun) {
+      const prior = await lockedReview(ctx, async (log) => {
+        await collectReview(ctx, key, log, recheck)
+        return existing(log, upstream)
+      })
+      if (prior) return prior
+    }
+    const recovery = ctx.reviewRecovery
+      ? recoverySummary(await ctx.reviewRecovery(recheck))
+      : undefined
+    const finish = async (revision: string, push?: () => Promise<void>) => {
+      exact()
+      if (dryRun) {
+        await push?.()
+        if ((await tip()) !== upstream)
+          throw new ReviewTipChanged('Review changed during the check.')
+        exact()
+        return { ...route, revision, upstream, state: 'dry_run', recovery }
+      }
+      return lockedReview(ctx, async (log) => {
+        await collectReview(ctx, key, log, recheck)
+        const current = await tip()
+        const prior = existing(log, current)
+        if (prior) return prior
+        const inputs = { ...route, action, revision, version: '' }
+        const entry = { ...reviewCandidate(log, inputs, undefined, requested), recovery }
+        try {
+          if (current !== upstream) throw new ReviewTipChanged('Review changed during checks.')
+          entry.before = await reviewWatermark(executor, key)
+          exact()
+          log.save(entry)
+          await push?.()
+          if ((await tip()) !== revision)
+            throw new ReviewTipChanged('Review changed before dispatch.')
+          exact()
+        } catch (error) {
+          log.save({ ...entry, status: error instanceof ReviewTipChanged ? 'conflict' : 'failed' })
+          throw error
+        }
+        return {
+          ...route,
+          revision,
+          ...(await submitReview(executor, log, entry, recheck, () =>
+            dispatch(executor, key, inputs),
+          )),
+        }
+      })
+    }
+    if (requested === upstream) return finish(requested)
+    return withReviewRepo(root, executor.source, file, upstream, dryRun, exact, async (repo) => {
+      let candidate: string
+      try {
+        candidate = await ownerCandidate(root, executor.source, repo, upstream, requested)
+      } catch (error) {
+        if (!dryRun && error instanceof ReviewTipChanged)
+          await lockedReview(ctx, async (log) => {
+            const latest = log.entries[0]
+            if (latest?.status !== 'deploying' && !latest?.awaitingIndex && !latest?.ambiguous)
+              log.save({
+                ...reviewCandidate(log, { ...route, action, revision: requested, version: '' }),
+                status: 'conflict',
+              })
+          })
+        throw error
+      }
+      return finish(candidate, async () => repo.push(candidate, upstream, dryRun, requested))
+    })
+  }
+  if (dryRun) throw new DeploymentError('Select a checked Review preview for a dry run.')
+  const evidence = await inspect(executor, key, {
+    ...route,
+    action: 'inspect',
+    revision: '',
+    version: '',
+  })
+  if (evidence && (action === 'status' || action === 'history')) {
+    const latest = await lockedReview(ctx, async (log) => {
+      await collectReview(ctx, key, log, recheck)
+      return log.entries.find((e) => !e.component)
+    })
+    return {
+      ...route,
+      state: 'observed',
+      active: evidence.active,
+      url: evidence.url,
+      ...(latest && { delivery: deliveryResult(latest) }),
+      ...(action === 'history' && { versions: evidence.versions }),
+    }
+  }
+  return lockedReview(ctx, async (log) => {
+    await collectReview(ctx, key, log, recheck)
+    const latest = log.entries[0]
+    if (
+      latest?.awaitingIndex ||
+      (latest?.ambiguous && latest.inputs.action === action && latest.inputs.version === version)
+    )
+      throw new DeploymentError(
+        'Review submission unconfirmed. Check the workflow before submitting again.',
+      )
+    if (latest?.status === 'deploying') {
+      if (
+        latest.inputs.action === action &&
+        latest.inputs.actor === actor &&
+        latest.inputs.version === version
+      )
+        return { ...route, revision: latest.revision, ...existingSubmission(executor, latest) }
+      throw new ReviewBusy(
+        'Review delivery is in progress. Check delivery status before submitting.',
+      )
+    }
+    const choice = evidence.versions.find((item) => item.version === version)
+    if (action !== 'rollback' || !choice?.revision || !choice.sha256)
+      throw new DeploymentError('No single verified version on this Worker matches the request.')
+    const inputs = { ...route, action, revision: choice.revision, version: choice.version }
+    const candidate = reviewCandidate(log, inputs)
+    candidate.before = await reviewWatermark(executor, key)
+    if (evidence.active.revision && evidence.active.sha256)
+      candidate.rollback = { revision: evidence.active.revision, version: evidence.active.version }
+    return {
+      ...route,
+      revision: choice.revision,
+      version,
+      ...(await submitReview(executor, log, candidate, recheck, () =>
+        dispatch(executor, key, inputs),
+      )),
+    }
+  })
+}
+
 async function deploy(argv: string[], ctx: DeployContext) {
   const [action, ...args] = argv
   const { values, tokens } = parseArgs({
@@ -665,12 +995,14 @@ async function deploy(argv: string[], ctx: DeployContext) {
       target: { type: 'string' },
       version: { type: 'string' },
       revision: { type: 'string' },
+      'dry-run': { type: 'boolean' },
       json: { type: 'boolean' },
     },
   })
   if (
     Object.keys(values).length !== tokens.filter((token) => token.kind === 'option').length ||
     !['preview', 'production', 'rollback', 'status', 'history'].includes(action) ||
+    (values['dry-run'] && (action !== 'preview' || values.target !== 'review')) ||
     (action === 'preview' && !['mine', 'review'].includes(values.target ?? '')) ||
     (action === 'production'
       ? values.target !== undefined || !commit.test(values.revision ?? '')
@@ -717,6 +1049,9 @@ async function deploy(argv: string[], ctx: DeployContext) {
       deployment: 'unverified',
       next: 'Source and workflow checks do not verify live traffic. Ask the project owner to verify this preview with the private executor.',
     }
+  if (name === 'review' && !executor.sourceGithubCli && !target.workflowSha256)
+    return ownerReview({ ...ctx, executor }, action, values.version, values['dry-run'])
+  if (values['dry-run']) throw new DeploymentError('No private Review executor configured.')
   const sha = action === 'preview' ? checkedPreview(root, target, executor.source) : null
   if (sha && executor.sourceTokenFile) {
     const route = await authorized(
@@ -831,6 +1166,11 @@ export async function deployCli(argv: string[], ctx: DeployContext): Promise<num
     const result = await deploy(argv, ctx)
     ;(ctx.out ?? console.log)(JSON.stringify(result))
     // Even successful CI is not a verified deployment. Fail closed for scripts.
+    if (
+      'delivery' in result &&
+      ['failed', 'unverified', 'conflict'].includes(String(result.delivery?.status))
+    )
+      return 1
     return 'deployment' in result && result.deployment === 'unverified' ? 1 : 0
   } catch (error) {
     ;(ctx.err ?? console.error)(

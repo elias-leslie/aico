@@ -2,6 +2,7 @@
 
 import { lazy, Suspense } from 'react'
 import type { Approval } from '@/lib/hooks/use-asks'
+import { LoginScope } from '../LoginActions'
 import { Meta } from './ask-shared'
 
 const LazyGrantDecision = lazy(() =>
@@ -10,7 +11,13 @@ const LazyGrantDecision = lazy(() =>
   })),
 )
 
-export function ApprovalCard({ tap }: { tap: Approval }) {
+export function ApprovalCard({
+  tap,
+  onBackup,
+}: {
+  tap: Approval
+  onBackup?: (id: string) => void
+}) {
   const hardware = tap.approval_tier === 'hardware_key'
   const minutes = Math.max(1, Math.round(tap.expiresInS / 60))
   return (
@@ -41,12 +48,30 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
       )}
       {tap.requester && <small>Requested by {tap.requester}</small>}
       <div className="lantern-ask-actions" style={{ marginTop: 0 }}>
-        {(tap.mobile_approval || hardware) && (
-          <Suspense fallback={null}>
-            <LazyGrantDecision
-              request={{ ...tap, agent: tap.requester ?? '' }}
-            />
-          </Suspense>
+        {tap.grant === 'login-action' && <LoginScope id={tap.id} />}
+        {tap.finishBackup ? (
+          <button
+            type="button"
+            className="lantern-btn primary small"
+            onClick={() => onBackup?.(tap.id)}
+          >
+            Finish backup setup
+          </button>
+        ) : (
+          (tap.mobile_approval || hardware) && (
+            <Suspense fallback={null}>
+              <LazyGrantDecision
+                onDecision={(decision) => {
+                  if (
+                    decision === 'approve' &&
+                    tap.grant === 'cloudflare-backups'
+                  )
+                    onBackup?.(tap.id)
+                }}
+                request={{ ...tap, agent: tap.requester ?? '' }}
+              />
+            </Suspense>
+          )
         )}
         <a
           href={tap.url}

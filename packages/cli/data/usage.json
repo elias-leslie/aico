@@ -183,9 +183,10 @@
   {
     "surface": "st.delivery",
     "tier": "reference",
-    "cmd": "st delivery status | history | preview --target mine|review [--component directory|schema|data] [--dry-run] | backup --target review [--status] | sync --target review [--peer HOST] [--dry-run] | production --revision FULL_SHA | rollback --target TARGET --version VERSION",
+    "cmd": "st delivery status | history | prepare --target review | preview --target mine|review [--component directory|schema|data] [--dry-run] | backup --target review [--status] | sync --target review [--peer HOST] [--dry-run] | production --revision FULL_SHA | rollback --target TARGET --version VERSION",
     "when": "preview changes, deploy a reviewed revision or roll back a project",
     "examples": [
+      "st -P PROJECT delivery prepare --target review",
       "st -P PROJECT delivery status",
       "st -P PROJECT delivery preview --target review --dry-run",
       "st -P PROJECT delivery sync --target review --dry-run"
@@ -253,7 +254,7 @@
   {
     "surface": "st.team.work",
     "tier": "reference",
-    "cmd": "st -P PROJECT team work list|check|start|finish",
+    "cmd": "st -P PROJECT team work list|check|claim|release|commit|start|finish",
     "when": "coordinate files and branches with project collaborators",
     "examples": [
       "st -P PROJECT team work list",

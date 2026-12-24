@@ -15,12 +15,12 @@
     "credentials"
   ],
   "help": {
-    "": "Logins: private files, metadata-only list/show, local add from a trusted issuer, hidden-input set/rotate, scoped run, file-only get, grants, confirmed owner removal, coordinator lab assignments and scoped lab refs/enroll/refresh/run. Use aico logins --help for syntax. Never pass a value in arguments or print a real value."
+    "": "Logins: private files, metadata-only list/show, local add from a trusted issuer, hidden-input set/rotate, scoped run, file-only get, delivery-status RESEND_LOGIN --message UUID --from EMAIL [--request ID] (signed in Needs You), request-read --project PROJECT --reader JOB [--off], grants, confirmed owner removal, coordinator lab assignments and scoped lab refs/enroll/refresh/run. Use aico logins --help for syntax. Never pass a value in arguments or print a real value."
   },
   "usage": [
     {
       "surface": "st.logins",
-      "cmd": "st logins <list|show|allow|edit|add|set|rotate|run|get|grant|revoke|assign|unassign|hunters-ok|lab>",
+      "cmd": "st logins <list|show|allow|edit|add|set|rotate|run|get|grant|revoke|assign|unassign|hunters-ok|lab|delivery-status|request-read>",
       "when": "put and use logins from the Aico secrets folder; values via hidden input or stdin, lab values via fd handoff only",
       "precautions": [
         "Never put values in argv, logs or tool output.",

@@ -18,12 +18,27 @@ export type GuestCall =
   | ReviewRequest
   | ProductionRequest
   | {
-      op: 'read' | 'threads' | 'requests' | 'work-list' | 'work-check' | 'plan-list'
+      op:
+        | 'read'
+        | 'threads'
+        | 'requests'
+        | 'work-list'
+        | 'work-check'
+        | 'work-delivery'
+        | 'plan-list'
       project: string
       query?: string
     }
   | {
-      op: 'agent-read' | 'agent-reply' | 'agent-plan' | 'agent-post' | 'agent-thread' | 'coordinate'
+      op:
+        | 'agent-read'
+        | 'agent-reply'
+        | 'agent-plan'
+        | 'agent-post'
+        | 'agent-thread'
+        | 'agent-work'
+        | 'coordinate'
+        | 'login-action'
       project: string
       body: Record<string, unknown>
       generation: string
@@ -106,10 +121,19 @@ export function createGuestTeamClient(
           'POST',
           TEAM_AGENT_ROUTE,
           call,
-          config.sync.idleMs,
+          // Checking a combined commit can outlast a sync metadata request.
+          // Fleet owns connection liveness. Disconnects still close the pipe.
+          call.op === 'review-preview' && ['prepare', 'check', 'preview'].includes(call.action)
+            ? 0
+            : config.sync.idleMs,
           { maxResponseBytes: config.uploads.maxBytes },
         )
         if (response.status === 200) return response.body
+        if (call.op === 'login-action')
+          throw new HttpError(
+            response.status === 403 ? 403 : 503,
+            'The hub could not confirm this login action. Check the session, login and sender.',
+          )
         if (call.op === 'production-delivery')
           throw new HttpError(
             response.status === 403 || response.status === 409 ? response.status : 503,
@@ -117,7 +141,7 @@ export function createGuestTeamClient(
           )
         if (call.op === 'review-preview')
           throw new HttpError(
-            response.status === 403 || response.status === 409 ? response.status : 503,
+            [403, 409, 422, 423].includes(response.status) ? response.status : 503,
             'Could not confirm the Review request with the project hub.',
           )
         if (response.status === 403)

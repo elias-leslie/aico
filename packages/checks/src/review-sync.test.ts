@@ -3,6 +3,8 @@ import { reviewSync } from './review-sync'
 
 const f = vi.hoisted(() => ({
   policy: vi.fn(),
+  lock: vi.fn(),
+  reconcile: vi.fn(),
   read: vi.fn(),
   production: vi.fn(),
   destination: vi.fn(),
@@ -16,8 +18,18 @@ const f = vi.hoisted(() => ({
   pack: vi.fn(),
   git: vi.fn(),
 }))
-vi.mock('./review', () => ({ deliveryPolicy: f.policy }))
-vi.mock('./deploy', () => ({ reviewReader: f.read, productionReader: f.production }))
+vi.mock('@aico/shared/durable-file', () => ({
+  withFileLock: (path: string, use: () => Promise<unknown>) => {
+    f.lock(path)
+    return use()
+  },
+}))
+vi.mock('./delivery-policy', () => ({ deliveryPolicy: f.policy }))
+vi.mock('./deploy', () => ({
+  reviewReader: f.read,
+  productionReader: f.production,
+  reconcileReviewDelivery: f.reconcile,
+}))
 vi.mock('./production-sync', () => ({
   productionDestination: f.destination,
   provisionProduction: f.provision,
@@ -27,6 +39,7 @@ vi.mock('./review-apply', () => ({ applyReviewSync: f.apply, fastForwardReview: 
 vi.mock('./team-work', () => ({ teamWork: f.work }))
 vi.mock('./deploy-source', () => ({
   DeploymentError: Error,
+  matchesReviewSource: (url: string, source: string) => url === `https://github.com/${source}.git`,
   withReviewRepo: async (...args: unknown[]) => {
     f.branch(args.at(-1))
     const run = args.at(-2) as (repo: unknown) => Promise<void>
@@ -140,10 +153,11 @@ it('does not transfer data or claim work on a dry run or diverged guest', async 
   expect(actions).toEqual([])
   expect(f.apply).not.toHaveBeenCalled()
 })
-it('restricts the guest to its approved projection and closes the claim', async () => {
+it('locks only this peer and restricts it to the approved projection', async () => {
   const { run, actions } = fixture()
   expect((await run()).results).toEqual([{ peer, state: 'updated' }])
-  expect(actions).toEqual(['list', 'check', 'start', 'check', 'finish'])
+  expect(actions).toEqual([])
+  expect(f.lock).toHaveBeenCalledWith(expect.stringContaining('/delivery/app/sync-' + peer))
   expect(f.apply).toHaveBeenCalledWith(
     expect.objectContaining({ patch: 'public', checkout: '/guest' }),
   )
@@ -156,13 +170,13 @@ it('refuses a mismatched live grant before inspecting the guest', async () => {
   expect((await run()).results[0].state).toBe('not-authorized')
   expect(f.plan).not.toHaveBeenCalled()
 })
-it('fails closed and finishes the claim if access changes during transfer', async () => {
+it('fails closed without a public claim if access changes during transfer', async () => {
   const { run, grant, actions } = fixture()
   grant
     .mockResolvedValueOnce(Response.json({ actor: 'editor', dedicated: true }))
     .mockResolvedValueOnce(new Response(null, { status: 403 }))
   expect((await run()).results[0]).toMatchObject({ state: 'failed', step: 'transfer' })
-  expect(actions.at(-1)).toBe('finish')
+  expect(actions).toEqual([])
 })
 it.each(['editor', 'owner'] as const)(
   'uses only authorized full source transport for %s',
@@ -171,9 +185,7 @@ it.each(['editor', 'owner'] as const)(
     expect((await run()).results[0].state).toBe('updated')
     const owner = kind === 'owner'
     expect(f.pack).toHaveBeenCalledTimes(owner ? 1 : 0)
-    const claim = f.work.mock.calls.find(([, args]) => args[0] === 'start')?.[1]
-    expect(claim.slice(-2)).toEqual(['--path', '.'])
-    expect(JSON.stringify(claim)).not.toContain('secret-path')
+    expect(f.work).not.toHaveBeenCalled()
     expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(!owner)
     expect(
       remote.mock.calls.some(
@@ -251,4 +263,77 @@ it('provisions a single authorized production sibling and returns its new source
   expect((await production(...args)).results[0].state).toBe('not-authorized')
   expect(f.provision).toHaveBeenCalledOnce()
   expect(f.plan).not.toHaveBeenCalled()
+})
+
+it.each([true, false])(
+  'asks the full guest about an unpublished commit (ahead = %s)',
+  async (ahead) => {
+    const { run, remote, actions } = fixture('editor')
+    f.git.mockImplementation(() => {
+      throw new Error('unknown guest object')
+    })
+    const read = remote.getMockImplementation()!
+    remote.mockImplementation(async (root, args, input) => {
+      if (args.includes('merge-base') && !ahead) throw new Error('not an ancestor')
+      return read(root, args, input)
+    })
+    expect((await run()).results[0]).toEqual(
+      ahead ? { peer, state: 'ahead', revision: base } : { peer, state: 'diverged' },
+    )
+    expect(actions).toEqual([])
+    expect(f.ff).not.toHaveBeenCalled()
+    expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(false)
+  },
+)
+it('reconciles a pending submission on routine Review sync even when all guests are offline', async () => {
+  const { run, production, configure, remote } = fixture('editor')
+  remote.mockResolvedValue('[]')
+  await run('--dry-run')
+  configure()
+  await production()
+  expect(f.reconcile).not.toHaveBeenCalled()
+  await run()
+  expect(f.reconcile).toHaveBeenCalledOnce()
+})
+
+it('refreshes only the caller’s matching Review checkout without posting a whole-branch claim', async () => {
+  const { remote, actions } = fixture()
+  const recheck = vi.fn()
+  const run = (revision: string, selected = peer) =>
+    reviewSync(
+      'app',
+      '/hub',
+      ['--target', 'review', '--peer', selected],
+      { AICO_WEB_PORT: '4040' },
+      remote,
+      { revision, peer, session: 'deadbeef', recheck },
+    )
+  await expect(run(base, 'collab-other')).rejects.toThrow()
+  expect((await run('d'.repeat(40))).results).toEqual([{ peer, state: 'busy' }])
+  expect(f.apply).not.toHaveBeenCalled()
+  expect((await run(base)).results).toEqual([{ peer, state: 'updated' }])
+  expect(f.apply).toHaveBeenCalledWith(
+    expect.objectContaining({ checkout: '/guest', preparingSession: 'deadbeef' }),
+  )
+  expect(actions).toEqual([])
+  expect(f.lock).toHaveBeenCalledTimes(1)
+  expect(f.reconcile).not.toHaveBeenCalled()
+  expect(recheck).toHaveBeenCalled()
+})
+
+it('preserves local work if the route is revoked during preflight', async () => {
+  const { remote, actions } = fixture()
+  const recheck = vi.fn(() => {
+    if (f.lock.mock.calls.length) throw new Error('Revoked.')
+  })
+  const result = await reviewSync(
+    'app',
+    '/hub',
+    ['--target', 'review', '--peer', peer],
+    { AICO_WEB_PORT: '4040' },
+    remote,
+    { revision: base, peer, recheck },
+  )
+  expect(result.results[0].state).toBe('failed')
+  expect(actions).not.toContain('start')
 })

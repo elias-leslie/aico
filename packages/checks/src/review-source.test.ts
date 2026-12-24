@@ -2,14 +2,32 @@ import {
   type ExecFileException,
   type ExecFileOptionsWithBufferEncoding,
   execFile,
+  execFileSync,
 } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { ReviewTipChanged } from './deploy'
+import {
+  ReviewBusy,
+  ReviewCheckFailed,
+  ReviewDenied,
+  ReviewTipChanged,
+  ReviewUnavailable,
+} from './deploy-source'
 import { git } from './git'
 import { planReviewSync, publishReviewSource, type ReviewSourceRepo } from './review-source'
+import { fullCheckout } from './review-source-guest'
+
+const fleet = vi.hoisted(() => ({
+  checkout: '',
+  accepted: [] as string[],
+  fail: false,
+  busy: false,
+  disconnected: false,
+  afterCheck: () => {},
+  source: '',
+}))
 
 vi.mock('node:child_process', async (original) => {
   const real = await original<typeof import('node:child_process')>()
@@ -23,7 +41,39 @@ vi.mock('node:child_process', async (original) => {
         callback: (error: ExecFileException | null, stdout: Buffer, stderr: Buffer) => void,
       ) => {
         const gitIndex = args.indexOf('/usr/bin/git')
-        return real.execFile('/usr/bin/git', args.slice(gitIndex + 1), options, callback)
+        if (args.includes('/usr/bin/python3'))
+          return real.execFile('/usr/bin/printf', ['%s', fleet.checkout], options, callback)
+        if (args.includes('review-combine'))
+          return real.execFile(
+            '/bin/bash',
+            args.slice(args.indexOf('/bin/bash') + 1),
+            options,
+            callback,
+          )
+        if (args.includes('review-check')) {
+          const id = args.at(-1)!
+          fleet.accepted.push(id)
+          fleet.afterCheck()
+          if (fleet.disconnected) return real.execFile('/usr/bin/false', [], options, callback)
+          return real.execFile(
+            '/bin/bash',
+            args.slice(args.indexOf('/bin/bash') + 1),
+            {
+              ...options,
+              env: {
+                PATH: '/usr/bin:/bin',
+                HOME: dirname(fleet.checkout),
+                FAIL: fleet.fail || fleet.busy ? 'yes' : 'no',
+                BUSY: fleet.busy ? 'yes' : 'no',
+              },
+            },
+            callback,
+          )
+        }
+        if (gitIndex < 0) throw new Error('Not a fixture Git operation')
+        const cmd = args.slice(gitIndex + 1)
+        if (cmd.includes('fetch')) cmd[cmd.length - 2] = fleet.source
+        return real.execFile('/usr/bin/git', cmd, options, callback)
       },
     ),
   }
@@ -41,9 +91,30 @@ function fixture() {
     GIT_COMMITTER_NAME: 'Reviewer',
     GIT_COMMITTER_EMAIL: 'reviewer@example.test',
   }
+  mkdirSync(join(dir, '.local/bin'), { recursive: true })
+  writeFileSync(
+    join(dir, '.local/bin/st'),
+    `#!/bin/bash
+case "$1 $2" in
+  'check --acceptance') [[ "$3" == --sha && $(git rev-parse "$4^{commit}") == "$4" && $FAIL == no ]] ;;
+  'lease --guard') [[ "$3" == acceptance && $BUSY == no ]] ;;
+  *) exit 2 ;;
+esac
+`,
+    { mode: 0o700 },
+  )
   const sourcePath = join(dir, 'source')
   const checkout = join(dir, 'guest')
   const candidatePath = join(dir, 'transport')
+  Object.assign(fleet, {
+    checkout,
+    source: sourcePath,
+    accepted: [],
+    fail: false,
+    busy: false,
+    disconnected: false,
+    afterCheck: () => {},
+  })
   const source: ReviewSourceRepo['git'] = (args, input) => git(sourcePath, args, input, env)
   const guest: ReviewSourceRepo['git'] = (args, input) => git(checkout, args, input, env)
   const candidate: ReviewSourceRepo['git'] = (args, input) => git(candidatePath, args, input, env)
@@ -64,7 +135,17 @@ function fixture() {
   mkdirSync(sourcePath)
   source(['init', '-qb', 'preview/review', '--template='])
   put(sourcePath, publicFile, 'original')
-  put(sourcePath, 'web/package.json', '{}')
+  const build = (root: string) => {
+    put(
+      root,
+      'web/package.json',
+      JSON.stringify({ scripts: { 'build:preview': 'build', 'verify:preview': 'verify' } }),
+    )
+    put(root, 'web/pnpm-lock.yaml', 'lock')
+    put(root, 'web/preview/app/layout.tsx', 'layout')
+    put(root, 'web/preview/verify.mjs', 'verify')
+  }
+  build(sourcePath)
   put(sourcePath, retained, 'reviewed test')
   put(sourcePath, privateFile, 'retained private code')
   put(sourcePath, '.github/workflows/preview.yml', 'trusted workflow')
@@ -72,7 +153,7 @@ function fixture() {
   mkdirSync(checkout)
   guest(['init', '-qb', 'preview/review', '--template='])
   put(checkout, publicFile, 'original')
-  put(checkout, 'web/package.json', '{}')
+  build(checkout)
   const guestBase = commit(guest)
   put(checkout, retained, 'reviewed test')
   put(checkout, localFile, 'guest-only config')
@@ -440,18 +521,56 @@ it('rejects a partial refresh or conflicting edit without a complete shared snap
   expect(push).not.toHaveBeenCalled()
 })
 
-it('refuses a stale whole projection even when the guest and upstream changed different sites', async () => {
-  const { opts, put, checkout, publicFile, commit, guest, sourcePath, source, candidate, push } =
-    fixture()
+it('retests a stale filtered submission with another editor’s changes and refreshes it afterwards', async () => {
+  const {
+    opts,
+    put,
+    checkout,
+    publicFile,
+    privateFile,
+    commit,
+    guest,
+    sourcePath,
+    source,
+    candidate,
+    candidatePath,
+    push,
+    plan,
+  } = fixture()
   put(checkout, publicFile, 'guest change')
   const revision = commit(guest)
-  put(sourcePath, 'web/preview/app/another.ts', 'upstream change')
+  const other = 'web/preview/app/another.ts'
+  put(sourcePath, other, 'upstream change')
+  put(sourcePath, privateFile, 'hub only')
   const upstream = commit(source)
   candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
-  await expect(publishReviewSource({ ...opts, upstream, revision, dryRun: false })).rejects.toThrow(
-    'different shared files',
-  )
-  expect(push).not.toHaveBeenCalled()
+  const result = await publishReviewSource({ ...opts, upstream, revision, dryRun: false })
+  expect(push).toHaveBeenCalledExactlyOnceWith(result.revision, upstream, false)
+  expect(result).toMatchObject({
+    guestRevision: revision,
+    baseRevision: upstream,
+    changedPaths: [publicFile],
+  })
+  expect(fleet.accepted).toEqual([result.checkedRevision])
+  for (const [run, id] of [
+    [candidate, result.revision],
+    [guest, result.checkedRevision],
+  ] as const) {
+    expect(run(['show', `${id}:${other}`])).toBe('upstream change')
+    expect(run(['show', `${id}:${publicFile}`])).toBe('guest change')
+  }
+  expect(guest(['ls-tree', result.checkedRevision!, '--', privateFile])).toBe('')
+  expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  expect(guest(['status', '--porcelain'])).toBe('')
+  source(['fetch', '-q', candidatePath, result.revision])
+  source(['merge', '--ff-only', 'FETCH_HEAD'])
+  const refresh = await plan(result.revision)
+  if (refresh.state !== 'ready') throw new Error(refresh.state)
+  expect(refresh.paths).toEqual([other])
+  expect(refresh.patch).not.toContain('hub only')
+  guest(['apply', '--index', '-'], refresh.patch)
+  const synced = commit(guest, `Sync shared Review website and tests from ${result.revision}`)
+  expect(await plan(result.revision)).toEqual({ state: 'current', revision: synced })
 })
 
 it('treats upstream changes to pinned build files as stale even after a guest copies them', async () => {
@@ -509,4 +628,340 @@ it('rechecks the direct publication request after staging and before the push', 
     publishReviewSource({ ...opts, upstream: opts.projection.sourceBase, revision, dryRun: false }),
   ).rejects.toThrow('access changed')
   expect(push).not.toHaveBeenCalled()
+})
+
+function fullFixture() {
+  const data = fixture()
+  const { opts, guest, sourcePath, candidate, source, put, checkout, commit } = data
+  const { sourceBase } = opts.projection
+  guest(['remote', 'add', 'origin', `https://github.com/${opts.source}.git`])
+  guest(['fetch', '-q', sourcePath, sourceBase])
+  guest(['reset', '--hard', sourceBase])
+  const publish = (revision: string, upstream = sourceBase, dryRun = false) =>
+    publishReviewSource({
+      ...opts,
+      actor: 'editor',
+      project: 'site',
+      projection: undefined,
+      revision,
+      upstream,
+      dryRun,
+    })
+  const upstreamEdit = (path: string, text: string) => {
+    put(sourcePath, path, text)
+    const upstream = commit(source)
+    candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+    return upstream
+  }
+  const edit = (path: string, text: string) => {
+    put(checkout, path, text)
+    return commit(guest)
+  }
+  return { ...data, publish, sourceBase, edit, upstreamEdit }
+}
+
+it('imports a full guest one checked commit ahead without rewriting its commit, branch or working tree', async () => {
+  const { publish, sourceBase, edit, publicFile, guest, push, candidate } = fullFixture()
+  const revision = edit(publicFile, 'from full guest')
+  const rehearsal = await publish(revision, sourceBase, true)
+  expect(rehearsal.revision).toBe(revision)
+  expect(candidate(['rev-parse', 'HEAD']).trim()).toBe(sourceBase)
+  const result = await publish(revision)
+  expect(result).toMatchObject({
+    revision,
+    guestRevision: revision,
+    baseRevision: sourceBase,
+    checkedRevision: revision,
+    changedPaths: [publicFile],
+  })
+  expect(fleet.accepted).toEqual([revision, revision])
+  expect(push).toHaveBeenLastCalledWith(revision, sourceBase, false, revision)
+  expect(candidate(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  expect(guest(['status', '--porcelain'])).toBe('')
+  await publish(revision, revision)
+  expect(push).toHaveBeenCalledTimes(2)
+})
+
+it('preserves both full guest histories, testing the exact combined commit and leaving the checkout untouched', async () => {
+  const { publish, edit, publicFile, guest, candidate, upstreamEdit } = fullFixture()
+  const revision = edit(publicFile, 'one')
+  const other = 'web/preview/app/other.ts'
+  const upstream = upstreamEdit(other, 'two')
+  const result = await publish(revision, upstream)
+  expect(result.revision).not.toBe(revision)
+  expect(fleet.accepted).toEqual([result.revision])
+  expect(candidate(['show', '-s', '--format=%P', result.revision]).trim()).toBe(
+    `${upstream} ${revision}`,
+  )
+  expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  for (const run of [guest, candidate]) {
+    expect(run(['show', `${result.revision}:${publicFile}`])).toBe('one')
+    expect(run(['show', `${result.revision}:${other}`])).toBe('two')
+  }
+})
+
+it.each([
+  'conflict',
+  'dirty',
+  'branch',
+  'failure',
+  'late edit',
+  'role',
+  'workflow',
+  'reverted protected edit',
+])('preserves the full checkout and refuses to submit on %s', async (kind) => {
+  const { publish, edit, publicFile, upstreamEdit, guest, put, checkout, push, sourceBase, opts } =
+    fullFixture()
+  const workflow = '.github/workflows/preview.yml'
+  if (kind === 'reverted protected edit') {
+    edit(workflow, 'unapproved')
+    edit(workflow, 'trusted workflow')
+  }
+  const revision = edit(kind === 'workflow' ? workflow : publicFile, 'unpublished')
+  const upstream = kind === 'conflict' ? upstreamEdit(publicFile, 'conflict') : sourceBase
+  if (kind === 'branch') guest(['switch', '-qc', 'preview/mine'])
+  if (kind === 'failure') fleet.fail = true
+  if (kind === 'role')
+    opts.recheck
+      .mockImplementationOnce(() => {})
+      .mockImplementation(() => {
+        throw new Error('revoked')
+      })
+  const local = () => put(checkout, 'offline.txt', 'unsaved')
+  if (kind === 'dirty') local()
+  if (kind === 'late edit') fleet.afterCheck = local
+  await expect(publish(revision, upstream)).rejects.toThrow()
+  if (kind === 'late edit' || kind === 'dirty')
+    expect(guest(['status', '--porcelain'])).toContain('offline.txt')
+  expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  expect(push).not.toHaveBeenCalled()
+})
+
+it.each(['private move', 'failed check', 'late edit'])(
+  'refuses a stale filtered combination on %s',
+  async (kind) => {
+    const {
+      opts,
+      put,
+      sourcePath,
+      guest,
+      source,
+      checkout,
+      publicFile,
+      privateFile,
+      commit,
+      candidate,
+      push,
+    } = fixture()
+    put(checkout, publicFile, 'guest change')
+    const revision = commit(guest)
+    const other = 'web/preview/app/other.ts'
+    if (kind === 'private move') source(['mv', privateFile, other])
+    else put(sourcePath, other, 'upstream change')
+    const upstream = commit(source)
+    candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+    fleet.fail = kind === 'failed check'
+    if (kind === 'late edit') fleet.afterCheck = () => put(checkout, publicFile, 'offline edit')
+    await expect(
+      publishReviewSource({ ...opts, revision, upstream, dryRun: false }),
+    ).rejects.toThrow()
+    expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+    expect(push).not.toHaveBeenCalled()
+    if (kind === 'private move') expect(fleet.accepted).toEqual([])
+    if (kind === 'late edit') expect(guest(['status', '--porcelain'])).toContain(publicFile)
+  },
+)
+
+it('recognizes an ahead-only filtered guest without applying anything, including after a refresh', async () => {
+  const { opts, sourcePath, checkout, source, guest, publicFile, put, commit, plan, push } =
+    fixture()
+  put(checkout, publicFile, 'guest')
+  let revision = commit(guest)
+  expect(await plan(opts.projection.sourceBase)).toEqual({ state: 'ahead', revision })
+  const file = 'web/preview/new.ts'
+  for (const dir of [sourcePath, checkout]) put(dir, file, 'other')
+  put(checkout, publicFile, 'original')
+  const upstream = commit(source)
+  commit(guest, `Sync shared Review website and tests from ${upstream}`)
+  put(checkout, publicFile, 'next guest change')
+  revision = commit(guest)
+  expect(await plan(upstream)).toEqual({ state: 'ahead', revision })
+  expect(push).not.toHaveBeenCalled()
+  put(checkout, 'web/package.json', 'not allowed')
+  revision = commit(guest)
+  expect(await plan(upstream)).toEqual({ state: 'protected', revision })
+})
+
+it.each(['full', 'filtered'])(
+  'verifies the hub build against the %s candidate, even if a guest skipped the CLI',
+  async (kind) => {
+    const data = kind === 'full' ? fullFixture() : fixture()
+    const { opts, checkout, guest, commit, push } = data
+    rmSync(join(checkout, 'web/preview/verify.mjs'))
+    const revision = commit(guest)
+    await expect(
+      publishReviewSource({
+        ...opts,
+        project: 'site',
+        actor: 'editor',
+        projection: kind === 'full' ? undefined : opts.projection,
+        upstream: opts.projection.sourceBase,
+        revision,
+        dryRun: false,
+      }),
+    ).rejects.toThrow('missing its preview build')
+    expect(push).not.toHaveBeenCalled()
+    expect(fleet.accepted).toEqual([])
+  },
+)
+
+it('checks required build scripts even when the accepted full guest matches the published tip', async () => {
+  const { publish, guest, upstreamEdit, sourcePath, push } = fullFixture()
+  const invalid = upstreamEdit('web/package.json', '{"scripts":{}}')
+  guest(['fetch', '-q', sourcePath, invalid])
+  guest(['merge', '--ff-only', 'FETCH_HEAD'])
+  await expect(publish(invalid, invalid)).rejects.toThrow('missing its preview build')
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('accepts SSH origins, preserves multiple linear commits and does not transfer another project’s source', async () => {
+  const { publish, guest, edit, publicFile, opts, sourceBase, push } = fullFixture()
+  guest(['remote', 'set-url', 'origin', `git@github.com:${opts.source}.git`])
+  edit(publicFile, 'part one')
+  const second = edit(publicFile, 'part two')
+  expect((await publish(second, sourceBase, true)).revision).toBe(second)
+  guest(['remote', 'set-url', 'origin', 'git@github.com:elsewhere/repo.git'])
+  await expect(publish(second)).rejects.toThrow()
+  expect(push).toHaveBeenCalledOnce()
+})
+
+it('uses the registered, canonical Review checkout only when the optional separate checkout is absent', async () => {
+  const { guest, checkout, opts, sourceBase } = fullFixture()
+  guest(['remote', 'set-url', 'origin', `ssh://git@github.com/${opts.source}.git`])
+  const home = dirname(checkout)
+  const link = join(home, 'alias')
+  symlinkSync(checkout, link)
+  const bin = join(home, '.local/bin')
+  mkdirSync(bin, { recursive: true })
+  writeFileSync(
+    join(bin, 'st'),
+    `#!/bin/sh
+test "$*" = 'projects show site' || exit 1
+echo '${JSON.stringify({ root_path: link })}'
+`,
+    { mode: 0o700 },
+  )
+  const config = join(home, '.config/aico')
+  mkdirSync(config, { recursive: true })
+  const set = (path?: string) =>
+    writeFileSync(
+      join(config, 'delivery.json'),
+      JSON.stringify({
+        projects: { site: { actor: 'editor', reviewHub: { source: opts.source, checkout: path } } },
+      }),
+    )
+  const run = async ([cmd, ...args]: string[]) =>
+    execFileSync(cmd, args, {
+      env: { HOME: home, PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+  const read = () => fullCheckout('site', 'editor', opts.source, run)
+  for (const path of [undefined, link]) {
+    set(path)
+    expect(await read()).toMatchObject({ checkout, revision: sourceBase })
+  }
+  set('relative')
+  await expect(read()).rejects.toThrow()
+})
+
+it('allows already-published full guest checks without inventing a source policy for another project', async () => {
+  const { guest, sourceBase, edit, publicFile, opts, push } = fullFixture()
+  const source = 'org/another-app'
+  guest(['remote', 'set-url', 'origin', `https://github.com/${source}.git`])
+  const publish = (revision: string) =>
+    publishReviewSource({
+      ...opts,
+      source,
+      actor: 'editor',
+      project: 'site',
+      projection: undefined,
+      revision,
+      upstream: sourceBase,
+      dryRun: true,
+    })
+  expect((await publish(sourceBase)).revision).toBe(sourceBase)
+  await expect(publish(edit(publicFile, 'new'))).rejects.toThrow('No approved Review source paths')
+  expect(push).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['held', ReviewBusy],
+  ['failed', ReviewCheckFailed],
+  ['disconnected', ReviewUnavailable],
+  ['denied', ReviewDenied],
+] as const)(
+  'distinguishes %s in a full guest acceptance from a permission failure',
+  async (kind, Failure) => {
+    const { publish, edit, publicFile, push } = fullFixture()
+    const revision = edit(
+      kind === 'denied' ? '.github/workflows/changed.yml' : publicFile,
+      'new change',
+    )
+    fleet.fail = kind === 'failed'
+    fleet.busy = kind === 'held'
+    fleet.disconnected = kind === 'disconnected'
+    await expect(publish(revision)).rejects.toBeInstanceOf(Failure)
+    expect(push).not.toHaveBeenCalled()
+  },
+)
+
+it('rejects a nonlinear full guest history as a conflict without sending either branch', async () => {
+  const { publish, edit, publicFile, push, guest } = fullFixture()
+  guest(['switch', '-qc', 'other'])
+  edit('web/preview/other.ts', 'side edit')
+  guest(['switch', '-q', 'preview/review'])
+  edit(publicFile, 'first parent')
+  guest(['merge', '--no-edit', 'other'])
+  const revision = guest(['rev-parse', 'HEAD']).trim()
+  const conflict = publish(revision)
+  await expect(conflict).rejects.toBeInstanceOf(ReviewTipChanged)
+  await expect(conflict).rejects.toThrow('rebase')
+  expect(push).not.toHaveBeenCalled()
+  expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+})
+
+it('reports a directory/file collision as a conflict before any guest test or publication', async () => {
+  const { publish, edit, upstreamEdit, push } = fullFixture()
+  const p = 'web/preview/old.ts'
+  const revision = edit(p, 'guest')
+  const upstream = upstreamEdit(p + '/child.ts', 'remote')
+  await expect(publish(revision, upstream)).rejects.toBeInstanceOf(ReviewTipChanged)
+  expect(push).not.toHaveBeenCalled()
+  expect(fleet.accepted).toEqual([])
+})
+
+it('includes only guest commits whose paths were submitted in the combined projection', async () => {
+  const { opts, guest, put, publicFile, checkout, localFile, commit } = fixture()
+  put(checkout, publicFile, 'guest first')
+  const first = commit(guest)
+  put(checkout, localFile, 'private setting')
+  commit(guest)
+  put(checkout, publicFile, 'guest final')
+  const revision = commit(guest)
+  const result = await publishReviewSource({
+    ...opts,
+    upstream: opts.projection.sourceBase,
+    revision,
+    dryRun: true,
+  })
+  expect(result.includedRevisions).toEqual([revision, first])
+})
+
+it('associates every approved full guest commit with the exact accepted tip', async () => {
+  const { publish, edit, publicFile } = fullFixture()
+  const first = edit(publicFile, 'first')
+  const revision = edit(publicFile, 'second')
+  expect((await publish(revision)).includedRevisions).toEqual([first, revision])
 })

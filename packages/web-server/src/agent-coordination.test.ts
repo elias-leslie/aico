@@ -191,11 +191,25 @@ describe('live agent message links', () => {
     expect(await incoming({ action: 'list' })).toMatchObject({ links: [{ id, peer: otherAgent }] })
     expect(await other({ action: 'list' })).toMatchObject({ links: [{ id, peer: agent }] })
     expect(await incoming(send)).toMatchObject({ notice: 'queued' })
-    expect(await other({ action: 'send', text: 'Received' })).toMatchObject({ notice: 'queued' })
+    expect(await other({ action: 'read' })).toMatchObject({
+      messages: [{ from: agent, text: message, readAt: expect.any(Number) }],
+    })
+    const receipt = await incoming({ action: 'read' })
+    expect(receipt).toMatchObject({ messages: [{ text: message, readAt: expect.any(Number) }] })
+    if (!('messages' in receipt)) throw new Error('Missing read receipt')
+    expect(await other({ action: 'read' })).toMatchObject({ messages: receipt.messages })
+    expect(await other({ action: 'send', text: 'Received, thanks.' })).toMatchObject({
+      notice: 'silent',
+    })
+    expect(requests.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
+    expect(await other({ action: 'send', text: 'Plan updated' })).toMatchObject({
+      notice: 'queued',
+    })
     expect(await incoming({ action: 'read' })).toMatchObject({
       messages: [
         { from: agent, text: message },
-        { from: otherAgent, text: 'Received' },
+        { from: otherAgent, text: 'Received, thanks.' },
+        { from: otherAgent, text: 'Plan updated' },
       ],
     })
     expect(JSON.stringify(requests.mock.calls)).not.toContain(message)

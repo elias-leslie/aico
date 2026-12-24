@@ -89,6 +89,7 @@ export interface OwnerAsk {
 
 /** A host access request waiting for the owner; eligible requests support enrolled keys. */
 export interface Approval {
+  finishBackup?: boolean
   id: string
   title: string
   url: string

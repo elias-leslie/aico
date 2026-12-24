@@ -148,6 +148,11 @@ func (h *Hook) Edit() (blocked bool, text string) {
 		}
 	}
 	var lines, unleased []string
+	if stop, note := h.announce(paths, true); stop {
+		return true, note
+	} else if note != "" {
+		lines = append(lines, note)
+	}
 	var why error
 	for _, p := range paths {
 		line, err := h.claim(p)

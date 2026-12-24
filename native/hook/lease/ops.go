@@ -162,8 +162,10 @@ func (h *Hook) Release(project, root, glob string, all bool) (int, error) {
 		return 0, err
 	}
 	mine, anchor := h.self()
+	var released []string
 	n := 0
 	err = s.withLock(func() error {
+		released = nil
 		n = 0
 		d := s.load()
 		live := s.purge(d.leases)
@@ -186,6 +188,9 @@ func (h *Hook) Release(project, root, glob string, all bool) (int, error) {
 						keep = append(keep, x)
 					}
 				}
+				if l.Kind == "file" {
+					released = l.Globs
+				}
 				d.leases, n = keep, 1
 				return s.save(d)
 			}
@@ -194,6 +199,9 @@ func (h *Hook) Release(project, root, glob string, all bool) (int, error) {
 		var keep []Lease
 		for _, l := range live {
 			if l.Kind != "op" && h.owns(l, mine, anchor) && contains(l.Globs, target) {
+				if l.Kind == "file" {
+					released = append(released, target)
+				}
 				n++
 				var rest []string
 				for _, g := range l.Globs {
@@ -211,6 +219,13 @@ func (h *Hook) Release(project, root, glob string, all bool) (int, error) {
 		d.leases = keep
 		return s.save(d)
 	})
+	if err == nil && (all || len(released) > 0) {
+		if w := h.reviewWork(Project{project, root}); w != nil {
+			if line := w.send("release", w.relative(released), all); line != "" {
+				fmt.Fprintln(os.Stderr, line)
+			}
+		}
+	}
 	return n, err
 }
 

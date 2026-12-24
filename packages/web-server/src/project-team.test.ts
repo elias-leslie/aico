@@ -1,12 +1,19 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ReviewTipChanged } from '@aico/checks/review'
+import {
+  ownerReviewWork,
+  ReviewBusy,
+  ReviewCheckFailed,
+  ReviewDenied,
+  ReviewTipChanged,
+  ReviewUnavailable,
+} from '@aico/checks/review'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
 import { blobPath, sha256 } from '@aico/notes/blobs'
 import { type SessionDescriptor, TetherError, TetherUnavailable } from '@aico/tether-client'
@@ -95,9 +102,11 @@ function fixture(alphaMachine = 'alpha') {
       guestClient?: Parameters<typeof registerProjectTeam>[1]['guestClient']
       teamPeerRole?: Parameters<typeof registerProjectTeam>[1]['teamPeerRole']
       reviewDelivery?: Parameters<typeof registerProjectTeam>[1]['reviewDelivery']
+      teamDelivery?: Parameters<typeof registerProjectTeam>[1]['teamDelivery']
       reviewRecovery?: Parameters<typeof registerProjectTeam>[1]['reviewRecovery']
       authorizeReviewBackup?: Parameters<typeof registerProjectTeam>[1]['authorizeReviewBackup']
       dedicatedReviewActor?: Parameters<typeof registerProjectTeam>[1]['dedicatedReviewActor']
+      ownerReviewWork?: typeof ownerReviewWork
       agentCaller?: typeof teamAgentCaller
       project?: {
         id: string
@@ -200,9 +209,12 @@ function fixture(alphaMachine = 'alpha') {
       guestClient: options.guestClient,
       teamPeerRole: options.teamPeerRole ?? (() => 'collaborator'),
       reviewDelivery: options.reviewDelivery,
+      teamDelivery: options.teamDelivery ?? (() => []),
       reviewRecovery: options.reviewRecovery,
       authorizeReviewBackup: options.authorizeReviewBackup,
       dedicatedReviewActor: options.dedicatedReviewActor,
+      ownerReviewWork: options.ownerReviewWork ?? (() => false),
+      workSource: () => 'SeeYouSundayOrg/seeyousunday',
       agentCaller: options.agentCaller,
     })
     let caller: RequestUser | undefined = localOwner
@@ -2116,7 +2128,7 @@ it('keeps attachment carriers out of replies and atomically rolls back a failed 
   })
 })
 
-async function teamAgentHub() {
+async function teamAgentHub(ownerAccess?: typeof ownerReviewWork) {
   const member = {
     ...editor,
     email: editor.email!,
@@ -2183,6 +2195,8 @@ async function teamAgentHub() {
   }
   const alpha = await fixture('workstation').hub('alpha', {
     users: directory,
+    ownerReviewWork: ownerAccess,
+    ...(ownerAccess && { project: { id: 'app', name: 'App', root_path: '/project' } }),
     agentTether,
     agentCaller: async () => true,
   })
@@ -2316,10 +2330,14 @@ it.each([
       'POST',
     )
     const post = { session: remote.id, id: randomUUID(), text: 'Guest update' }
+    const claim = { session: remote.id, action: 'claim', branch: 'review', paths: ['web/maps'] }
+    const work = (input: Record<string, unknown>, status = 200) =>
+      guest.request(input, localOwner, status, endpoint + '/work/agent', 'POST')
     const write = (status = 200) =>
       guest.request(post, localOwner, status, endpoint + '/agent-post', 'POST')
     proof = false
     await guest.request(undefined, localOwner, 403, plan)
+    await work(claim, 403)
     await write(403)
     expect(send).not.toHaveBeenCalled()
     proof = true
@@ -2329,6 +2347,7 @@ it.each([
     expect(result.records[0]).not.toHaveProperty('history')
     expect(result.canEdit).toBe(true)
     local.tool = 'shell'
+    await work(claim, 403)
     const shell = await guest.request(undefined, localOwner, 200, plan)
     expect(shell).toEqual({ ...result, canEdit: false })
     if (hosted) {
@@ -2343,6 +2362,20 @@ it.each([
     await guest.request(undefined, localOwner, 403, plan)
     local.available = true
     local.tool = remote.tool
+    const active = await work(claim)
+    expect(active).toMatchObject({
+      confirmed: true,
+      records: [
+        { kind: 'work', heads: [{ author, data: { status: 'active', files: claim.paths } }] },
+      ],
+    })
+    expect(JSON.stringify(active)).not.toContain(remote.name)
+    expect((await work(claim)).id).toBe(active.id)
+    expect(await work({ session: remote.id, action: 'release' })).toMatchObject({
+      confirmed: true,
+      id: active.id,
+      records: [],
+    })
     const update = { ...input, id: randomUUID() }
     expect((await guest.request(update, localOwner, 200, plan, 'POST')).records).toHaveLength(2)
     await guest.request({ ...input, kind: 'work' }, localOwner, 403, plan, 'POST')
@@ -2381,6 +2414,7 @@ it.each([
     )
     await guest.request({ ...start, action: 'ask-agent' }, localOwner, 403, threads, 'POST')
     local.generation = 'new'
+    await work(claim, 403)
     await write(403)
     local.generation = remote.generation
     if (!hosted) {
@@ -2631,14 +2665,23 @@ it('binds shared Review to the dedicated editor or named editor device and reche
     users: [{ ...owner, email: owner.email! }, member],
     dedicatedHosts: { [worker]: member.email },
   })
-  const reviewDelivery = vi.fn(async (_req, _peer, _root, getActor: () => string) => ({
-    actor: getActor(),
-  }))
+  const reviewDelivery = vi.fn(
+    async (
+      _req,
+      _peer,
+      _root,
+      getActor: (route?: { dedicated: boolean; ownerGuest: boolean }) => string,
+    ) => ({
+      actor: getActor(),
+    }),
+  )
   const alpha = await hub('alpha', {
     project,
     users,
     reviewDelivery,
-    dedicatedReviewActor: () => undefined,
+    teamPeerRole: (peer) => (peer === worker ? 'worker' : 'collaborator'),
+    dedicatedReviewActor: (_project, peer, email) =>
+      peer === worker && email === member.email ? 'ali' : undefined,
   })
   const input = { op: 'review-preview', action: 'status', source: 'org/project', project: 'app' }
   const call = (name: string, role: 'worker' | 'collaborator', data: object = input) =>
@@ -2655,12 +2698,32 @@ it('binds shared Review to the dedicated editor or named editor device and reche
   })
   expect(await call(device, 'collaborator')).toMatchObject({ actor: 'ali' })
   const sync = '/projects/app/delivery/review-sync/authorize'
+  expect(await alpha.request({ peer: worker }, localOwner, 200, sync, 'POST')).toEqual({
+    actor: 'ali',
+    dedicated: true,
+  })
   expect(await alpha.request({ peer: device }, localOwner, 200, sync, 'POST')).toEqual({
     actor: 'ali',
     dedicated: false,
   })
   await expect(call(device, 'worker')).rejects.toMatchObject({ status: 403 })
   await expect(call(worker, 'collaborator')).rejects.toMatchObject({ status: 403 })
+  reviewDelivery.mockImplementationOnce(async (_req, _peer, _root, getActor) => ({
+    actor: getActor({ dedicated: true, ownerGuest: false }),
+  }))
+  await expect(call(device, 'collaborator')).rejects.toMatchObject({ status: 403 })
+  for (const [Failure, status] of [
+    [ReviewDenied, 403],
+    [ReviewTipChanged, 409],
+    [ReviewCheckFailed, 422],
+    [ReviewBusy, 423],
+    [ReviewUnavailable, 503],
+  ] as const) {
+    reviewDelivery.mockRejectedValueOnce(new Failure('Private remote details'))
+    const result = call(device, 'collaborator')
+    await expect(result).rejects.toMatchObject({ status })
+    await expect(result).rejects.not.toThrow('Private remote details')
+  }
   await expect(call(worker, 'worker', { ...input, actor: 'owner' })).rejects.toMatchObject({
     status: 403,
   })
@@ -2805,6 +2868,47 @@ it('allows Review from a dedicated collaborator without a Team grant', async () 
       revision: 'a'.repeat(40),
     }),
   ).rejects.toMatchObject({ status: 409 })
+})
+
+it('reads the current Review recovery receipt locally only for the registered owner route', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'team-review-'))
+  vi.stubEnv('HOME', home)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const id = 'seeyousunday'
+  const project = { id, name: 'App', root_path: '/project' }
+  const recovery = { db: { state: 'ok', receipt: 'verified' }, git: { state: 'ok', unverified: 0 } }
+  const reviewRecovery = vi.fn(async () => recovery)
+  const alpha = await fixture().hub('alpha', { project, reviewRecovery })
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const configure = (source: string) => {
+    const executor = { source, targets: { review: { branch: 'preview/review' } } }
+    writeFileSync(
+      join(dir, 'delivery.json'),
+      JSON.stringify({ projects: { [id]: { actor: 'alex', executor } } }),
+      { mode: 0o600 },
+    )
+  }
+  const path = '/projects/' + id + '/delivery/review'
+  const call = { op: 'review-preview', project: id, action: 'backup-status', source: 'org/app' }
+  configure(call.source)
+  await alpha.request(call, owner, 403, path, 'POST')
+  await alpha.request({ ...call, action: 'backup' }, localOwner, 403, path, 'POST')
+  await alpha.request({ ...call, source: 'org/other' }, localOwner, 403, path, 'POST')
+  expect(reviewRecovery).not.toHaveBeenCalled()
+  expect(await alpha.request(call, localOwner, 200, path, 'POST')).toMatchObject({
+    state: 'backup-status',
+    recovery,
+  })
+  expect(reviewRecovery).toHaveBeenCalledWith(id, false, expect.any(Function))
+  reviewRecovery.mockImplementationOnce(async () => {
+    configure('org/other')
+    return recovery
+  })
+  await alpha.request(call, localOwner, 403, path, 'POST')
 })
 
 it('returns scoped backup receipts without dispatching or treating dry runs as backup requests', async () => {
@@ -3168,4 +3272,358 @@ it('keeps the draft out of Team if a VM tool can no longer launch, while leaving
     paths.filter((path) => path === 'GET /v1/tools?host=' + peer.name + '&availability=1'),
   ).toHaveLength(2)
   expect(paths.some((path) => path.startsWith('POST '))).toBe(false)
+})
+
+it('keeps session claims independent, checks overlaps across branches, and releases only committed paths', async () => {
+  const { alpha, coordinator, other, endpoint } = await teamAgentHub()
+  const work = (body: Record<string, unknown>, status = 200) =>
+    alpha.request(body, localOwner, status, endpoint + '/work/agent', 'POST')
+  const claim = {
+    action: 'claim',
+    session: other.id,
+    branch: 'first',
+    paths: ['web/maps', 'web/title'],
+  }
+  const first = await work(claim)
+  expect(await work({ ...claim, branch: 'switched' })).toMatchObject({
+    confirmed: false,
+    branchChanged: true,
+    records: [{ heads: [{ data: { branch: 'first' } }] }],
+  })
+  expect(first).toMatchObject({
+    confirmed: true,
+    records: [{ heads: [{ data: { files: claim.paths } }] }],
+  })
+  const second = {
+    ...claim,
+    session: coordinator.id,
+    branch: 'second',
+    paths: ['web/maps/view.ts'],
+  }
+  expect(await work(second)).toMatchObject({ confirmed: false, records: [{ id: first.id }] })
+  await work({ ...claim, id: first.id }, 422)
+  await work({ ...claim, paths: ['../../private'] }, 422)
+  const revision = '2'.repeat(40)
+  const commit = { action: 'commit', session: other.id, revision, paths: ['web/maps'] }
+  const result = await work(commit)
+  expect(result).toMatchObject({
+    id: first.id,
+    confirmed: true,
+    records: [{ heads: [{ data: { files: ['web/title'], commit: revision, status: 'active' } }] }],
+  })
+  const next = await work(second)
+  expect(next.confirmed).toBe(true)
+  expect(next.id).not.toEqual(first.id)
+  await work({ action: 'release', session: coordinator.id })
+  await work(claim)
+  expect((await work(commit)).records[0].heads[0].data.files).toEqual(['web/title', 'web/maps'])
+  expect(await work({ action: 'release', session: other.id })).toMatchObject({
+    confirmed: true,
+    records: [{ heads: [{ data: { files: [], commit: revision, status: 'done' } }] }],
+  })
+  expect((await alpha.read()).messages).toHaveLength(0)
+})
+
+it('includes only shared executor evidence for a project member with change visibility', async () => {
+  const delivery = {
+    target: 'review',
+    status: 'verified' as const,
+    revision: 'a'.repeat(40),
+    at: 200000,
+  }
+  const teamDelivery = vi.fn(() => [delivery])
+  const alpha = await fixture().hub('alpha', {
+    project: { id: 'app', name: 'App', root_path: '/project' },
+    teamDelivery,
+  })
+  const snapshot = (user: RequestUser, status = 200) =>
+    alpha.request(undefined, user, status, '/projects/app/records', 'GET')
+  expect(await snapshot(editor)).toMatchObject({ deliveries: [delivery] })
+  expect(teamDelivery).toHaveBeenCalledWith('app', '/project')
+  expect(await alpha.request(undefined, localOwner, 200, '/projects/app/team/work')).toMatchObject({
+    deliveries: [delivery],
+  })
+  teamDelivery.mockClear()
+  const restricted = { ...reader, permissions: { ...reader.permissions, viewChanges: false } }
+  expect(await snapshot(restricted)).not.toHaveProperty('deliveries')
+  await snapshot(stranger, 403)
+  expect(teamDelivery).not.toHaveBeenCalled()
+})
+
+it('closes only the ended session’s work and publishes rapid additions without duplicate notes', async () => {
+  const { alpha, other, coordinator, endpoint } = await teamAgentHub()
+  const claim = (session: string, path: string) =>
+    alpha.request(
+      {
+        session,
+        action: 'claim',
+        branch: 'review',
+        paths: [path],
+      },
+      localOwner,
+      200,
+      endpoint + '/work/agent',
+      'POST',
+    )
+  const active = () => alpha.request(undefined, localOwner, 200, endpoint + '/work')
+  const first = await claim(other.id, 'app/[slug]/page.tsx')
+  const before = alpha.store.projectRecords('app:1234').length
+  expect((await claim(other.id, 'app/[slug]/page.tsx')).id).toEqual(first.id)
+  expect(alpha.store.projectRecords('app:1234')).toHaveLength(before)
+  expect((await claim(other.id, 'app/styles.css')).records[0].heads[0].data.files).toEqual([
+    'app/[slug]/page.tsx',
+    'app/styles.css',
+  ])
+  const second = await claim(coordinator.id, 'api/users.ts')
+  alpha.team.end(other.id, 'wrong-host')
+  expect((await active()).records).toHaveLength(2)
+  alpha.team.end(other.id)
+  alpha.team.end(other.id)
+  expect((await active()).records).toMatchObject([{ id: second.id }])
+  alpha.team.end(coordinator.id)
+  expect((await active()).records).toEqual([])
+})
+
+it('preserves concurrent saves and confirms a locally saved release only after reconnect', async () => {
+  const { alpha, other, endpoint } = await teamAgentHub()
+  const write = (paths?: string[]) =>
+    alpha.request(
+      {
+        session: other.id,
+        ...(paths ? { action: 'claim', branch: 'preview/review', paths } : { action: 'release' }),
+      },
+      localOwner,
+      200,
+      endpoint + '/work/agent',
+      'POST',
+    )
+  alpha.start()
+  await alpha.syncRecords()
+  const [first, second] = await Promise.all([
+    write(['web/preview/app/page.tsx']),
+    write(['web/preview/app/menu.tsx']),
+  ])
+  expect(first).toMatchObject({ confirmed: true })
+  expect(second).toMatchObject({ confirmed: true, id: first.id })
+  const active = await alpha.request(undefined, localOwner, 200, endpoint + '/work')
+  expect(active.records[0].heads[0].data.files.sort()).toEqual([
+    'web/preview/app/menu.tsx',
+    'web/preview/app/page.tsx',
+  ])
+  const repo = join(alpha.dataDir, '..', 'records.git')
+  renameSync(repo, repo + '.offline')
+  try {
+    expect(await write()).toMatchObject({ confirmed: false, pending: 1, id: first.id })
+  } finally {
+    renameSync(repo + '.offline', repo)
+  }
+  expect(await write()).toMatchObject({ confirmed: true, pending: 0, records: [], id: first.id })
+  alpha.stop()
+})
+
+it('shows only hub delivery evidence on an independent signer and keeps its own work if the link drops', async () => {
+  const device = 'collab-signing'
+  const { hub, devices } = fixture()
+  const delivery = {
+    target: 'review',
+    status: 'verified' as const,
+    revision: 'a'.repeat(40),
+    at: 200000,
+  }
+  const alpha = await hub('alpha', {
+    project: { id: 'app', name: 'App', root_path: '/project' },
+    teamDelivery: () => [delivery],
+  })
+  const send = vi.fn((call: unknown) => alpha.team.guestTeam(device, 'collaborator', call))
+  const guest = await fixture(device).hub('alpha', { guestClient: { hosted: false, send } })
+  const path = '/projects/app/team/work'
+  const read = () => guest.request(undefined, localOwner, 200, path)
+  await guest.request(
+    {
+      action: 'save',
+      kind: 'work',
+      id: randomUUID(),
+      data: {
+        title: 'Local UI',
+        body: 'Testing',
+        status: 'active',
+        source: 'team-work',
+        files: ['app'],
+      },
+    },
+    localOwner,
+    200,
+    '/projects/app/records',
+    'POST',
+  )
+  expect(await read()).toMatchObject({
+    deliveryUnavailable: true,
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  alpha.configure({
+    devices: { alpha: devices.alpha, [device]: { ...devices.beta, authors: ['ali'] } },
+  })
+  expect(await read()).toMatchObject({
+    deliveries: [delivery],
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  expect(send).toHaveBeenCalledWith({ op: 'work-delivery', project: 'app' })
+  const panel = () => guest.request(undefined, localOwner, 200, '/projects/app/records')
+  expect(await panel()).toMatchObject({
+    deliveries: [delivery],
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  send.mockRejectedValueOnce(new Error('offline'))
+  expect(await panel()).toMatchObject({
+    deliveryUnavailable: true,
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  await expect(
+    alpha.team.guestTeam(device, 'worker', { op: 'work-delivery', project: 'app' }),
+  ).rejects.toMatchObject({ status: 403 })
+  send.mockRejectedValueOnce(new Error('offline'))
+  expect(await read()).toMatchObject({
+    deliveryUnavailable: true,
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  send.mockClear()
+  await guest.request(undefined, localOwner, 200, path + '/check', 'POST')
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('announces Review hook edits immediately, shares only projected paths and confirms after publication', async () => {
+  const { alpha, other, endpoint } = await teamAgentHub()
+  const send = (body: object) =>
+    alpha.request({ session: other.id, ...body }, localOwner, 200, endpoint + '/work/agent', 'POST')
+  const branch = 'preview/review'
+  const publicPath = 'web/preview/app/[slug]/layout.tsx'
+  const hidden = [
+    'ops/internal-names.ts',
+    'ops/other-private-script.ts',
+    'web/preview/service/wrangler.jsonc',
+  ]
+  const claim = { action: 'claim', hook: true, branch, paths: [publicPath, ...hidden] }
+  const result = await send(claim)
+  expect(result).toMatchObject({
+    confirmed: false,
+    pending: 1,
+    sharedPaths: [publicPath, 'Unshared files'],
+    records: [{ heads: [{ state: 'saved', data: { files: [publicPath, 'Unshared files'] } }] }],
+  })
+  for (const name of hidden) {
+    expect(JSON.stringify(result)).not.toContain(name)
+    expect(JSON.stringify(alpha.store.projectRecords('app:1234'))).not.toContain(name)
+  }
+  expect((await send(claim)).confirmed).toBe(false)
+  expect(alpha.store.projectRecords('app:1234')).toHaveLength(1)
+  await alpha.syncRecords()
+  expect(await send(claim)).toMatchObject({ confirmed: true, pending: 0, id: result.id })
+  const partial = await send({
+    action: 'commit',
+    branch,
+    revision: 'b'.repeat(40),
+    paths: [publicPath, hidden[0]],
+  })
+  expect(partial.records[0].heads[0].data.files).toEqual(['Unshared files'])
+  expect(await send({ action: 'release' })).toMatchObject({
+    confirmed: true,
+    records: [{ heads: [{ data: { status: 'done', files: [] } }] }],
+  })
+})
+
+it('limits owner guest work to a proven live owner on the exact installed Review route', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'team-work-owner-'))
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, '.config/aico'), { recursive: true })
+  const source = 'SeeYouSundayOrg/seeyousunday'
+  const grant = (actor: string) =>
+    writeFileSync(
+      join(home, '.config/aico/delivery.json'),
+      JSON.stringify({
+        projects: {
+          app: { actor: 'alex', executor: { source, reviewPeers: { 'collab-app': actor } } },
+        },
+      }),
+      { mode: 0o600 },
+    )
+  const { alpha, remote, peer } = await teamAgentHub((project, host, root, actor, source) =>
+    ownerReviewWork(project, host, root, actor, source, home),
+  )
+  alpha.configure({ ownerGuest: peer.name })
+  const call = (changes: object = {}, generation = remote.generation) =>
+    alpha.team.guestTeam(peer.name, 'collaborator', {
+      op: 'agent-work',
+      project: 'app',
+      generation,
+      body: {
+        session: remote.id,
+        action: 'claim',
+        branch: 'preview/review',
+        paths: ['web/src/app/globals.css'],
+        hook: true,
+        source,
+        ...changes,
+      },
+    })
+  expect(await call()).toMatchObject({ readOnly: true, confirmed: false })
+  grant('ali')
+  expect(await call()).toMatchObject({ readOnly: true, confirmed: false })
+  grant('alex')
+  expect(await call({ source: 'elsewhere/other' })).toMatchObject({ readOnly: true })
+  expect(await call({ branch: 'release/public' })).toMatchObject({ readOnly: true })
+  await expect(call()).rejects.toMatchObject({ status: 403 })
+  alpha.store.setSessionOwner(remote.id, owner.email!, owner.name)
+  await expect(call()).rejects.toMatchObject({ status: 403 })
+  remote.visibility = 'owner'
+  await expect(call({}, 'wrong-generation')).rejects.toMatchObject({ status: 403 })
+  expect(alpha.store.projectRecords('app:1234')).toEqual([])
+  expect(await call()).toMatchObject({
+    confirmed: false,
+    pending: 1,
+    records: [{ heads: [{ author: 'alex', data: { files: ['web/src/app/globals.css'] } }] }],
+  })
+  grant('ali')
+  expect(
+    await call({ action: 'release', branch: undefined, paths: [], hook: undefined }),
+  ).toMatchObject({ readOnly: true })
+  expect(alpha.store.projectRecords('app:1234')).toHaveLength(1)
+})
+
+it('queues an explicit offline claim in signed work and reuses it on reconnect', async () => {
+  const { alpha, endpoint, other } = await teamAgentHub()
+  await alpha.syncRecords()
+  const send = (paths: string[]) =>
+    alpha.request(
+      {
+        session: other.id,
+        action: 'claim',
+        branch: 'preview/review',
+        paths,
+      },
+      localOwner,
+      200,
+      endpoint + '/work/agent',
+      'POST',
+    )
+  const repo = join(alpha.dataDir, '..', 'records.git')
+  renameSync(repo, repo + '.offline')
+  let first: { id: string }
+  try {
+    first = await send(['./web//preview/app/./page.tsx'])
+    expect(first).toMatchObject({
+      state: 'off',
+      savedLocally: true,
+      pending: 1,
+      confirmed: false,
+      records: [{ heads: [{ state: 'saved', data: { files: ['web/preview/app/page.tsx'] } }] }],
+    })
+  } finally {
+    renameSync(repo + '.offline', repo)
+  }
+  expect(await send(['web/preview/app/page.tsx'])).toMatchObject({
+    id: first.id,
+    pending: 0,
+    confirmed: true,
+  })
+  expect(alpha.store.projectRecords('app:1234')).toHaveLength(1)
 })

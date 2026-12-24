@@ -50,6 +50,15 @@
   display: block;
 }
 
+.itemTop > :first-child {
+  min-width: 0;
+}
+
+.changes summary {
+  padding-block: 6px;
+  cursor: pointer;
+}
+
 .paths,
 .items code {
   font: 12px / 1.4 var(--font-mono);

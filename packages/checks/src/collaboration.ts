@@ -7,11 +7,12 @@ import { registryProjects } from '@aico/tasks'
 import { deployCli } from './deploy'
 import { DeploymentError } from './deploy-source'
 import { firstLaunchPreflight } from './first-launch-delivery'
-import { commonDir, repoRoot } from './git'
+import { commonDir, git, repoRoot } from './git'
 import { productionCli } from './production-delivery'
 import { planningHelp, planningRequest } from './project-planning'
 import { deliveryPolicy, guestReview } from './review'
-import { reviewSync } from './review-sync'
+import { prepareReview, reviewSync } from './review-sync'
+import { receiptStore } from './run'
 import { webUrl } from './status'
 import {
   agentThreadContext,
@@ -40,8 +41,11 @@ Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
 st -P PROJECT delivery preview --target review [--component directory|schema|data] --dry-run
 st -P PROJECT delivery backup --target review [--status]
 On a dedicated Review guest, --status reads backup evidence. Omit --status to request a fresh copy of the writable Review database. Check for a verified copy before a migration.
+st -P PROJECT delivery prepare --target review
+Check this Review copy before editing. Only a clean, idle copy can advance.
 st -P PROJECT delivery sync --target review [--peer HOST] [--dry-run] (owner hub)
-Sync only updates clean, idle Review workspaces. Keep local edits and reconcile diverged copies.
+Sync updates clean, idle Review workspaces and checks submitted deliveries. Keep local edits and reconcile conflicting changes.
+Use delivery status --target review after a submission or reconnect. A run ID or source revision alone does not verify a deployment.
 Preview without --dry-run publishes. Use it only when explicitly requested.
 st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
@@ -329,6 +333,34 @@ export async function collaborationCli(
     return 2
   }
   try {
+    if (args[0] === 'prepare') {
+      if (args.length !== 3 || args[1] !== '--target' || args[2] !== 'review') {
+        console.error('Use delivery prepare --target review in the designated checkout.')
+        return 2
+      }
+      let checkout: string | undefined
+      const result = await prepareReview(selected.id, selected.root, env, (root) => {
+        checkout = selectedCheckout(root, process.cwd())
+        return checkout
+      })
+      const session = teamSession(env)
+      if (checkout && session) {
+        // Local edit advice only. Publication always checks the actual remote again.
+        const head = git(checkout, ['rev-parse', 'HEAD']).trim()
+        const state =
+          result.state === 'updated' || !('revision' in result) || result.revision === head
+            ? result.state
+            : 'changed'
+        receiptStore(checkout).put('review-prepared-' + session, {
+          project: selected.id,
+          checkout: realpathSync(checkout),
+          head,
+          state,
+        })
+      }
+      console.log(JSON.stringify(result))
+      return result.state === 'failed' ? 1 : 0
+    }
     if (args[0] === 'sync') {
       try {
         const result = await reviewSync(selected.id, selected.root, args.slice(1), env)
@@ -379,6 +411,9 @@ export async function collaborationCli(
       )
       if (result !== undefined) {
         console.log(JSON.stringify(result))
+        const delivery =
+          'delivery' in result ? (result.delivery as { status?: string } | undefined) : undefined
+        if (delivery?.status === 'failed' || delivery?.status === 'unverified') return 1
         if (result.state === 'backup') {
           const { request } = result.recovery as { request: string }
           if (request === 'inactive' || request === 'unavailable') return 1
@@ -424,6 +459,37 @@ export async function collaborationCli(
       root,
       actor: policy.actor,
       executor: policy.executor,
+      registeredRoot: selected.root,
+      async reviewRecovery(recheck) {
+        const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
+        if (!origin || !policy.executor) return
+        const source = policy.executor.source
+        const response = await fetch(`${origin}/api/projects/${selected.id}/delivery/review`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            op: 'review-preview',
+            project: selected.id,
+            action: 'backup-status',
+            source,
+          }),
+        }).catch(() => null)
+        recheck()
+        if (!response?.ok) return
+        const result = (await response.json()) as Record<string, unknown>
+        if (
+          result.project === selected.id &&
+          result.source === source &&
+          result.target === 'review' &&
+          result.state === 'backup-status'
+        )
+          return result.recovery as Record<string, unknown>
+      },
+      recheck() {
+        if (JSON.stringify(deliveryPolicy(selected.id)) !== JSON.stringify(policy))
+          throw new DeploymentError('Review access changed.')
+      },
     })
   } catch (error) {
     if (error instanceof DeploymentError) {

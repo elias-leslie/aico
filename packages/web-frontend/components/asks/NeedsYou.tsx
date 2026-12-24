@@ -44,6 +44,7 @@ import {
   type SessionListEntry,
   sortSessionEntries,
 } from '../frame/session-entries'
+import { ReaderConsent } from '../grants/ReaderConsent'
 import { TeamDiscussionLink } from '../projects/TeamDiscussionLink'
 import { ApprovalCard } from './ApprovalCard'
 import { AttachedFileView } from './AskAttached'
@@ -152,9 +153,11 @@ function TeamRequestStatus({ team }: { team: TeamRequests }) {
 
 /** Even if owner questions are unavailable, grants and Team requests stand alone. */
 function PriorityRows({
+  onBackup,
   taps,
   team,
 }: {
+  onBackup: (id: string) => void
   taps: React.ComponentProps<typeof ApprovalCard>['tap'][]
   team: TeamRequests
 }) {
@@ -163,7 +166,7 @@ function PriorityRows({
   return (
     <>
       {taps.map((tap) => (
-        <ApprovalCard key={tap.id} tap={tap} />
+        <ApprovalCard key={tap.id} tap={tap} onBackup={onBackup} />
       ))}
       {team.requests.map((request) => (
         <li key={request.project + ':' + request.threadId}>
@@ -322,6 +325,7 @@ function NeedsYouInbox({ focus }: { focus: string | null }) {
   const { waitingSessions = [] } = useSessionAttention()
   const team = useTeamRequests()
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
+  const [backup, setBackup] = useState<string>()
   const grants = useApprovals()
   const unreachable = useServerReach().down && !known && !team.teamOnly
   const now = useClock(30_000)
@@ -349,7 +353,7 @@ function NeedsYouInbox({ focus }: { focus: string | null }) {
     )
   }
   const blockedSessions = waitingSessions.length
-  const priority = <PriorityRows taps={taps} team={team} />
+  const priority = <PriorityRows onBackup={setBackup} taps={taps} team={team} />
   const waitingCount =
     taps.length + team.requests.length + waiting.length + blockedSessions
   const summary =
@@ -452,6 +456,15 @@ function NeedsYouInbox({ focus }: { focus: string | null }) {
         </div>
         <TeamRequestStatus team={team} />
         <ApprovalStatus grants={grants} />
+        {backup && (
+          <ReaderConsent
+            request={{
+              id: backup,
+              state: 'signed',
+              grant: 'cloudflare-backups',
+            }}
+          />
+        )}
         {sent && !team.teamOnly && (
           <p role="status" className={`mb-2.5 ${styles.sent}`}>
             {sent}{' '}
@@ -578,6 +591,7 @@ export function NeedsYouSection({
     () => (team.teamOnly ? [] : waitingSessionEntries(slots, attention)),
     [slots, attention, team.teamOnly],
   )
+  const [backup, setBackup] = useState<string>()
   const grants = useApprovals()
   const unreachable = useServerReach().down && !known && !team.teamOnly
   const frame = useFrame()
@@ -610,7 +624,7 @@ export function NeedsYouSection({
     )
   })
 
-  const priority = <PriorityRows taps={taps} team={team} />
+  const priority = <PriorityRows onBackup={setBackup} taps={taps} team={team} />
   const total =
     waiting.length + taps.length + waitingSessions.length + team.requests.length
   const problem = unreachable || isError || team.failed || grants.failed
@@ -633,6 +647,11 @@ export function NeedsYouSection({
       <AsOfNote />
       <TeamRequestStatus team={team} />
       <ApprovalStatus grants={grants} />
+      {backup && (
+        <ReaderConsent
+          request={{ id: backup, state: 'signed', grant: 'cloudflare-backups' }}
+        />
+      )}
       <AsksState
         unreachable={unreachable}
         isLoading={isLoading}

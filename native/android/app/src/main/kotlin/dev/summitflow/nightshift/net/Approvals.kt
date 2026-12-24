@@ -71,6 +71,7 @@ class Approvals(
             state == "denied" -> "Access denied."
             // These minutes are the window for Aico to claim a single decision.
             item.isBackupChange -> "Return to Aico to finish. Enabled access lasts until turned off."
+            item.isLoginAction -> "Delivery checks approved as requested. Stop access in Logins."
             item.isAgentCoordination -> "Messaging approved until stopped or either session ends."
             else -> "Approved for ${item.minutes} min."
         }

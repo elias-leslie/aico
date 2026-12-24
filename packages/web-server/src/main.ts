@@ -58,6 +58,7 @@ import { ExtractWorker } from './extract-worker'
 import { registerGrantRoutes, syncPhoneApprovals } from './grants'
 import { createGuestTeamClient } from './guest-team'
 import { hubMachines } from './hub-machines'
+import { registerLoginActions } from './login-actions'
 import { registerLoginRoutes } from './logins'
 import { MachineReports } from './machine-reports'
 import { MachinesService, registerMachineRoutes } from './machines'
@@ -300,10 +301,8 @@ function serve(): void {
     forward: (event) => {
       terminals.event(event)
       if (event.type === 'session.ended' && typeof event.data.id === 'string')
-        coordination.end(
-          event.data.id,
-          typeof event.data.host === 'string' ? event.data.host : null,
-        )
+        for (const manager of [coordination, loginActions, team])
+          manager.end(event.data.id, typeof event.data.host === 'string' ? event.data.host : null)
       if (event.type === 'peer.resync') void sessionControl.refreshMachines()
       if (config.ownerTether && event.type === 'session.ended' && !event.data.host) {
         void wakeQueuedCollabInstall().catch(() =>
@@ -338,6 +337,7 @@ function serve(): void {
         thermal.tick(),
         sessionControl.refreshMachines(),
         coordination.tick(),
+        loginActions.tick(),
       ])
       if (config.ownerTether && !standby)
         await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
@@ -403,17 +403,27 @@ function serve(): void {
     return value
   }
   const guestClient = createGuestTeamClient(config, standby)
-  const coordination = registerAgentCoordination(api, {
+  const agentOptions = {
     guest: guestClient,
     users: () => users,
     host: config.hostName,
     store,
     tether,
-  })
+  }
+  const coordination = registerAgentCoordination(api, agentOptions)
+  const loginActions = registerLoginActions(api, agentOptions)
   const sync = startSync({
     guestTeam: (peer, role, input) => {
       if (input && typeof input === 'object' && 'op' in input && input.op === 'coordinate')
         return coordination.remote(peer, input as Record<string, unknown>)
+      if (
+        role === 'collaborator' &&
+        input &&
+        typeof input === 'object' &&
+        'op' in input &&
+        input.op === 'login-action'
+      )
+        return loginActions.remote(peer, input as Record<string, unknown>)
       return team.guestTeam(peer, role, input)
     },
     team: (...args) => team.presence(...args),
@@ -653,7 +663,7 @@ function serve(): void {
     guestMachines: async () => (await machines.guestsNow()).items.map((guest) => guest.machine),
   })
   places.start(() => units.poll(machines.guests(), registry.list()))
-  registerGrantRoutes(api, undefined, coordination)
+  registerGrantRoutes(api, undefined, coordination, loginActions)
   const canaryFolder = join(config.dataDir, 'canary')
   const canaryEvents = new CanaryEvents(canaryFolder)
   const canaryPoller = new CanaryPoller(canaryFolder, notify.notifier, canaryEvents)
@@ -902,7 +912,7 @@ function serve(): void {
     app.stop()
     notify.stop()
     sync.stop()
-    const notices = coordination.shutdown()
+    const notices = Promise.all([coordination.shutdown(), loginActions.shutdown()])
     server.close(async () => {
       await notices
       store.close()

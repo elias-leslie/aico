@@ -1,6 +1,12 @@
 'use client'
 
-import { overlaps, teamWorkNote, validWorkPath } from '@aico/shared/team-work'
+import {
+  deployed,
+  overlaps,
+  type TeamDelivery,
+  teamWorkNote,
+  validWorkPath,
+} from '@aico/shared/team-work'
 import { localTime } from '@aico/shared/time'
 import { useRef, useState } from 'react'
 import type { Head, RecordNote, SharedRecord } from '@/lib/api/project-records'
@@ -25,6 +31,122 @@ export function activeWork(records: SharedRecord[]) {
     }
   }
   return work.sort((a, b) => b.head.at - a.head.at)
+}
+
+const deliveryState = {
+  pending: 'Pending',
+  deploying: 'Deploying',
+  verified: 'Verified',
+  conflict: 'Conflict',
+  failed: 'Failed',
+  unverified: 'Unverified',
+} satisfies Record<TeamDelivery['status'], string>
+
+function DeliveryStatus({
+  deliveries = [],
+  records,
+  unavailable,
+}: {
+  deliveries?: TeamDelivery[]
+  records: SharedRecord[]
+  unavailable?: boolean
+}) {
+  // A signed claim can report a commit. Only the executor can verify its
+  // deployment. A database or directory update does not verify a site build.
+  const changes = records
+    .flatMap(({ kind, heads }) =>
+      kind !== 'work'
+        ? []
+        : heads.flatMap(({ data, author, version, at, state }) =>
+            data &&
+            'body' in data &&
+            data.source === 'team-work' &&
+            data.commit &&
+            !deployed(data.commit, deliveries)
+              ? [
+                  {
+                    author,
+                    version,
+                    at,
+                    state,
+                    commit: data.commit,
+                    branch: data.branch,
+                    conflict: heads.length > 1,
+                  },
+                ]
+              : [],
+          ),
+    )
+    .sort((a, b) => b.at - a.at)
+  return (
+    <>
+      {unavailable && (
+        <p role="status" className={styles.warning}>
+          Couldn’t reach the hub to check deployments.
+        </p>
+      )}
+      {!!deliveries.length && (
+        <ul aria-label="Deployments" className={styles.items}>
+          {deliveries.map(
+            ({ target, component, revision, status, at, recovery }) => (
+              <li key={target + '/' + (component ?? 'site')}>
+                <div className={styles.itemTop}>
+                  <strong>
+                    {target === 'review' ? 'Review' : target} ·{' '}
+                    {component ?? 'site'}
+                  </strong>
+                  <span
+                    className={
+                      ['conflict', 'failed', 'unverified'].includes(status)
+                        ? styles.warning
+                        : undefined
+                    }
+                  >
+                    {deliveryState[status]}
+                  </span>
+                </div>
+                <small>
+                  {revision && <code>{revision.slice(0, 12)} · </code>}
+                  {localTime(at)}
+                </small>
+                {recovery && <small>{recovery}</small>}
+              </li>
+            ),
+          )}
+        </ul>
+      )}
+      {!!changes.length && (
+        <details className={styles.changes}>
+          <summary>
+            {unavailable
+              ? 'Reported commits'
+              : 'Commits without a matching deployment'}{' '}
+            ({changes.length})
+          </summary>
+          <ul className={styles.items}>
+            {changes.map(
+              ({ author, version, at, state, commit, branch, conflict }) => (
+                <li key={version}>
+                  <code>
+                    {commit.slice(0, 12)} · {branch}
+                  </code>
+                  <small>
+                    {author} · {localTime(at)}
+                    {state === 'saved' && ' · Saved locally'}
+                  </small>
+                  {conflict && (
+                    <p className={styles.warning}>
+                      Conflicting versions. Compare them in Shared records.
+                    </p>
+                  )}
+                </li>
+              ),
+            )}
+          </ul>
+        </details>
+      )}
+    </>
+  )
 }
 
 function Overlaps({
@@ -128,6 +250,11 @@ export function TeamWork({
           </div>
           {snapshot.enabled && (
             <>
+              <DeliveryStatus
+                deliveries={snapshot.deliveries}
+                unavailable={snapshot.deliveryUnavailable}
+                records={snapshot.records}
+              />
               {work.length ? (
                 <ul className={styles.items} aria-label="Active work">
                   {work.map((item) => {

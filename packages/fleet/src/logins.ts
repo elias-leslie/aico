@@ -26,6 +26,7 @@ import {
   isValidSnapshotScope,
   matchesProjectScope,
 } from './logins-scope'
+import { resendStatus } from './resend-status'
 import type { ToolSecret } from './secret-files'
 import {
   parseToolSecrets,
@@ -35,6 +36,8 @@ import {
   writePrivate,
 } from './secret-files'
 import { fleetFile } from './settings'
+
+export { deliveryTarget } from './resend-status'
 
 export const LOGIN_KINDS = ['tool login', 'API key', 'password', 'backup key', 'lab login'] as const
 export type LoginKind = (typeof LOGIN_KINDS)[number]
@@ -1487,6 +1490,66 @@ export class LoginStore {
       entry.revision = this.revision(index)
       this.record(index, caller, 'rotate', reader.name)
     })
+  }
+
+  /** A signed action can cover a missing role. Never override a denial,
+   * project, machine, identity, special-purpose login or restricted role. */
+  deliveryBinding(name: string, caller: LoginCaller, index = this.read()) {
+    const entry = this.existing(index, name, caller)
+    const gaps = this.gaps(entry, caller, index)
+    if (
+      !caller.session ||
+      !caller.project ||
+      caller.owner ||
+      entry.name !== name ||
+      entry.kind !== 'API key' ||
+      entry.tool ||
+      entry.lab ||
+      entry.readerOnly ||
+      entry.recoveryOnly ||
+      entry.verifierOnly ||
+      entry.deniedRoles?.includes(caller.role) ||
+      (caller.collaborator && entry.localOnly) ||
+      !/(^|[._-])resend([._-]|$)/i.test(entry.name) ||
+      gaps.some((g) => g.kind !== 'role')
+    )
+      throw new LoginError('Check the Resend login, session and project.')
+    return {
+      allowed: gaps.length === 0,
+      revision: JSON.stringify([
+        entry.created,
+        entry.rotated,
+        entry.revision,
+        entry.file,
+        entry.roles,
+        entry.deniedRoles,
+        entry.machines,
+        entry.projects,
+        entry.ownerEmail,
+        entry.localOnly,
+      ]),
+    }
+  }
+  async deliveryStatus(
+    name: string,
+    caller: LoginCaller,
+    target: { message: string; from: string },
+    revision: string,
+  ) {
+    const key = this.change((index) => {
+      if (this.deliveryBinding(name, caller, index).revision !== revision)
+        throw new LoginError('The login changed. Request access again.')
+      const entry = this.existing(index, name, caller)
+      const value = privateFile(join(this.folder, entry.file))
+      this.record(index, caller, 'delivery status', name, false, caller.project)
+      entry.lastUsed = this.now()
+      return value
+    })
+    try {
+      return await resendStatus(key, target)
+    } finally {
+      key.fill(0)
+    }
   }
 
   /** A read rewrites the index only when it adds an activity record; it never syncs by itself. */

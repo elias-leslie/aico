@@ -129,7 +129,7 @@ def test_backup_request_rejects_substitution_and_test_access(service):
 
 
 @pytest.mark.parametrize("state", ["denied", "expired", "revoked"])
-@pytest.mark.parametrize("operation", ["backup", "coordination"])
+@pytest.mark.parametrize("operation", ["backup", "coordination", "login"])
 def test_consent_confirmation_fails_closed(service, state, operation):
     svc, key, clock, *_ = service
     rid = svc.handle({"op": f"{operation}-approval", "reason": "Example change"}, svc.owner)["id"]
@@ -141,7 +141,7 @@ def test_consent_confirmation_fails_closed(service, state, operation):
     assert svc.handle({"op": f"{operation}-confirm", "id": rid}, svc.owner) == {"state": state}
 
 
-@pytest.mark.parametrize("operation", ["backup", "coordination"])
+@pytest.mark.parametrize("operation", ["backup", "coordination", "login"])
 def test_consent_phone_approval_is_bound_to_enrollment(service, operation):
     svc, desktop, *_ = service
     key = ec.generate_private_key(ec.SECP256R1())

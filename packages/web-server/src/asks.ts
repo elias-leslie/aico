@@ -341,6 +341,7 @@ const askKey = (id: string) => `ask:${id}`
 
 /** A host grant waiting for the owner, as a link. */
 export interface Approval {
+  finishBackup?: boolean
   reason?: string
   requester?: string
   grant?: string

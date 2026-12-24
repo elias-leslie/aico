@@ -444,7 +444,7 @@ func isReadOnlyAico(args []string) bool {
 }
 
 // BashPre records the snapshot for this tool call (pure bookkeeping: never output).
-func (h *Hook) BashPre(raw []byte) {
+func (h *Hook) BashPre(raw []byte) (blocked bool, text string) {
 	key, _, cwd := h.snapKey()
 	if cwd == "" || gateCommand(h.Payload) || readOnlyCommand(h.Payload) {
 		return
@@ -453,7 +453,11 @@ func (h *Hook) BashPre(raw []byte) {
 	// concurrent snapshots lets each shell retain its own files without claiming the other's.
 	for _, path := range shellOutputs(h.Payload, cwd) {
 		intent := &Hook{Cfg: h.Cfg, ID: h.ID, Payload: map[string]any{"tool_input": map[string]any{"file_path": path}}}
-		intent.Edit()
+		if stop, note := intent.Edit(); stop {
+			return true, note
+		} else if note != "" {
+			text = note
+		}
 	}
 	dir := snapDir()
 	if os.MkdirAll(dir, 0o755) != nil {
@@ -505,6 +509,7 @@ func (h *Hook) BashPre(raw []byte) {
 			}
 		}
 	}
+	return
 }
 
 func readSnap(path string) (since string, bg string, tops []string, lines []string, ok bool) {
@@ -612,6 +617,11 @@ func (h *Hook) BashPost() string {
 	line := ""
 	if !concurrent {
 		line = h.shellWriteWarning(own, start)
+	}
+	if !concurrent && bg != "1" {
+		if _, note := h.announce(own, false); note != "" {
+			line = strings.TrimSpace(line + "\n" + note)
+		}
 	}
 	h.recordShellWrites(own, other, start, bg == "1", concurrent, dirty)
 	return line

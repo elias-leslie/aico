@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { fingerprint, type Identity } from '@aico/fleet/identity'
 import { planItems } from '@aico/shared/project-plan'
+import type { TeamDelivery, WorkCommand } from '@aico/shared/team-work'
+import type { SessionDescriptor } from '@aico/tether-client'
 import { DEFAULT_SYNC_INTERVAL_SECONDS, defaultSecretsProvider } from './collab-state-sync'
 import { changeReviewVersion, type ProjectRecordRow, type WebStore } from './db'
 import {
@@ -35,6 +37,7 @@ import {
 } from './project-record-format'
 import { type RecordGitOptions, RecordsBlocked, syncProjectRecords } from './project-record-git'
 import { pairingInfo, pairRecords } from './project-record-pairing'
+import { agentWorkId, agentWorkUpdate, type WorkSession } from './project-team-work'
 import { selectedWorkflow } from './project-workflows'
 import { isThreadRecord } from './team-threads'
 import { HttpError } from './tether'
@@ -167,6 +170,10 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const running = new Map<string, Promise<void>>()
   const requested = new Set<string>()
   let onChat: ((project: string, change: ChatChange) => void) | undefined
+  let deliveries: ((project: string) => TeamDelivery[]) | undefined
+  let remoteDelivery:
+    | ((project: string, user?: RequestUser) => Promise<object | undefined>)
+    | undefined
   let started = false
   let batching = false
   let generation = 0
@@ -260,6 +267,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       return kind !== 'message' && (kind !== 'review' || canViewChanges(user))
     })
     const records = [...summarize(rows).items.values()]
+    const activity = !planOnly && canViewChanges(user) ? deliveries?.(id) : undefined
     const pending = rows.filter((row) => row.state === 'saved').length
     const lastSyncAt = store.projectCheckpoint(scope)?.at ?? null
     const conflict = records.some((r) => r.heads.length > 1)
@@ -280,6 +288,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       canEdit: current.canEdit,
       author: current.author,
       canReview: canReviewChanges(user) && canViewChanges(user),
+      ...(activity?.length && { deliveries: activity }),
       ...state,
       lastSyncAt,
       pending,
@@ -512,10 +521,16 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     if (user.role === 'collaborator' && ctx.req.method === 'GET') requestActor(ctx.params.id, user)
     return user
   }
+  async function response(ctx: RequestContext, user?: RequestUser) {
+    const id = ctx.params.id
+    const remote = await remoteDelivery?.(id, user)
+    const snapshot = status(id, remote ? await caller(ctx) : user)
+    return remote && snapshot.enabled ? { ...snapshot, ...remote } : snapshot
+  }
   router.on(
     'GET',
     route,
-    async (ctx) => guestPlan?.(ctx) ?? status(ctx.params.id, await caller(ctx)),
+    async (ctx) => guestPlan?.(ctx) ?? response(ctx, await caller(ctx)),
     access,
   )
   router.on(
@@ -605,9 +620,75 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       }
       return allowed
     },
-    async syncWork(id: string, user?: RequestUser) {
-      if (!actor(id, user)) throw denied()
+    async syncWork(
+      id: string,
+      user?: RequestUser,
+      claim?: { session: WorkSession; command: WorkCommand },
+    ) {
+      const who = actor(id, user)
+      if (!who) throw denied()
+      if (claim) {
+        const { session, command } = claim
+        const workId = agentWorkId(who.project.scope, who.author, session)
+        const snapshot = status(id, user)
+        const own = snapshot.records.find((r) => r.kind === 'work' && r.id === workId)?.heads
+        const prior = own?.[0]?.data
+        const files = prior?.files
+        // Existing claims are refreshed by the ordinary records exchange.
+        // A second save in the same editor needs no new Git transaction.
+        if (
+          own?.length === 1 &&
+          own[0].author === who.author &&
+          prior?.source === 'team-work' &&
+          prior.status === 'active' &&
+          prior.branch === command.branch &&
+          Array.isArray(files) &&
+          command.paths.every((path) => files.includes(path)) &&
+          ['published', 'applied'].includes(snapshot.state) &&
+          !snapshot.pending
+        )
+          return
+      }
       await sync(id)
+    },
+    endWork(id: string, user: RequestUser, workId: string) {
+      const who = requestActor(id, user)
+      const heads = status(id, user).records.find(
+        (r) => r.kind === 'work' && r.id === workId,
+      )?.heads
+      if (heads?.length !== 1 || heads[0].author !== who.author) return
+      const { data, version } = heads[0]
+      if (data?.source !== 'team-work' || data.status !== 'active') return
+      save(who, {
+        action: 'save',
+        kind: 'work',
+        id: workId,
+        parents: [version],
+        data: { ...data, status: 'done', files: [] },
+      })
+    },
+    onDelivery(read: (project: string) => TeamDelivery[], independent?: typeof remoteDelivery) {
+      deliveries = read
+      remoteDelivery = independent
+    },
+    agentWork(id: string, user: RequestUser, session: SessionDescriptor, command: WorkCommand) {
+      const who = requestActor(id, user)
+      if (!who.canEdit || !session.generation || session.projectId !== id) throw denied()
+      const snapshot = status(id, user)
+      const update = agentWorkUpdate(
+        snapshot.records,
+        who.project.scope,
+        who.author,
+        session,
+        command,
+      )
+      if (update.branchChanged) return { id: update.id, confirmed: false, branchChanged: true }
+      // Two editors can finish the same preflight before either note is
+      // published. Include both in the exchange and confirm only afterwards.
+      if (command.action === 'claim' && (update.overlap || snapshot.state === 'blocked'))
+        return { id: update.id, confirmed: false }
+      if (update.change) save(who, update.change)
+      return { id: update.id, confirmed: true, needsSync: !!update.change || snapshot.pending > 0 }
     },
     // The dedicated guest checks for overlaps. Keep full records, history,
     // optional metadata, signatures and every other kind on this hub.
@@ -617,13 +698,37 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       const records = snapshot.records.flatMap(({ kind, id, heads }) => {
         if (kind !== 'work') return []
         const active = heads.flatMap(({ author, at, state, data }) => {
-          if (data?.source !== 'team-work' || data.status !== 'active') return []
-          const { source, status, title, body, branch, files } = data
-          return [{ author, at, state, data: { source, status, title, body, branch, files } }]
+          if (data?.source !== 'team-work' || (data.status !== 'active' && !data.commit)) return []
+          const { source, status, title, body, branch, files, commit } = data
+          return [
+            {
+              author,
+              at,
+              state,
+              data: {
+                source,
+                status,
+                title,
+                body,
+                branch,
+                files,
+                ...(typeof commit === 'string' && { commit }),
+              },
+            },
+          ]
         })
         return active.length ? [{ kind, id, heads: active, conflict: heads.length > 1 }] : []
       })
-      return { enabled, state, pending, lastSyncAt, canEdit: false, records }
+      const activity = 'deliveries' in snapshot ? snapshot.deliveries : undefined
+      return {
+        enabled,
+        state,
+        pending,
+        lastSyncAt,
+        canEdit: false,
+        records,
+        ...(activity && { deliveries: activity }),
+      }
     },
     onSessionUser(
       resolve: NonNullable<typeof sessionUser>,

@@ -22,11 +22,15 @@ import { localCheck } from './local-check'
 export interface ReviewSourceRepo {
   git(args: string[], input?: string | Buffer): string
   ownerPack?(previous: string): Buffer
-  push(candidate: string, parent: string, dryRun: boolean): void | Promise<void>
+  push(candidate: string, parent: string, dryRun: boolean, fullGuest?: string): void | Promise<void>
 }
 
 export class DeploymentError extends Error {}
 export class ReviewTipChanged extends DeploymentError {}
+export class ReviewDenied extends DeploymentError {}
+export class ReviewBusy extends DeploymentError {}
+export class ReviewCheckFailed extends DeploymentError {}
+export class ReviewUnavailable extends DeploymentError {}
 
 export interface DeployTarget {
   branch: string
@@ -46,6 +50,55 @@ const environment = (): NodeJS.ProcessEnv => ({
   GIT_TERMINAL_PROMPT: '0',
 })
 
+export function matchesReviewSource(remote: string, source: string) {
+  return [
+    `https://github.com/${source}`,
+    `git@github.com:${source}`,
+    `ssh://git@github.com/${source}`,
+  ].includes(remote.replace(/\.git$/, ''))
+}
+
+export function checkPreviewBuild(
+  read: (...args: string[]) => string,
+  source: string,
+  branch: string,
+  sha: string,
+) {
+  // A valid acceptance of the base application does not prove that the
+  // selected preview branch contains the build the runner will execute.
+  const build = config.builds.find(
+    (item) => item.source === source && item.branches.includes(branch),
+  )
+  if (build) {
+    const files = read('ls-tree', '-z', sha, '--', ...build.paths)
+      .split('\0')
+      .filter(Boolean)
+    const missing = new ReviewCheckFailed(
+      `${branch} is missing its preview build or tests. No source was sent.`,
+    )
+    if (
+      files.length !== build.paths.length ||
+      files.some((file) => !/^100(644|755) blob /.test(file))
+    )
+      throw missing
+    if (build.scripts.length) {
+      const raw = read('cat-file', 'blob', `${sha}:web/package.json`)
+      let manifest: { scripts?: Record<string, string> }
+      try {
+        manifest = JSON.parse(raw)
+      } catch {
+        throw missing
+      }
+      if (
+        build.scripts.some(
+          (name) => typeof manifest?.scripts?.[name] !== 'string' || !manifest.scripts[name].trim(),
+        )
+      )
+        throw missing
+    }
+  }
+}
+
 export function checkedPreview(root: string, target: DeployTarget, source: string): string {
   const read = (...args: string[]) =>
     git(root, ['-c', 'core.fsmonitor=false', ...args], undefined, environment())
@@ -56,46 +109,14 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
   )
     throw new DeploymentError(`Use the registered ${target.branch} checkout.`)
   const remote = read('config', '--get-all', 'remote.origin.url').trim()
-  if (
-    ![
-      `https://github.com/${source}`,
-      `git@github.com:${source}`,
-      `ssh://git@github.com/${source}`,
-    ].includes(remote.replace(/\.git$/, ''))
-  )
+  if (!matchesReviewSource(remote, source))
     throw new DeploymentError('The registered source does not match the project GitHub repository.')
   if (read('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'))
     throw new DeploymentError(
       'Commit or set aside all checkout changes before deploying a preview.',
     )
   const sha = read('rev-parse', '--verify', 'HEAD^{commit}').trim()
-  // A valid acceptance of the base application does not prove that the
-  // selected preview branch contains the build the runner will execute.
-  const build = config.builds.find(
-    (item) => item.source === source && item.branches.includes(target.branch),
-  )
-  if (build) {
-    const files = read('ls-tree', '-z', sha, '--', ...build.paths)
-      .split('\0')
-      .filter(Boolean)
-    const missing = new DeploymentError(
-      `${target.branch} is missing its preview build or tests. No source was sent.`,
-    )
-    if (
-      files.length !== build.paths.length ||
-      files.some((file) => !/^100(644|755) blob /.test(file))
-    )
-      throw missing
-    if (build.scripts.length) {
-      const manifest = JSON.parse(read('cat-file', 'blob', `${sha}:web/package.json`))
-      if (
-        build.scripts.some(
-          (name) => typeof manifest?.scripts?.[name] !== 'string' || !manifest.scripts[name].trim(),
-        )
-      )
-        throw missing
-    }
-  }
+  checkPreviewBuild(read, source, target.branch, sha)
   const check = localCheck(root, sha)
   if (
     !/^[0-9a-f]{40}$/.test(sha) ||
@@ -369,6 +390,7 @@ export function pushPreview(
   const { bare, run, url, ref } = openPreviewRepo(root, target, source, credential)
   try {
     const old = run('ls-remote', '--refs', url, ref).trim()
+    const review = target.branch === 'preview/review'
     if (old) {
       const [before, name] = old.split('\t')
       if (name !== ref || !/^[a-f0-9]{40}$/.test(before))
@@ -377,6 +399,10 @@ export function pushPreview(
       try {
         run('merge-base', '--is-ancestor', before, sha)
       } catch {
+        if (review)
+          throw new ReviewTipChanged(
+            'The Review branch has diverged. Preserve local changes and integrate the shared revision first.',
+          )
         throw new DeploymentError(
           'Preview branch has diverged. Fetch and integrate the remote changes first.',
         )
@@ -384,7 +410,17 @@ export function pushPreview(
     }
     if (checkedPreview(root, target, source) !== sha)
       throw new DeploymentError('The preview commit changed during verification.')
-    run('push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', url, `${sha}:${ref}`)
+    // The preceding ancestry check ensures this remains a fast-forward.
+    // An empty expected SHA permits creation only if the ref is still absent.
+    run(
+      'push',
+      '--porcelain',
+      '--no-follow-tags',
+      '--recurse-submodules=no',
+      ...(review ? [`--force-with-lease=${ref}:${old.split('\t')[0]}`] : []),
+      url,
+      `${sha}:${ref}`,
+    )
     if (run('ls-remote', '--refs', url, ref).trim() !== `${sha}\t${ref}`)
       throw new DeploymentError('Unable to verify the remote preview tip after the push.')
   } catch (error) {
@@ -452,15 +488,21 @@ export async function withReviewRepo<T>(
           throw new DeploymentError('Could not prepare the owner Review update.')
         return pack.stdout
       },
-      push(candidate, parent, rehearsal) {
+      push(candidate, parent, rehearsal, fullGuest) {
         if (
           rehearsal !== dryRun ||
           submitted ||
           !/^[a-f0-9]{40}$/.test(candidate) ||
           parent !== upstream ||
-          run('show', '-s', '--format=%P', candidate).trim() !== parent
+          (fullGuest === undefined
+            ? run('show', '-s', '--format=%P', candidate).trim() !== parent
+            : branch !== 'preview/review' ||
+              !/^[a-f0-9]{40}$/.test(fullGuest) ||
+              (candidate !== fullGuest &&
+                run('show', '-s', '--format=%P', candidate).trim() !== `${parent} ${fullGuest}`))
         )
-          throw new DeploymentError('Expected a single new Review commit on the verified tip.')
+          throw new DeploymentError('Expected a checked Review change on the verified tip.')
+        if (fullGuest) run('merge-base', '--is-ancestor', parent, candidate)
         recheck()
         verify(parent)
         submitted = true
@@ -472,7 +514,8 @@ export async function withReviewRepo<T>(
             input: `${ref} ${candidate} ${ref} ${parent}\n`,
             stdio: ['pipe', 'ignore', 'ignore'],
           })
-          if (result.status !== 0) throw new DeploymentError('Review outgoing history scan failed.')
+          if (result.status !== 0)
+            throw new ReviewCheckFailed('Review outgoing history scan failed.')
           return
         }
         pushStarted = true
@@ -481,6 +524,7 @@ export async function withReviewRepo<T>(
           '--porcelain',
           '--no-follow-tags',
           '--recurse-submodules=no',
+          ...(branch === 'preview/review' ? [`--force-with-lease=${ref}:${parent}`] : []),
           url,
           `${candidate}:${ref}`,
         )
@@ -494,7 +538,7 @@ export async function withReviewRepo<T>(
     if (pushStarted)
       throw new Error('Could not confirm the Review push. Check the remote before retrying.')
     if (error instanceof DeploymentError) throw error
-    throw new DeploymentError('Could not verify the Review source, outgoing scan or remote tip.')
+    throw new ReviewUnavailable('Could not verify the Review source, outgoing scan or remote tip.')
   } finally {
     rmSync(bare, { recursive: true, force: true })
   }

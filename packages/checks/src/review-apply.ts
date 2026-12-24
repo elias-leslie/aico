@@ -5,6 +5,7 @@ type Guest = {
   branch?: 'release/public'
   project: string
   checkout: string
+  preparingSession?: string
   revision: string
   upstream: string
   paths: string[]
@@ -154,7 +155,13 @@ async function apply(options: Guest | Restricted): Promise<Outcome> {
     const sessions = JSON.parse(
       await exec('"$st" aico sessions --project "$ST_PROJECT_ID"', upstream),
     )
-    return sessions.items.some((row: { state: string }) => row.state === 'working')
+    // A first edit may prepare its own clean copy. Every other working
+    // session, and any work during a scheduled refresh, still protects it.
+    return sessions.items.some(
+      (row: { state: string; widgetId?: string }) =>
+        row.state === 'working' &&
+        (!options.preparingSession || row.widgetId !== options.preparingSession),
+    )
   }
   await recheck()
   if (await busy()) return 'busy'

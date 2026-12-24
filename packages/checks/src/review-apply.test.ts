@@ -206,3 +206,17 @@ it.each(['hash', 'mode', 'paths', 'acceptance', 'authorization'])(
     clean()
   },
 )
+
+it('exempts only the verified first editor, never another working session, from the idle check', async () => {
+  const { shared, repo, clean } = fixture()
+  const preparingSession = '01234567'
+  const run: typeof shared.run = async (args, input) =>
+    args.some((arg) => arg.includes('aico sessions'))
+      ? JSON.stringify({ items: [{ widgetId: preparingSession, state: 'working' }] })
+      : shared.run(args, input)
+  expect(await fastForwardReview({ ...shared, run, preparingSession: 'deadbeef' })).toBe('busy')
+  expect(repo('rev-parse', 'HEAD')).toBe(shared.revision)
+  expect(await fastForwardReview({ ...shared, run, preparingSession })).toBe('updated')
+  expect(repo('rev-parse', 'HEAD')).toBe(shared.upstream)
+  clean()
+})

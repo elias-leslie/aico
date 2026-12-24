@@ -294,6 +294,9 @@ func settledMain(h *lease.Hook, p lease.Project, paths []string, committed bool,
 		if err != nil {
 			return fail("%v", err)
 		}
+		if line := h.TeamCommit(p, abs); line != "" {
+			fmt.Fprintln(os.Stderr, line)
+		}
 		fmt.Printf("Released %d lease(s).\n", n)
 		return 0
 	}

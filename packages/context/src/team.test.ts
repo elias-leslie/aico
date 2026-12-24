@@ -210,7 +210,7 @@ it('supports independent project scopes on one guest without copying other proje
   expect(deliver(db, { tool: 'pi', project: 'sibling' }).project).toBeNull()
 })
 
-it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (version) => {
+it.each([2, 3, 5])('upgrades v%i to Team discovery on the same project row', (version) => {
   const db = fresh()
   const previous = structuredClone(baseline)
   previous.version = version
@@ -229,9 +229,8 @@ it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (versi
   const text = deliver(db, { tool: 'codex', project }).text
   for (const command of [
     'work list',
-    'work check --branch NAME --path RELATIVE',
-    'work start --title TEXT --branch NAME --path RELATIVE [--topic NAME]',
-    'work finish --id ID',
+    'work claim --branch NAME --path RELATIVE',
+    'work release',
     'thread list --search TEXT',
     'thread show ID',
     'read --at MESSAGE_ID',
@@ -241,6 +240,7 @@ it.each([2, 3])('upgrades v%i to Team discovery on the same project row', (versi
   }
   expect(text).toContain(`st -P ${project} records list`)
   expect(text).toContain(`st -P ${project} records sync`)
+  expect(text).toContain(`st -P ${project} delivery prepare --target review`)
   expect(() => teamBaseline(project, JSON.stringify(previous))).toThrow(
     'approved project and release',
   )

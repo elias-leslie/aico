@@ -1,4 +1,5 @@
 import type { WorkflowContent } from '@aico/shared/project-workflow'
+import type { TeamDelivery } from '@aico/shared/team-work'
 import { apiFetch } from '../api-fetch'
 
 export const recordKinds = {
@@ -98,6 +99,8 @@ export function sharedReview(
 }
 
 export interface RecordsSnapshot {
+  deliveries?: TeamDelivery[]
+  deliveryUnavailable?: boolean
   author?: string
   canReview?: boolean
   enabled: boolean

@@ -161,3 +161,114 @@ it('does not fall back to raw records after a refused Team work check', async ()
   await expect(run(['check', ...paths])).rejects.toThrow('Could not access signed records')
   expect(request).toHaveBeenCalledTimes(1)
 })
+
+it('binds claims, commits and partial releases to one proven session without falling back to raw records', async () => {
+  const { request, snapshot, result } = setup()
+  const env = { AICO_WEB_PORT: '4040', AICO_WIDGET_ID: 'aico-widget-aabb1234' }
+  const run = (args: string[]) => teamWork('app', args, env, request)
+  const revision = 'b'.repeat(40)
+  const target = 'http://127.0.0.1:4040/api/projects/app/team/work/agent'
+  request.mockImplementation(async () => Response.json({ ...snapshot, id, confirmed: true }))
+  expect(await run(['claim', ...paths])).toBe(0)
+  expect(result()).toMatchObject({ confirmed: true, id, overlaps: [] })
+  expect(request.mock.calls[0][0]).toBe(target)
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({
+    action: 'claim',
+    session: 'aabb1234',
+    branch: 'mine',
+    paths: ['web/maps/index.ts'],
+  })
+  expect(await run(['commit', '--revision', revision, ...paths])).toBe(0)
+  expect(await run(['release', '--path', 'web/maps/index.ts'])).toBe(0)
+  expect(await run(['release'])).toBe(0)
+  expect(request.mock.calls.every(([url]) => url === target)).toBe(true)
+  request.mockImplementation(async () =>
+    Response.json({ ...snapshot, id, confirmed: true, records: [{ ...claim, id: 'foreign' }] }),
+  )
+  expect(await run(['claim', ...paths])).toBe(1)
+  expect(result().overlaps[0].author).toBe('nate')
+  request.mockImplementation(async () =>
+    Response.json({ ...snapshot, id, confirmed: true, pending: 1 }),
+  )
+  expect(await run(['claim', ...paths])).toBe(1)
+  expect(result().confirmed).toBe(false)
+  expect(await run(['release', '--id', id])).toBe(2)
+  expect(await run(['commit', '--revision', 'abc', ...paths])).toBe(2)
+  expect(await run(['claim', ...paths, '--path', '../secret'])).toBe(2)
+  env.AICO_WIDGET_ID = ''
+  expect(await run(['claim', ...paths])).toBe(2)
+  expect(request).toHaveBeenCalledTimes(6)
+})
+
+it('distinguishes reported commits from exact, verified site deliveries in Team work list', async () => {
+  const { request, run, snapshot, result } = setup()
+  const commit = 'e'.repeat(40)
+  const records = [
+    { ...claim, heads: [{ ...claim.heads[0], data: { ...data, status: 'done', commit } }] },
+  ]
+  const deployment = { at: 100, target: 'review', guestRevision: commit, status: 'pending' }
+  request.mockImplementation(async () =>
+    Response.json({ ...snapshot, records, deliveries: [deployment] }),
+  )
+  expect(await run(['list'])).toBe(0)
+  expect(result()).toMatchObject({
+    work: [],
+    changes: [{ commit, deployed: false }],
+    deployments: [deployment],
+  })
+  deployment.status = 'verified'
+  expect(await run(['list'])).toBe(0)
+  expect(result().changes[0].deployed).toBe(true)
+})
+
+it('keeps literal route paths and allows only branch-scoped sync to ignore personal work', async () => {
+  const { run, result } = setup(claim)
+  const route = ['--path', 'web/maps/[slug]/[[...tab]]/index.ts']
+  expect(await run(['check', '--branch', 'review', ...route])).toBe(1)
+  expect(result().overlaps).toHaveLength(1)
+  expect(await run(['check', '--branch', 'mine', ...route, '--same-branch'])).toBe(1)
+  const sync = ['--branch', 'review', '--path', '.', '--same-branch']
+  expect(await run(['check', ...sync])).toBe(0)
+  expect(await run(['start', '--title', 'Update Review', ...sync])).toBe(0)
+  expect(await run(['check', ...sync])).toBe(1)
+})
+
+it('the native hook uses the raw widget, never treats a local save as published and reports read-only access', async () => {
+  const { snapshot, request, result } = setup()
+  const run = () =>
+    teamWork(
+      'app',
+      ['claim', '--hook', '--branch', 'preview/review', '--path', 'ops/private.ts'],
+      { AICO_WEB_PORT: '4040', AICO_WIDGET_ID: 'aabb1234' },
+      request,
+    )
+  request.mockResolvedValueOnce(
+    Response.json({ ...snapshot, id, confirmed: false, state: 'saved', pending: 1 }),
+  )
+  expect(await run()).toBe(1)
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toMatchObject({
+    session: 'aabb1234',
+    hook: true,
+  })
+  expect(result()).toMatchObject({ confirmed: false, pending: 1 })
+  request.mockResolvedValueOnce(Response.json({ ...snapshot, readOnly: true, confirmed: false }))
+  expect(await run()).toBe(1)
+  expect(result()).toMatchObject({ readOnly: true, confirmed: false })
+  const marker = 'Unshared files'
+  request.mockResolvedValueOnce(
+    Response.json({
+      ...snapshot,
+      sharedPaths: [marker],
+      confirmed: false,
+      records: [
+        {
+          ...claim,
+          heads: [{ ...claim.heads[0], data: { ...data, files: [marker] } }],
+        },
+      ],
+    }),
+  )
+  expect(await run()).toBe(1)
+  expect(result().overlaps).toHaveLength(1)
+  expect(JSON.stringify(result())).not.toContain('ops/private.ts')
+})

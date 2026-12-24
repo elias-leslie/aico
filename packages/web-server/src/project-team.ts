@@ -6,16 +6,23 @@ import {
   authorizeReviewBackup,
   DeploymentError,
   dedicatedReviewActor,
+  deliveryPolicy,
   isReviewBackup,
+  ownerReviewWork,
   productionAccess,
   productionRequest,
+  ReviewBusy,
+  ReviewCheckFailed,
+  ReviewDenied,
   ReviewTipChanged,
   reviewDelivery,
   reviewRequest,
   runProduction,
+  teamDelivery,
 } from '@aico/checks/review'
 import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
+import { workCommand } from '@aico/shared/team-work'
 import {
   type SessionDescriptor,
   type TetherClient,
@@ -41,6 +48,7 @@ import type { NoticeSink } from './notice'
 import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
+import { agentWorkId, workPaths, workSource } from './project-team-work'
 import { recoveryProject } from './status-recovery-config'
 import { cursorHost } from './sync/peer'
 import type { Sync } from './sync/start'
@@ -102,6 +110,7 @@ interface Deps {
   guestClient?: GuestTeamClient
   teamPeerRole?: (peer: string) => FleetRole | undefined
   reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
+  teamDelivery?: typeof teamDelivery
   reviewRecovery?: (
     project: string,
     request: boolean,
@@ -110,6 +119,8 @@ interface Deps {
   ) => Promise<Record<string, unknown> | undefined>
   authorizeReviewBackup?: typeof authorizeReviewBackup
   dedicatedReviewActor?: typeof dedicatedReviewActor
+  ownerReviewWork?: typeof ownerReviewWork
+  workSource?: typeof workSource
   agentCaller?: typeof teamAgentCaller
   teamPeers: Sync['teamPeers']
   reports?: MachineReports
@@ -210,6 +221,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const refreshMs = deps.refreshMs ?? 30000
   const pageSize = deps.pageSize ?? 50
   const live = new Map<string, Map<string, Pulse>>()
+  const workSessions = new Map<string, { project: string; user: RequestUser; id: string }>()
+  const workKey = (id: string, host?: string | null) => `${id}@${host || hostName}`
   const refresh = new Map<string, number>()
   const peerReads = new Set<string>()
   const announcedTips = new Map<string, string>()
@@ -225,6 +238,26 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       now,
     })
   let signingKey = deps.identity
+  const independentDelivery =
+    deps.guestClient && !deps.guestClient.hosted && collabGuest.test(hostName)
+      ? async (id: string, user?: RequestUser) => {
+          if (!canViewChanges(user) || !records.actor(id, user)) return
+          const result = await deps.guestClient
+            ?.send({ op: 'work-delivery', project: id })
+            .catch(() => null)
+          if (!canViewChanges(currentUser(user))) throw denied()
+          return result &&
+            typeof result === 'object' &&
+            'deliveries' in result &&
+            Array.isArray(result.deliveries)
+            ? { deliveries: result.deliveries }
+            : { deliveryUnavailable: true }
+        }
+      : undefined
+  records.onDelivery((project) => {
+    const root = registry.get(project)?.root_path
+    return root && !independentDelivery ? (deps.teamDelivery ?? teamDelivery)(project, root) : []
+  }, independentDelivery)
 
   function room(id: string, user?: RequestUser, resolve = records.actor): Room {
     const project = registry.get(id)
@@ -1100,9 +1133,42 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return grant
   })
   router.on('POST', '/api/projects/:id/delivery/review', async (ctx) => {
-    if (!deps.guestClient || !localTool(ctx)) throw denied()
+    if (!localTool(ctx)) throw denied()
     const call = reviewRequest(await ctx.body())
     if (!call || call.project !== ctx.params.id || !registry.get(call.project)) throw denied()
+    if (!deps.guestClient) {
+      if (
+        ctx.req.headers.authorization !== undefined ||
+        call.action !== 'backup-status' ||
+        call.project !== recoveryProject ||
+        collabGuest.test(hostName)
+      )
+        throw denied()
+      const verify = async () => {
+        const project = registry.get(call.project)
+        if (!project || project.archived || project.retired_at != null) throw denied()
+        const { executor } = deliveryPolicy(call.project)
+        if (
+          !executor ||
+          executor.sourceGithubCli ||
+          executor.source !== call.source ||
+          executor.targets.review?.branch !== 'preview/review'
+        )
+          throw denied()
+      }
+      await verify()
+      const recovery = await deps.reviewRecovery?.(call.project, false, verify)
+      await verify()
+      if (!recovery) throw new HttpError(503, 'Review recovery is unavailable.')
+      return {
+        project: call.project,
+        source: call.source,
+        target: 'review',
+        state: call.action,
+        recovery,
+      }
+    }
+    if (call.action === 'prepare' && call.session) await proveGuest(ctx, call.session)
     return deps.guestClient.send(call)
   })
 
@@ -1124,11 +1190,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       !collabGuest.test(peer) ||
       !project ||
       project.archived ||
-      project.retired_at != null ||
-      deps.teamPeerRole?.(peer) !== 'collaborator'
+      project.retired_at != null
     )
       throw denied()
-    const grant = guestAccess(id, peer, 'collaborator').review().authorize()
+    const role = deps.teamPeerRole?.(peer)
+    if (role !== 'collaborator' && role !== 'worker') throw denied()
+    const grant = guestAccess(id, peer, role).review().authorize()
+    if (role === 'worker') checkReviewWorker(id, peer, grant.actor)
     if (
       !/^[a-z][a-z0-9-]*$/.test(grant.actor) ||
       ['production', 'review', 'mine'].includes(grant.actor)
@@ -1136,6 +1204,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       throw denied()
     return grant
   })
+
+  // Hosted Review workers use the same dedicated account as the Mac.
+  // A Team editor grant alone cannot select a delivery identity.
+  function checkReviewWorker(id: string, peer: string, actor: string) {
+    const email = users().dedicatedHosts[peer]
+    if (!email || (deps.dedicatedReviewActor ?? dedicatedReviewActor)(id, peer, email) !== actor)
+      throw denied()
+  }
 
   // A missing and a replaced session both fail the proof. Never expose
   // Tether's underlying diagnostic or try another signing identity.
@@ -1170,7 +1246,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   // Choose one signing authority before any write. An independent editor VM
   // signs with its own device and syncs normally even when the hub is offline.
-  type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread'
+  type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread' | 'agent-work'
   function guestAgent(ctx: RequestContext, op: GuestAction, body: Record<string, unknown>) {
     const client = deps.guestClient
     if (!client || !collabGuest.test(hostName)) return
@@ -1185,10 +1261,20 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         return readPlan(project, ctx.user)
       }
       const generation = session.generation
-      if (client.hosted) return client.send({ op, project, body, generation })
+      if (client.hosted) {
+        // Source identity comes only from the installed guest, never the CLI.
+        if (op === 'agent-work')
+          body = { ...body, source: (deps.workSource ?? workSource)(project) }
+        return client.send({ op, project, body, generation })
+      }
       const user = ctx.user
       if (!deps.agentTether || user?.mode !== 'local' || user.role !== 'owner' || !user.email)
         throw denied()
+      if (op === 'agent-work' && body.action === 'claim' && body.hook !== true) {
+        const command = workCommand(body)
+        if (!command || !room(project, user).canSend) throw denied()
+        await records.syncWork(project, user, { session, command })
+      }
       const claim = await deps.agentTether
         .request<{ verified: boolean }>('POST', `/v1/sessions/${id}/verify-project-agent`, {
           generation,
@@ -1475,6 +1561,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         throw denied()
       return { user, team }
     }
+    function independentMember() {
+      const directory = users()
+      if (role !== 'collaborator' || !collabGuest.test(peer) || directory.dedicatedHosts[peer])
+        throw denied()
+      const team = room(id)
+      const device = team.config?.devices.get(peer)
+      if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
+        throw denied()
+      const author = device.authors[0]
+      const email = [...team.emails].find(([, name]) => name === author)?.[0]
+      if (!email) throw denied()
+      const member = directory.resolve({ viaCloudflare: true, email })
+      if (!member.ok || member.user.role !== 'collaborator') throw denied()
+      const current = room(id, member.user)
+      if (current.me !== author || !current.canSend) throw denied()
+      return { user: member.user, team: current }
+    }
     function review() {
       const root = registry.get(id)?.root_path
       if (!root || !collabGuest.test(peer)) throw denied()
@@ -1503,27 +1606,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           if (!current.canSend) throw denied()
           return { actor: current.me, dedicated: false, ownerGuest: true }
         }
-        const device = team.config?.devices.get(peer)
-        if (!active(device, now()) || device.role !== 'editor' || device.authors.length !== 1)
-          throw denied()
-        const author = device.authors[0]
-        const authorEmail = [...team.emails].find(([, name]) => name === author)?.[0]
-        if (!authorEmail) throw denied()
-        const member = directory.resolve({ viaCloudflare: true, email: authorEmail })
-        if (!member.ok || member.user.role !== 'collaborator') throw denied()
-        const current = room(id, member.user)
-        if (current.me !== author || !current.canSend) throw denied()
-        return { actor: author, dedicated: false }
+        return { actor: independentMember().team.me, dedicated: false }
       }
       return { root, authorize }
     }
-    return { ownerReader, dedicatedMember, review }
+    return { ownerReader, dedicatedMember, independentMember, review }
   }
 
   async function guestTeam(peer: string, role: FleetRole, input: unknown): Promise<unknown> {
     const call = objectBody(input)
     const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
-    const { ownerReader, dedicatedMember, review } = guestAccess(id, peer, role)
+    const { ownerReader, dedicatedMember, independentMember, review } = guestAccess(id, peer, role)
+    if (call.op === 'work-delivery') {
+      const root = registry.get(id)?.root_path
+      if (!root || !canViewChanges(independentMember().user)) throw denied()
+      return { deliveries: (deps.teamDelivery ?? teamDelivery)(id, root) }
+    }
     if (call.op === 'production-delivery') {
       const request = productionRequest(call)
       if (!request || (role !== 'collaborator' && role !== 'worker')) throw denied()
@@ -1566,15 +1664,43 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const { root, authorize } = review()
       try {
         const backup = isReviewBackup(request)
+        const resolve = (route?: { dedicated: boolean; ownerGuest: boolean }) => {
+          const project = registry.get(id)
+          if (
+            !project ||
+            project.archived ||
+            project.retired_at != null ||
+            deps.teamPeerRole?.(peer) !== role
+          )
+            throw denied()
+          const grant = authorize()
+          if (role === 'worker') checkReviewWorker(id, peer, grant.actor)
+          if (
+            route &&
+            (route.dedicated !== grant.dedicated ||
+              route.ownerGuest !== (grant.ownerGuest === true))
+          )
+            throw denied()
+          return grant.actor
+        }
         const receipt = backup
           ? undefined
           : await (deps.reviewDelivery ?? reviewDelivery)(
               request,
               peer,
               root,
-              () => authorize().actor,
+              resolve,
+              undefined,
+              id === recoveryProject && deps.reviewRecovery
+                ? async (check) => deps.reviewRecovery?.(id, false, async () => check())
+                : undefined,
             )
-        if (id !== recoveryProject || role !== 'collaborator' || request.action === 'preview') {
+        if (
+          id !== recoveryProject ||
+          (role !== 'collaborator' && role !== 'worker') ||
+          request.action === 'preview' ||
+          request.action === 'prepare'
+        ) {
           if (backup) throw denied()
           return receipt
         }
@@ -1592,11 +1718,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             },
             peer,
             root,
-            () => {
-              const grant = authorize()
-              if (!grant.dedicated || deps.teamPeerRole?.(peer) !== 'collaborator') throw denied()
-              return grant.actor
-            },
+            () => resolve({ dedicated: true, ownerGuest: false }),
           )
         } catch (error) {
           if (backup) throw error
@@ -1620,9 +1742,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           ? { ...receipt, recovery }
           : receipt
       } catch (error) {
+        if (error instanceof ReviewBusy)
+          throw new HttpError(423, 'A Review deployment is already in progress.')
         if (error instanceof ReviewTipChanged)
           throw new HttpError(409, 'The Review branch changed.')
-        if (error instanceof HttpError || error instanceof DeploymentError) throw denied()
+        if (error instanceof ReviewCheckFailed)
+          throw new HttpError(422, 'The Review candidate failed its checks.')
+        if (error instanceof ReviewDenied || (error instanceof HttpError && error.status === 403))
+          throw denied()
         throw new HttpError(503, 'Review delivery unavailable.')
       }
     }
@@ -1655,22 +1782,59 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const query = new URLSearchParams(optionalString(call, 'query', { max: 1024 }))
       return readRoom({ params: { id }, user, query })
     }
-    if (call.op === 'agent-plan' || call.op === 'agent-post' || call.op === 'agent-thread') {
+    if (
+      call.op === 'agent-plan' ||
+      call.op === 'agent-post' ||
+      call.op === 'agent-thread' ||
+      call.op === 'agent-work'
+    ) {
       if (ownerGuest && call.op === 'agent-plan' && objectBody(call.body).change === undefined)
         return readPlan(id, ownerReader().user)
       if (!agents) throw denied()
       const body = objectBody(call.body)
       const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
       const generation = requiredString(call, 'generation', { max: 128 })
-      const before = dedicatedMember()
+      const ownerWork = ownerGuest && call.op === 'agent-work'
+      const member = ownerWork ? ownerReader : dedicatedMember
+      const before = member()
+      const canAnnounce = () => {
+        const root = registry.get(id)?.root_path
+        return (
+          before.team.canSend &&
+          !!root &&
+          before.user.email &&
+          deps.teamPeerRole?.(peer) === role &&
+          typeof body.source === 'string' &&
+          (body.action === 'release' || body.branch === 'preview/review') &&
+          (deps.ownerReviewWork ?? ownerReviewWork)(id, peer, root, before.team.me, body.source)
+        )
+      }
+      if (ownerWork && !canAnnounce())
+        return {
+          ...records.workSnapshot(id, before.user),
+          hubSnapshot: true,
+          readOnly: true,
+          confirmed: false,
+        }
+      if (call.op === 'agent-work' && body.action === 'claim' && body.hook !== true) {
+        const command = workCommand(body)
+        if (!before.team.canSend || !command) throw denied()
+        await records.syncWork(id, before.user, {
+          session: { id: sessionId, generation, host: peer },
+          command,
+        })
+      }
       const session = await agents.session(before.team, sessionId, generation, before.user, peer)
-      const { user, team } = dedicatedMember()
+      const { user, team } = member()
+      const owner = ownerWork && store.sessionOwner(session.id, true)
       if (
         user.email !== before.user.email ||
         team.roomId !== before.team.roomId ||
         agents.authorize(team, session, user) ||
         !('visibility' in session) ||
-        session.visibility !== 'collaborator'
+        session.visibility !== (ownerWork ? 'owner' : 'collaborator') ||
+        (ownerWork &&
+          (!canAnnounce() || !owner || owner.machineScoped || owner.email !== user.email))
       )
         throw denied()
       return guestAction(call.op, body, team, user, session)
@@ -1698,6 +1862,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     user: RequestUser,
     session: SessionDescriptor,
   ) {
+    if (op === 'agent-work') return recordAgentWork(body, team, user, session)
     if (op === 'agent-plan')
       return records.guestPlan(
         team.id,
@@ -1717,6 +1882,96 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const threadId = writeDiscussion(team, user, body, session).threadId
     return { ...remoteThreads(team, user).snapshot, threadId }
   }
+
+  async function recordAgentWork(
+    body: Record<string, unknown>,
+    team: Room,
+    user: RequestUser,
+    session: SessionDescriptor,
+  ) {
+    const input = workCommand(body)
+    if (!input || !team.config || !team.canSend) throw denied()
+    const command =
+      input.action === 'claim' && (input.hook || input.branch === 'preview/review')
+        ? workPaths(input, (deps.workSource ?? workSource)(team.id))
+        : input
+    const { id, confirmed, needsSync, branchChanged } = records.agentWork(
+      team.id,
+      user,
+      session,
+      command,
+    )
+    const key = workKey(session.id, session.host)
+    if (confirmed && command.action === 'claim')
+      workSessions.set(key, { project: team.id, user, id })
+    if (needsSync && !command.hook) await records.syncWork(team.id, user)
+    const current = currentUser(user)
+    confirmAudience(room(team.id, current), team.roomId)
+    const snapshot = records.workSnapshot(team.id, current)
+    const own = snapshot.records.find((r) => r.id === id)
+    const data = own?.heads[0]?.data
+    if (data?.status !== 'active' && workSessions.get(key)?.id === id) workSessions.delete(key)
+    const files = Array.isArray(data?.files) ? data.files : []
+    const applied =
+      command.action === 'claim'
+        ? data?.status === 'active' &&
+          data.branch === command.branch &&
+          command.paths.every((path) => files.includes(path))
+        : command.action === 'commit'
+          ? data?.commit === command.revision
+          : data?.status !== 'active' ||
+            (command.paths.length > 0 && command.paths.every((path) => !files.includes(path)))
+    return {
+      ...snapshot,
+      id,
+      ...(branchChanged && { branchChanged: true }),
+      ...(own?.heads.some((head) => head.state === 'saved') && { savedLocally: true }),
+      ...(command.action === 'claim' && { sharedPaths: command.paths }),
+      confirmed:
+        confirmed &&
+        applied &&
+        !own?.conflict &&
+        !snapshot.pending &&
+        ['published', 'applied'].includes(snapshot.state),
+      ...(session.host && { hubSnapshot: true }),
+    }
+  }
+
+  router.on(
+    'POST',
+    path + '/work/agent',
+    async (ctx) => {
+      if (!localTool(ctx)) throw denied()
+      const body = objectBody(await ctx.body())
+      const id = ctx.params.id
+      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+      const command = workCommand(body)
+      if (
+        !command ||
+        Object.keys(body).some(
+          (k) => !['session', 'action', 'branch', 'paths', 'revision', 'hook'].includes(k),
+        )
+      )
+        throw new HttpError(422, 'Check the working branch and project paths.')
+      if (!deps.guestClient?.hosted && !records.enrolled(id))
+        return { enabled: false, confirmed: false, state: 'off', pending: 0, records: [] }
+      const forwarded = guestAgent(ctx, 'agent-work', body)
+      if (forwarded) return forwarded
+      const { session, user } = await posting(ctx, id, sessionId)
+      const team = room(id, user)
+      if (command.action === 'claim' && !command.hook) {
+        if (!team.config || !team.canSend) throw denied()
+        await records.syncWork(id, user, { session, command })
+        const current = await posting(ctx, id, sessionId)
+        if (current.session.generation !== session.generation || current.user.email !== user.email)
+          throw denied()
+        confirmAudience(room(id, current.user), team.roomId)
+        return recordAgentWork(body, team, current.user, current.session)
+      }
+      return recordAgentWork(body, team, user, session)
+    },
+    { ownerOnly: true },
+  )
 
   function agentPost(
     body: Record<string, unknown>,
@@ -2015,6 +2270,15 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           return deps.guestClient.send({ op: check ? 'work-check' : 'work-list', project: id })
         }
         const user = await sharedReader(ctx, id)
+        // Independent editors sign and read their own work locally. Only the
+        // hub has executor evidence. Never make an edit wait on this optional read.
+        if (!check && independentDelivery) {
+          const result = await independentDelivery(id, user)
+          const current = await sharedReader(ctx, id)
+          if (current?.email !== user?.email) throw denied()
+          const snapshot = records.workSnapshot(id, current)
+          return result && snapshot.enabled ? { ...snapshot, ...result } : snapshot
+        }
         if (check) await records.syncWork(id, user)
         return records.workSnapshot(id, check ? await sharedReader(ctx, id) : user)
       },
@@ -2287,8 +2551,56 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     },
     access,
   )
+  // The end event carries just an ID and a host. Rebuild that index from
+  // signed claims on a web restart, without persisting session addresses.
+  async function restoreWorkSessions() {
+    if (deps.guestClient?.hosted) return
+    const enrolled = registry
+      .list()
+      .filter((item) => !item.archived && item.retired_at == null && records.enrolled(item.id))
+    if (!enrolled.length) return
+    const sessions = await deps.tether.listSessions()
+    for (const { id } of enrolled) {
+      const runs = sessions.filter((s) => s.projectId === id && s.generation)
+      if (!runs.length) continue
+      try {
+        const cfg = records.actor(id)?.project
+        if (!cfg) continue
+        for (const row of records.workSnapshot(id).records) {
+          const { author, data } = row.heads[0]
+          if (row.conflict || data.status !== 'active') continue
+          const run = runs.find((session) => agentWorkId(cfg.scope, author, session) === row.id)
+          if (!run) continue
+          const email = [...cfg.members].find(([, member]) => member.author === author)?.[0]
+          if (!email && author !== cfg.owner) continue
+          const result = users().resolve({ viaCloudflare: !!email, email: email ?? null })
+          if (result.ok)
+            workSessions.set(workKey(run.id, run.host), {
+              project: id,
+              user: result.user,
+              id: row.id,
+            })
+        }
+      } catch {
+        // An unavailable project cannot authorize closure.
+      }
+    }
+  }
   return {
     sessionUser,
+    end(sessionId: string, host?: string | null) {
+      const key = workKey(sessionId, host)
+      const binding = workSessions.get(key)
+      if (!binding) return
+      workSessions.delete(key)
+      try {
+        const user = currentUser(binding.user)
+        if (user) records.endWork(binding.project, user, binding.id)
+      } catch {
+        // Never resolve conflicting edits or sign as another member.
+        console.warn('[aico-web] Could not close the ended session’s Team work.')
+      }
+    },
     guestTeam,
     presence,
     // Match against the caller's filtered list. Never reveal a hidden session,
@@ -2369,6 +2681,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       }
     },
     start() {
+      void restoreWorkSessions().catch(() =>
+        console.warn('[aico-web] Could not match active sessions to Team work.'),
+      )
       void firstLaunch?.start()
       return relay.start()
     },

@@ -50,7 +50,7 @@ ONE_SHOTS: dict[str, Provider] = {
     worker_release.KIND: worker_release,
 }
 
-CONSENTS = {"backup": "cloudflare-backups", "coordination": "agent-coordination"}
+CONSENTS = {"backup": "cloudflare-backups", "coordination": "agent-coordination", "login": "login-action"}
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
 
 
@@ -561,7 +561,7 @@ class Grants:
                          else "GitHub admin requires a verified YubiKey.")
                 self.new_request(f"{source}-enroll",
                                  f"Match the fingerprint {where}. Approve with a key already trusted by the tray. "
-                                 "This key can approve Chrome and email access, agent messaging, backup settings, single DNS changes "
+                                 "This key can approve Chrome and email access, agent messaging, login actions, backup settings, single DNS changes "
                                  f"and individual releases. {scope}",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
                 waiting = entry

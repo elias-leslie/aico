@@ -446,6 +446,7 @@ it('binds a backup-only approval to its own database without changing standard r
   expect((await ask('unknown-job')).status).toBe(400)
   expect((await ask(job)).status).toBe(200)
   expect(hostCall.mock.calls[0]?.[0].reason).toContain('pilot-review for scheduled backups only')
+  expect(hostCall.mock.calls[0]?.[0].reason).toContain(job)
   hostname = host
   user = identity
   const decision = await confirm('')
@@ -469,6 +470,9 @@ it('binds a backup-only approval to its own database without changing standard r
     changed: false,
   })
   expect((await list()).readers[0]).toMatchObject({ metadata: false, d1: false })
+  expect(await list()).toMatchObject({ jobs: [{ job, database: second, enabled: true }] })
+  expect((await post({ ...d1, reader: job, database: second, enabled: false })).status).toBe(200)
+  expect(await list()).toMatchObject({ jobs: [{ job, database: second, enabled: false }] })
 })
 
 it('local ST requests only start a signed prompt, then the approving browser owns consent', async () => {

@@ -57,10 +57,13 @@ export async function pendingGrants(run: GrantCall = grantCall) {
   try {
     const result = (await run({ op: 'list' })) as GrantView
     return result.requests
-      .filter((r) => r.state === 'pending')
+      .filter(
+        (r) => r.state === 'pending' || (r.grant === 'cloudflare-backups' && r.state === 'signed'),
+      )
       .map((r) => ({
         id: r.id,
-        title: r.title,
+        title: r.state === 'signed' ? 'Backup access approved. Finish setup.' : r.title,
+        ...(r.state === 'signed' ? { finishBackup: true } : {}),
         reason: r.reason,
         requester: r.agent,
         grant: r.grant,
@@ -74,6 +77,34 @@ export async function pendingGrants(run: GrantCall = grantCall) {
   } catch {
     return null
   }
+}
+
+// Watch only outstanding phone and tray decisions until the signed
+// request's redemption window closes. No polling when nothing is pending.
+export function watchConsent(
+  request: { expires: number; minutes: number },
+  waiting: () => boolean,
+  check: () => Promise<void>,
+  expired: () => Promise<void>,
+  intervalMs = 2000,
+) {
+  const lastClaim = (request.expires + request.minutes * 60) * 1000
+  let timer: NodeJS.Timeout | undefined
+  function observe() {
+    if (!waiting()) return
+    if (Date.now() >= lastClaim) {
+      void expired().catch(() => undefined)
+      return
+    }
+    timer = setTimeout(() => {
+      void check()
+        .catch(() => undefined)
+        .then(observe)
+    }, intervalMs)
+    timer.unref()
+  }
+  observe()
+  return () => clearTimeout(timer)
 }
 
 export function syncPhoneApprovals(pairings: Record<string, string>) {
@@ -139,6 +170,7 @@ export function registerGrantRoutes(
     active(): { id: string; reason: string }[]
     revoke(id: string): Promise<boolean>
   },
+  actions?: { revoke(id: string): Promise<boolean> },
 ): void {
   router.on(
     'POST',
@@ -227,10 +259,15 @@ export function registerGrantRoutes(
     },
     { ownerOnly: true },
   )
-  router.on('POST', '/api/grants/revoke', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const id = requiredString(body, 'id', { pattern: /^[a-f0-9]{32}$/ })
-    if (await coordination?.revoke(id)) return { stopped: true }
-    return run({ op: 'revoke', id })
-  })
+  router.on(
+    'POST',
+    '/api/grants/revoke',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const id = requiredString(body, 'id', { pattern: /^[a-f0-9]{32}$/ })
+      if ((await actions?.revoke(id)) || (await coordination?.revoke(id))) return { stopped: true }
+      return run({ op: 'revoke', id })
+    },
+    { ownerOnly: true },
+  )
 }

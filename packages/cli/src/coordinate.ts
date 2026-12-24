@@ -17,7 +17,8 @@ st sessions coordinate send LINK < note.txt
 st sessions coordinate stop LINK
 On two managed guests, use your own sessions in the same project. The hub coordinator can
 also request a link to a project agent. Wait for active, send one note, then check read for
-the reply. A queued notice does not confirm receipt. Stop, session end or hub restart ends
+the reply. Read marks incoming notes with readAt silently. Do not reply just to acknowledge.
+A queued notice does not confirm receipt. Stop, session end or hub restart ends
 the link. Messages never grant control. Keep credentials, personal data and unrelated work out.`
 export async function coordinate(args: string[], io: Io) {
   if (!args.length || args.includes('--help') || args.includes('-h')) {

@@ -5508,11 +5508,22 @@ it('keeps personal Gmail optional and isolates consent, sending and disconnect f
     expect(await status(other)).toEqual({ available: true, connected: false })
     expect((await send(other)).status).toBe(409)
     expect((await send(NATE, OWNER.email)).status).toBe(403)
+    for (const [email, verified, statusCode] of [
+      [OWNER.email, true, 409],
+      [NATE.email, false, 502],
+    ] as const) {
+      google
+        .mockResolvedValueOnce(Response.json({ access_token: 'personal', scope }))
+        .mockResolvedValueOnce(Response.json({ email, email_verified: verified }))
+      expect((await send()).status).toBe(statusCode)
+      expect(google.mock.calls.at(-1)?.[0]).toContain('userinfo')
+    }
     google
       .mockResolvedValueOnce(Response.json({ access_token: 'personal', scope }))
+      .mockResolvedValueOnce(Response.json({ email: NATE.email, email_verified: true }))
       .mockResolvedValueOnce(Response.json({}))
     expect((await send()).status).toBe(200)
-    expect(google.mock.calls.at(-2)?.[1].body.get('refresh_token')).toBe(NATE.name)
+    expect(google.mock.calls.at(-3)?.[1].body.get('refresh_token')).toBe(NATE.name)
     const raw = JSON.parse(google.mock.calls.at(-1)?.[1].body).raw
     expect(Buffer.from(raw, 'base64url').toString()).toContain(
       'From: ' + NATE.email + '\r\nTo: recipient@example.com',
@@ -5524,7 +5535,7 @@ it('keeps personal Gmail optional and isolates consent, sending and disconnect f
     expect(await pending()).toBe(400)
     expect((await send()).status).toBe(409)
     expect(mail.sender()).toBe(OWNER.email)
-    expect(google).toHaveBeenCalledTimes(10)
+    expect(google).toHaveBeenCalledTimes(15)
   } finally {
     vi.unstubAllGlobals()
   }

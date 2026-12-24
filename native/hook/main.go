@@ -281,7 +281,11 @@ func dispatch(cfg *Config, tool, event string, payload map[string]any, raw []byt
 		}
 		hk := getHook()
 		if isShell {
-			hk.BashPre(raw)
+			if stop, note := hk.BashPre(raw); stop {
+				return Out{Event: event, Deny: note}
+			} else if note != "" {
+				out.Context = append(out.Context, note)
+			}
 		}
 		if isEdit {
 			blocked, text := hk.Edit()

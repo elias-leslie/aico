@@ -15,9 +15,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import example from '../data/deploy/example.json' with { type: 'json' }
 import config from '../data/deploy.json' with { type: 'json' }
 import { collaborationCli } from './collaboration'
-import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
+import {
+  type DeployContext,
+  type DeployExecutor,
+  deployCli,
+  reconcileReviewDelivery,
+} from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
-import { DeploymentError, pushPreview, withReviewRepo } from './deploy-source'
+import { DeploymentError, pushPreview, ReviewTipChanged, withReviewRepo } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
 import {
@@ -27,6 +32,7 @@ import {
   isReviewBackup,
   reviewDelivery,
   reviewRequest,
+  teamDelivery,
 } from './review'
 import * as dedicated from './review-source'
 
@@ -69,6 +75,7 @@ const policy = {
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'aico-delivery-'))
   roots.push(dir)
+  vi.stubEnv('AICO_DATA_DIR', join(dir, '.local/state/aico'))
   const root = join(dir, 'repo')
   mkdirSync(root)
   const githubTokenFile = join(dir, 'test-token')
@@ -126,6 +133,13 @@ function mockHub(
     duplicateReceipt?: boolean
     inspection?: Record<string, unknown>
     waiting?: boolean
+    failure?: boolean
+    lostAck?: boolean
+    absent?: boolean
+    ambiguous?: boolean
+    transient?: 'list' | 'zip' | 'run'
+    tips?: string[]
+    misdirect?: boolean
   } = {},
 ) {
   const calls: Record<string, string>[] = []
@@ -138,7 +152,7 @@ function mockHub(
       if (options.reviewTip && path === `/repos/${policy.source}/git/ref/heads/preview/review`)
         return json({
           ref: 'refs/heads/preview/review',
-          object: { type: 'commit', sha: options.reviewTip },
+          object: { type: 'commit', sha: options.tips?.shift() ?? options.reviewTip },
         })
       if (path === '/user') return json({ login })
       if (path === '/repos/example/private-actions' || path === `/repos/${policy.source}`)
@@ -175,7 +189,10 @@ function mockHub(
             ? stage
               ? [prior, record]
               : [prior]
-            : (options.versions ?? [record, prior]),
+            : (options.versions ??
+              (inputs.action === 'preview'
+                ? [{ ...record, revision: inputs.revision, build: String(id) }, prior]
+                : [record, prior])),
           ...options.inspection,
         }
         artifact = execFileSync(
@@ -187,11 +204,18 @@ function mockHub(
           ],
           { input: JSON.stringify(evidence) },
         )
+        if (options.lostAck) throw new Error('Submission response lost.')
         return json({
           workflow_run_id: id,
           html_url: `https://github.com/example/private-actions/actions/runs/${id}`,
         })
       }
+      if (path.endsWith('/artifacts') && options.transient === 'list')
+        return new Response(null, { status: 429 })
+      if (path.endsWith('/zip') && options.transient === 'zip')
+        return new Response(null, { status: 502 })
+      if (path.includes('/actions/runs/') && options.transient === 'run')
+        return new Response(null, { status: 503 })
       if (path.endsWith('/artifacts'))
         return json({
           artifacts: [
@@ -209,21 +233,365 @@ function mockHub(
           ],
         })
       if (path.endsWith('/zip')) return new Response(Uint8Array.from(artifact))
-      if (path.includes('/actions/runs/'))
-        return json({
+      const request = calls.at(-1)
+      if (!request && path.endsWith('/deploy.yml/runs')) return json({ workflow_runs: [] })
+      if (request && (path.includes('/actions/runs/') || path.endsWith('/deploy.yml/runs'))) {
+        const run = {
           id: calls.length,
+          run_number: calls.length,
+          display_title: [
+            'aico-v1',
+            request.action,
+            request.project,
+            request.actor,
+            request.target,
+            request.worker,
+            request.hostname,
+            request.revision,
+            request.version,
+          ]
+            .join(' ')
+            .trim(),
+          actor: { login: options.misdirect ? 'someone-else' : login },
+          created_at: new Date().toISOString(),
           event: 'workflow_dispatch',
           run_attempt: 1,
           head_branch: 'main',
           status: options.waiting ? 'in_progress' : 'completed',
-          conclusion: 'success',
+          conclusion: options.failure ? 'failure' : 'success',
           path: '.github/workflows/deploy.yml',
-        })
+        }
+        const runs = options.absent
+          ? []
+          : options.ambiguous
+            ? [run, { ...run, id: run.id + 1, run_number: run.run_number + 1 }]
+            : [run]
+        return json(path.endsWith('/deploy.yml/runs') ? { workflow_runs: runs } : run)
+      }
       throw new Error('unexpected network call')
     }),
   )
   return calls
 }
+
+// Exercise the installed hub policy, file lock and durable receipts. Git
+// preparation and all GitHub calls are fixtures, including the lost response.
+function reviewFixture(options: NonNullable<Parameters<typeof mockHub>[0]> = {}) {
+  const { root, executor, ctx } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  const peer = 'collab-full'
+  const filtered = 'collab-filtered'
+  const { project, source } = policy
+  const installed = {
+    ...executor,
+    sourceTokenFile: executor.githubTokenFile,
+    reviewPeers: { [peer]: 'nate', [filtered]: 'builder' },
+    reviewMembers: { builder: 'builder@example.org' },
+    reviewSources: {
+      [filtered]: { checkout: '/guest', guestBase: revision, sourceBase: prior.revision },
+    },
+  }
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({ projects: { [project]: { actor: 'elias', executor: installed } } }),
+    { mode: 0o600 },
+  )
+  options.reviewTip ??= revision
+  const calls = mockHub(options)
+  const recheckGuest = vi.fn(async () => {})
+  const push = vi.fn(async (next: string) => {
+    options.reviewTip = next
+  })
+  const prepare = vi.spyOn(dedicated, 'publishReviewSource').mockImplementation(async (input) => {
+    const result = {
+      guestRevision: input.revision,
+      revision: input.revision,
+      checkedRevision: input.revision,
+      baseRevision: input.upstream,
+      changedPaths: ['web/preview/site.ts'],
+      recheckGuest,
+    }
+    if (input.revision !== input.upstream && !input.dryRun)
+      await input.submit?.(result, () => push(input.revision))
+    return result
+  })
+  const request = { op: 'review-preview', project, source, action: 'preview', revision } as const
+  const grant = vi.fn(() => 'nate')
+  const recovery = vi.fn(async () => ({
+    db: { state: 'ok', receipt: 'verified', tables: 9 },
+    git: { state: 'ok' },
+  }))
+  const submit = (oid = revision) =>
+    reviewDelivery({ ...request, revision: oid }, peer, root, grant, home, recovery)
+  const status = () =>
+    reviewDelivery(
+      { op: 'review-preview', project, source, action: 'status' },
+      peer,
+      root,
+      grant,
+      home,
+    )
+  const sync = () => reconcileReviewDelivery({ ...ctx, executor: installed }, () => {})
+  return {
+    home,
+    root,
+    peer,
+    filtered,
+    request,
+    options,
+    grant,
+    prepare,
+    push,
+    recheckGuest,
+    recovery,
+    calls,
+    submit,
+    status,
+    sync,
+    team: () => teamDelivery(project, root),
+  }
+}
+
+it('publishes only the checked full guest candidate, serializes Review and reconciles on sync', async () => {
+  const f = reviewFixture({ waiting: true, reviewTip: prior.revision })
+  const submissions = await Promise.all([f.submit(), f.submit()])
+  expect(submissions).toMatchObject([
+    { state: 'submitted', revision, run: { id: 1 } },
+    { state: 'submitted', revision, run: { id: 1 } },
+  ])
+  expect(submissions.filter((item) => 'duplicate' in item)).toHaveLength(1)
+  expect(f.push).toHaveBeenCalledTimes(1)
+  expect(f.prepare).toHaveBeenCalledWith(
+    expect.objectContaining({
+      peer: f.peer,
+      actor: 'nate',
+      ownerGuest: false,
+      project: policy.project,
+      projection: undefined,
+      upstream: prior.revision,
+      revision,
+      dryRun: false,
+    }),
+  )
+  expect(f.recheckGuest).toHaveBeenCalledTimes(2)
+  expect(f.calls).toEqual([
+    {
+      action: 'preview',
+      source: policy.source,
+      actor: 'nate',
+      project: policy.project,
+      target: 'review',
+      revision,
+      version: '',
+      ...targets.review,
+    },
+  ])
+  expect(f.team()).toMatchObject([
+    {
+      target: 'review',
+      status: 'deploying',
+      revision,
+      recovery: 'Database copy verified. Git recovery verified.',
+    },
+  ])
+  expect(teamDelivery(policy.project, '/other')).toEqual([])
+  expect(JSON.stringify(f.team())).not.toMatch(/tables|fixture-only|example\.org|site\.ts/i)
+  await expect(f.submit('3'.repeat(40))).rejects.toThrow('current Review delivery')
+  expect(f.push).toHaveBeenCalledTimes(1)
+  f.options.waiting = false
+  await f.sync()
+  expect(f.team()).toMatchObject([{ status: 'verified', revision }])
+  await expect(f.status()).resolves.toMatchObject({
+    deployment: 'verified',
+    delivery: { status: 'verified', revision, run: 1, active: version, digest },
+  })
+  await expect(f.submit()).resolves.toMatchObject({ duplicate: true, run: { id: 1 } })
+  expect(f.calls).toHaveLength(1)
+})
+
+it('recovers a lost dispatch response only from one matching private workflow and artifact', async () => {
+  const f = reviewFixture({ lostAck: true, misdirect: true })
+  await expect(f.submit()).rejects.toThrow('unconfirmed')
+  expect(f.team()[0]?.status).toBe('deploying')
+  await f.sync()
+  expect(f.team()[0]?.status).toBe('unverified')
+  f.options.misdirect = false
+  await expect(f.status()).resolves.toMatchObject({
+    deployment: 'verified',
+    delivery: { active: version, run: 1 },
+  })
+  expect(f.calls).toHaveLength(1)
+})
+
+it.each([
+  [{ failure: true }, 'failed'],
+  [{ corrupt: true }, 'unverified'],
+  [{ duplicateReceipt: true }, 'unverified'],
+  [{ inspection: { actor: 'elias' } }, 'unverified'],
+  [{ inspection: { target: 'production' } }, 'unverified'],
+  [{ inspection: { revision: prior.revision } }, 'unverified'],
+  [{ inspection: { active: current } }, 'unverified'],
+  [{ inspection: { versions: [{ ...record, build: '2' }] } }, 'unverified'],
+] as const)(
+  'never turns a failed or misbound workflow into a verified deployment (%j)',
+  async (options, status) => {
+    const f = reviewFixture({ ...options })
+    await f.submit()
+    await expect(f.status()).resolves.toMatchObject({ delivery: { status, run: 1 } })
+    expect(f.team()[0]?.status).toBe(status)
+    expect(f.calls).toHaveLength(1)
+  },
+)
+
+it('does not dispatch when the upstream changes after preparation or the guest is revoked', async () => {
+  const f = reviewFixture({ tips: [prior.revision, prior.revision, '3'.repeat(40)] })
+  await expect(f.submit()).rejects.toThrow('Review source changed')
+  expect(f.team()[0]?.status).toBe('conflict')
+  f.recheckGuest.mockImplementationOnce(async () => {
+    f.grant.mockReturnValue('elias')
+  })
+  await expect(f.submit()).rejects.toThrow('Review access changed')
+  expect(f.calls).toEqual([])
+})
+
+it('uses the paired filtered revision, rechecks the live checkout, and preserves the exact rollback version', async () => {
+  const f = reviewFixture()
+  await f.submit()
+  await f.sync()
+  const next = '4'.repeat(40)
+  const guest = '5'.repeat(40)
+  f.options.tips = [revision, revision, next]
+  f.options.reviewTip = next
+  f.options.inspection = {
+    active: current,
+    versions: [
+      { ...prior, revision: next, build: '2' },
+      { ...record, build: '1' },
+    ],
+  }
+  f.prepare.mockResolvedValueOnce({
+    revision: next,
+    guestRevision: guest,
+    checkedRevision: guest,
+    baseRevision: revision,
+    recheckGuest: f.recheckGuest,
+  })
+  await expect(
+    reviewDelivery({ ...f.request, revision: guest }, f.filtered, f.root, () => 'builder', f.home),
+  ).resolves.toMatchObject({ revision: next, guestRevision: guest, run: { id: 2 } })
+  expect(f.calls[1]).toMatchObject({
+    actor: 'builder',
+    revision: next,
+    target: 'review',
+    action: 'preview',
+  })
+  await expect(f.status()).resolves.toMatchObject({
+    delivery: {
+      status: 'verified',
+      active: current,
+      revision: next,
+      guestRevision: guest,
+      rollback: { version, revision },
+    },
+  })
+  expect(f.team()[0]).toMatchObject({ status: 'verified', revision: next, guestRevision: guest })
+})
+
+it.each([{ absent: true }, { ambiguous: true }])(
+  'will not resubmit an uncertain request before GitHub indexes one confirmed run (%j)',
+  async (flags) => {
+    const f = reviewFixture({ ...flags, lostAck: true })
+    await expect(f.submit()).rejects.toThrow('unconfirmed')
+    await expect(f.status()).resolves.toMatchObject({ delivery: { status: 'unverified' } })
+    expect(f.calls).toHaveLength(1)
+    f.options.lostAck = false
+    await expect(f.submit()).rejects.toThrow('unconfirmed')
+    expect(f.calls).toHaveLength(1)
+    f.options.absent = false
+    f.options.ambiguous = false
+    if (flags.absent) {
+      await f.sync()
+      expect(f.team()[0].status).toBe('verified')
+    }
+    await expect(f.status()).resolves.toMatchObject({ delivery: { status: 'verified' } })
+  },
+)
+
+it.each(['list', 'zip', 'run'] as const)(
+  'keeps a transient %s failure pending and reconciles on the existing sync',
+  async (transient) => {
+    const f = reviewFixture({ transient })
+    await f.submit()
+    await expect(f.status()).resolves.toMatchObject({ delivery: { status: 'deploying', run: 1 } })
+    await expect(f.submit()).resolves.toMatchObject({ duplicate: true })
+    f.options.transient = undefined
+    await f.sync()
+    expect(f.team()[0].status).toBe('verified')
+    expect(f.calls).toHaveLength(1)
+  },
+)
+
+it('records a completed mismatched run as unverified and leaves room for another submission', async () => {
+  const f = reviewFixture({ misdirect: true })
+  await f.submit()
+  await expect(f.status()).resolves.toMatchObject({ delivery: { status: 'unverified' } })
+  f.options.misdirect = false
+  await expect(f.submit()).resolves.toMatchObject({ state: 'submitted', run: { id: 2 } })
+  await expect(f.status()).resolves.toMatchObject({ delivery: { status: 'verified', run: 2 } })
+})
+
+it('keeps the live proof visible after a rejected edit and deduplicates the original checked guest', async () => {
+  const f = reviewFixture()
+  await f.submit()
+  await f.sync()
+  f.recheckGuest.mockRejectedValueOnce(new DeploymentError('Guest checkout changed'))
+  await expect(f.submit(prior.revision)).rejects.toThrow('Guest checkout changed')
+  await expect(f.status()).resolves.toMatchObject({
+    deployment: 'verified',
+    site: { active: version },
+    delivery: { status: 'failed' },
+  })
+  expect(f.team().map((row) => row.status)).toEqual(['failed', 'verified'])
+  await expect(f.submit()).resolves.toMatchObject({ duplicate: true, run: { id: 1 } })
+  expect(f.calls).toHaveLength(1)
+})
+
+it('checks an owner Review dry run without writing, inspecting or dispatching any target', async () => {
+  const { ctx, root, executor, out } = fixture()
+  const { sha, check } = checkout(root, 'preview/review', undefined, true)
+  check('acceptance')
+  executor.sourceTokenFile = executor.githubTokenFile
+  const calls = mockHub({ reviewTip: sha })
+  expect(await deployCli(['preview', '--target', 'review', '--dry-run'], ctx)).toBe(0)
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
+    state: 'dry_run',
+    revision: sha,
+    upstream: sha,
+  })
+  for (const target of ['mine', 'production'])
+    expect(await deployCli(['preview', '--target', target, '--dry-run'], ctx)).toBe(1)
+  expect(calls).toEqual([])
+  expect(teamDelivery(ctx.project, root)).toEqual([])
+})
+
+it.each([
+  ['directory', { versions: [{ ...record, build: '1' }] }],
+  ['schema', { schema: digest, tables: ['accounts'] }],
+  ['data', { database: 'DB', digest, change: 'adjust' }],
+] as const)(
+  'verifies only the requested Review %s proof without claiming site traffic',
+  async (component, evidence) => {
+    const f = reviewFixture({ inspection: { ...evidence, directoryWorker: 'review-directory' } })
+    await reviewDelivery({ ...f.request, component }, f.filtered, f.root, () => 'builder', f.home)
+    await expect(f.status()).resolves.toMatchObject({
+      deployment: 'unverified',
+      delivery: { status: 'verified', component, digest },
+    })
+    expect(f.calls).toHaveLength(1)
+  },
+)
 
 it('checks the guest checkout and exact published Review tip before using the hub transport', async () => {
   const { root, executor } = fixture()
@@ -245,6 +613,10 @@ it('checks the guest checkout and exact published Review tip before using the hu
   )
   const calls = mockHub({ reviewTip: sha })
   const api = fetch
+  vi.spyOn(dedicated, 'publishReviewSource').mockImplementation(async (options) => {
+    if (options.revision !== sha) throw new DeploymentError('Review tip changed.')
+    return { guestRevision: sha, revision: sha }
+  })
   const command = (...args: string[]) =>
     guestReview(args, project, { source }, () => root, 'http://localhost')
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -278,6 +650,45 @@ it('checks the guest checkout and exact published Review tip before using the hu
   vi.spyOn(process, 'cwd').mockReturnValue(root)
   const printed = vi.spyOn(console, 'log').mockImplementation(() => {})
   const env = { AICO_PROJECT_ID: project, AICO_TASKS_DB: dbFile, AICO_WEB_PORT: '4040' }
+  const prepare = () => collaborationCli('delivery', ['prepare', '--target', 'review'], env)
+  const relay = fetch
+  const prepareRequest = vi.fn(async (_url: string, init: RequestInit) => {
+    const request = reviewRequest(JSON.parse(String(init.body)))
+    expect(request).toEqual({
+      op: 'review-preview',
+      action: 'prepare',
+      source,
+      project,
+      revision: sha,
+    })
+    return Response.json({
+      project,
+      source,
+      target: 'review',
+      revision: sha,
+      state: 'ahead',
+      upstream: revision,
+    })
+  })
+  vi.stubGlobal('fetch', prepareRequest)
+  expect(await prepare()).toBe(0)
+  expect(JSON.parse(printed.mock.calls.at(-1)?.[0])).toMatchObject({
+    state: 'ahead',
+    revision: sha,
+  })
+  writeFileSync(join(root, 'unsaved'), 'local edits')
+  expect(await prepare()).toBe(0)
+  expect(JSON.parse(printed.mock.calls.at(-1)?.[0])).toMatchObject({ state: 'busy' })
+  expect(prepareRequest).toHaveBeenCalledTimes(1)
+  expect(readFileSync(join(root, 'unsaved'), 'utf8')).toBe('local edits')
+  rmSync(join(root, 'unsaved'))
+  vi.stubGlobal('fetch', async () => {
+    throw new Error('Offline.')
+  })
+  expect(await prepare()).toBe(0)
+  expect(JSON.parse(printed.mock.calls.at(-1)?.[0])).toMatchObject({ state: 'offline' })
+  vi.stubGlobal('fetch', relay)
+  printed.mockClear()
   expect(
     await collaborationCli('delivery', ['preview', '--target', 'review', '--dry-run'], env),
   ).toBe(0)
@@ -344,7 +755,14 @@ it('distinguishes an out-of-date shared Review copy from missing access on the g
       'http://localhost',
     )
   vi.stubGlobal('fetch', async () => new Response(null, { status: 409 }))
-  await expect(preview()).rejects.toThrow('exact published preview/review tip')
+  await expect(preview()).rejects.toThrow('checkout or shared files changed')
+  await expect(preview()).rejects.toThrow('git rebase origin/preview/review')
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 422 }))
+  await expect(preview()).rejects.toThrow('Review checks failed')
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }))
+  await expect(preview()).rejects.toThrow('Could not confirm Review')
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 423 }))
+  await expect(preview()).rejects.toThrow('delivery is in progress')
   vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }))
   await expect(preview()).rejects.toThrow('cannot deliver Review')
 })
@@ -356,7 +774,8 @@ it('sends the selected Review component from the guest for checks and deployment
   const { project, source } = policy
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     const call = reviewRequest(JSON.parse(String(init.body)))
-    if (!call || !('revision' in call)) throw new Error('invalid request')
+    if (!call || !('revision' in call) || call.action === 'prepare')
+      throw new Error('invalid request')
     return Response.json({
       project,
       source,
@@ -906,6 +1325,45 @@ it('supplies the other parent of a merge to an owner with only the Review snapsh
       expect(local(guest, ['rev-parse', 'HEAD']).trim()).toBe(previous)
     },
   )
+})
+
+it('compares the direct owner Review push to the exact previous ref, including an absent branch', () => {
+  const { root, executor } = fixture()
+  const { sha, git } = checkout(root, 'preview/review', undefined, true)
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=fixture@example.org',
+    'commit',
+    '--allow-empty',
+    '-qm',
+    'new',
+  )
+  const next = git('rev-parse', 'HEAD')
+  recordLocalCheck(root, next, { lane: 'acceptance', passed: true, results: [], ms: 1 })
+  const ref = 'refs/heads/preview/review'
+  const local = vcs.git
+  let remote = revision
+  const pushes: string[][] = []
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    if (args[0] === 'ls-remote') return remote ? `${remote}\t${ref}\n` : ''
+    if (args[0] === 'push') {
+      pushes.push(args)
+      remote = next
+      return ''
+    }
+    return local(cwd, args, input, env)
+  })
+  const push = () =>
+    pushPreview(root, targets.review, next, policy.source, executor.githubTokenFile)
+  expect(push).toThrow(ReviewTipChanged)
+  expect(pushes).toHaveLength(0)
+  for (const before of [sha, '']) {
+    remote = before
+    push()
+    expect(pushes.at(-1)).toContain(`--force-with-lease=${ref}:${before}`)
+  }
 })
 
 it('pins Nate’s native workflow, refuses divergence and uses only its scanned source push', async () => {

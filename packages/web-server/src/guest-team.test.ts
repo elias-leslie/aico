@@ -1,7 +1,11 @@
+import * as transport from '@aico/fleet/peer-http'
 import type { FleetSettings } from '@aico/fleet/settings'
+import * as fleet from '@aico/fleet/settings'
 import type { Pin } from '@aico/fleet/trust'
-import { expect, it } from 'vitest'
-import { teamHub } from './guest-team'
+import * as trust from '@aico/fleet/trust'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import type { WebConfig } from './config'
+import { createGuestTeamClient, teamHub } from './guest-team'
 
 it('uses a live grant for this particular independent guest, never its unrelated collaborators', () => {
   const machine = 'collab-guest'
@@ -51,4 +55,40 @@ it('uses configured primary order on a worker, without selecting WAN peers as fu
   } as FleetSettings
   const pins = settings.peers.map(({ name }): Pin => ({ name, role: 'full', publicKey: 'fixture' }))
   expect(teamHub(settings, pins.reverse(), 0)).toBe('primary')
+})
+
+it('forwards safe Review outcomes once without relaying private details or trying a standby', async () => {
+  const settings = {
+    machine: 'collab-test',
+    mode: 'worker',
+    peerRoot: '/fixture',
+    peers: [{ name: 'primary' }, { name: 'spare' }],
+  } as FleetSettings
+  onTestFinished(() => {
+    vi.restoreAllMocks()
+  })
+  vi.spyOn(fleet, 'readSettings').mockReturnValue(settings)
+  vi.spyOn(trust, 'readPins').mockReturnValue(
+    settings.peers.map(({ name }) => ({ name, role: 'full', publicKey: 'fixture' })),
+  )
+  const post = vi.spyOn(transport, 'peerRequest')
+  const client = createGuestTeamClient(
+    { sync: { idleMs: 100 }, uploads: { maxBytes: 1024 } } as WebConfig,
+    false,
+  )!
+  for (const status of [403, 409, 422, 423, 503]) {
+    post.mockResolvedValueOnce({ status, body: { error: 'private server details' } })
+    const result = client.send({
+      op: 'review-preview',
+      project: 'app',
+      action: 'preview',
+      source: 'org/app',
+      revision: 'a'.repeat(40),
+    })
+    await expect(result).rejects.toMatchObject({ status })
+    await expect(result).rejects.not.toThrow('private server details')
+  }
+  expect(post.mock.calls.map(([socket]) => socket)).toEqual(
+    Array(5).fill('/fixture/primary/sync.sock'),
+  )
 })

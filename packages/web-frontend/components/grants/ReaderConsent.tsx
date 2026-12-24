@@ -30,7 +30,11 @@ const outcomes = new Map([
 
 // Only the browser that opened this request (or approved it here) should
 // continue to the provider. Viewing unrelated requests never starts consent.
-export function ReaderConsent({ request }: { request?: GrantRequest }) {
+export function ReaderConsent({
+  request,
+}: {
+  request?: Pick<GrantRequest, 'id' | 'state' | 'grant'>
+}) {
   const claimed = useRef<string | null>(null)
   const [notice, setNotice] = useState<{ failed: boolean; text: string }>()
   useEffect(() => {

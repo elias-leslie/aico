@@ -73,6 +73,7 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   rotate NAME                         replace through hidden input or stdin (not a key or tool login)
   get NAME                            only to an owner-only file; never a session log
   run --with NAME[=ENV] ... -- CMD      inject into one command's environment
+  delivery-status RESEND_LOGIN --message UUID --from EMAIL [--request ID]
   request-read --project PROJECT [--reader both|metadata|d1|JOB] [--off]
                                       Ask the owner to approve Cloudflare backup access in Aico.
                                       Defaults to both standard readers. Use the configured job name for
@@ -735,6 +736,47 @@ function requireReaderHub({ env, io }: LoginRun) {
     throw new LoginError('Use the project reader on its owner hub')
 }
 
+async function deliveryStatus({ rest, env, io }: LoginRun) {
+  const [name, ...args] = rest
+  const f = flags(args, ['--from', '--message', '--request'])
+  const from = one(f, '--from'),
+    message = one(f, '--message'),
+    request = one(f, '--request')
+  const session = io.caller.session
+  const port = localBackendPort(
+    env,
+    fileURLToPath(new URL('../../../project.identity.json', import.meta.url)),
+  )
+  if (!session || !port || !name || !message || !from)
+    throw new LoginError(
+      'In an Aico session use st logins delivery-status RESEND_LOGIN --message UUID --from EMAIL.',
+    )
+  const response = await fetch('http://127.0.0.1:' + port + '/api/logins/actions/delivery-status', {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ session, name, from, message, request }),
+  })
+  if (!response.ok)
+    throw new LoginError(
+      'Aico could not verify this action. Check the session, login, sender and message ID.',
+    )
+  const result = (await response.json()) as { state: string; request?: string; status?: string }
+  if (result.state === 'pending' && result.request && /^[a-f0-9]{32}$/.test(result.request)) {
+    io.out(
+      'Waiting for the owner in Needs You. After approval repeat this command with --request ' +
+        result.request +
+        '.\n',
+    )
+    return 0
+  }
+  if (result.state === 'checked' && result.status && /^[a-z_]+$/.test(result.status)) {
+    io.out('Delivery status: ' + result.status + '\n')
+    return 0
+  }
+  throw new LoginError('This action is closed. No status was returned.')
+}
+
 async function requestReader(run: LoginRun): Promise<number> {
   requireReaderHub(run)
   const { rest, env, io } = run
@@ -1105,6 +1147,7 @@ const COMMANDS = new Map<string, (run: LoginRun) => Promise<number>>([
   ['rotate', saveLogin],
   ['get', getLogin],
   ['run', runWithLogin],
+  ['delivery-status', deliveryStatus],
   ['request-read', requestReader],
   ['project-read', configureReader],
   ['cloudflare-read', runCloudflareReader],

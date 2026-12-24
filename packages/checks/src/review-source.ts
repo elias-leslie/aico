@@ -1,10 +1,18 @@
-import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { homedir } from 'node:os'
-import { isAbsolute, join, normalize } from 'node:path'
+import { isAbsolute, normalize } from 'node:path'
 import config from '../data/deploy.json' with { type: 'json' }
 import production from '../data/production-projection.json' with { type: 'json' }
-import { DeploymentError, type ReviewSourceRepo, ReviewTipChanged } from './deploy-source'
+import {
+  checkPreviewBuild,
+  ReviewBusy,
+  ReviewCheckFailed,
+  ReviewDenied,
+  type ReviewSourceRepo,
+  ReviewTipChanged,
+  ReviewUnavailable,
+} from './deploy-source'
+
+import { fullCheckout, onGuest, recheckCheckout, reviewGit } from './review-source-guest'
 
 export type { ReviewSourceRepo } from './deploy-source'
 
@@ -16,6 +24,9 @@ export interface ReviewProjection {
 
 type ReviewSource = {
   branch?: 'release/public'
+  project?: string
+  actor?: string
+  ownerGuest?: boolean
   root: string
   peer: string
   source: string
@@ -24,7 +35,18 @@ type ReviewSource = {
   projection: ReviewProjection
   dryRun: boolean
   recheck(): void
+  submit?(output: ReviewResult, push: () => Promise<void>): Promise<void>
   withSourceRepo<T>(use: (repo: ReviewSourceRepo) => Promise<T>): Promise<T>
+}
+
+export type ReviewResult = {
+  revision: string
+  guestRevision: string
+  baseRevision?: string
+  checkedRevision?: string
+  changedPaths?: string[]
+  includedRevisions?: string[]
+  recheckGuest?(): Promise<void>
 }
 
 const sha = /^[0-9a-f]{40}$/
@@ -39,9 +61,7 @@ const fixedConfig =
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 
 function invalid() {
-  return new DeploymentError(
-    'The dedicated guest Review revision does not match its approved projection.',
-  )
+  return new ReviewDenied('The guest Review revision does not match its approved projection.')
 }
 
 function stale() {
@@ -70,37 +90,7 @@ const regular = (entry: Entry) => entry.mode === '100644' || entry.mode === '100
 const paths = (...trees: Manifest[]) => new Set(trees.flatMap((input) => [...input.keys()]))
 
 function guestGit(root: string, peer: string, checkout: string, args: string[], input?: string) {
-  return new Promise<Buffer>((resolve, reject) => {
-    const child = execFile(
-      join(homedir(), '.local/bin/st'),
-      [
-        'aico',
-        'remote',
-        'exec',
-        peer,
-        '--',
-        '/usr/bin/env',
-        '-i',
-        'PATH=/usr/bin:/bin',
-        'HOME=/nonexistent',
-        'GIT_CONFIG_NOSYSTEM=1',
-        'GIT_CONFIG_GLOBAL=/dev/null',
-        'GIT_NO_LAZY_FETCH=1',
-        'GIT_NO_REPLACE_OBJECTS=1',
-        '/usr/bin/git',
-        '-C',
-        checkout,
-        ...args,
-      ],
-      { cwd: root, encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 },
-      (error, out) => {
-        if (error) reject(invalid())
-        else resolve(out)
-      },
-    )
-    child.stdin?.on('error', () => {})
-    child.stdin?.end(input)
-  })
+  return onGuest(root, peer, reviewGit(checkout, ...args), input)
 }
 
 function message(peer: string, baseline: ReviewProjection, revision: string, label: string) {
@@ -295,8 +285,17 @@ function projectionRules(
   return { retained, local, canEdit, readOnly: (_path: string) => false }
 }
 
+// Work announcements have no checkout or Git authority. Apply the route's
+// editable-path rules before signing a filename for the entire project.
+export function sharedReviewPath(source: string, path: string) {
+  const policy = config.reviewProjections.find((p) => p.source === source)
+  if (!policy) return false
+  const rules = projectionRules(policy, new Map(), new Map())
+  return !rules.retained.has(path) && !rules.local.has(path) && rules.canEdit(path)
+}
+
 export type ReviewSyncPlan =
-  | { state: 'current' | 'diverged' | 'protected'; revision: string }
+  | { state: 'current' | 'ahead' | 'diverged' | 'protected'; revision: string }
   | {
       state: 'ready'
       revision: string
@@ -316,7 +315,6 @@ export async function planReviewSync(
   const { remote, listGuest, baseline, policy, revision, label, branch } =
     await reviewCheckout(options)
   const diverged = { state: 'diverged', revision } as const
-  const blocked = { state: 'protected', revision } as const
   const { guestTip, hubTip } = previousGuest(repo, peer, projection, upstream, label)
   const [head, subject, actual] = await Promise.all([
     remote('rev-parse', '--symbolic-full-name', 'HEAD'),
@@ -327,10 +325,33 @@ export async function planReviewSync(
 
   // Only an actual import or a sync at HEAD can be a starting point. A local
   // commit coincidentally matching an older Review tree is still local work.
-  const from =
+  let from =
     revision === guestTip
       ? hubTip
       : /^Sync .+ from ([0-9a-f]{40})$/.exec(subject.toString('utf8').trimEnd())?.[1]
+  const pending = !from
+  let checkpoint = revision
+  if (pending) {
+    if (options.branch) return diverged
+    // A local submission may follow a sync or an earlier import. Validate
+    // that exact starting tree before calling it ahead. Never apply to it.
+    const prior = (
+      await remote(
+        'log',
+        '--first-parent',
+        '-1',
+        '--format=%H%n%s',
+        '--grep=^Sync .* from [a-f0-9]\\{40\\}$',
+        `${guestTip}..${revision}`,
+      )
+    )
+      .toString()
+      .trimEnd()
+    const match = /^([0-9a-f]{40})\nSync .+ from ([0-9a-f]{40})$/.exec(prior)
+    if (prior && !match) return diverged
+    checkpoint = match?.[1] ?? guestTip
+    from = match?.[2] ?? hubTip
+  }
   if (!from) return diverged
   try {
     repo.git(['merge-base', '--is-ancestor', sourceBase, hubTip])
@@ -346,7 +367,48 @@ export async function planReviewSync(
   const original = list(sourceBase)
   const before = from === sourceBase ? original : list(from)
   const current = from === upstream ? before : list(upstream)
-  const { retained, local, canEdit, readOnly } = projectionRules(policy, original, baseline)
+  const checked = pending ? await listGuest(checkpoint) : actual
+  const rules = projectionRules(policy, original, baseline)
+  const plan = filteredPlan(
+    repo,
+    revision,
+    from,
+    upstream,
+    original,
+    before,
+    current,
+    checked,
+    baseline,
+    rules,
+    !options.branch && checkpoint === guestTip && hubTip !== sourceBase,
+  )
+  if (!pending) return plan
+  if (plan.state !== 'current') return diverged
+  for (const path of paths(checked, actual)) {
+    const next = actual.get(path)
+    if (same(checked.get(path), next) || rules.local.has(path)) continue
+    if (rules.retained.has(path) || !rules.canEdit(path) || (next && next.mode !== '100644'))
+      return { state: 'protected', revision }
+  }
+  return { state: 'ahead', revision }
+}
+
+function filteredPlan(
+  repo: ReviewSourceRepo,
+  revision: string,
+  from: string,
+  upstream: string,
+  original: Manifest,
+  before: Manifest,
+  current: Manifest,
+  actual: Manifest,
+  baseline: Manifest,
+  { retained, local, canEdit, readOnly }: ReturnType<typeof projectionRules>,
+  imported: boolean,
+): ReviewSyncPlan {
+  const blocked = { state: 'protected', revision } as const
+  const diverged = { state: 'diverged', revision } as const
+  const base = new Map<string, Entry | undefined>()
   for (const path of retained) if (!original.has(path)) return blocked
   const changed = new Set<string>()
   const expected: (Entry & { path: string })[] = []
@@ -373,10 +435,15 @@ export async function planReviewSync(
       }
       continue
     }
-    if (!same(existing, old)) return diverged
-    if (old) alreadyShared.add(old.hash)
-    if (same(old, next)) continue
-    if (next && (!regular(next) || (next.mode === '100755' && old?.mode !== '100755')))
+    if (!same(existing, old)) {
+      if (!imported) return diverged
+      // A reviewed import can include another editor's simultaneous work.
+      // Recreate only the mismatching shared paths from this exact guest tip.
+      base.set(path, existing)
+    }
+    if (existing) alreadyShared.add(existing.hash)
+    if (same(existing, next)) continue
+    if (next && (!regular(next) || (next.mode === '100755' && existing?.mode !== '100755')))
       return blocked
     changed.add(path)
     if (next) expected.push({ path, ...next })
@@ -387,7 +454,12 @@ export async function planReviewSync(
   if (expected.some(({ hash }) => excluded.has(hash) && !alreadyShared.has(hash))) return blocked
   const files = [...changed].sort()
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
-  const spec = [from, upstream, '--', ...files.map((path) => `:(literal)${path}`)]
+  const spec = [
+    base.size ? stagedTree(repo, from, base) : from,
+    upstream,
+    '--',
+    ...files.map((path) => `:(literal)${path}`),
+  ]
   // Even a literal pathspec can match private descendants when a file turns
   // into a directory. Check names before requesting any content.
   const names = repo
@@ -407,7 +479,68 @@ export async function planReviewSync(
   return { state: 'ready', revision, from, patch, paths: files, expected }
 }
 
-export async function publishReviewSource(options: ReviewSource) {
+function stagedTree(
+  repo: ReviewSourceRepo,
+  parent: string,
+  changes: Map<string, Entry | undefined>,
+) {
+  repo.git(['read-tree', parent])
+  const index = [...changes].map(([path, entry]) =>
+    entry ? `${entry.mode} ${entry.hash}\t${path}\0` : `0 ${'0'.repeat(40)}\t${path}\0`,
+  )
+  repo.git(['update-index', '-z', '--index-info'], index.join(''))
+  const staged = repo.git(['write-tree']).trim()
+  if (!sha.test(staged)) throw invalid()
+  return staged
+}
+
+// A path cannot be a directory in one tree and a file in the other.
+// Detect this before Git applies the index changes or starts a guest check.
+function checkTreeShape(entries: Manifest) {
+  for (const path of entries.keys()) {
+    for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1))
+      if (entries.has(path.slice(0, i))) throw stale()
+  }
+}
+
+// Record only ancestors whose entire change was included. Private paths,
+// guest configuration and the descriptions of commits stay off Team.
+async function filteredRevisions(
+  remote: (...args: string[]) => Promise<Buffer>,
+  previous: string,
+  revision: string,
+  changes: Map<string, Entry | undefined>,
+) {
+  const log = await remote(
+    'log',
+    '--ancestry-path',
+    '--no-merges',
+    '--no-renames',
+    '--name-only',
+    '-z',
+    '--pretty=tformat:%x00%H',
+    `${previous}..${revision}`,
+  )
+  if (!log.length) return []
+  const included: string[] = []
+  for (const item of log.toString().slice(1, -1).split('\0\0')) {
+    const cut = item.indexOf('\0\n')
+    if (cut === -1) continue
+    const id = item.slice(0, cut)
+    const paths = item.slice(cut + 2).split('\0')
+    if (sha.test(id) && paths.every((path) => changes.has(path))) included.push(id)
+  }
+  return included
+}
+
+export async function publishReviewSource(
+  options: Omit<ReviewSource, 'projection'> & { projection?: ReviewProjection },
+): Promise<ReviewResult> {
+  if (!options.projection) return publishFull(options)
+  return publishFiltered({ ...options, projection: options.projection })
+}
+
+async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
   const { root, peer, upstream, revision, projection, dryRun, recheck, withSourceRepo } = options
   const { checkout, guestBase, sourceBase } = projection
   if (!sha.test(revision)) throw invalid()
@@ -420,11 +553,21 @@ export async function publishReviewSource(options: ReviewSource) {
     repo.git(['merge-base', '--is-ancestor', sourceBase, upstream])
     const original = listSource(sourceBase)
     const current = listSource(upstream)
-    const { retained, local, canEdit, readOnly } = projectionRules(policy, original, baseline)
+    const rules = projectionRules(policy, original, baseline)
+    const { retained, local, canEdit, readOnly } = rules
     const { guestTip: previous, hubTip } = previousGuest(repo, peer, projection, upstream, label)
     await remote('merge-base', '--is-ancestor', guestBase, previous)
     await remote('merge-base', '--is-ancestor', previous, revision)
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
+    const recheckGuest = async () => {
+      if (!options.branch) await recheckCheckout(remote, revision)
+      else if (
+        (await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision
+      )
+        throw stale()
+      recheck()
+    }
+    await recheckGuest()
     const wanted = new Map(current)
     const changes = new Map<string, Entry | undefined>()
     for (const path of retained) {
@@ -452,9 +595,10 @@ export async function publishReviewSource(options: ReviewSource) {
     const latest = snapshot(current)
     const approved = snapshot(before)
     const proposed = snapshot(after)
-    const synced = async () => {
-      if (proposed === latest) return true
-      if (hubTip === upstream) return approved === latest
+    let from = hubTip
+    const mergeBase = async () => {
+      if (proposed === latest) return current
+      if (hubTip === upstream) return approved === latest ? current : before
       // Stop at the newest recognizable sync. Searching past a superseded
       // snapshot could reintroduce changes that another editor reverted.
       const superseded = new Set<string>()
@@ -466,20 +610,34 @@ export async function publishReviewSource(options: ReviewSource) {
         if (oid !== upstream) superseded.add(snapshot(listSource(oid)))
       }
       superseded.delete(latest)
-      if (superseded.has(proposed)) return false
-      if (!superseded.size && approved === latest) return true
+      if (superseded.has(proposed)) throw stale()
+      if (!superseded.size && approved === latest) return current
       const history = await remote(...range, `${previous}..${revision}`)
       for (const oid of history.toString('ascii').trim().split('\n')) {
         if (!oid || oid === revision) continue
         if (!sha.test(oid)) throw invalid()
-        const prior = snapshot(await listGuest(oid))
-        if (prior === latest) return true
-        if (superseded.has(prior)) return false
+        const ancestor = await listGuest(oid)
+        const prior = snapshot(ancestor)
+        if (prior === latest) return current
+        if (superseded.has(prior)) {
+          // Only an exact sync identifies an older baseline unambiguously.
+          const subject = (await remote('log', '-1', '--format=%s', oid)).toString().trimEnd()
+          const matched = /^Sync .+ from ([0-9a-f]{40})$/.exec(subject)?.[1]
+          if (!matched || options.branch) throw stale()
+          from = matched
+          repo.git(['merge-base', '--is-ancestor', hubTip, from])
+          repo.git(['merge-base', '--is-ancestor', from, upstream])
+          if (snapshot(listSource(from)) !== prior) throw stale()
+          return ancestor
+        }
       }
-      return approved === latest
+      return approved === latest ? current : before
     }
-    if (!(await synced())) throw stale()
-    for (const path of paths(current, after, baseline)) {
+    const base = await mergeBase()
+    const combine = base !== current
+    if (combine && options.branch) throw stale()
+    const sourceAtImport = combine ? listSource(from) : current
+    for (const path of paths(current, after, baseline, base)) {
       if (local.has(path) || retained.has(path)) continue
       const editable = canEdit(path)
       const old = current.get(path)
@@ -491,6 +649,11 @@ export async function publishReviewSource(options: ReviewSource) {
       if (!editable && !same(next, baseline.get(path))) throw invalid()
       if (!editable && !baseline.has(path)) continue
       if (same(old, next)) continue
+      if (combine) {
+        const prior = base.get(path)
+        if (same(prior, next)) continue
+        if (!same(prior, old) || !same(prior, sourceAtImport.get(path))) throw stale()
+      }
       if (!editable || (old && !regular(old)) || (next && next.mode !== '100644')) throw invalid()
       changes.set(path, next)
       if (next) wanted.set(path, next)
@@ -498,10 +661,17 @@ export async function publishReviewSource(options: ReviewSource) {
     }
 
     if (!changes.size) {
-      if ((await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision)
-        throw stale()
-      recheck()
-      return { revision: upstream, guestRevision: revision }
+      if (combine) throw stale()
+      if (!options.branch) {
+        checkPreviewBuild((...args) => repo.git(args), options.source, 'preview/review', upstream)
+        await checkGuest(options, checkout, revision)
+      }
+      await recheckGuest()
+      return {
+        revision: upstream,
+        guestRevision: revision,
+        ...(options.project && !options.branch && { recheckGuest, checkedRevision: revision }),
+      }
     }
     const hashes = [
       ...new Set([...changes.values()].flatMap((entry) => (entry ? [entry.hash] : []))),
@@ -512,13 +682,8 @@ export async function publishReviewSource(options: ReviewSource) {
       repo,
     )
 
-    repo.git(['read-tree', upstream])
-    const index = [...changes].map(([path, entry]) =>
-      entry ? `${entry.mode} ${entry.hash}\t${path}\0` : `0 ${'0'.repeat(40)}\t${path}\0`,
-    )
-    repo.git(['update-index', '-z', '--index-info'], index.join(''))
-    const staged = repo.git(['write-tree']).trim()
-    if (!sha.test(staged)) throw invalid()
+    if (!options.branch) checkTreeShape(wanted)
+    const staged = stagedTree(repo, upstream, changes)
     const final = listSource(staged)
     if ([...paths(wanted, final)].some((path) => !same(wanted.get(path), final.get(path))))
       throw invalid()
@@ -534,10 +699,335 @@ export async function publishReviewSource(options: ReviewSource) {
       ])
       .trim()
     if (!sha.test(candidate)) throw invalid()
-    if ((await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision)
-      throw stale()
+    if (!options.branch)
+      checkPreviewBuild((...args) => repo.git(args), options.source, 'preview/review', candidate)
+    let checkedRevision = revision
+    if (combine) {
+      // Compare the intended combined projection with the submitted guest
+      // commit. Reuse the inbound privacy checks and only send filtered data.
+      const plan = filteredPlan(
+        repo,
+        revision,
+        from,
+        staged,
+        original,
+        sourceAtImport,
+        final,
+        after,
+        baseline,
+        rules,
+        true,
+      )
+      if (plan.state === 'current') {
+        checkedRevision = revision
+      } else {
+        if (plan.state !== 'ready') throw stale()
+        recheck()
+        const checked = await prepareCombined(options, checkout, plan.patch)
+        const result = await listGuest(checked)
+        const expected = new Map(after)
+        for (const path of plan.paths) expected.delete(path)
+        for (const { path, mode, hash } of plan.expected) expected.set(path, { mode, hash })
+        if (
+          [...paths(result, expected)].some((path) => !same(result.get(path), expected.get(path)))
+        )
+          throw invalid()
+        checkedRevision = checked
+      }
+    }
+    if (!options.branch) await checkGuest(options, checkout, checkedRevision)
+    await recheckGuest()
+    const result = {
+      revision: candidate,
+      guestRevision: revision,
+      ...(!options.branch && {
+        baseRevision: upstream,
+        changedPaths: [...changes.keys()].sort(),
+        includedRevisions: await filteredRevisions(remote, previous, revision, changes),
+        checkedRevision,
+        recheckGuest,
+      }),
+    }
+    const push = async () => repo.push(candidate, upstream, dryRun)
+    if (options.submit && !options.branch && !dryRun) await options.submit(result, push)
+    else await push()
+    return result
+  })
+}
+
+// A detached commit is enough for acceptance. The index, refs and working
+// files of a connected editor must not move during delivery or a dry run.
+const combinePatch = `set -euo pipefail
+cd -P -- "$1"
+[[ $PWD == "$1" ]]
+scratch=$(mktemp -d)
+trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
+export GIT_INDEX_FILE="$scratch/index" GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
+git read-tree "$2"
+git apply --cached --whitespace=nowarn - || { echo conflict; exit 0; }
+git -c user.name=Aico -c user.email=aico@localhost commit-tree "$(git write-tree)" -p "$2" -m "Check combined Review changes"`
+
+async function prepareCombined(options: ReviewSource, checkout: string, patch: string) {
+  const result = await onGuest(
+    options.root,
+    options.peer,
+    ['/bin/bash', '-c', combinePatch, 'review-combine', checkout, options.revision],
+    patch,
+  )
+  const revision = result.toString().trim()
+  if (revision === 'conflict') throw stale()
+  if (!sha.test(revision))
+    throw new ReviewUnavailable('Could not confirm the combined Review revision.')
+  return revision
+}
+
+async function checkGuest(
+  options: Pick<ReviewSource, 'root' | 'peer'>,
+  checkout: string,
+  revision: string,
+) {
+  // A remote exit without a complete response is an unavailable guest. The
+  // guest reports a check result separately, without sending its logs.
+  const result = await onGuest(options.root, options.peer, [
+    '/bin/bash',
+    '-c',
+    `set -eu
+cd -P -- "$1"
+[[ $PWD == "$1" ]]
+st="$HOME/.local/bin/st"
+if GIT_NO_REPLACE_OBJECTS=1 "$st" check --acceptance --sha "$2" >/dev/null; then
+  echo passed
+elif "$st" lease --guard acceptance >/dev/null; then
+  echo failed
+elif [[ $? == 1 ]]; then
+  echo busy
+else
+  exit 1
+fi`,
+    'review-check',
+    checkout,
+    revision,
+  ])
+  switch (result.toString().trim()) {
+    case 'passed':
+      return
+    case 'failed':
+      throw new ReviewCheckFailed('The Review candidate failed acceptance.')
+    case 'busy':
+      throw new ReviewBusy('A project hold is blocking Review checks.')
+    default:
+      throw new ReviewUnavailable('Could not confirm the Review check.')
+  }
+}
+
+type Full = Omit<ReviewSource, 'projection'>
+
+// Read only the outgoing objects into the hub's disposable transport repo.
+// Never evaluate guest hooks, filters, workflows or project code on the hub.
+async function publishFull(options: Full): Promise<ReviewResult> {
+  const { root, peer, actor, project, source, revision, upstream, recheck, dryRun } = options
+  const policy = config.reviewProjections.find((row) => row.source === source)
+  if (
+    !actor ||
+    !project ||
+    options.branch ||
+    !guest.test(peer) ||
+    !sha.test(revision) ||
+    !sha.test(upstream)
+  )
+    throw invalid()
+  const run = async (args: string[]) => (await onGuest(root, peer, args)).toString()
+  const full = await fullCheckout(project, actor, source, run)
+  if (!full || full.revision !== revision) throw stale()
+  const { checkout } = full
+  const remote = (...args: string[]) => guestGit(root, peer, checkout, args)
+  const recheckGuest = async () => {
+    await recheckCheckout(remote, revision)
     recheck()
-    await repo.push(candidate, upstream, dryRun)
-    return { revision: candidate, guestRevision: revision }
+  }
+  await recheckGuest()
+  return options.withSourceRepo(async (repo) => {
+    if (revision === upstream) {
+      checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', revision)
+      await checkGuest(options, checkout, revision)
+      await recheckGuest()
+      return { revision, guestRevision: revision, checkedRevision: revision, recheckGuest }
+    }
+    // Dispatching an existing tip does not convey the right to write arbitrary
+    // source. A full editor's forwarded changes still need a Review path policy.
+    if (!policy) throw new ReviewDenied('No approved Review source paths for this project.')
+    // Do not send the hub's history to a full guest. Intersect the guest's
+    // own lineage with the authenticated Review lineage inside the hub.
+    let base = upstream
+    try {
+      await remote('merge-base', '--is-ancestor', upstream, revision)
+    } catch {
+      const history = (await remote('rev-list', '--first-parent', revision))
+        .toString()
+        .trim()
+        .split('\n')
+      const ancestors = new Set(repo.git(['rev-list', upstream]).trim().split('\n'))
+      const common = history.find((id) => ancestors.has(id))
+      if (!common || !sha.test(common) || common === revision) throw stale()
+      base = common
+    }
+    const pack = await guestGit(
+      root,
+      peer,
+      checkout,
+      ['pack-objects', '--stdout', '--revs'],
+      `${revision}\n^${base}\n`,
+    )
+    repo.git(['index-pack', '--strict', '--stdin'], pack)
+    if (repo.git(['merge-base', '--all', upstream, revision]).trim() !== base) throw stale()
+    const list = (oid: string) => tree(repo.git(['ls-tree', '-rz', '--full-tree', oid]))
+    const original = list(base)
+    const { canEdit, retained, local } = projectionRules(policy, original, original)
+    const changed = (from: string, to: string) =>
+      repo.git(['diff', '--no-renames', '--name-only', '-z', from, to]).split('\0').filter(Boolean)
+    // Apply the approved Review path policy to *every* outgoing commit,
+    // including reverted changes. Preserve authorship and commit identity.
+    let previous = base
+    const includedRevisions = repo
+      .git(['rev-list', '--reverse', `${base}..${revision}`])
+      .trim()
+      .split('\n')
+    for (const id of includedRevisions) {
+      if (!sha.test(id)) throw invalid()
+      if (repo.git(['show', '-s', '--format=%P', id]).trim() !== previous)
+        throw new ReviewTipChanged(
+          'Preserve your work and rebase the full checkout onto origin/preview/review before resubmitting.',
+        )
+      if (/^Aico-(?:Review|Production)-/m.test(repo.git(['show', '-s', '--format=%B', id])))
+        throw invalid()
+      const entries = list(id)
+      for (const path of changed(previous, id)) {
+        const entry = entries.get(path)
+        if (
+          !canEdit(path) ||
+          retained.has(path) ||
+          local.has(path) ||
+          (original.has(path) && !regular(original.get(path)!)) ||
+          (entry && entry.mode !== '100644')
+        )
+          throw invalid()
+      }
+      previous = id
+    }
+    if (previous !== revision) throw invalid()
+    const changedPaths = changed(base, revision)
+    if (!changedPaths.length) throw stale()
+    let candidate = revision
+    if (base !== upstream) {
+      const upstreamChanges = new Set(changed(base, upstream))
+      const current = list(upstream)
+      const proposed = list(revision)
+      const changes = new Map<string, Entry | undefined>()
+      for (const path of changedPaths) {
+        if (same(proposed.get(path), current.get(path))) continue
+        if (upstreamChanges.has(path)) throw stale()
+        changes.set(path, proposed.get(path))
+      }
+      if (!changes.size) throw stale()
+      const wanted = new Map(current)
+      for (const [path, entry] of changes) {
+        if (entry) wanted.set(path, entry)
+        else wanted.delete(path)
+      }
+      checkTreeShape(wanted)
+      const combined = stagedTree(repo, upstream, changes)
+      const actual = list(combined)
+      if ([...paths(actual, wanted)].some((path) => !same(actual.get(path), wanted.get(path))))
+        throw stale()
+      candidate = repo
+        .git([
+          'commit-tree',
+          combined,
+          '-p',
+          upstream,
+          '-p',
+          revision,
+          '-m',
+          'Combine checked Review changes',
+        ])
+        .trim()
+      if (!sha.test(candidate)) throw invalid()
+      await recheckGuest()
+      // Only an authorized owner mirror gets the pack. Other full guests
+      // fetch with their own existing repository access.
+      if (options.ownerGuest) {
+        if (!repo.ownerPack) throw invalid()
+        await onGuest(
+          root,
+          peer,
+          reviewGit(checkout, 'index-pack', '--strict', '--stdin'),
+          repo.ownerPack(base),
+        )
+      } else {
+        await run([
+          '/usr/bin/env',
+          'GIT_TERMINAL_PROMPT=0',
+          'GIT_NO_LAZY_FETCH=1',
+          'GIT_NO_REPLACE_OBJECTS=1',
+          '/usr/bin/git',
+          '-C',
+          checkout,
+          'fetch',
+          '--quiet',
+          '--no-tags',
+          '--no-recurse-submodules',
+          '--no-write-fetch-head',
+          '--refmap=',
+          'origin',
+          'refs/heads/preview/review',
+        ])
+      }
+      if (
+        (
+          await remote(
+            '-c',
+            'merge.renames=false',
+            'merge-tree',
+            '--write-tree',
+            upstream,
+            revision,
+          )
+        )
+          .toString()
+          .trim() !== combined
+      )
+        throw stale()
+      const bytes = repo.git(['cat-file', 'commit', candidate])
+      if (
+        (
+          await guestGit(
+            root,
+            peer,
+            checkout,
+            ['hash-object', '-w', '-t', 'commit', '--stdin'],
+            bytes,
+          )
+        )
+          .toString()
+          .trim() !== candidate
+      )
+        throw stale()
+    }
+    checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', candidate)
+    await checkGuest(options, checkout, candidate)
+    await recheckGuest()
+    const result = {
+      revision: candidate,
+      guestRevision: revision,
+      baseRevision: upstream,
+      checkedRevision: candidate,
+      changedPaths: changed(upstream, candidate),
+      includedRevisions,
+      recheckGuest,
+    }
+    const push = async () => repo.push(candidate, upstream, dryRun, revision)
+    if (options.submit && !options.branch && !dryRun) await options.submit(result, push)
+    else await push()
+    return result
   })
 }

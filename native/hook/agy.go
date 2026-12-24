@@ -149,7 +149,9 @@ func agyPreTool(in map[string]any) string {
 	}
 	if name := str(payload["tool_name"]); name == "Write" || name == "Edit" {
 		for _, line := range out.Context {
-			return agyDeny(line)
+			if !lease.TeamAdvisory(line) {
+				return agyDeny(line)
+			}
 		}
 	}
 	return agyGoAhead

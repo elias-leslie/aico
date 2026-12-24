@@ -20,6 +20,7 @@ import {
 import { machineLabel } from '@/lib/machine-name'
 import { AddLogin } from './AddLogin'
 import type { AccessChoices } from './LoginAccess'
+import { LoginActions } from './LoginActions'
 import { LoginRow } from './LoginRow'
 import {
   Find,
@@ -252,6 +253,7 @@ export function LoginsPage() {
         </Notice>
       )}
       {!data && !error && <Quiet role="status">Loading logins…</Quiet>}
+      {data && !data.readOnly && <LoginActions />}
       {data?.warning && <Notice>{data.warning}</Notice>}
       {message && <Notice>{message}</Notice>}
       {checked && !checked.inRow && pageCheck(checked)}

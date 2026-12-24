@@ -3,18 +3,25 @@
 import { homedir } from 'node:os'
 import { isAbsolute } from 'node:path'
 import { parseArgs } from 'node:util'
+import { aicoDataDir } from '@aico/shared/data-dir'
 import { deliveryPolicy } from './delivery-policy'
+import type { ReviewPrepareRequest } from './delivery-types'
 import {
+  type DeployContext,
   hubPreview,
   type ReviewBackupRequest,
   type ReviewPreviewRequest,
   type ReviewRequest,
   reviewBackupRoute,
 } from './deploy'
-import { checkedPreview, DeploymentError } from './deploy-source'
+import { checkedPreview, DeploymentError, ReviewDenied } from './deploy-source'
+import { reviewSync } from './review-sync'
 
 export { deliveryPolicy } from './delivery-policy'
+export { ReviewBusy, ReviewCheckFailed, ReviewDenied, ReviewUnavailable } from './deploy-source'
 export { firstLaunchDelivery } from './first-launch-delivery'
+export { teamDelivery } from './review-receipt'
+export { sharedReviewPath } from './review-source'
 
 // Resolve the guest's current dedicated owner independently of Team history.
 // The user and machine permissions are checked by the hub on every call.
@@ -48,7 +55,10 @@ export function dedicatedReviewActor(
 // Reparse on the hub. Nothing in the call selects the actor, workflow, Worker or host.
 export function reviewRequest(input: unknown): ReviewRequest | undefined {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return
-  const { op, project, source, action, revision, component } = input as Record<string, unknown>
+  const { op, project, source, action, revision, component, session } = input as Record<
+    string,
+    unknown
+  >
   if (
     op !== 'review-preview' ||
     typeof project !== 'string' ||
@@ -56,10 +66,22 @@ export function reviewRequest(input: unknown): ReviewRequest | undefined {
     typeof source !== 'string' ||
     !/^[\w-]+\/[\w.-]+$/.test(source) ||
     Object.keys(input).some(
-      (key) => !['op', 'project', 'source', 'action', 'revision', 'component'].includes(key),
+      (key) =>
+        !['op', 'project', 'source', 'action', 'revision', 'component'].includes(key) &&
+        !(key === 'session' && action === 'prepare'),
     )
   )
     return
+  if (action === 'prepare') {
+    if (
+      'component' in input ||
+      typeof revision !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(revision) ||
+      (session !== undefined && (typeof session !== 'string' || !/^[a-f0-9]{8}$/.test(session)))
+    )
+      return
+    return { op, project, source, action, revision, ...(session && { session }) }
+  }
   if (action === 'backup' || action === 'backup-status') {
     if ('revision' in input || 'component' in input) return
     return { op, project, source, action }
@@ -182,26 +204,44 @@ export async function guestReview(
     data.component !== values.component ||
     ('revision' in request && (data.guestRevision ?? data.revision) !== request.revision)
   )
-    throw new DeploymentError(
-      response?.status === 409
-        ? 'Review requires the exact published preview/review tip. No source was sent.'
-        : response?.status === 403
-          ? 'This guest cannot deliver Review for this project.'
-          : 'Could not confirm Review with the project hub. Check its connection and the last run before submitting again.',
-    )
+    throw new DeploymentError(reviewProblem(response?.status))
   return data
 }
+
+// Do not relay command output or endpoint details from the other machine.
+function reviewProblem(status?: number) {
+  switch (status) {
+    case 403:
+      return 'This guest cannot deliver Review for this project. Check the allowed files and access.'
+    case 409:
+      return 'The Review checkout or shared files changed. No source was sent. Preserve local work first. For a full checkout with origin access, fetch Review and run git rebase origin/preview/review. For a filtered checkout, reconcile only the shared files. Resolve conflicts and run st check --acceptance.'
+    case 422:
+      return 'The Review checks failed. No source was sent. Check the combined changes, preview build and outgoing files before resubmitting.'
+    case 423:
+      return 'Review delivery is in progress or a project hold is blocking checks. Check delivery status --target review and st lease --list.'
+    default:
+      return 'Could not confirm Review with the project hub. Check its connection and the last run before submitting again.'
+  }
+}
+
+type ReviewActor = (route?: { dedicated: boolean; ownerGuest: boolean }) => string
 
 function reviewAccess(
   call: ReviewRequest,
   peer: string,
   root: string,
-  resolveActor: () => string,
+  resolveActor: ReviewActor,
   home: string,
 ) {
   const actor = resolveActor()
   function policy() {
-    const { executor, actor: owner } = deliveryPolicy(call.project, home)
+    let selected: ReturnType<typeof deliveryPolicy>
+    try {
+      selected = deliveryPolicy(call.project, home)
+    } catch {
+      throw new ReviewDenied('Review access denied.')
+    }
+    const { executor, actor: owner } = selected
     if (
       !executor ||
       executor.sourceGithubCli ||
@@ -210,38 +250,104 @@ function reviewAccess(
       !Object.hasOwn(executor.reviewPeers, peer) ||
       executor.reviewPeers[peer] !== actor
     )
-      throw new DeploymentError('Review access denied.')
+      throw new ReviewDenied('Review access denied.')
     return { project: call.project, actor: owner, root, executor }
   }
   const ctx = policy()
   function recheck() {
-    if (resolveActor() !== actor || JSON.stringify(policy()) !== JSON.stringify(ctx))
-      throw new DeploymentError('Review access changed.')
+    const route = {
+      dedicated: !!ctx.executor.reviewSources?.[peer],
+      ownerGuest: ctx.actor === actor,
+    }
+    try {
+      if (resolveActor(route) === actor && JSON.stringify(policy()) === JSON.stringify(ctx)) return
+    } catch {
+      // A revoked grant cannot be substituted with the original actor.
+    }
+    throw new ReviewDenied('Review access changed.')
   }
   return { ctx, actor, recheck }
+}
+
+// The owner's managed VM is a Team reader. Only its designated Review
+// route permits the hub to announce the owner's own authenticated edits.
+export function ownerReviewWork(
+  project: string,
+  peer: string,
+  root: string,
+  actor: string,
+  source: string,
+  home = homedir(),
+) {
+  try {
+    const { recheck } = reviewAccess(
+      { op: 'review-preview', project, action: 'status', source },
+      peer,
+      root,
+      (route) => {
+        if (route && (!route.ownerGuest || route.dedicated))
+          throw new ReviewDenied('Review access denied.')
+        return actor
+      },
+      home,
+    )
+    recheck()
+    return true
+  } catch {
+    return false
+  }
 }
 
 export function authorizeReviewBackup(
   call: ReviewBackupRequest,
   peer: string,
   root: string,
-  resolveActor: () => string,
+  resolveActor: ReviewActor,
   home = homedir(),
 ) {
   const { ctx, actor, recheck } = reviewAccess(call, peer, root, resolveActor, home)
-  reviewBackupRoute(ctx, actor, peer)
+  try {
+    reviewBackupRoute(ctx, actor, peer)
+  } catch {
+    throw new ReviewDenied('Invalid Review backup route.')
+  }
   return recheck
 }
 
 export async function reviewDelivery(
-  call: ReviewPreviewRequest,
+  call: ReviewPreviewRequest | ReviewPrepareRequest,
   peer: string,
   root: string,
-  resolveActor: () => string,
+  resolveActor: ReviewActor,
   home = homedir(),
+  reviewRecovery?: DeployContext['reviewRecovery'],
 ) {
   const { ctx, actor, recheck } = reviewAccess(call, peer, root, resolveActor, home)
-  return hubPreview(ctx, actor, call, recheck, peer)
+  recheck()
+  if (call.action === 'prepare') {
+    const sync = await reviewSync(
+      call.project,
+      root,
+      ['--target', 'review', '--peer', peer],
+      process.env,
+      undefined,
+      { peer, revision: call.revision, session: call.session, recheck },
+    )
+    recheck()
+    const result = sync.results[0]
+    if (sync.results.length !== 1 || result?.peer !== peer)
+      throw new DeploymentError('Invalid Review sync result.')
+    return {
+      project: call.project,
+      source: call.source,
+      target: 'review',
+      state: result.state,
+      revision: call.revision,
+      upstream: sync.upstream,
+    }
+  }
+  const reviewDataDir = home === homedir() ? aicoDataDir() : aicoDataDir({ HOME: home })
+  return hubPreview({ ...ctx, reviewDataDir, reviewRecovery }, actor, call, recheck, peer)
 }
 
 export {
