@@ -2671,6 +2671,97 @@ it('binds shared Review to the dedicated editor or named editor device and reche
   await expect(call(worker, 'worker')).rejects.toMatchObject({ status: 403 })
 })
 
+it('binds production sync and recovery on an opted-in hosted worker to its current dedicated editor', async () => {
+  const { hub } = fixture()
+  const home = mkdtempSync(join(tmpdir(), 'team-production-'))
+  vi.stubEnv('HOME', home)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const peer = 'collab-site'
+  const project = { id: 'app', name: 'App', root_path: '/project' }
+  const member = {
+    ...editor,
+    email: editor.email!,
+    permissions: { ...editor.permissions, hosts: [peer], interactiveTerminals: true },
+  }
+  const list = [{ ...owner, email: owner.email! }, member]
+  const dedicatedHosts = { [peer]: member.email }
+  const users = new UserDirectory({ users: list, dedicatedHosts })
+  const teamPeerRole = vi.fn((): 'worker' | 'collaborator' | 'full' => 'worker')
+  const reviewRecovery = vi.fn(async () => ({ verified: true }))
+  const alpha = await hub('alpha', { project, users, teamPeerRole, reviewRecovery })
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const write = (enabled: boolean) => {
+    const executor = {
+      repository: 'org/private',
+      ref: 'main',
+      source: 'org/app',
+      workflow: 'review.yml',
+      login: 'owner',
+      sourceTokenFile: '/fixture',
+      targets: {},
+      reviewPeers: { [peer]: 'ali' },
+      production: {
+        branch: 'release/public',
+        hostname: 'app.example.com',
+        worker: 'site',
+        workflow: 'site.yml',
+        actors: ['ali'],
+        sources: enabled ? { [peer]: { checkout: '/checkout' } } : {},
+      },
+    }
+    writeFileSync(
+      join(dir, 'delivery.json'),
+      JSON.stringify({ projects: { app: { actor: 'alex', executor } } }),
+      { mode: 0o600 },
+    )
+  }
+  const sync = (status: number) =>
+    alpha.request(
+      { peer },
+      localOwner,
+      status,
+      '/projects/app/delivery/production-sync/authorize',
+      'POST',
+    )
+  const call = (role: 'collaborator' | 'worker' | 'full' = 'worker') =>
+    alpha.team.guestTeam(peer, role, {
+      op: 'production-delivery',
+      project: 'app',
+      source: 'org/app',
+      action: 'backup-status',
+    })
+  const denied = async () => {
+    await sync(403)
+    await expect(call()).rejects.toMatchObject({ status: 403 })
+  }
+  write(false)
+  await denied()
+  write(true)
+  expect(await sync(200)).toEqual({ actor: 'ali', dedicated: true })
+  expect(await call()).toMatchObject({ actor: 'ali', recovery: { verified: true } })
+  await expect(call('collaborator')).rejects.toMatchObject({ status: 403 })
+  await expect(call('full')).rejects.toMatchObject({ status: 403 })
+  teamPeerRole.mockReturnValue('full')
+  await denied()
+  teamPeerRole.mockReturnValue('worker')
+  users.replace({ users: list, dedicatedHosts: {} })
+  await denied()
+  users.replace({ users: list, dedicatedHosts })
+  reviewRecovery.mockImplementationOnce(async () => {
+    users.replace({ users: list, dedicatedHosts: {} })
+    return { verified: true }
+  })
+  await expect(call()).rejects.toMatchObject({ status: 403 })
+  users.replace({ users: list, dedicatedHosts })
+  alpha.configure({ members: { 'editor@example.com': { role: 'reader', author: 'ali' } } })
+  await denied()
+  expect(reviewRecovery).toHaveBeenCalledTimes(2)
+})
+
 it('allows Review from a dedicated collaborator without a Team grant', async () => {
   const { hub } = fixture()
   const peer = 'collab-review'

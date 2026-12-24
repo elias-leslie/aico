@@ -1083,11 +1083,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       project.retired_at != null ||
       Object.keys(body).length !== 1 ||
       typeof peer !== 'string' ||
-      !collabGuest.test(peer) ||
-      deps.teamPeerRole?.(peer) !== 'collaborator'
+      !collabGuest.test(peer)
     )
       throw denied()
-    const { root, authorize } = guestAccess(id, peer, 'collaborator').review()
+    // Hosted workers must have a dedicated, interactive Team editor. Both
+    // routes also require this exact machine in the project's production sources.
+    const role = deps.teamPeerRole?.(peer)
+    if (role !== 'collaborator' && role !== 'worker') throw denied()
+    const { root, authorize } = guestAccess(id, peer, role).review()
     const grant = authorize()
     try {
       productionAccess(id, root, peer, () => grant.actor)
@@ -1523,7 +1526,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const { ownerReader, dedicatedMember, review } = guestAccess(id, peer, role)
     if (call.op === 'production-delivery') {
       const request = productionRequest(call)
-      if (!request || role !== 'collaborator') throw denied()
+      if (!request || (role !== 'collaborator' && role !== 'worker')) throw denied()
+      const assigned = role === 'worker' ? users().dedicatedHosts[peer] : undefined
       const { root, authorize } = review()
       const resolve = () => {
         const project = registry.get(id)
@@ -1531,7 +1535,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           !project ||
           project.archived ||
           project.retired_at != null ||
-          deps.teamPeerRole?.(peer) !== 'collaborator'
+          deps.teamPeerRole?.(peer) !== role ||
+          (role === 'worker' && (!assigned || users().dedicatedHosts[peer] !== assigned))
         )
           throw denied()
         return authorize().actor
