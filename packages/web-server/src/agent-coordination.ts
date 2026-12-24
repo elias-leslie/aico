@@ -48,7 +48,28 @@ function label(p: Endpoint) {
 export function registerAgentCoordination(api: Router, opts: AgentOptions) {
   const pairs = new Map<string, Pair>()
   const grant = opts.grant ?? grantCall
-  const { lookup, endpoint } = agentEndpoint(opts)
+  const { lookup, endpoint: identify } = agentEndpoint(opts)
+  // Revalidate the live participants on every use. Tether alone may attest
+  // that an exact recovery continues an approved conversation. Never restore
+  // message bodies, pending prompts, notices or access to another session.
+  type Saved = Pick<Pair, 'id' | 'a' | 'b' | 'reason'>
+  const saved: Saved[] = JSON.parse(opts.store.meta?.('session_coordination') ?? '[]')
+  for (const p of saved) pairs.set(p.id, { ...p, active: true, messages: [], notices: new Map() })
+  function persist() {
+    opts.store.setSessionState?.(
+      'coordination',
+      JSON.stringify(
+        [...pairs.values()]
+          .filter((p) => p.active)
+          .map(({ id, a, b, reason }) => ({ id, a, b, reason })),
+      ),
+    )
+  }
+  function endpoint(s: SessionDescriptor, mode?: Parameters<typeof identify>[1]) {
+    if (s.continuityPending) throw denied()
+    const actor = identify(s, mode)
+    return { ...actor, generation: s.continuityGeneration ?? actor.generation }
+  }
   function participants(source: SessionDescriptor, target: SessionDescriptor) {
     if (!source.host) return { a: endpoint(source, 'master'), b: endpoint(target) }
     // A dedicated machine alone cannot identify the creator of a guest run.
@@ -64,7 +85,10 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
   }
   async function discard(p: Pair) {
     p.decision?.()
-    if (pairs.get(p.id) === p) pairs.delete(p.id)
+    if (pairs.get(p.id) === p) {
+      pairs.delete(p.id)
+      if (p.active) persist()
+    }
     const pending = Array.from(p.notices, ([session, source]) => withdraw(session, source))
     p.notices.clear()
     await Promise.all(pending)
@@ -82,7 +106,11 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
     )
     // A temporarily disconnected host cannot exchange notes. Keep Stop
     // available until we can confirm whether the same run is still there.
-    if (a?.status === 'running' && b?.status === 'running' && (!a.available || !b.available))
+    if (
+      a?.continuityPending ||
+      b?.continuityPending ||
+      (a?.status === 'running' && b?.status === 'running' && (!a.available || !b.available))
+    )
       throw denied()
     try {
       if (!a || !b || pairs.get(p.id) !== p) throw denied()
@@ -106,7 +134,9 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
       }
       try {
         await check(p)
+        if (pairs.get(p.id) !== p) throw denied()
         p.active = true
+        persist()
       } catch (e) {
         void discard(p)
         throw e
@@ -134,8 +164,17 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
           (body.targetHost === undefined || body.targetHost === (row.host || opts.host)) &&
           agentName(row.id, row.tool)?.toLowerCase() === name,
       )
-      if (candidates.length !== 1) throw malformed()
-      targetId = candidates[0].id
+      const eligible = candidates.filter((row) => {
+        if (row.id === s.id) return false
+        try {
+          participants(s, row)
+          return true
+        } catch {
+          return false
+        }
+      })
+      if (eligible.length !== 1) throw malformed()
+      targetId = eligible[0].id
     }
     const target = await lookup(targetId)
     const { a, b } = participants(s, target)
@@ -171,7 +210,7 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
       label(b) +
       '. Messages only about ' +
       b.project +
-      '. Ends on stop, session end or hub restart. No terminal, login or approval rights.'
+      '. Continues through verified recovery. Ends on stop or session end. No terminal, login or approval rights.'
     const r = objectBody(await grant({ op: 'coordination-approval', reason }))
     if (
       typeof r.id !== 'string' ||
@@ -343,7 +382,9 @@ export function registerAgentCoordination(api: Router, opts: AgentOptions) {
       return exchange(s, body)
     },
     async shutdown() {
-      await Promise.all(Array.from(pairs.values(), discard))
+      const active = [...pairs.values()].filter((p) => p.active)
+      for (const p of active) pairs.delete(p.id)
+      await Promise.all([...pairs.values(), ...active].map(discard))
     },
     async tick() {
       await Promise.all(

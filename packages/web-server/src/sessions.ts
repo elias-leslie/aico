@@ -63,6 +63,8 @@ export interface WebSession {
   origin: string | null
   status: string | null
   generation: string | null
+  continuityGeneration?: string
+  continuityPending?: boolean
   pane_id: string | null
   activity: string
   activity_previous: string
@@ -257,6 +259,10 @@ export function fromTether(
     origin: descriptor.origin ?? null,
     status,
     generation: descriptor.generation ?? null,
+    ...(descriptor.continuityGeneration && {
+      continuityGeneration: descriptor.continuityGeneration,
+    }),
+    ...(descriptor.continuityPending && { continuityPending: true }),
     pane_id: link?.pane_id ?? null,
     activity: activity(descriptor.state),
     activity_previous: activity(descriptor.statePrevious),

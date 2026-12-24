@@ -2428,6 +2428,63 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }
   })
 
+  it('keeps an approved Join through a hub restart and exact maintenance resume with its original deadline', async () => {
+    let time = 10000
+    const now = () => time
+    const { call, signIn, close, tether, users, store, sessionControl, control } =
+      await scopedHub(now)
+    const restored = new SessionControl({ localHostName: 'collab-gem' })
+    const id = 'aaaa1111'
+    try {
+      signIn('owner@example.com')
+      expect(
+        (
+          await call(control, {
+            method: 'POST',
+            body: JSON.stringify({ id, generation: 'g1', grant: true, minutes: 1 }),
+          })
+        ).status,
+      ).toBe(200)
+      sessionControl.stop()
+      time += 20000
+      restored.register(new Router(), {
+        users,
+        store,
+        tether: tether.client,
+        disconnect: vi.fn(),
+        now,
+      })
+      const resolved = users.resolve({ email: 'guest@example.com', viaCloudflare: true })
+      if (!resolved.ok) throw new Error('fixture')
+      const initial = {
+        id,
+        generation: 'g1',
+        project_id: 'seeyousunday',
+        host: null,
+        owner_email: null,
+        is_alive: true,
+        status: 'running' as const,
+      }
+      expect(restored.allows(resolved.user, initial)).toBe(true)
+      restored.observe({ id, generation: 'g2', continuityPending: true })
+      const resumed = { ...initial, generation: 'g2', continuityGeneration: 'g1' }
+      expect(restored.allows(resolved.user, { ...resumed, continuityPending: true })).toBe(false)
+      restored.observe({ id, generation: 'g2', continuityGeneration: 'g1' })
+      expect(restored.allows(resolved.user, resumed)).toBe(true)
+      expect(restored.allows(resolved.user, { ...resumed, host: 'other' })).toBe(false)
+      expect(restored.allows(resolved.user, { ...resumed, owner_email: 'wrong@example.com' })).toBe(
+        false,
+      )
+      time += 40000
+      expect(restored.allows(resolved.user, resumed)).toBe(false)
+      restored.end(id)
+      expect(store.meta('session_join')).toBe('[]')
+    } finally {
+      restored.stop()
+      await close()
+    }
+  })
+
   it('never transfers a temporary Join across a new run, session end, or permission change', async () => {
     const { call, signIn, close, tether, terminals, share, connect, typed, control } =
       await scopedHub()

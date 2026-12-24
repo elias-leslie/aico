@@ -62,6 +62,9 @@ export interface SessionDescriptor {
 
   /** Random agent name, stable for this widget. Absent on shells and older peers. */
   agentName?: string
+  /** Original generation after Tether verified an exact recovery. Never a mutation fence. */
+  continuityGeneration?: string
+  continuityPending?: boolean
   id: string
   ownershipId: string
   generation: string

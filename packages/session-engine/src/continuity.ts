@@ -37,6 +37,7 @@ export const CHECKPOINT_PROMPT =
 export interface SnapshotSession {
   /** Pane generation that supplied this exact conversation observation. */
   generation?: string
+  continuityGeneration?: string
   id: string
   tool: string
   /** Native resume ID, or null when none was observed (a shell, or an agent
@@ -199,6 +200,11 @@ export function mergeSnapshot(
       tool: session.tool,
       resumeId: session.resumeId ?? keep?.resumeId ?? null,
       ...(generation && { generation }),
+      ...(keep?.continuityGeneration &&
+        generation === keep.generation &&
+        (!session.resumeId || session.resumeId === keep.resumeId) && {
+          continuityGeneration: keep.continuityGeneration,
+        }),
       observedAt: session.resumeId ? now : (keep?.observedAt ?? now),
     }
   })

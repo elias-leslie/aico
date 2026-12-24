@@ -599,6 +599,8 @@ export class TerminalHub {
     const sharedTarget = {
       id: sessionId,
       generation: descriptor.generation,
+      continuityGeneration: descriptor.continuityGeneration,
+      continuityPending: descriptor.continuityPending,
       host: sessionHost,
       project_id: descriptor.projectId,
       owner_email: owner?.email,

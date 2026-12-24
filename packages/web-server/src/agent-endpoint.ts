@@ -25,7 +25,7 @@ export type AgentOptions = {
   host: string
   tether: Pick<TetherClient, 'getSession' | 'listSessions' | 'request'>
   users: () => UserDirectory
-  store: Pick<WebStore, 'sessionOwner'>
+  store: Pick<WebStore, 'sessionOwner'> & Partial<Pick<WebStore, 'meta' | 'setSessionState'>>
   guest?: GuestTeamClient
   grant?: GrantCall
   prove?: typeof teamAgentCaller

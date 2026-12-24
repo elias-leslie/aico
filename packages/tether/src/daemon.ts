@@ -78,6 +78,7 @@ import { tetherHubPorts } from './hub/ports'
 import { LaneReporter, LaneReportStore, laneView } from './lane-reports'
 import {
   bindModelWatch,
+  bindSessionContinuity,
   foregroundPaneScope,
   learnProjects,
   sessionSnapshot,
@@ -272,7 +273,12 @@ function startContinuity(context: DaemonContext, env: NodeJS.ProcessEnv): void {
     headless: env.TETHER_HEADLESS === '1',
     desktopReady: () => Boolean(graphical().DISPLAY || graphical().WAYLAND_DISPLAY),
   })
+  bindSessionContinuity(continuity)
   const recovery = new Recovery(context, {
+    confirmedResume: (row, native) => {
+      continuity.confirmedResume(row, native)
+      notifySessionChanged(row.id, { force: true })
+    },
     awaitingRestore: (id) => continuity.isAwaitingRestore(id),
     // A fresh pass, so a session started a moment ago is seen too.
     engine: {
@@ -1101,6 +1107,7 @@ export async function startDaemon(
       bindWakeStore(null)
       bindAgentStates(null)
       bindModelWatch(null)
+      bindSessionContinuity(null)
       context.continuity?.stop()
       context.recovery?.stop()
       onAbandonedScope(null)

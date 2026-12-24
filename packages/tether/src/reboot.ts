@@ -125,6 +125,8 @@ export class Continuity {
   private readonly headless: boolean
   private readonly hostStopping: () => Promise<boolean>
   private readonly normalStops = new Set<string>()
+  private readonly maintenance = new Set<string>()
+  private readonly verified = new Map<string, { generation: string; original: string }>()
   /** Sessions still waiting to be restored; the observer keeps them listed. */
   private readonly awaitingRestore = new Set<string>()
   /** Terminal launch failures retain their saved conversation until repaired or ended. */
@@ -220,6 +222,40 @@ export class Continuity {
     return seen && isResumeSessionId(getTui(tool), seen) ? seen : null
   }
 
+  // Only a confirmed native recovery can bridge two pane generations. This
+  // never changes generationOf(), run-specific mutations or an ordinary Reopen.
+  sessionContinuity(row: WidgetRow) {
+    if (
+      this.maintenance.has(row.id) ||
+      this.awaitingRestore.has(row.id) ||
+      this.recovery?.retains(row.id)
+    )
+      return { continuityPending: true }
+    const link = this.verified.get(row.id)
+    return link?.generation === generationOf(row) ? { continuityGeneration: link.original } : {}
+  }
+
+  private remember(snapshot: ContinuitySnapshot | null) {
+    this.verified.clear()
+    for (const s of snapshot?.sessions ?? []) {
+      if (s.generation && s.continuityGeneration)
+        this.verified.set(s.id, { generation: s.generation, original: s.continuityGeneration })
+    }
+  }
+
+  confirmedResume(row: WidgetRow, native: string) {
+    const snapshot = readJsonFile<ContinuitySnapshot>(this.snapshotPath)
+    const saved = snapshot?.sessions.find((s) => s.id === row.id && s.tool === row.tool)
+    if (!snapshot || !saved?.generation || saved.resumeId !== native) return
+    const live = getWidget(row.id)
+    if (!live || generationOf(live) !== generationOf(row)) return
+    saved.continuityGeneration ??= saved.generation
+    saved.generation = generationOf(row)
+    saved.observedAt = this.now()
+    writeJsonFile(this.snapshotPath, snapshot)
+    this.remember(snapshot)
+  }
+
   isAwaitingRestore(id: string): boolean {
     return this.awaitingRestore.has(id)
   }
@@ -286,14 +322,17 @@ export class Continuity {
         // have consumed its marker while this pass was probing shutdown.
         const snapshot = mergeSnapshot(
           readJsonFile<ContinuitySnapshot>(this.snapshotPath),
-          observed.map(({ row, resumeId }) => ({
-            id: row.id,
-            tool: row.tool,
-            resumeId,
-            generation: generationOf(row),
-          })),
+          observed
+            .filter(({ row }) => !this.maintenance.has(row.id) && !this.recovery?.retains(row.id))
+            .map(({ row, resumeId }) => ({
+              id: row.id,
+              tool: row.tool,
+              resumeId,
+              generation: generationOf(row),
+            })),
           (id) =>
             skippedRestore.has(id) ||
+            this.maintenance.has(id) ||
             this.awaitingRestore.has(id) ||
             this.failedRestore.has(id) ||
             Boolean(this.recovery?.retains(id)),
@@ -301,6 +340,7 @@ export class Continuity {
           this.now(),
         )
         writeJsonFile(this.snapshotPath, snapshot)
+        this.remember(snapshot)
       }
     }
     return observed
@@ -372,6 +412,7 @@ export class Continuity {
         "the record of running sessions can't be read (kept as continuity.json.unreadable); sessions were not brought back, reopen them from Aico",
       )
     }
+    this.remember(snapshot)
     this.wentDown = snapshot ? this.howItWentDown(snapshot) : null
     this.normalStops.clear()
     for (const session of snapshot?.sessions ?? []) {
@@ -554,25 +595,31 @@ export class Continuity {
       this.recovery?.resumeOwner(native)
     )
       throw new HttpError(409, 'conversation_changed')
-    const result = await withRootPrompt(
-      id,
-      'Aico resumed this same session after maintenance. Wait for the next message.',
-      () =>
-        respawnAndRelaunch(id, getTui(row.tool), {
-          initialLaunch: true,
-          maintenance: true,
-          expectedGeneration: generation,
-          generationOf,
-        }),
-      native,
-    )
-    if (result.status !== 'replaced')
-      throw new HttpError(409, 'maintenance_resume_unavailable', { status: result.status })
-    holdResume(id, native)
-    const confirmed = await this.confirmAgent(id, native)
-    if (confirmed.status !== 'restored' || !confirmed.resumed)
-      throw new HttpError(409, 'maintenance_resume_unconfirmed')
-    return { id, resumed: true }
+    if (this.maintenance.has(id)) throw new HttpError(409, 'maintenance_in_progress')
+    this.maintenance.add(id)
+    try {
+      const result = await withRootPrompt(
+        id,
+        'Aico resumed this same session after maintenance. Wait for the next message.',
+        () =>
+          respawnAndRelaunch(id, getTui(row.tool), {
+            initialLaunch: true,
+            maintenance: true,
+            expectedGeneration: generation,
+            generationOf,
+          }),
+        native,
+      )
+      if (result.status !== 'replaced')
+        throw new HttpError(409, 'maintenance_resume_unavailable', { status: result.status })
+      holdResume(id, native)
+      const confirmed = await this.confirmAgent(id, native)
+      if (confirmed.status !== 'restored' || !confirmed.resumed)
+        throw new HttpError(409, 'maintenance_resume_unconfirmed')
+      return { id, resumed: true }
+    } finally {
+      this.maintenance.delete(id)
+    }
   }
 
   private async restoreOne(
@@ -667,8 +714,10 @@ export class Continuity {
           : probe?.kind === 'unconfigured' && pane
             ? observeAgent(nodeProcFs, this.home, pane.pid)
             : null
-      if (agent && (resume === null || agent.resumeId === resume))
+      if (agent && (resume === null || agent.resumeId === resume)) {
+        if (resume) this.confirmedResume(row, resume)
         return this.restored(id, resume !== null)
+      }
       other = agent !== null
       if (this.now() >= deadline)
         return {

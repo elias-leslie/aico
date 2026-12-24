@@ -1070,6 +1070,11 @@ export class WebStore {
     return readMeta(this.db, key)
   }
 
+  /** Local session state is never replicated among hubs. */
+  setSessionState(kind: 'work' | 'join' | 'coordination', serialized: string) {
+    this.setMeta('session_' + kind, serialized)
+  }
+
   setupThreads(participant?: string, project?: string, id?: string): string[] {
     const conditions: string[] = []
     const values: string[] = []

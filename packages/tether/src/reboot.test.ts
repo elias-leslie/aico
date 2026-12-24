@@ -714,6 +714,25 @@ describe('controlled maintenance', () => {
     expect(h.respawn).not.toHaveBeenCalled()
   })
 
+  it('publishes lineage only for the same verified native conversation and retains it across restart', async () => {
+    const { current, generation } = await exited()
+    const row = getWidget(ID)!
+    const saved = readJsonFile<ContinuitySnapshot>(join(dir, 'continuity.json'))!
+    saved.sessions[0].generation = 'original'
+    writeJsonFile(join(dir, 'continuity.json'), saved)
+    current.confirmedResume(row, 'different')
+    expect(current.sessionContinuity(row)).toEqual({})
+    current.confirmedResume(row, RESUME)
+    expect(current.sessionContinuity(row)).toEqual({ continuityGeneration: 'original' })
+    expect(current.sessionContinuity({ ...row, scopeInvocationId: 'changed' })).toEqual({})
+    const restarted = continuity()
+    await restarted.restoreAfterStart()
+    expect(restarted.sessionContinuity(row)).toEqual({ continuityGeneration: 'original' })
+    expect(
+      readJsonFile<ContinuitySnapshot>(join(dir, 'continuity.json'))!.sessions[0].generation,
+    ).toBe(generation)
+  })
+
   it('refuses to replace a busy fallback shell or follow an unverified launch', async () => {
     const { current, generation } = await exited()
     h.respawn.mockResolvedValueOnce({ status: 'blocked' })

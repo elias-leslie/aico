@@ -21,7 +21,7 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
 })
 
-async function fixture(guest?: GuestTeamClient) {
+async function fixture(guest?: GuestTeamClient, local = new Map<string, string>()) {
   const sessions: Record<typeof owner | typeof agent | typeof otherAgent, SessionDescriptor> = {
     [owner]: {
       ...descriptor({
@@ -92,6 +92,10 @@ async function fixture(guest?: GuestTeamClient) {
       guest,
       users: () => users,
       store: {
+        meta: (key) => local.get(key) ?? null,
+        setSessionState: (key, value) => {
+          local.set('session_' + key, value)
+        },
         sessionOwner: (key) => {
           if (key === agent && access.stored) return { email: 'guest@example.test', name: 'Guest' }
           return key === otherAgent ? otherOwner : null
@@ -143,6 +147,33 @@ async function fixture(guest?: GuestTeamClient) {
 }
 
 describe('live agent message links', () => {
+  it('carries only signed links through hub and verified pane recovery without reauthorizing a replacement', async () => {
+    const local = new Map<string, string>()
+    const first = await fixture(undefined, local)
+    await first.call(ask)
+    expect(local.size).toBe(0)
+    first.access.state = 'confirmed'
+    await first.links.tick()
+    expect((await first.call({ action: 'send', id, text: message })).ok).toBe(true)
+    await first.links.shutdown()
+    expect(local.get('session_coordination')).not.toContain(message)
+    const restored = await fixture(undefined, local)
+    const peer = restored.sessions[agent]
+    peer.generation = 'new'
+    peer.continuityPending = true
+    await restored.links.tick()
+    expect((await restored.call({ action: 'send', id, text: message })).status).toBe(403)
+    peer.continuityPending = false
+    peer.continuityGeneration = 'g1'
+    expect((await restored.call({ action: 'send', id, text: message })).ok).toBe(true)
+    expect(restored.grant).not.toHaveBeenCalled()
+    delete peer.continuityGeneration
+    expect((await restored.call({ action: 'send', id, text: message })).status).toBe(403)
+    expect(local.get('session_coordination')).toBe('[]')
+    const later = await fixture(undefined, local)
+    expect(later.links.active()).toEqual([])
+  })
+
   it('requires local process proof before routing a guest request through the hub', async () => {
     const hub = await fixture()
     const guest = await fixture({ hosted: true, send: (input) => hub.links.remote(host, input) })
@@ -168,7 +199,7 @@ describe('live agent message links', () => {
     await expect(incoming({ ...proposal, targetHost: host })).rejects.toMatchObject({ status: 422 })
     const email = otherOwner.email
     otherOwner.email = 'another@example.test'
-    await expect(incoming(proposal)).rejects.toMatchObject({ status: 403 })
+    await expect(incoming(proposal)).rejects.toMatchObject({ status: 422 })
     expect(grant).not.toHaveBeenCalled()
     otherOwner.email = email
     expect(await incoming(proposal)).toMatchObject({ state: 'pending' })

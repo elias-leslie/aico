@@ -221,8 +221,9 @@ export function SessionJoinPanel({
             </label>
             <p style={{ color: 'var(--mist)' }}>
               They can type in this session only. They can run commands and use
-              this account’s files and signed-in tools. Access ends if the
-              session ends, Aico restarts or you change their permissions.
+              this account’s files and signed-in tools. Access survives Aico
+              updates until it expires, the session ends or you change their
+              permissions.
             </p>
             <button
               type="button"

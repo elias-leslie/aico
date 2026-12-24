@@ -123,8 +123,8 @@ function SessionPicker({ email, disabled }: SessionControlProps) {
         <p className={styles.blockHint}>
           They sign in to Aico as {email}, open the session and choose Join.
           They can run commands and use the session account’s files and
-          signed-in tools. This changes only one session. Access ends when the
-          session ends, the Aico server restarts or you change their
+          signed-in tools. Access survives Aico updates for this session only.
+          It ends when it expires, the session ends or you change their
           permissions. Running commands may continue after you stop sharing.
         </p>
       )}

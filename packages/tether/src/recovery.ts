@@ -274,6 +274,7 @@ export interface RecoveryOptions {
   log?: (message: string) => void
   /** Sessions reboot continuity is restoring; recovery leaves them alone. */
   awaitingRestore?: (id: string) => boolean
+  confirmedResume?: (row: WidgetRow, resumeId: string) => void
   run?: (command: string, args: string[], timeoutMs: number) => Promise<string | null>
   engine?: Partial<RecoveryEngine>
   deploysDir?: string
@@ -448,6 +449,7 @@ export class Recovery {
   private readonly now: () => number
   private readonly sleep: (ms: number) => Promise<void>
   private readonly log: (message: string) => void
+  private readonly confirmedResume: RecoveryOptions['confirmedResume']
   private readonly awaitingRestore: (id: string) => boolean
   private readonly run: (
     command: string,
@@ -484,6 +486,7 @@ export class Recovery {
     this.now = options.now ?? Date.now
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.log = options.log ?? ((message) => console.log(`[tether:recovery] ${message}`))
+    this.confirmedResume = options.confirmedResume
     this.awaitingRestore = options.awaitingRestore ?? (() => false)
     this.run = options.run ?? runProcess
     this.engine = {
@@ -1553,6 +1556,7 @@ export class Recovery {
       })
     this.transcripts.delete(`${record.id}:${record.diedAt}`)
     this.update(record, { state: 'recovered', recoveredAt, reason: null })
+    if (record.resumeId && record.launchedAt) this.confirmedResume?.(row, record.resumeId)
     this.log(`${row.id}: resumed in place (attempt ${record.attempt})`)
   }
 

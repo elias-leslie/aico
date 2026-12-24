@@ -17,11 +17,21 @@ import {
   type UserDirectory,
 } from './users'
 
-type Target = Pick<WebSession, 'id' | 'generation' | 'project_id' | 'host' | 'owner_email'> &
+type Target = Pick<
+  WebSession,
+  | 'id'
+  | 'generation'
+  | 'continuityGeneration'
+  | 'continuityPending'
+  | 'project_id'
+  | 'host'
+  | 'owner_email'
+> &
   Partial<Pick<WebSession, 'is_root' | 'is_external' | 'is_alive' | 'peer' | 'status'>>
 type Share = {
   id: string
   generation: string
+  continuityGeneration?: string
   project: string | null
   host: string
   owner: string | null
@@ -51,6 +61,11 @@ export class SessionControl {
   private timer?: ReturnType<typeof setTimeout>
 
   private readonly revisions = new Map<string, number>()
+  private grantStore?: WebStore
+
+  private persist() {
+    this.grantStore?.setSessionState('join', JSON.stringify([...this.grants.values()]))
+  }
 
   private machines?: MachineSharing
   private terminalStore?: WebStore
@@ -143,6 +158,7 @@ export class SessionControl {
         continue
       }
       this.grants.delete(key)
+      this.persist()
       this.changed(grant.email, grant.id)
     }
     if (Number.isFinite(next))
@@ -239,7 +255,10 @@ export class SessionControl {
       !!session.is_alive &&
       session.status === 'running' &&
       !session.peer &&
-      session.generation === grant.generation &&
+      !session.continuityPending &&
+      !!session.generation &&
+      (session.continuityGeneration ?? session.generation) ===
+        (grant.continuityGeneration ?? grant.generation) &&
       session.project_id === grant.project &&
       host === grant.host &&
       (owner ?? null) === grant.owner &&
@@ -260,6 +279,7 @@ export class SessionControl {
     for (const [key, grant] of this.grants) {
       if (grant.id !== id || (email && grant.email !== email)) continue
       this.grants.delete(key)
+      this.persist()
       this.changed(grant.email, id)
     }
   }
@@ -267,17 +287,23 @@ export class SessionControl {
   // A replacement can reuse the same id without an intervening end event.
   observe(session: Partial<ControlDescriptor>) {
     const { id, generation } = session
-    if (!id || !generation || session.peer) return
+    if (!id || !generation || session.peer || session.continuityPending) return
     for (const grant of this.grants.values()) {
       if (
         grant.id === id &&
-        (grant.generation !== generation ||
+        ((grant.continuityGeneration ?? grant.generation) !==
+          (session.continuityGeneration ?? generation) ||
           (session.projectId !== undefined && grant.project !== session.projectId) ||
           (session.host !== undefined &&
             grant.host !== (session.host || this.boundary.localHostName)) ||
           (session.status !== undefined && session.status !== 'running'))
       )
         return this.end(id)
+      if (grant.id === id && grant.generation !== generation) {
+        grant.continuityGeneration ??= grant.generation
+        grant.generation = generation
+        this.persist()
+      }
     }
   }
 
@@ -301,6 +327,21 @@ export class SessionControl {
         throw new HttpError(404, 'Choose a current collaborator')
       return result.user
     }
+    // A persistent offer never restores a connected socket, an in-flight
+    // upload or a general user permission. Each attach rechecks current policy.
+    this.grantStore = store
+    const saved: Grant[] = JSON.parse(store.meta('session_join') ?? '[]')
+    for (const grant of saved) {
+      const resolved = users.resolve({ email: grant.email, viaCloudflare: true })
+      if (
+        resolved.ok &&
+        this.canOffer(resolved.user, grant) &&
+        (grant.expiresAt === null || grant.expiresAt > this.now())
+      )
+        this.grants.set(grantKey(grant.id, grant.email), grant)
+    }
+    if (saved.length !== this.grants.size) this.persist()
+    this.expire()
     const live = async () => {
       const [sessions, chats] = await Promise.all([
         tetherCall(() => tether.listSessions()),
@@ -323,6 +364,7 @@ export class SessionControl {
         this.observe(session)
         if (
           !generation ||
+          session.continuityPending ||
           !host ||
           !session.available ||
           session.status !== 'running' ||
@@ -336,6 +378,7 @@ export class SessionControl {
         rows.set(id, {
           id,
           generation,
+          continuityGeneration: session.continuityGeneration,
           project: session.projectId ?? null,
           host,
           owner,
@@ -427,6 +470,7 @@ export class SessionControl {
           )
             throw new HttpError(422, 'Choose whole minutes or until this session ends.')
           this.grants.set(grantKey(id, email), { ...row, email, expiresAt })
+          this.persist()
           this.changed(email, id)
           this.expire()
         } else {

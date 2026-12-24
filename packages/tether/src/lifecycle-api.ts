@@ -258,6 +258,11 @@ function needsFromQuery(query: URLSearchParams): Needs | null {
 /** The daemon's model watch (src/model-switch.ts); unbound in tests and
  * scratch instances. */
 let modelWatch: ModelWatch | null = null
+let sessionContinuity: Continuity | null = null
+
+export function bindSessionContinuity(value: Continuity | null) {
+  sessionContinuity = value
+}
 
 export function bindModelWatch(watch: ModelWatch | null): void {
   modelWatch = watch
@@ -306,6 +311,7 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
     ...(scope && { visibility: scope.visibility }),
     id: row.id,
     ownershipId: row.sessionId,
+    ...sessionContinuity?.sessionContinuity(row),
     generation: generationOf(row),
     status,
     available: status === 'running',
