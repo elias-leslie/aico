@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -492,7 +492,10 @@ it('requires a separate signed consent for each trusted development binding in t
     ],
   }
   const write = (version: string, data: unknown) =>
-    writeFileSync(join(dir, 'cloudflare-inventory-' + version + '.json'), JSON.stringify(data))
+    writeFileSync(
+      join(dir, 'cloudflare-inventory-20261224T1111' + version + '.000000Z.json'),
+      JSON.stringify(data),
+    )
   write('01', catalog)
   async function ask(selector: string) {
     user = { ...identity, mode: 'local' }
@@ -526,7 +529,19 @@ it('requires a separate signed consent for each trusted development binding in t
   expect(provider).not.toHaveBeenCalled()
   expect(() => store.selectD1(project, reader.job, db, agent)).toThrow()
   hostCall.mockClear()
-  write('02', catalog)
+  const stage = join(dir, 'pending-development.json')
+  writeFileSync(stage, JSON.stringify({ ...catalog, workers: { [worker]: { versions: [] } } }), {
+    mode: 0o600,
+  })
+  write('02', { workers: {}, databases: [] })
+  chmodSync(stage, 0o644)
+  expect((await ask(accounts)).status).toBe(409)
+  chmodSync(stage, 0o600)
+  write('02', { workers: { [worker]: {} }, databases: [] })
+  expect((await ask(accounts)).status).toBe(409)
+  write('02', { workers: {}, databases: [{ name: 'another', uuid: db }] })
+  expect((await ask(accounts)).status).toBe(409)
+  write('02', { workers: {}, databases: [] })
   for (const [selector, uuid] of [
     [accounts, db],
     [national, index],
@@ -554,7 +569,14 @@ it('requires a separate signed consent for each trusted development binding in t
       expect(() => store.selectD1(project, reader.job, index, agent)).toThrow()
   }
   expect(hostCall.mock.calls.filter(([call]) => call.op === 'backup-approval')).toHaveLength(2)
-  write('03', {})
+  write('03', { ...catalog, workers: { [worker]: { versions: [] } } })
+  rmSync(stage)
+  expect(await list()).toMatchObject({
+    jobs: expect.arrayContaining([
+      expect.objectContaining({ job: accounts, enabled: true, changed: false }),
+    ]),
+  })
+  write('04', {})
   expect((await ask(accounts)).status).toBe(409)
   expect((await post({ ...d1, reader: accounts, database: db, enabled: false })).status).toBe(200)
   expect(() => store.selectD1(project, reader.job, db, agent)).toThrow()

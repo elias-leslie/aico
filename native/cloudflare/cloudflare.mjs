@@ -176,16 +176,30 @@ export function d1Binding(account, database) {
 
 // Only named pairs in the coordinator's approved inventory are eligible
 // for an individual backup request. No checkout or caller selects a UUID.
-export function developmentBindings(project, catalog) {
+export function developmentBindings(project, catalog, staged) {
   const policy = profiles.named.find((p) => p.name === project)?.development
   const bindings = new Map()
-  if (!policy || !Array.isArray(catalog?.workers) || !Array.isArray(catalog?.databases)) return bindings
+  const workers = catalog?.workers
+  if (!policy || !workers || typeof workers !== 'object' || !Array.isArray(catalog.databases) ||
+      !catalog.databases.every((item) => typeof item?.name === 'string' && databaseId(item.uuid))) return bindings
+  const registered = new Set(Array.isArray(workers) ? workers : Object.keys(workers))
   const names = new Map(catalog.databases.map(({ name, uuid }) => [name, uuid]))
   if (names.size !== catalog.databases.length || new Set(names.values()).size !== names.size) return bindings
+  // A first, isolated capture may precede enrollment. Never let the stage
+  // overwrite a current Worker, pair, or database, even when incomplete.
+  const pending = staged ? developmentBindings(project, staged) : new Map()
+  const ids = new Set(names.values())
   for (const target of policy.targets) {
     const worker = policy.prefix + target
     const entry = catalog.development?.[target]
-    if (!entry || !catalog.workers.includes(worker)) continue
+    if (!registered.has(worker)) {
+      const keys = Object.values(policy.bindings).map((suffix) => worker + '-' + suffix)
+      if (!Object.hasOwn(catalog.development ?? {}, target) &&
+          keys.every((key) => pending.has(key) && !names.has(key) && !ids.has(pending.get(key))))
+        for (const key of keys) bindings.set(key, pending.get(key))
+      continue
+    }
+    if (!entry) continue
     const pair = Object.entries(policy.bindings).map(([key, suffix]) => [worker + '-' + suffix, entry[key]])
     if (pair.every(([name, uuid]) => databaseId(uuid) && uuid === uuid.toLowerCase() && names.get(name) === uuid))
       for (const [name, uuid] of pair) bindings.set(name, uuid)

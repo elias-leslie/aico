@@ -42,7 +42,7 @@ type Pending = { state: string; [key: string]: unknown }
 interface Flow {
   readerProfiles(): ProjectReader[]
   d1Binding(account: unknown, database: unknown): boolean
-  developmentBindings(project: string, catalog: unknown): Map<string, string>
+  developmentBindings(project: string, catalog: unknown, staged?: unknown): Map<string, string>
   beginD1Consent(params: {
     profile: string
     account: string
@@ -106,12 +106,22 @@ function inventory(env: NodeJS.ProcessEnv) {
   )
   if (realpathSync(folder) !== folder) return
   const name = readdirSync(folder)
-    .filter((n) => /^cloudflare-inventory-[a-zA-Z0-9_.-]+\.json$/.test(n))
+    .filter((n) => /^cloudflare-inventory-\d{8}T\d{6}\.\d{6}Z\.json$/.test(n))
     .sort()
     .at(-1)
   if (!name) return
   const file = join(folder, name)
-  if (lstatSync(file).isFile()) return JSON.parse(readFileSync(file, 'utf8'))
+  if (!lstatSync(file).isFile()) return
+  const current = JSON.parse(readFileSync(file, 'utf8'))
+  const pending = join(folder, 'pending-development.json')
+  try {
+    const stat = lstatSync(pending)
+    if (stat.isFile() && stat.uid === process.getuid?.() && !(stat.mode & 0o077))
+      return { current, staged: JSON.parse(readFileSync(pending, 'utf8')) }
+  } catch {
+    // No staged enrollment. The current inventory still stands.
+  }
+  return { current }
 }
 
 function matches(t: Target, b: Record<string, unknown>) {
@@ -182,7 +192,8 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     let bindings: Map<string, string> | undefined
     if (anchor) {
       try {
-        bindings = flow.developmentBindings(project, inventory(env))
+        const data = inventory(env)
+        if (data) bindings = flow.developmentBindings(project, data.current, data.staged)
       } catch {
         // Existing grants must still be stoppable if inventory is unavailable.
       }
