@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { generateKeyPairSync, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -21,6 +21,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebSocket, WebSocketServer } from 'ws'
 import type { LinkedPeersResponse } from './collab-release'
 import { WebStore } from './db'
+import { candidate as readLaunch } from './first-launch-record'
 import { Router } from './http'
 import { MachineReports } from './machine-reports'
 import { signedRecord } from './project-record-format'
@@ -108,6 +109,7 @@ function fixture(alphaMachine = 'alpha') {
       authorizeReviewBackup?: Parameters<typeof registerProjectTeam>[1]['authorizeReviewBackup']
       dedicatedReviewActor?: Parameters<typeof registerProjectTeam>[1]['dedicatedReviewActor']
       ownerReviewWork?: typeof ownerReviewWork
+      ownerLaunch?: boolean
       secondProject?: boolean
       agentCaller?: typeof teamAgentCaller
       project?: {
@@ -183,6 +185,7 @@ function fixture(alphaMachine = 'alpha') {
         { mode: 0o600 },
       )
     const team = registerProjectTeam(router, {
+      ownerLaunch: options.ownerLaunch,
       identity: keys[identity].privateKey,
       relay: {
         file,
@@ -238,6 +241,12 @@ function fixture(alphaMachine = 'alpha') {
     })
     let caller: RequestUser | undefined = localOwner
     const server = createServer((req, res) => {
+      if (options.ownerLaunch)
+        Object.assign(req.headers, {
+          host: 'example.test',
+          'cf-access-jwt-assertion': 'test',
+          'sec-fetch-site': 'same-origin',
+        })
       void router.handle(req, res, new URL(req.url ?? '/', 'http://localhost'), caller)
     })
     await once(server.listen(0, '127.0.0.1'), 'listening')
@@ -253,7 +262,7 @@ function fixture(alphaMachine = 'alpha') {
       input?: unknown,
       user: RequestUser | undefined = localOwner,
       status = 200,
-      endpoint = '/projects/app/team',
+      endpoint = '/projects/' + project.id + '/team',
       method?: string,
     ) {
       caller = user
@@ -3934,4 +3943,87 @@ it('queues an explicit offline claim in signed work and reuses it on reconnect',
     confirmed: true,
   })
   expect(alpha.store.projectRecords('app:1234')).toHaveLength(1)
+})
+
+it('includes the signed decision in all three personal inboxes without any reply request', async () => {
+  const project = { id: 'seeyousunday', name: 'SeeYouSunday' }
+  const actors = ['elias', 'nate', 'hunt']
+  const people = actors.map((name, i) => ({
+    ...account(name, i === 0 ? 'owner' : 'collaborator', [project.id]),
+    email: 'fixture.' + name + '@gmail.com',
+  }))
+  const { hub, devices } = fixture()
+  const alpha = await hub('alpha', {
+    project,
+    ownerLaunch: true,
+    users: new UserDirectory({ users: people }),
+  })
+  alpha.configure({
+    owner: actors[0],
+    devices: { alpha: { ...devices.alpha, authors: actors } },
+    members: Object.fromEntries(
+      people.slice(1).map((person) => [person.email, { author: person.name, role: 'editor' }]),
+    ),
+  })
+  const path = '/projects/seeyousunday/team/threads'
+  const {
+    threads: [{ root, requested }],
+  } = await alpha.request(
+    { id: randomUUID(), action: 'start', text: 'Final preview and launch decision' },
+    people[0],
+    200,
+    path,
+  )
+  expect(requested).toEqual([])
+  const folder = join(alpha.dataDir, 'first-launch', project.id)
+  mkdirSync(folder, { recursive: true, mode: 0o700 })
+  const save = (name: string, value: unknown) =>
+    writeFileSync(join(folder, name + '.json'), JSON.stringify(value), { mode: 0o600 })
+  save('candidate', {
+    threadId: root.id,
+    threadVersion: createHash('sha256')
+      .update(
+        JSON.stringify([
+          'aico:first-launch:root:v1',
+          root.id,
+          root.author,
+          root.agent ?? null,
+          root.agentRole ?? null,
+          root.at,
+          root.text,
+        ]),
+      )
+      .digest('hex'),
+    startsAt: new Date(Date.now() - 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    siteVersion: randomUUID(),
+    directoryVersion: randomUUID(),
+    revision: 'a'.repeat(40),
+    zoneId: 'b'.repeat(32),
+    emailStatus: 'Test',
+    accessStatus: 'Test',
+    limitations: 'Test',
+    approvers: Object.fromEntries(people.map((p) => [p.name, p.email])),
+  })
+  save('relay', { candidateId: readLaunch(folder).id, deliveryRevision: 'd'.repeat(40) })
+  const requests = async (user: RequestUser) =>
+    (await alpha.request(undefined, user, 200, '/team/requests')).requests
+  for (const user of people)
+    expect(await requests(user)).toMatchObject([
+      { threadId: root.id, decision: { kind: 'first-launch' } },
+    ])
+  expect(await requests({ ...people[0], mode: 'local' })).toEqual([])
+  await alpha.request(
+    { id: randomUUID(), action: 'start', text: 'Review the map', requested: ['nate'] },
+    people[0],
+    200,
+    path,
+  )
+  expect(await requests(people[1])).toHaveLength(2)
+  save('decision', {})
+  for (const user of people) {
+    const rows = await requests(user)
+    expect(rows).toHaveLength(user.name === 'nate' ? 1 : 0)
+    if (rows.length) expect(rows[0]).toMatchObject({ title: 'Review the map' })
+  }
 })

@@ -2453,9 +2453,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           return []
         }
         if (!team.config || !team.canSend || !store.teamThreadRevision(team.scope)) return []
-        const state = threadState(discussion(team, user, false))
+        const pending = pendingLaunch(ctx, team, project.name)
+        const state = threadState(discussion(team, user, false), pending?.threadId)
         const items = state.personal(project.name)
-        const launch = pendingLaunch(ctx, team, project.name, state.byId)
+        const launch = pending?.request(state.byId)
         if (!launch) return items
         // One destination per thread. A separate request for an ordinary reply
         // is still there when the team has reached its shared decision.

@@ -289,31 +289,32 @@ export function registerFirstLaunch(
     ctx: RequestContext,
     team: { id: string; me: string; canSend: boolean; emails: ReadonlyMap<string, string> },
     name: string,
-    threads: ReadonlyMap<string, TeamThread>,
-  ): TeamRequest | undefined {
+  ) {
     if (team.id !== project || !team.canSend) return
     const email = browserEmail(ctx)
     if (!email || team.emails.get(email) !== team.me || existsSync(file)) return
     try {
       const spec = candidate(folder)
-      const thread = threads.get(spec.threadId)
-      if (
-        !matchesLaunchThread(thread, spec.threadId, spec.threadVersion) ||
-        !eligible(spec, team.me, email, new Date().toISOString())
-      )
+      if (!eligible(spec, team.me, email, new Date().toISOString()) || !boundRelay(folder, spec.id))
         return
-      if (!boundRelay(folder, spec.id)) return
       return {
-        project,
-        projectName: name,
-        threadId: thread.id,
-        title: 'Review public launch',
-        from: thread.root.name,
-        at: thread.root.at,
-        decision: {
-          kind: 'first-launch',
-          version: digest(spec.details),
-          expiresAt: spec.expiresAt,
+        threadId: spec.threadId,
+        request(threads: ReadonlyMap<string, TeamThread>): TeamRequest | undefined {
+          const thread = threads.get(spec.threadId)
+          if (!matchesLaunchThread(thread, spec.threadId, spec.threadVersion)) return
+          return {
+            project,
+            projectName: name,
+            threadId: thread.id,
+            title: 'Review public launch',
+            from: thread.root.name,
+            at: thread.root.at,
+            decision: {
+              kind: 'first-launch',
+              version: digest(spec.details),
+              expiresAt: spec.expiresAt,
+            },
+          }
         },
       }
     } catch {

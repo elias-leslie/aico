@@ -302,13 +302,14 @@ function addRefs(ctx: Context, entry: Entry, refs: ThreadReference[]) {
   }
 }
 
-export function threadState(ctx: Context) {
+export function threadState(ctx: Context, decisionThread?: string) {
   const { team, plans } = ctx
   const all = events(ctx.store, team.scope)
-  // A personal inbox only needs discussions which ever addressed this viewer.
+  // Include an authorized shared decision even when nobody asked for a reply.
   const mine = ctx.personal
     ? new Set(all.filter((e) => e.requested?.includes(team.me)).map((e) => e.threadId))
     : undefined
+  if (decisionThread) mine?.add(decisionThread)
   const rows = mine ? all.filter((e) => e.threadId && mine.has(e.threadId)) : all
   const byId = new Map<string, TeamThread>()
   const linked = new Map<string, ThreadPlan>()

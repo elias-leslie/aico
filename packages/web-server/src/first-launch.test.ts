@@ -104,8 +104,7 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
         ctx,
         { ...room, me: team.me, canSend: team.canSend },
         'SeeYouSunday',
-        new Map([[team.thread.id, team.thread]]),
-      )
+      )?.request(new Map([[team.thread.id, team.thread]]))
       return { requests: launch ? [launch] : [] }
     },
     { collaborator: true },
