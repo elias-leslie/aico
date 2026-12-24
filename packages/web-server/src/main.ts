@@ -416,6 +416,9 @@ function serve(): void {
   }
   const coordination = registerAgentCoordination(api, {
     ...agentOptions,
+    // Keep separate from both the SQLite snapshot and the Aico backup tree.
+    storageDir: config.dataDir + '-coordination',
+    maxResponseBytes: config.uploads.maxBytes,
     mailboxDir: join(
       process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`,
       'aico',

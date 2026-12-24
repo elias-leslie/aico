@@ -1,10 +1,20 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { agentName } from '@aico/shared/agent-name'
 import { type SessionDescriptor, type TetherClient, TetherError } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerAgentCoordination } from './agent-coordination'
+import { noticeStates, readPage } from './agent-mailbox'
+import type { Wrap } from './agent-mailbox-store'
 import { registerGrantRoutes } from './grants'
 import type { GuestTeamClient } from './guest-team'
 import { descriptor, serveRoutes } from './testing'
@@ -24,7 +34,21 @@ const directories: string[] = []
 function state() {
   const dir = mkdtempSync(join(tmpdir(), 'aico-link-'))
   directories.push(dir)
-  return Object.assign(new Map<string, string>(), { dir })
+  let saved: Buffer | undefined
+  const wrap: Wrap = (op, input) => {
+    if (op === 'encrypt') {
+      saved = Buffer.from(input)
+      return Buffer.from('credential stub')
+    }
+    if (!saved || input.toString() !== 'credential stub') throw new Error('Invalid credential')
+    return Buffer.from(saved)
+  }
+  return Object.assign(new Map<string, string>(), {
+    dir,
+    runtime: join(dir, 'runtime'),
+    wrap,
+    maxBytes: Infinity,
+  })
 }
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
@@ -95,7 +119,13 @@ async function fixture(guest?: GuestTeamClient, local = state()) {
     return { body }
   })
   const otherOwner = { email: 'guest@example.test', name: 'Guest', machineScoped: false }
-  const access = { missingPeer: 0, state: 'pending', prove: true, stored: true }
+  const access = {
+    missingPeer: 0,
+    conflict: 'host_unavailable',
+    state: 'pending',
+    prove: true,
+    stored: true,
+  }
   const grant = vi.fn(async (body: Record<string, unknown>) => {
     if (body.op === 'list') return { requests: [], uses: [] }
     return body.op === 'coordination-approval'
@@ -113,7 +143,10 @@ async function fixture(guest?: GuestTeamClient, local = state()) {
   const server = await serveRoutes((router) => {
     links = registerAgentCoordination(router, {
       host: guest ? host : 'main',
-      mailboxDir: local.dir,
+      mailboxDir: local.runtime,
+      storageDir: local.dir,
+      wrap: local.wrap,
+      maxResponseBytes: local.maxBytes,
       receipts: () => ({ request: receipts as unknown as TetherClient['request'] }),
       guest,
       users: () => users,
@@ -133,7 +166,7 @@ async function fixture(guest?: GuestTeamClient, local = state()) {
           if (key === agent && access.missingPeer)
             throw new TetherError(
               access.missingPeer,
-              access.missingPeer === 409 ? 'host_unavailable' : 'missing',
+              access.missingPeer === 409 ? access.conflict : 'missing',
               {},
             )
           return sessions[key as keyof typeof sessions]
@@ -183,6 +216,269 @@ async function fixture(guest?: GuestTeamClient, local = state()) {
 }
 
 describe('live agent message links', () => {
+  it('restores all unread notes after a reboot with no runtime directory', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    for (let i = 0; i < 24; i++) await hub.incoming({ action: 'send', text: message + i })
+    await hub.links.shutdown()
+    rmSync(local.runtime, { recursive: true, force: true })
+    const restored = await fixture(undefined, local)
+    const received = (await (await restored.call({ action: 'read', id })).json()) as {
+      messages: { id: string; text: string; readAt: number }[]
+    }
+    expect(received.messages).toHaveLength(24)
+    expect(received.messages[0]).toMatchObject({ text: message + '0', readAt: expect.any(Number) })
+    const seen = await restored.incoming({ action: 'read' })
+    expect(seen).toMatchObject({ messages: received.messages.slice(-20), partial: true })
+  })
+
+  it('preserves the oldest unread note even when another 20 follow it', async () => {
+    const hub = await fixture()
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.incoming({ action: 'send', text: 'unread original' })
+    for (let i = 0; i < 20; i++) await hub.call({ action: 'send', id, text: 'update ' + i })
+    expect(await (await hub.call({ action: 'list' })).json()).toMatchObject({
+      links: [{ unread: 1 }],
+    })
+  })
+
+  it('does not seal an empty window over inaccessible legacy storage', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.links.shutdown()
+    rmSync(join(local.dir, id))
+    const [pair] = JSON.parse(local.get('session_coordination')!)
+    delete pair.sealed
+    local.set('session_coordination', JSON.stringify([pair]))
+    // ENOTDIR and EACCES are both hidden by existsSync.
+    writeFileSync(local.runtime, 'blocked')
+    const blocked = await fixture(undefined, local)
+    expect((await blocked.call({ action: 'read', id })).status).toBe(503)
+    expect(existsSync(join(local.dir, id))).toBe(false)
+    await blocked.links.shutdown()
+    rmSync(local.runtime)
+    mkdirSync(local.runtime, { mode: 0o700 })
+    writeFileSync(
+      join(local.runtime, id),
+      JSON.stringify({ messages: [{ id: 'original', from: agent, at: 2, text: message }] }),
+      { mode: 0o600 },
+    )
+    const recovered = await fixture(undefined, local)
+    expect(await (await recovered.call({ action: 'read', id })).json()).toMatchObject({
+      messages: [{ text: message }],
+    })
+  })
+
+  it('limits large hub responses to the capacity guaranteed on existing guests', () => {
+    const messages = Array.from({ length: 350 }, (_, i) => ({
+      id: String(i),
+      at: i,
+      text: 'a'.repeat(3600),
+      from: owner,
+    }))
+    const result = readPage({ messages }, owner, project, new Map(), 10 * 1024 * 1024)
+    expect(Buffer.byteLength(JSON.stringify(result.reply))).toBeLessThanOrEqual(1024 * 1024)
+    expect(result.messages.filter((m) => m.readAt)).toHaveLength(result.reply.messages.length)
+    expect(result.reply).toMatchObject({
+      remainingUnread: messages.length - result.reply.messages.length,
+    })
+  })
+
+  it('preserves an ambiguous Fleet miss until the owning guest confirms the session is gone', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.call({ action: 'send', id, text: message })
+    hub.access.missingPeer = 404
+    hub.receipts.mockRejectedValueOnce(new Error('Guest not yet connected'))
+    await hub.links.tick()
+    expect(hub.links.active()).toHaveLength(1)
+    hub.receipts.mockRejectedValueOnce(new TetherError(404, 'not_found', {}))
+    await hub.links.tick()
+    expect(hub.links.active()).toEqual([])
+    expect(existsSync(join(local.dir, id))).toBe(false)
+  })
+
+  it('migrates surviving private notes and receipts once, retaining identity and no plaintext copy', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.links.shutdown()
+    const file = join(local.dir, id)
+    const old = join(local.runtime, id)
+    rmSync(file)
+    const [pair] = JSON.parse(local.get('session_coordination')!)
+    delete pair.sealed
+    local.set('session_coordination', JSON.stringify([pair]))
+    const note = { from: agent, id: 'legacy', at: 10, text: message, readAt: 20 }
+    const unread = {
+      from: owner,
+      id: 'pending',
+      at: 21,
+      text: 'Sensitive delayed question',
+      source: 'coordination:abcd',
+      sourceKey: 'once',
+    }
+    mkdirSync(local.runtime, { mode: 0o700 })
+    writeFileSync(old, JSON.stringify({ messages: [note, unread] }), { mode: 0o600 })
+    const restored = await fixture(undefined, local)
+    expect(existsSync(old)).toBe(false)
+    expect(existsSync(join(local.dir, '.nobackup'))).toBe(true)
+    expect(statSync(join(local.dir, 'data.cred')).mode & 0o777).toBe(0o600)
+    expect(readFileSync(file).includes(message)).toBe(false)
+    expect(local.get('session_coordination')).not.toContain(message)
+    expect(
+      await (
+        await restored.call({ action: 'send', id, text: unread.text, sourceKey: 'once' })
+      ).json(),
+    ).toMatchObject({ duplicate: true, id: 'pending' })
+    expect(restored.requests).not.toHaveBeenCalled()
+    expect(await restored.incoming({ action: 'read' })).toMatchObject({
+      messages: [note, { id: 'pending', text: unread.text, readAt: expect.any(Number) }],
+    })
+    await restored.links.shutdown()
+    writeFileSync(old, JSON.stringify({ messages: [] }), { mode: 0o600 })
+    const next = await fixture(undefined, local)
+    expect(await next.incoming({ action: 'read' })).toMatchObject({
+      messages: [note, { id: 'pending', readAt: expect.any(Number) }],
+    })
+    expect(existsSync(old)).toBe(false)
+  })
+
+  it('reminds only once per verified recipient recovery and outstanding batch, even across restarts', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    for (const text of [message, 'One more question.']) await hub.call({ action: 'send', id, text })
+    await hub.links.shutdown()
+    const fresh = await fixture(undefined, local)
+    const peer = fresh.sessions[agent]
+    fresh.access.missingPeer = 409
+    fresh.access.conflict = 'identity_changed'
+    await fresh.links.tick()
+    fresh.access.missingPeer = 0
+    peer.status = 'uncertain'
+    await fresh.links.tick()
+    peer.status = 'running'
+    peer.generation = 'new'
+    peer.continuityPending = true
+    await fresh.links.tick()
+    expect(fresh.links.active()).toHaveLength(1)
+    expect(fresh.requests).not.toHaveBeenCalled()
+    peer.continuityPending = false
+    peer.continuityGeneration = 'g1'
+    await Promise.all([fresh.links.tick(), fresh.links.tick()])
+    await fresh.links.tick()
+    expect(fresh.requests).toHaveBeenCalledTimes(1)
+    expect(fresh.requests).toHaveBeenCalledWith(
+      'POST',
+      '/v1/sessions/' + agent + '/deliveries',
+      expect.objectContaining({
+        source: hub.requests.mock.calls[0][2]?.source,
+        line: expect.stringContaining('coordinate list'),
+      }),
+    )
+    expect(JSON.stringify(fresh.requests.mock.calls)).not.toContain(message)
+    expect(fresh.grant).not.toHaveBeenCalled()
+    await fresh.links.shutdown()
+    const next = await fixture(undefined, local)
+    Object.assign(next.sessions[agent], peer)
+    await next.links.tick()
+    expect(next.requests).not.toHaveBeenCalled()
+    await next.incoming({ action: 'read' }, host, 'new')
+    await next.call({ action: 'send', id, text: 'Thanks!' })
+    next.sessions[agent].generation = 'another'
+    await next.links.tick()
+    expect(next.requests.mock.calls.map(([method]) => method)).toEqual(['DELETE'])
+  })
+
+  it('does not repeat a queued wake, or redrive an ambiguous recovery dispatch', async () => {
+    const hub = await fixture()
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.call({ action: 'send', id, text: message })
+    const peer = hub.sessions[agent]
+    peer.generation = 'second'
+    peer.continuityGeneration = 'g1'
+    await hub.links.tick()
+    expect(hub.requests).toHaveBeenCalledTimes(1)
+    hub.deliveries.clear()
+    hub.requests.mockRejectedValueOnce(new Error('ambiguous'))
+    peer.generation = 'third'
+    await hub.links.tick()
+    await hub.links.tick()
+    expect(hub.requests).toHaveBeenCalledTimes(2)
+    expect(await hub.incoming({ action: 'list' }, host, 'third')).toMatchObject({
+      links: [{ unread: 1 }],
+    })
+  })
+
+  it('acknowledges only the incoming notes that fit each remote read, including JSON escapes', async () => {
+    const local = state()
+    local.maxBytes = 800
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    const texts = Array.from({ length: 5 }, (_, i) => '☀"'.repeat(100) + i)
+    for (const text of texts) await hub.call({ action: 'send', id, text })
+    for (const [i, text] of texts.entries()) {
+      const result = await hub.incoming({ action: 'read' })
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(local.maxBytes)
+      expect(result).toMatchObject({
+        messages: [{ text, readAt: expect.any(Number) }],
+        remainingUnread: 4 - i,
+      })
+      expect(await hub.incoming({ action: 'list' })).toMatchObject({ links: [{ unread: 4 - i }] })
+      expect(hub.requests.mock.calls.filter(([m]) => m === 'DELETE')).toHaveLength(i === 4 ? 1 : 0)
+    }
+  })
+
+  it('batches large receipt lookups at the Tether protocol limit', async () => {
+    const notes = Array.from({ length: 201 }, (_, n) => ({
+      id: String(n),
+      from: owner,
+      at: n,
+      text: message,
+      source: 'coordination:abc',
+      delivery: String(n).padStart(12, '0'),
+    }))
+    const request = vi.fn(async (_method: string, path: string) => {
+      const refs = new URL(path, 'http://local').searchParams.getAll('ref')
+      expect(refs.length).toBeLessThanOrEqual(100)
+      return {
+        body: {
+          items: refs.map((id) => ({
+            id,
+            source: 'coordination:abc',
+            sessionId: agent,
+            state: 'delivered',
+          })),
+        },
+      }
+    })
+    expect(
+      (await noticeStates({ request: request as unknown as TetherClient['request'] }, notes, agent))
+        .size,
+    ).toBe(201)
+    expect(request).toHaveBeenCalledTimes(3)
+  })
+
   it('keeps a guest note and its silent read receipt through hub restarts', async () => {
     const local = state()
     let hub = await fixture(undefined, local)
@@ -308,7 +604,7 @@ describe('live agent message links', () => {
     expect(again.requests).not.toHaveBeenCalled()
   })
 
-  it('flags missing or truncated history, cancels stale wakes and forgets the window on revocation', async () => {
+  it('flags missing pre-upgrade history and keeps outstanding wakes until read or revocation', async () => {
     const local = state()
     let hub = await fixture(undefined, local)
     await hub.call(ask)
@@ -317,24 +613,106 @@ describe('live agent message links', () => {
     await hub.links.shutdown()
     const file = join(local.dir, id)
     rmSync(file)
+    const [pair] = JSON.parse(local.get('session_coordination')!)
+    delete pair.sealed
+    local.set('session_coordination', JSON.stringify([pair]))
     hub = await fixture(undefined, local)
     expect(await hub.incoming({ action: 'read' })).toMatchObject({ partial: true, messages: [] })
     await hub.incoming({ action: 'send', text: 'oldest' })
     const old = hub.requests.mock.calls[0][2]?.source
     for (let i = 0; i < 20; i++) await hub.call({ action: 'send', id, text: 'update ' + i })
-    expect(hub.requests).toHaveBeenCalledWith(
+    expect(hub.requests).not.toHaveBeenCalledWith(
       'DELETE',
       expect.stringContaining(encodeURIComponent(String(old))),
     )
     const read = await hub.incoming({ action: 'read' })
     expect(read).toMatchObject({ partial: true, messages: expect.any(Array) })
     if (!('messages' in read) || !read.messages) throw new Error('missing history')
-    expect(read.messages).toHaveLength(20)
-    expect(read.messages[0].text).toBe('update 0')
+    expect(read.messages).toHaveLength(21)
+    expect(read.messages[0].text).toBe('oldest')
     hub.sessions[agent].generation = 'replacement'
     expect((await hub.call({ action: 'read', id })).status).toBe(403)
     expect(existsSync(file)).toBe(false)
     expect((await fixture(undefined, local)).links.active()).toEqual([])
+  })
+
+  it.each(['missing', 'tampered', 'wrong link', 'missing key'])(
+    'never falls back to stale plaintext for a %s sealed record',
+    async (failure) => {
+      const local = state()
+      const hub = await fixture(undefined, local)
+      await hub.call(ask)
+      hub.access.state = 'confirmed'
+      await hub.links.tick()
+      await hub.incoming({ action: 'send', text: message })
+      await hub.links.shutdown()
+      const file = join(local.dir, id)
+      const original = readFileSync(file)
+      mkdirSync(local.runtime, { mode: 0o700 })
+      writeFileSync(join(local.runtime, id), JSON.stringify({ messages: [] }), { mode: 0o600 })
+      if (failure === 'missing') rmSync(file)
+      if (failure === 'tampered') {
+        original[original.length - 1] ^= 1
+        writeFileSync(file, original)
+      }
+      if (failure === 'wrong link') {
+        const [pair] = JSON.parse(local.get('session_coordination')!)
+        pair.b.generation = 'changed'
+        local.set('session_coordination', JSON.stringify([pair]))
+      }
+      if (failure === 'missing key') rmSync(join(local.dir, 'data.cred'))
+      const next = await fixture(undefined, local)
+      if (failure === 'wrong link') next.sessions[agent].generation = 'changed'
+      expect((await next.call({ action: 'read', id })).status).toBe(503)
+      expect((await next.call({ action: 'send', id, text: message })).status).toBe(503)
+      if (failure !== 'missing') expect(readFileSync(file)).toEqual(original)
+      expect(await next.links.revoke(id)).toBe(true)
+      expect(existsSync(file)).toBe(false)
+      expect(existsSync(join(local.runtime, id))).toBe(false)
+    },
+  )
+
+  it('finishes interrupted link cleanup without restoring notes or touching unrelated files', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.incoming({ action: 'send', text: message })
+    await hub.links.shutdown()
+    local.set('session_coordination', '[]')
+    writeFileSync(join(local.dir, 'another-file'), 'unrelated')
+    mkdirSync(local.runtime, { mode: 0o700 })
+    writeFileSync(join(local.runtime, id), 'orphan', { mode: 0o600 })
+    const abandoned = join(local.dir, id + '.99999999.tmp')
+    writeFileSync(abandoned, 'abandoned', { mode: 0o600 })
+    const next = await fixture(undefined, local)
+    expect(next.links.active()).toEqual([])
+    expect(existsSync(join(local.dir, id))).toBe(false)
+    expect(existsSync(join(local.dir, 'another-file'))).toBe(true)
+    expect(existsSync(join(local.runtime, id))).toBe(false)
+    expect(existsSync(abandoned)).toBe(false)
+    expect(next.requests).not.toHaveBeenCalled()
+  })
+
+  it('prevents queued recovery work after access is lost during the receipt lookup', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.call({ action: 'send', id, text: message })
+    const peer = hub.sessions[agent]
+    peer.continuityGeneration = 'g1'
+    peer.generation = 'new'
+    hub.receipts.mockImplementationOnce(async () => {
+      hub.users.replace({ users: [{ role: 'owner', name: 'Owner', email: 'host@example.test' }] })
+      return { body: { items: [] } }
+    })
+    await hub.links.tick()
+    expect(hub.requests.mock.calls.map(([method]) => method)).toEqual(['POST', 'DELETE'])
+    expect(hub.links.active()).toEqual([])
+    expect(existsSync(join(local.dir, id))).toBe(false)
   })
 
   it('keeps Stop available without overwriting an unreadable window or breaking the hub', async () => {
