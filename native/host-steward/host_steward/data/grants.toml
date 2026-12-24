@@ -20,14 +20,16 @@ env = ["GH_TOKEN", "GITHUB_TOKEN"]
 
 [kinds.owner-chrome]
 approval_tier = "routine"
+max_minutes = 720
 label = "your main Chrome"
-what = "tabs in your main Chrome profile; Gmail needs its own grant"
+what = "Main Chrome tabs. Email and account sign-in pages require separate approval."
 env = []
 
 [kinds.owner-email]
 approval_tier = "routine"
-label = "your email inbox"
-what = "reading and using Gmail in your main Chrome"
+max_minutes = 720
+label = "your email and account sign-in pages"
+what = "Gmail, Proton Mail, Outlook and their supported account pages in your main Chrome."
 env = []
 
 [kinds.test]

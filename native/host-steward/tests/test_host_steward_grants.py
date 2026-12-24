@@ -255,6 +255,72 @@ def test_request_limits_unknown_kinds_and_check_runs_do_not_elevate(service):
             svc.handle({"op": "request", "kind": "test", "reason": "test", **fields}, svc.owner)
 
 
+@pytest.mark.parametrize("kind", ["owner-chrome", "owner-email"])
+def test_extended_profile_access_requires_its_own_tap_and_ends_at_the_approved_time(service, kind):
+    svc, key, clock, _, _ = service
+    msg = {"op": "request", "kind": kind, "reason": "Review a draft"}
+    for invalid in (0, 721, -1, True, "720", 60.5):
+        with pytest.raises(ValueError, match="minutes"):
+            svc.handle({**msg, "minutes": invalid}, svc.owner)
+    for reason in (None, "  "):
+        with pytest.raises(ValueError, match="reason"):
+            svc.handle({**msg, "minutes": 720, "reason": reason}, svc.owner)
+    rid = svc.handle({**msg, "minutes": 720}, svc.owner)["id"]
+    pending, = svc.public()["requests"]
+    assert pending["approval_tier"] == "routine" and pending["mobile_approval"]
+    assert pending["minutes"] == 720 and pending["expires"] == clock[0] + 900
+    card = svc.handle({"op": "ask", "id": rid}, svc.owner)
+    assert card["title"].endswith("for 12 hours?") and card["lead"] == msg["reason"]
+    assert card["grant"] == kind and not svc.public()["grants"]
+    with pytest.raises(ValueError):
+        svc.handle({"op": "test-approve", "id": rid}, 0)
+    clock[0] += 91
+    svc.handle(signed(svc, key, rid), svc.owner)
+    assert svc.public()["grants"] == [{"kind": kind, "id": rid, "expires": clock[0] + 43200}]
+    clock[0] += 43199
+    assert svc.handle({"op": "use", "id": rid}, svc.owner)["token"] is None
+    clock[0] += 1
+    with pytest.raises(ValueError, match="no open grant"):
+        svc.handle({"op": "use", "id": rid}, svc.owner)
+
+
+def test_profile_duration_does_not_change_other_grants_or_approval_tiers(service):
+    svc = service[0]
+    for kind, maximum, default in (("owner-chrome", 720, 30), ("owner-email", 720, 30),
+                                   ("test", 120, 30), ("github-admin", 5, 5), ("test-yubikey", 5, 5)):
+        msg = {"op": "request", "kind": kind, "reason": "Check policy"}
+        svc.handle(msg, svc.owner)
+        assert svc.public()["requests"][-1]["minutes"] == default
+        with pytest.raises(ValueError, match="minutes"):
+            svc.handle({**msg, "minutes": maximum + 1}, svc.owner)
+    assert grants.approval_tier(svc.cfg, "github-admin") == "hardware_key"
+    svc.cfg["kinds"]["owner-chrome"]["env"] = ["TEST"]
+    with pytest.raises(ValueError, match="minutes"):
+        svc.handle({"op": "request", "kind": "owner-chrome", "reason": "Check policy", "minutes": 720}, svc.owner)
+
+
+def test_pending_renewal_never_extends_or_replaces_a_live_window(service, monkeypatch, capsys):
+    svc, key, clock, _, _ = service
+    monkeypatch.setattr(grants_cli, "call", lambda msg: svc.handle(msg, svc.owner))
+
+    def active(expected_exit=0):
+        assert grants_cli.main(["active", "owner-chrome", "--json"]) == expected_exit
+        return json.loads(capsys.readouterr().out)
+
+    short = request(svc)
+    svc.handle(signed(svc, key, short), svc.owner)
+    assert grants_cli.main(["request", "owner-chrome", "--minutes", "665", "--reason", "Finish"]) == 0
+    longer = json.loads(capsys.readouterr().out)["id"]
+    assert svc.public()["requests"][-1]["title"].endswith("for 11 hours 5 min?")
+    assert active()["expires"] == clock[0] + 60
+    svc.handle(signed(svc, key, longer, count=2), svc.owner)
+    assert active()["expires"] == clock[0] + 665 * 60
+    assert svc.handle({"op": "revoke", "id": longer}, svc.owner) == {"revoked": 1}
+    assert active()["expires"] == clock[0] + 60
+    svc.handle({"op": "revoke", "kind": "owner-chrome"}, svc.owner)
+    assert not active(expected_exit=3)["open"]
+
+
 def test_finished_requests_leave_status_after_a_day(service):
     svc, _key, clock, _notices, rows = service
     removed = []
@@ -332,17 +398,37 @@ def enroll(svc, key, fields, count=1):
     return rid
 
 
-def phone_answer(svc, key, fields, rid, decision="approve"):
+def phone_answer(svc, key, fields, rid, decision="approve", minutes=1):
     challenge = phone_call(svc, fields, "challenge", id=rid, decision=decision)
     data = webauthn.unb64url(challenge["challenge"])
     frozen = json.loads(data)
     assert frozen == {"phone": fields["phone"], "public_key": fields["public_key"],
                       **{k: v for k, v in challenge.items() if k != "challenge"},
                       "nonce": frozen["nonce"], "purpose": "aico-phone-grant",
-                      "v": 1, "grant": frozen["grant"], "minutes": 1}
+                      "v": 1, "grant": frozen["grant"], "minutes": minutes}
     assert isinstance(frozen["expires"], int)
     sig = key.sign(data, ec.ECDSA(hashes.SHA256()))
     return {"id": rid, "decision": decision, "signature": webauthn.b64url(sig)}
+
+
+def test_phone_binds_the_entire_chrome_window_and_cannot_approve_email_with_it(service):
+    svc, desktop, clock, _, _ = service
+    key = ec.generate_private_key(ec.SECP256R1())
+    fields = phone_fields(key)
+    enroll(svc, desktop, fields)
+
+    def ask(kind):
+        return svc.handle({"op": "request", "kind": kind, "reason": "Review", "minutes": 720}, svc.owner)["id"]
+
+    chrome, email = ask("owner-chrome"), ask("owner-email")
+    yes = phone_answer(svc, key, fields, chrome, minutes=720)
+    with pytest.raises(ValueError):
+        phone_call(svc, fields, "answer", **{**yes, "id": email})
+    assert phone_call(svc, fields, "answer", **yes)["state"] == "approved"
+    assert svc.public()["grants"] == [{"id": chrome, "kind": "owner-chrome", "expires": clock[0] + 43200}]
+    clock[0] += 900
+    with pytest.raises(ValueError):
+        phone_answer(svc, key, fields, email, minutes=720)
 
 
 def test_enrollment_needs_desktop_tap_and_generates_no_access(service, resolved):

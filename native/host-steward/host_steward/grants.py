@@ -71,6 +71,17 @@ def approval_tier(cfg: dict[str, Any], kind: str) -> str:
     return "routine"
 
 
+PROFILE_GRANTS = ("owner-chrome", "owner-email")
+
+
+def duration_label(minutes: int) -> str:
+    hours, rest = divmod(minutes, 60)
+    if not hours:
+        return f"{minutes} min"
+    label = "1 hour" if hours == 1 else f"{hours} hours"
+    return f"{label} {rest} min" if rest else label
+
+
 def mobile_approval(cfg: dict[str, Any], kind: str) -> bool:
     # Legacy Android treats this bit as permission to sign with biometrics.
     return approval_tier(cfg, kind) == "routine"
@@ -287,17 +298,26 @@ class Grants:
         kind = msg.get("kind")
         if kind not in self.cfg["kinds"] or one_use(kind) or kind in ENROLLMENTS:
             raise ValueError("unknown grant kind")
+        if kind in PROFILE_GRANTS and not isinstance(msg.get("reason"), str):
+            raise ValueError("a reason is required")
         reason = " ".join(str(msg.get("reason", "")).split())[:300]
         if not reason:
             raise ValueError("a reason is required")
         if kind == "github-admin" and re.search(r"check[ _-]?runs?\b|checks? api|commit status", reason, re.IGNORECASE):
             raise ValueError("Check-runs 403 uses the Actions fallback; it does not need GitHub admin.")
-        maximum = min(self.cfg["max_minutes"], self.cfg["kinds"][kind].get("max_minutes", self.cfg["max_minutes"]))
+        # Only the two permission-only browser grants can opt into longer
+        # windows. A credential or stronger tier retains the global ceiling.
+        spec = self.cfg["kinds"][kind]
+        profile = kind in PROFILE_GRANTS and approval_tier(self.cfg, kind) == "routine"
+        maximum = spec.get("max_minutes", self.cfg["max_minutes"])
+        if not profile:
+            maximum = min(self.cfg["max_minutes"], maximum)
         minutes = msg.get("minutes", min(self.cfg["default_minutes"], maximum))
         if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= maximum:
             raise ValueError("minutes outside the grant limit")
+        duration = duration_label(minutes) if profile else f"{minutes} min"
         return self.new_request(kind, reason, minutes, " ".join(str(msg.get("requester", "")).split())[:80] or "agent",
-                                f"Open {self.cfg['kinds'][kind]['label']} for {minutes} min?", uid)
+                                f"Open {spec['label']} for {duration}?", uid)
 
     def new_request(self, kind: str, reason: str, minutes: int, agent: str, title: str, uid: int,
                     enroll: dict[str, Any] | None = None, *, binding: str = "",

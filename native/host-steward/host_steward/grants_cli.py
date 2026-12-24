@@ -10,7 +10,7 @@ import sys
 import time
 
 from host_steward import collab_release, github_release, worker_release
-from host_steward.grants import ONE_SHOTS, call, config
+from host_steward.grants import ONE_SHOTS, PROFILE_GRANTS, call, config
 
 REASON_CHARS = 100
 
@@ -40,7 +40,11 @@ def main(argv=None) -> int:
     request = sub.add_parser("request", help="request timed access")
     request.add_argument("kind")
     request.add_argument("--reason", required=True)
-    request.add_argument("--minutes", type=int, help="defaults to the grant's policy")
+    policy = config()
+    profile_limit = policy["kinds"]["owner-chrome"].get("max_minutes", policy["max_minutes"])
+    request.add_argument("--minutes", type=int,
+                         help=f"owner-chrome and owner-email each require approval (default {policy['default_minutes']}, "
+                              f"up to {profile_limit} minutes). Other grants use their own limits.")
     request.add_argument("--requester", default=os.environ.get("AICO_SESSION_ID", "agent"))
     request.add_argument("--wait", action="store_true")
     release = sub.add_parser("release", help="ask the owner to review one waiting production run",
@@ -140,8 +144,11 @@ def main(argv=None) -> int:
         elif args.op == "active":
             # Metadata-only: never request a credential for an active check.
             listed = call({"op": "list"})
-            grant = next((g for g in listed["grants"] if g["kind"] == args.kind), None)
-            if grant and not config()["kinds"][args.kind]["env"]:
+            matching = (g for g in listed["grants"] if g["kind"] == args.kind)
+            # A separately approved renewal can overlap the preceding window.
+            grant = (max(matching, key=lambda g: g["expires"], default=None) if args.kind in PROFILE_GRANTS
+                     else next(matching, None))
+            if grant and not policy["kinds"][args.kind]["env"]:
                 call({"op": "use", "id": grant["id"]})
             out = {"kind": args.kind, "open": grant is not None, "expires": grant["expires"] if grant else None,
                    "id": grant["id"] if grant else None}
@@ -149,7 +156,7 @@ def main(argv=None) -> int:
             return 0 if grant else 3
         else:
             cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
-            if not cmd or not config()["kinds"].get(args.kind, {}).get("env"):
+            if not cmd or not policy["kinds"].get(args.kind, {}).get("env"):
                 raise ValueError("run needs a credential kind and a command; permission-only access uses active")
             out = call({"op": "use", "kind": args.kind})
             env = dict(os.environ)
