@@ -24,14 +24,14 @@ function objectBody(input: unknown): Record<string, unknown> {
 
 // These are the only public changes covered by a first launch decision.
 // The hub records intent. It has no deployment, routing or DNS operation here.
+export const launchMinutes = 10
 const launch = {
   preview: 'https://launch.seeyousunday.com/',
   canonical: 'https://seeyousunday.com/',
   www: 'https://www.seeyousunday.com/',
   site: 'seeyousunday-production',
   directory: 'seeyousunday-production-directory',
-  scope:
-    'Move only these two web addresses from Vercel to the site Worker. Redirect www to the main address, keeping the path and query. Require Access only on /directory/staff. Leave private Review, mail records and all other DNS settings unchanged. If launch checks fail, restore both addresses to the previous site.',
+  scope: `Approval authorizes immediate launch. Work must start within ${launchMinutes} minutes of approval. Move only these two web addresses from Vercel to the site Worker. Redirect www to the main address, keeping the path and query. Require Access only on /directory/staff. Leave private Review, mail records and all other DNS settings unchanged. If checks fail in the first hour after launch starts, the team can restore today's site at both addresses.`,
 }
 
 function readPrivate(file: string): Record<string, unknown> {

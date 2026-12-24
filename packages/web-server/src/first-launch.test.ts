@@ -198,6 +198,26 @@ it.each(['elias', 'nate', 'hunt'] as const)(
   },
 )
 
+it('displays the consent windows and rejects an approval too old to start delivery', async () => {
+  const { configure, request, run } = setup()
+  configure()
+  const { proof, candidate } = (await request()).data
+  expect(candidate.scope).toContain('within 10 minutes of approval')
+  expect(candidate.scope).toContain('first hour after launch starts')
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(Date.now() - 11 * 60_000)
+    expect((await request({ choice: 'approve', proof })).status).toBe(200)
+  } finally {
+    vi.useRealTimers()
+  }
+  const { actual, choice } = run('inspect').data
+  expect(choice).toBe('approve')
+  expect(run('verify', actual).status).toBe(1)
+  expect(run('consume', actual).status).toBe(1)
+  expect(run('inspect').data.consumed).toBe(false)
+})
+
 it('only consumes a matching signed approval once and emits separate private delivery proofs', async () => {
   const { configure, request, run, publicKey, file } = setup()
   configure()

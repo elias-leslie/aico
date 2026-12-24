@@ -12,7 +12,7 @@ import {
   readFileSync,
 } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { actual, candidate, decision } from '../src/first-launch-record.ts'
+import { actual, candidate, decision, launchMinutes } from '../src/first-launch-record.ts'
 
 function check(ok) {
   if (!ok) throw new Error('Invalid decision')
@@ -42,6 +42,11 @@ function run() {
   const reference = vote?.actual ?? actual(spec)
   if (action !== 'inspect') {
     check(vote?.choice === 'approve')
+    // The delivery workflow separately checks rollback against the actual
+    // launch start, which only that workflow can attest to.
+    const elapsed = Date.now() - Date.parse(vote.at)
+    const latestMinute = launchMinutes + (intent === 'rollback' ? 60 : 0)
+    check(elapsed >= 0 && elapsed <= latestMinute * 60_000)
     check(Object.keys(expected).length === Object.keys(reference).length)
     check(Object.entries(reference).every(([name, value]) => expected[name] === value))
     if (action === 'proof') {
@@ -72,6 +77,6 @@ function run() {
 try {
   process.stdout.write(JSON.stringify(run()) + '\n')
 } catch {
-  console.error('Launch decision unavailable, changed, held or already used.')
+  console.error('Launch decision unavailable, changed, expired, held or already used.')
   process.exitCode = 1
 }
