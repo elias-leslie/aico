@@ -102,6 +102,7 @@ export interface FirstLaunchView {
   }
   proof?: string
   decision?: { choice: 'approve' | 'hold'; by: string; at: string }
+  delivery?: 'pending' | 'running' | 'verified' | 'restored' | 'attention'
 }
 export interface ThreadAction {
   action:

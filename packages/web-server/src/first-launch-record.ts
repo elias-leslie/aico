@@ -66,7 +66,7 @@ export function candidate(folder: string) {
   const approvers = objectBody(config.approvers)
   const members = Object.entries(approvers)
   if (
-    Object.keys(config).length !== 10 ||
+    Object.keys(config).length !== 12 ||
     members.length !== 3 ||
     !['elias', 'hunt', 'nate'].every((name) => Object.hasOwn(approvers, name)) ||
     new Set(Object.values(approvers)).size !== 3 ||
@@ -78,8 +78,22 @@ export function candidate(folder: string) {
   const threadId = field('threadId', hash)
   const threadVersion = field('threadVersion', hash)
   const zoneId = field('zoneId', /^[a-f0-9]{32}$/)
+  const startsAt = field('startsAt')
+  const expiresAt = field('expiresAt')
+  if (
+    new Date(startsAt).toISOString() !== startsAt ||
+    new Date(expiresAt).toISOString() !== expiresAt ||
+    startsAt >= expiresAt
+  )
+    throw stale()
+  const deadline = new Date(expiresAt).toLocaleString('en-US', {
+    timeZone: 'America/Los_Angeles',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  })
   const details = {
     ...launch,
+    scope: `${launch.scope} Decide by ${deadline} Pacific time.`,
     revision: field('revision', /^[a-f0-9]{40}$/),
     siteVersion: field('siteVersion', version),
     directoryVersion: field('directoryVersion', version),
@@ -88,8 +102,17 @@ export function candidate(folder: string) {
     limitations: field('limitations'),
   }
   if (details.siteVersion === details.directoryVersion) throw stale()
-  const id = digest([project, threadId, threadVersion, zoneId, details, members.sort()])
-  return { id, threadId, threadVersion, zoneId, details, approvers }
+  const id = digest([
+    project,
+    threadId,
+    threadVersion,
+    zoneId,
+    details,
+    startsAt,
+    expiresAt,
+    members.sort(),
+  ])
+  return { id, threadId, threadVersion, zoneId, details, approvers, startsAt, expiresAt }
 }
 
 export function statement(payload: unknown) {
@@ -97,6 +120,20 @@ export function statement(payload: unknown) {
 }
 
 type Candidate = ReturnType<typeof candidate>
+
+export function canDecide(
+  spec: Candidate,
+  by: string,
+  email: string,
+  at = new Date().toISOString(),
+) {
+  return (
+    Object.hasOwn(spec.approvers, by) &&
+    spec.approvers[by] === email &&
+    spec.startsAt <= at &&
+    at < spec.expiresAt
+  )
+}
 
 export function actual(spec: Candidate, signature?: string) {
   const {
@@ -154,6 +191,8 @@ export function decision(folder: string, spec: Candidate, key: KeyObject) {
     (choice !== 'approve' && choice !== 'hold') ||
     typeof at !== 'string' ||
     new Date(at).toISOString() !== at ||
+    typeof email !== 'string' ||
+    !canDecide(spec, by, email, at) ||
     typeof signature !== 'string' ||
     Buffer.from(signature, 'base64').toString('base64') !== signature ||
     !verify(null, statement(payload), key, Buffer.from(signature, 'base64'))

@@ -34,6 +34,8 @@ function fixture(choice = 'approve') {
     siteVersion: randomUUID(),
     directoryVersion: randomUUID(),
     zoneId: 'e'.repeat(32),
+    startsAt: new Date(Date.now() - 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
     emailStatus: 'OK',
     accessStatus: 'Protected',
     limitations: 'Fixture',

@@ -82,6 +82,35 @@ it.each(['approve', 'hold'] as const)(
   },
 )
 
+it.each([
+  ['running', 'Launch in progress'],
+  ['verified', 'Public site verified'],
+  ['restored', 'Previous site restored'],
+  ['attention', 'Launch needs attention'],
+])(
+  'shows the %s delivery state when a signed decision is reopened',
+  async (delivery, title) => {
+    api.mockResolvedValueOnce({
+      candidate,
+      delivery,
+      decision: {
+        choice: 'approve',
+        by: 'hunt',
+        at: '2026-01-01T00:00:00.000Z',
+      },
+    })
+    render(<FirstLaunch {...props} />)
+    const status = await screen.findByRole('status')
+    expect(status.textContent).toContain(title)
+    expect(status.textContent).not.toContain(candidate.revision)
+    expect(screen.queryByRole('button')).toBeNull()
+    const link = screen.queryByRole('link', { name: 'Open public site' })
+    if (delivery === 'verified')
+      expect(link?.getAttribute('href')).toBe(candidate.canonical)
+    else expect(link).toBeNull()
+  },
+)
+
 it('shows no success or retry control for a stale choice', async () => {
   api.mockResolvedValueOnce({ candidate, proof: 'test' })
   api.mockRejectedValueOnce(new Error('stale'))

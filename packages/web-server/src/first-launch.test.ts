@@ -29,6 +29,8 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
   writeFileSync(join(dataDir, 'fleet-cert.pem'), publicKey.export({ type: 'spki', format: 'pem' }))
   const candidate = {
+    startsAt: new Date(Date.now() - 3600000).toISOString(),
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
     threadId: 'a'.repeat(64),
     threadVersion: 'b'.repeat(64),
     revision: 'c'.repeat(40),
@@ -262,4 +264,72 @@ it('only consumes a matching signed approval once and emits separate private del
   writeFileSync(file, JSON.stringify(record))
   expect(run('proof', actual, 'launch').status).toBe(1)
   expect((await request()).status).toBe(409)
+})
+
+it('enforces the start and expiry on both viewing and submitting without hiding a prior decision', async () => {
+  const active = setup()
+  active.configure()
+  const { proof, candidate } = (await active.request()).data
+  expect(candidate.scope).toContain('Pacific time')
+  const recorded = setup('hunt')
+  recorded.configure()
+  const hold = { choice: 'hold', proof: (await recorded.request()).data.proof }
+  expect((await recorded.request(hold)).status).toBe(200)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    for (const when of [
+      Date.parse(active.candidate.startsAt) - 1,
+      Date.parse(active.candidate.expiresAt),
+    ]) {
+      vi.setSystemTime(when)
+      expect((await active.request()).status).toBe(409)
+      expect((await active.request({ proof, choice: 'approve' })).status).toBe(409)
+    }
+    vi.setSystemTime(Date.parse(recorded.candidate.expiresAt))
+    expect((await recorded.request()).data.decision.choice).toBe('hold')
+    expect(existsSync(active.file)).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('reports only validated delivery status tied to this signed decision', async () => {
+  const { configure, request, run, file } = setup()
+  configure()
+  const { proof } = (await request()).data
+  await request({ choice: 'approve', proof })
+  const { candidateId, decisionId } = run('inspect').data.actual
+  const deliveryRevision = 'f'.repeat(40)
+  const pin = { candidateId, deliveryRevision }
+  const save = (name: string, data: unknown) =>
+    writeFileSync(join(file, '..', name), JSON.stringify(data), { mode: 0o600 })
+  save('relay.json', pin)
+  expect((await request()).data.delivery).toBe('pending')
+  const runs = { preflight: 73, launch: 82 }
+  const state = { ...pin, decisionId, runs, phase: 'launched' }
+  for (const [phase, expected] of [
+    ['checking-launch', 'running'],
+    ['launched', 'verified'],
+    ['restored', 'restored'],
+    ['unconfirmed', 'attention'],
+  ]) {
+    save('relay-status.json', { ...state, phase })
+    const result = (await request()).data
+    expect(result.delivery).toBe(expected)
+    expect(result).not.toHaveProperty('runs')
+    expect(JSON.stringify(result)).not.toContain(decisionId)
+    expect(JSON.stringify(result)).not.toContain(deliveryRevision)
+  }
+  save('relay-status.json', { ...state, phase: 'rolled-back', runs: { ...runs, rollback: 100 } })
+  expect((await request()).data.delivery).toBe('restored')
+  for (const invalid of [
+    { runs: { preflight: 73 } },
+    { runs: { ...runs, launch: -2 } },
+    { decisionId: 'wrong' },
+    { candidateId: 'wrong' },
+    { deliveryRevision: 'wrong' },
+  ]) {
+    save('relay-status.json', { ...state, ...invalid })
+    expect((await request()).data.delivery).toBe('attention')
+  }
 })

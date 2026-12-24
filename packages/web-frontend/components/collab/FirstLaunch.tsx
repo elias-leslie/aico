@@ -5,6 +5,15 @@ import css from './TeamThreads.module.css'
 
 type Choice = 'approve' | 'hold'
 
+const headlines = {
+  hold: 'Launch on hold',
+  pending: 'Launch approved',
+  running: 'Launch in progress',
+  verified: 'Public site verified',
+  restored: 'Previous site restored',
+  attention: 'Launch needs attention',
+}
+
 export function FirstLaunch({
   threadId,
   version,
@@ -62,6 +71,8 @@ export function FirstLaunch({
     )
   if (!view) return null
   const { candidate: site, decision } = view
+  const status =
+    decision?.choice === 'hold' ? 'hold' : (view.delivery ?? 'pending')
   return (
     <section
       className={css.fields}
@@ -69,6 +80,28 @@ export function FirstLaunch({
       style={{ overflowWrap: 'anywhere' }}
     >
       <h3 className={css.subject}>First public launch</h3>
+      {decision && (
+        <div role="status">
+          <strong>{headlines[status]}</strong>
+          <div>
+            {status === 'hold' ? 'Held' : 'Approved'} by {decision.by} ·{' '}
+            {new Date(decision.at).toLocaleString()}
+          </div>
+          {(status === 'pending' || status === 'running') && (
+            <div>Reopen this thread for the latest status.</div>
+          )}
+          {status === 'attention' && (
+            <div>The team needs to check which site is live.</div>
+          )}
+          {status === 'verified' && (
+            <div className={css.references}>
+              <a href={site.canonical} target="_blank" rel="noreferrer">
+                Open public site
+              </a>
+            </div>
+          )}
+        </div>
+      )}
       <div className={css.references}>
         <a href={site.preview} target="_blank" rel="noreferrer">
           Open private preview
@@ -105,66 +138,53 @@ export function FirstLaunch({
           {site.directory} <code>{site.directoryVersion}</code>
         </div>
       </details>
-      {decision ? (
-        <div role="status">
-          <strong>
-            {decision.choice === 'approve'
-              ? 'Launch approved'
-              : 'Launch on hold'}
-          </strong>
-          <div>
-            Recorded by {decision.by} · {new Date(decision.at).toLocaleString()}
+      {!decision && view.proof && (
+        <>
+          <div aria-live="polite">
+            {choice === 'approve'
+              ? 'Authorize the team to make this version public at both addresses?'
+              : choice === 'hold'
+                ? 'Keep both addresses on the current site?'
+                : 'One person can decide for the team. The first confirmed decision is final for this version. A reply only adds to the discussion.'}
           </div>
-        </div>
-      ) : (
-        view.proof && (
-          <>
-            <div aria-live="polite">
-              {choice === 'approve'
-                ? 'Authorize the team to make this version public at both addresses?'
-                : choice === 'hold'
-                  ? 'Keep both addresses on the current site?'
-                  : 'One person can decide for the team. The first confirmed decision is final for this version. A reply only adds to the discussion.'}
-            </div>
-            <div className={css.tools} aria-busy={busy}>
-              <button
-                type="button"
-                ref={first}
-                disabled={busy}
-                className={css.primary}
-                onClick={() => {
-                  if (choice) void confirm()
-                  else {
-                    choose('approve')
-                    back.current?.focus()
-                  }
-                }}
-              >
-                {busy
-                  ? 'Saving…'
-                  : choice === 'approve'
-                    ? 'Confirm approval'
-                    : choice === 'hold'
-                      ? 'Confirm hold'
-                      : 'Approve launch'}
-              </button>
-              <button
-                type="button"
-                ref={back}
-                disabled={busy}
-                className={css.secondary}
-                onClick={() => {
-                  if (choice) {
-                    choose(undefined)
-                    first.current?.focus()
-                  } else choose('hold')
-                }}
-              >
-                {choice ? 'Cancel' : 'Hold launch'}
-              </button>
-            </div>
-          </>
-        )
+          <div className={css.tools} aria-busy={busy}>
+            <button
+              type="button"
+              ref={first}
+              disabled={busy}
+              className={css.primary}
+              onClick={() => {
+                if (choice) void confirm()
+                else {
+                  choose('approve')
+                  back.current?.focus()
+                }
+              }}
+            >
+              {busy
+                ? 'Saving…'
+                : choice === 'approve'
+                  ? 'Confirm approval'
+                  : choice === 'hold'
+                    ? 'Confirm hold'
+                    : 'Approve launch'}
+            </button>
+            <button
+              type="button"
+              ref={back}
+              disabled={busy}
+              className={css.secondary}
+              onClick={() => {
+                if (choice) {
+                  choose(undefined)
+                  first.current?.focus()
+                } else choose('hold')
+              }}
+            >
+              {choice ? 'Cancel' : 'Hold launch'}
+            </button>
+          </div>
+        </>
       )}
     </section>
   )

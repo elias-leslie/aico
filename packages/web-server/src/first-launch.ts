@@ -11,7 +11,14 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { FirstLaunchView, TeamThread } from '@aico/shared/team-threads'
-import { candidate, decision, delivery, statement } from './first-launch-record'
+import {
+  canDecide,
+  candidate,
+  decision,
+  delivery,
+  readPrivate,
+  statement,
+} from './first-launch-record'
 import { objectBody, type RequestContext, type Router } from './http'
 import { recordIdentity } from './project-record-config'
 import { HttpError } from './tether'
@@ -33,6 +40,59 @@ const hash = /^[a-f0-9]{64}$/
 
 const denied = () => new HttpError(403, 'Open this request in your signed-in Aico browser.')
 const stale = () => new HttpError(409, 'This launch decision is unavailable. Reopen the thread.')
+
+// A signed approval is not evidence of a successful switch. Expose only a
+// coarse state from the private checkpoint for this exact decision and executor.
+function deliveryStatus(
+  folder: string,
+  signed: NonNullable<ReturnType<typeof decision>>,
+): FirstLaunchView['delivery'] {
+  try {
+    const relay = readPrivate(join(folder, 'relay.json'))
+    const path = join(folder, 'relay-status.json')
+    if (
+      relay.candidateId !== signed.actual.candidateId ||
+      typeof relay.deliveryRevision !== 'string' ||
+      !/^[0-9a-f]{40}$/.test(relay.deliveryRevision) ||
+      Object.keys(relay).length !== 2
+    )
+      return 'attention'
+    if (!existsSync(path)) return 'pending'
+    const { candidateId, decisionId, deliveryRevision, phase, runs } = readPrivate(path)
+    if (
+      candidateId !== signed.actual.candidateId ||
+      decisionId !== signed.actual.decisionId ||
+      deliveryRevision !== relay.deliveryRevision ||
+      !runs ||
+      typeof runs !== 'object' ||
+      Array.isArray(runs) ||
+      typeof phase !== 'string'
+    )
+      return 'attention'
+    const steps = ['preflight', 'launch', 'rollback']
+    const ids = Object.values(runs)
+    if (
+      ids.length > steps.length ||
+      new Set(ids).size !== ids.length ||
+      ids.some((id, i) => !Number.isSafeInteger(id) || id <= 0 || !Object.hasOwn(runs, steps[i]))
+    )
+      return 'attention'
+    if (phase === 'launched' && ids.length === 2) return 'verified'
+    if ((phase === 'restored' && ids.length === 2) || (phase === 'rolled-back' && ids.length === 3))
+      return 'restored'
+    if (
+      steps.some(
+        (step, i) =>
+          (phase === 'checking-' + step && ids.length === i + 1) ||
+          (phase === 'submitting-' + step && ids.length === i),
+      )
+    )
+      return 'running'
+  } catch {
+    // Fail closed without returning file names, identifiers or relay details.
+  }
+  return 'attention'
+}
 
 // Publish a complete, signed decision with one exclusive link. A wake on the
 // receipt can only observe a finished file. Concurrent choices cannot replace it.
@@ -137,8 +197,14 @@ export function registerFirstLaunch(
         const verified = decision(folder, spec, publicKey)
         if (!verified) throw stale()
         const { choice, by, at } = verified
-        return { ...result, decision: { choice, by, at } }
+        return {
+          ...result,
+          decision: { choice, by, at },
+          delivery: choice === 'approve' ? deliveryStatus(folder, verified) : undefined,
+        }
       }
+      const at = new Date().toISOString()
+      if (!canDecide(spec, me, user.email, at)) throw stale()
       const value = headers.cookie
         ?.split(/;\s*/)
         .find((part) => part.startsWith(cookie + '='))
@@ -157,7 +223,7 @@ export function registerFirstLaunch(
         throw denied()
       const { choice } = body
       if (choice !== 'approve' && choice !== 'hold') throw denied()
-      const vote = { choice, by: me, at: new Date().toISOString() } as const
+      const vote = { choice, by: me, at } as const
       record(
         folder,
         {
