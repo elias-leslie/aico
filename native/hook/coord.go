@@ -417,6 +417,8 @@ func send(h *lease.Hook, pos []string, flags map[string]string) int {
 	if len(pos) == 1 && (pos[0] == "--help" || pos[0] == "-h") {
 		fmt.Println(`Usage: sessions send TO TEXT [--fyi] [--source-key K]
 TO: a request id (st aico roots), a window id, window@machine, or a local session or agent id (cc:222222)
+Between registered local agents a request queues an idle inbox check. --fyi stays quiet.
+Use st aico wait reply ID to verify acknowledgement. Do not type into the recipient's session.
 For a managed guest use st sessions coordinate --help for an owner-approved link.
 For a shared project file use st -P PROJECT team reference get REF_ID --output NEW_FILE.
 For a direct upload send the path returned by the recipient session.`)
@@ -465,10 +467,12 @@ For a direct upload send the path returned by the recipient session.`)
 		return 0
 	}
 	h.CopyCoordinators(to, lease.CopyLine(from, to, text))
-	waited := "for the answer: st aico wait reply " + id + " --block (in a background shell)"
+	waited := "verify acknowledgement: st aico wait reply " + id
 	switch queued, werr := h.QueueRequest(row, false); {
 	case fyi:
 		fmt.Printf("sent FYI %s -> %s (no wake; shown on its next turn; no ack needed)\n", id, to)
+	case queued == lease.InboxCheck:
+		fmt.Printf("sent %s -> %s (idle inbox check queued; no acknowledgement yet); %s\n", id, to, waited)
 	case queued != "":
 		fmt.Printf("sent %s -> %s (inbox saved; native notification queued, otherwise read on next turn); %s\n", id, to, waited)
 	default:
@@ -500,6 +504,7 @@ func ack(h *lease.Hook, pos []string) int {
 		return 0
 	}
 	fmt.Printf("acked %s %s\n", s(row["id"]), intent)
+	h.WithdrawStale(h.ID.AgentID)
 	lease.Nudge("reply", id)
 	h.CopyCoordinators(s(row["from"]), lease.CopyLine(h.ID.AgentID, s(row["from"]), "acked "+id+" "+intent+" "+note))
 	row = h.SettleBareAck(row)

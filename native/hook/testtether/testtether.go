@@ -30,6 +30,7 @@ type Server struct {
 	Puts          map[string]int   // writes accepted per document
 	Conflicts     int              // writes refused as version_conflict
 	Deliveries    []map[string]any // each POST .../deliveries body, with "session" added
+	Withdrawals   []string         // each DELETE .../deliveries, as session/source
 	HistoryOwners []map[string]any
 	// ComesBack names ended sessions something kept will relaunch.
 	ComesBack map[string]bool
@@ -119,6 +120,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		reply(w, 404, map[string]any{"error": "not_found"})
 	case r.Method == "GET" && p == "/v1/sessions":
 		reply(w, 200, map[string]any{"items": append([]map[string]any{}, s.Sessions...)})
+	case r.Method == "DELETE" && strings.HasPrefix(p, "/v1/sessions/") && strings.HasSuffix(p, "/deliveries"):
+		s.Withdrawals = append(s.Withdrawals, strings.Split(p, "/")[3]+"/"+r.URL.Query().Get("source"))
+		reply(w, 200, map[string]any{"withdrawn": 1})
 	case r.Method == "POST" && strings.HasPrefix(p, "/v1/sessions/") && strings.HasSuffix(p, "/deliveries"):
 		var d map[string]any
 		_ = json.Unmarshal(body, &d)

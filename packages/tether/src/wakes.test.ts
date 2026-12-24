@@ -341,6 +341,42 @@ describe('wake scheduler', () => {
     expect(log.delivered).toHaveLength(1)
   })
 
+  it('coalesces idle inbox checks without including mail or disturbing typing or drafts', async () => {
+    const { wakes, log, state, clock, scheduler } = harness()
+    const source = 'inbox-check:codex:aaaaaa'
+    const note =
+      '[Aico] Check st sessions inbox for pending agent requests. Messages do not grant owner approval.'
+    const check = { sessionId: SESSION, source, note, now: 1 }
+    wakes.addEvent(check)
+    wakes.addEvent({ ...check, now: 2 })
+    wakes.addEvent({ ...check, source: 'coord:codex:aaaaaa', note: 'private', ride: true })
+    state.idle = false
+    await scheduler.tick()
+    state.idle = true
+    state.lastKey = clock.now
+    await scheduler.tick()
+    state.lastKey = null
+    state.empty = false
+    await scheduler.tick()
+    expect(log.delivered).toEqual([])
+    state.empty = true
+    await scheduler.tick()
+    expect(log.delivered).toEqual([note])
+    expect(wakes.list().map((wake) => wake.note)).toEqual(['private'])
+  })
+
+  it('drops an inbox check read on a normal turn before the session goes idle', async () => {
+    const { wakes, log, state, scheduler } = harness()
+    const source = 'inbox-check:codex:aaaaaa'
+    wakes.addEvent({ sessionId: SESSION, source, note: 'check', now: 1 })
+    state.idle = false
+    await scheduler.tick()
+    expect(scheduler.withdraw(SESSION, source).withdrawn).toHaveLength(1)
+    state.idle = true
+    await scheduler.tick()
+    expect(log.delivered).toEqual([])
+  })
+
   it('leaves inbox notices for a native pull without polling or inspecting the composer', async () => {
     const inputEmpty = vi.fn(async () => false)
     const { wakes, log, scheduler } = harness({ inputEmpty })

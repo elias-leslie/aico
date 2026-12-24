@@ -5,6 +5,87 @@ import (
 	"testing"
 )
 
+func TestLocalRequestQueuesOnlyAFixedIdleCheck(t *testing.T) {
+	sandbox(t)
+	a, b := agent(sidA, ""), agent(sidB, "UserPromptSubmit")
+	startWindow(t, a, "aaaa1111")
+	startWindow(t, b, "bbbb2222")
+	o := SendOpts{To: b.ID.AgentID, Text: "private request text", SourceKey: "same"}
+	row, duplicate, err := a.Send(o)
+	if err != nil || duplicate {
+		t.Fatal("first send", err)
+	}
+	if line, err := a.QueueRequest(row, false); err != nil || line != InboxCheck {
+		t.Fatalf("idle check: %q %v", line, err)
+	}
+	if len(fake.Deliveries) != 1 {
+		t.Fatal(fake.Deliveries)
+	}
+	d := fake.Deliveries[0]
+	if d["source"] != "inbox-check:"+b.ID.AgentID || d["session"] != "bbbb2222" ||
+		d["ride"] != false || d["line"] != InboxCheck || strings.Contains(InboxCheck, o.Text) || a.Surfaced(row) {
+		t.Fatalf("expected one content-free check without marking the request read: %v", d)
+	}
+	again, duplicate, err := a.Send(o)
+	if err != nil || !duplicate {
+		t.Fatal("retry", err)
+	}
+	if line, err := a.QueueRequest(again, duplicate); err != nil || line != "" || len(fake.Deliveries) != 1 {
+		t.Fatalf("retry woke twice: %q %v", line, err)
+	}
+	// An active agent's natural turn consumes the request and cancels the idle check.
+	if text, _ := b.InboxHook("turn", "codex"); !strings.Contains(text, o.Text) {
+		t.Fatalf("failed to read request on active turn: %q", text)
+	}
+	if len(fake.Withdrawals) == 0 || fake.Withdrawals[0] != "bbbb2222/inbox-check:"+b.ID.AgentID {
+		t.Fatalf("stale check left behind: %v", fake.Withdrawals)
+	}
+	if line, err := a.QueueRequest(row, false); err != nil || line != "" || len(fake.Deliveries) != 1 {
+		t.Fatalf("read before queue should not wake: %q %v", line, err)
+	}
+}
+
+func TestFYIAndReplyStayQuietAndWithdrawalPreservesOtherRequests(t *testing.T) {
+	sandbox(t)
+	a, b := agent(sidA, ""), agent(sidB, "")
+	startWindow(t, a, "aaaa1111")
+	startWindow(t, b, "bbbb2222")
+	send := func(text string, fyi bool) string {
+		t.Helper()
+		row, _, err := a.Send(SendOpts{To: b.ID.AgentID, Text: text, FYI: fyi})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line, err := a.QueueRequest(row, false); err != nil || (line == InboxCheck) == fyi {
+			t.Fatalf("unexpected line %q for %q: %v", line, text, err)
+		}
+		return str(row["id"])
+	}
+	send("for later", true)
+	if fake.Deliveries[0]["ride"] != true || fake.Deliveries[0]["source"] != "coord:"+b.ID.AgentID {
+		t.Fatal(fake.Deliveries)
+	}
+	first, second := send("one", false), send("two", false)
+	if _, err := a.Confirm(first, true); err != nil {
+		t.Fatal(err)
+	}
+	a.WithdrawStale(b.ID.AgentID)
+	if len(fake.Withdrawals) != 0 {
+		t.Fatal("dropped a check for the other unread request")
+	}
+	if _, err := b.Ack(second, "yes", "ready"); err != nil {
+		t.Fatal(err)
+	}
+	b.WithdrawStale(b.ID.AgentID)
+	if len(fake.Withdrawals) != 1 || fake.Withdrawals[0] != "bbbb2222/inbox-check:"+b.ID.AgentID {
+		t.Fatalf("FYI kept the check alive: %v", fake.Withdrawals)
+	}
+	if line, err := b.Wake(a.ID.AgentID, b.ID.AgentID, true); err != nil || line == InboxCheck ||
+		fake.Deliveries[len(fake.Deliveries)-1]["source"] != "coord:"+a.ID.AgentID {
+		t.Fatalf("unexpected reply wake: %q %v", line, err)
+	}
+}
+
 func TestWidgetSendPicksMainThreadAfterChildActivity(t *testing.T) {
 	sandbox(t)
 	sender, main, child := agent(sidA, ""), agent(sidB, "UserPromptSubmit"), agent(sidC, "")

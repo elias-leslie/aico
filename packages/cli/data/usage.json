@@ -111,7 +111,7 @@
     "cmd": "st sessions send TARGET 'question' [--fyi] [--source-key K] | st sessions confirm ID [--withdraw] | st sessions ack ID yes|no 'why'|eta:MIN",
     "when": "ask another agent a question (<=500 chars; a brief file only for long material): it acks, you confirm; --fyi for a status note nobody needs to answer",
     "precautions": [
-      "Use an agent name from st sessions agents, NAME@HOST, window ID, window@machine, request ID or local agent. For two managed guests use st sessions coordinate request NAME_OR_ID@HOST. A missing direct route says nothing about whether the guest is online. Retry an uncertain direct send only with its original source key. Share project files through Team references or send the path returned by a direct upload to the recipient session."
+      "Use an agent name from st sessions agents, NAME@HOST, window ID, window@machine, request ID or local agent. A request between registered local agents queues a safe idle inbox check. Verify acceptance with st aico wait reply ID. Never type into the recipient's session. For two managed guests use st sessions coordinate request NAME_OR_ID@HOST. A missing direct route says nothing about whether the guest is online. Retry an uncertain direct send only with its original source key. Share project files through Team references or send the path returned by a direct upload to the recipient session."
     ]
   },
   {

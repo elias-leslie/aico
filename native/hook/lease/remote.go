@@ -142,7 +142,11 @@ func (h *Hook) QueueRequest(row map[string]any, duplicate bool) (string, error) 
 	if duplicate && (!truthy(row["wake_pending"]) || str(row["state"]) != "open" || h.Surfaced(row)) {
 		return "", nil
 	}
-	line, err := h.Wake(str(row["to"]), str(row["from"]), false)
+	request := ""
+	if str(row["state"]) == "open" && !truthy(row["host"]) {
+		request = str(row["id"])
+	}
+	line, err := h.notify(str(row["to"]), str(row["from"]), false, request)
 	if !truthy(row["host"]) && str(row["state"]) == "open" && (duplicate || line == "") {
 		if saveErr := h.markDelivery(row, "wake_pending", line == ""); err == nil {
 			err = saveErr

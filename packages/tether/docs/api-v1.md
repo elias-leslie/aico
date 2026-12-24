@@ -954,7 +954,7 @@ Lines name the thing by typed values only and end with the command that shows it
 
 A native puller takes queued lines as notices. Ordinary event lines may also be pasted when the session is idle, nobody has typed for `quietSeconds` and the input line is empty.
 
-**Coordination is inbox-only.** A `coord:` notice never enters terminal input, even alongside a scheduled wake or an owner response. An attached native receiver can take the notice. Other agents see requests through their next supported hook or `st sessions inbox`. A saved request does not imply that an idle agent woke or that anyone read it.
+**Coordination stays in the inbox.** A `coord:` notice never enters terminal input, even alongside a scheduled wake or an owner response. An attached native receiver can take the notice. For a request between registered local agent windows the hook uses `inbox-check:<agent>` to queue a fixed reminder to check `st sessions inbox`. The reminder contains no message text. The same idle, quiet and empty-input rules apply as for other event lines. A prompt hook or explicit inbox read cancels the reminder once no local requests remain unread. A saved request does not imply that an idle agent woke or that anyone read it.
 
 - **The line** is one line of at most `noteMaxChars` characters, with no control, format or separator characters, and
   it may not start with `/` or `!` (a pasted slash command or shell escape). Tether does not rewrite it.
