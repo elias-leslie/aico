@@ -127,7 +127,9 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
       const duration =
         scope === 'once'
           ? 'Once for message ' + target.message + '.'
-          : 'Any message from this sender until you stop access, the session ends or the hub restarts.'
+          : 'Recheck message ' +
+            target.message +
+            ' until you stop access, the session ends or the hub restarts.'
       const reason =
         'Resend · ' +
         name +
@@ -210,7 +212,7 @@ export function registerLoginActions(api: Router, opts: AgentOptions & { logins?
         r.name === name &&
         r.revision === revision &&
         r.target.from === target.from &&
-        (r.scope === 'session' || r.target.message === target.message) &&
+        r.target.message === target.message &&
         (request === undefined || request === r.request),
     )
     if (!existing && request !== undefined) return { state: 'closed' }

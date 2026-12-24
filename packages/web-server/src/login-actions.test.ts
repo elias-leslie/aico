@@ -118,7 +118,7 @@ it('deduplicates requests and consumes one signed use even under concurrent call
   expect((await list()).actions).toHaveLength(0)
   expect(await (await run({ request })).json()).toEqual({ state: 'closed' })
 })
-it('issues a fresh challenge for session use, shares only the sender and stops immediately', async () => {
+it('issues a fresh challenge for session use, binds the same message and stops immediately', async () => {
   const { access, run, post, grant, logins, list } = await fixture()
   const { request } = (await (await run()).json()) as { request: string }
   const result = await post(local + '/scope', { id: request, scope: 'session' })
@@ -129,8 +129,15 @@ it('issues a fresh challenge for session use, shares only the sender and stops i
   expect((await post(local + '/scope', { id: request, scope: 'session' })).status).toBe(403)
   access.state = 'confirmed'
   expect((await list()).actions).toMatchObject([{ id, active: true, scope: 'session' }])
-  for (const m of [message, message.slice(0, -1) + '2'])
-    expect(await (await run({ request, message: m })).json()).toMatchObject({ state: 'checked' })
+  expect(grant).toHaveBeenCalledWith({
+    op: 'login-approval',
+    reason: expect.stringContaining('Recheck message ' + message),
+  })
+  expect(await (await run({ request })).json()).toMatchObject({ state: 'checked' })
+  expect(await (await run({ request, message: message.slice(0, -1) + '2' })).json()).toEqual({
+    state: 'closed',
+  })
+  expect(await (await run({ request })).json()).toMatchObject({ state: 'checked' })
   expect((await post('/api/grants/revoke', { id })).ok).toBe(true)
   expect(await (await run({ request })).json()).toMatchObject({ state: 'closed' })
   expect(logins.deliveryStatus).toHaveBeenCalledTimes(2)
