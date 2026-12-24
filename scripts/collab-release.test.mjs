@@ -78,9 +78,19 @@ echo '{"service":"aico-web","status":"healthy","tether":{"status":"healthy"}}'`,
   )
   const tether = `#!/bin/bash
 if [[ "$*" == "--json sessions diagnostics abcd1234" ]]; then cat "$HOME/pane"; exit; fi
+current='{"id":"abcd1234","tool":"codex","status":"running","generation":"generation","ownershipId":"actor","tmux":{"serverId":"unit","sessionId":"$1","paneId":"%1"}}'
+conversation=example
+report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":1,"restored":[]}'
+if [[ -e "$HOME/resumed" && -e "$HOME/.local/lib/aico/collab/current" ]]; then
+  current=$(echo "$current" | sed 's/%1/%2/')
+  report='{"boot_id":"boot","restore_boot_id":"boot","restore_started_at":2,"restored":[{"id":"abcd1234","resumed":true}]}'
+  if [[ -e "$HOME/wrong-session" ]]; then conversation=other; fi
+fi
+if [[ "$*" == "--json reboot status" ]]; then echo "$report"; exit; fi
+if [[ "$*" == "--json sessions get abcd1234" ]]; then echo "$current" | sed 's/}$/,"resumeId":"'"$conversation"'"}/'; exit; fi
 [[ "$*" == "--json sessions list" ]] || exit 2
 if [[ -f "$HOME/pane" && ! -f "$HOME/busy" ]]; then
-  echo '{"items":[{"id":"abcd1234","status":"running","tmux":{"serverId":"unit","sessionId":"$1"}}]}'
+  printf '{"items":[%s]}' "$current"
   exit
 fi
 if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"host":"peer","status":"running"},{"host":null,"status":"ended"}]}'; fi`
@@ -530,6 +540,43 @@ function pane(home, scopeUnit) {
     }),
   )
 }
+
+it('keeps a verified bootstrap pane through first activation without sending or resuming work twice', () => {
+  const { run, pack, enable, home, log, state } = fixture()
+  pack(1)
+  enable('manual')
+  pane(home, 'tether@default.service')
+  expect(run('update').state).toBe('Deferred')
+  pane(home, 'tmux-spawn-example.scope')
+  const { availableDigest } = run('check')
+  expect(run('install-when-idle', '--digest', availableDigest).state).toBe('Deferred')
+  expect(run('timer').state).toBe('Deferred')
+  run('cancel-install', '--digest', availableDigest)
+  expect(run('update', '--digest', availableDigest).state).toBe('Current')
+  expect(read(log)).not.toContain('stop ')
+  expect(read(join(state, 'active.json'))).not.toContain('panes')
+  expect(existsSync(join(state, 'pending.json'))).toBe(false)
+}, 15000)
+
+it.each([false, true])(
+  'requires a matching native session after Tether recovers a lost pane (wrong conversation %s)',
+  (wrong) => {
+    const { run, pack, enable, home, state, current } = fixture()
+    pack(1)
+    enable('manual')
+    pane(home, 'tmux-spawn-example.scope')
+    put(join(home, 'resumed'), '')
+    if (wrong) put(join(home, 'wrong-session'), '')
+    const result = run('update')
+    expect(result.state).toBe(wrong ? 'Fault' : 'Current')
+    if (wrong) {
+      expect(result.detail).toContain('Restored the previous installation')
+      expect(existsSync(current)).toBe(false)
+    }
+    expect(existsSync(join(state, 'pending.json'))).toBe(false)
+  },
+  15000,
+)
 
 it('updates over independent tmux panes, rechecks before switching and respects explicit idle installs', () => {
   const { run, pack, enable, home, log } = fixture()

@@ -456,33 +456,75 @@ def systemctl(*args, error=None):
                error=error or f"User systemd {args[0]} failed.")
 
 
+def tether(*args):
+    return json.loads(run(HOME / ".local/bin/tether", "--json", *args,
+                          error="Cannot verify Tether session continuity."))
+
+
 def independent_pane(row):
-    # Restarting SERVICES detaches viewers. Tether's managed tmux server
-    # and the program in its pane both live in separate systemd units.
-    target = row.get("tmux") or {}
-    if row.get("status") != "running" or not target.get("serverId") or not target.get("sessionId"):
-        return False
+    # Capture only identity evidence. The native conversation and all content
+    # stay with Tether. No shell commands or prompts are saved for replay.
+    sid = row["id"]
+    full = tether("sessions", "get", sid)
+    target = full["tmux"]
+    info = tether("sessions", "diagnostics", sid)
+    pane, owner = info["tmux"], info["ownership"]
+    server = pane["server"]
+    scopes = [server["scopeUnit"], owner["scopeUnit"]]
+    require(row["status"] == full["status"] == "running" and not full.get("host")
+            and all(full.get(k) and row.get(k) == full[k] for k in ("generation", "ownershipId", "tool"))
+            and all(target.get(k) and row["tmux"].get(k) == target[k] for k in ("serverId", "sessionId", "paneId"))
+            and pane["state"] == "present" and pane["session"] == target["sessionId"]
+            and server["kind"] == "managed" and server["runtimeState"] == "reachable"
+            and server["id"] == target["serverId"] and owner["launchState"] == "dispatched"
+            and all(unit and unit not in SERVICES for unit in scopes),
+            "Cannot confirm independent ownership of a running session.")
+    native = full.get("resumeId")
+    return {"owner": full["ownershipId"], "tool": full["tool"], "generation": full["generation"],
+            "pane": [*scopes, target["serverId"], target["sessionId"], target["paneId"], pane.get("pid")],
+            "conversation": hashlib.sha256(native.encode()).hexdigest() if native else None}
+
+
+def live_panes(allow_tmux):
+    rows = tether("sessions", "list")["items"]
+    require(isinstance(rows, list), "Cannot check live Tether sessions.")
+    active = [r for r in rows if not r.get("host") and r.get("status") != "ended"]
+    if active and not allow_tmux:
+        return None
     try:
-        info = json.loads(run(HOME / ".local/bin/tether", "--json", "sessions", "diagnostics", row["id"],
-                              error="Cannot verify session ownership."))
-        pane, owner = info["tmux"], info["ownership"]
-        server = pane["server"]
-        return (pane["state"] == "present" and pane["session"] == target["sessionId"]
-                and server["kind"] == "managed" and server["runtimeState"] == "reachable"
-                and server["id"] == target["serverId"] and owner["launchState"] == "dispatched"
-                and all(unit and unit not in SERVICES for unit in (server["scopeUnit"], owner["scopeUnit"])))
+        panes = {row["id"]: independent_pane(row) for row in active}
+        if len(panes) == len(active):
+            return panes
     except ERRORS:
-        return False
+        pass
+    return None
 
 
-def busy(*, allow_tmux=False):
-    result = json.loads(run(HOME / ".local/bin/tether", "--json", "sessions", "list",
-                            error="Cannot check live Tether sessions."))
-    require(isinstance(result.get("items"), list), "Cannot check live Tether sessions.")
-    # Fleet adds remote sessions with a host name. The local descriptor
-    # carries host: null. Unknown local states count as busy.
-    return any(not row.get("host") and row.get("status") != "ended"
-               and not (allow_tmux and independent_pane(row)) for row in result["items"])
+def busy():
+    return live_panes(False) is None
+
+
+def verify_panes(expected):
+    if not expected:
+        return
+    actual = live_panes(True)
+    problem = "Cannot confirm all previous Tether sessions. Check their recovery status."
+    require(actual is not None, problem)
+    for sid, old in expected.items():
+        current = actual.get(sid)
+        require(current and current["owner"] == old["owner"] and current["tool"] == old["tool"], problem)
+        if old["conversation"]:
+            require(old["conversation"] == current["conversation"], problem)
+        if current["pane"] == old["pane"] and current["generation"] == old["generation"]:
+            continue
+        # Tether alone resumes a missing pane. An unrelated new process, a
+        # plain shell, an old restore report or a fresh conversation won't do.
+        report = tether("reboot", "status")
+        require(old["conversation"] and report.get("boot_id")
+                and report["boot_id"] == report.get("restore_boot_id")
+                and report.get("restore_started_at") != old.get("previousRestore")
+                and any(r.get("id") == sid and r.get("resumed") is True for r in report.get("restored", [])),
+                problem)
 
 
 def port():
@@ -629,13 +671,19 @@ def restore(active, interrupted):
     transition(interrupted.get("current"), active.get("current"), undo="held" not in interrupted)
 
 
-def activate(previous, updated):
+def activate(previous, updated, panes=None):
     # Keep the accepted state as the recovery point until health and team
     # activation both pass. On a power loss recover it at the next run.
     pending = STATE / "pending.json"
-    write(pending, updated)
+    receipt = dict(updated)
+    if panes:
+        prior = tether("reboot", "status").get("restore_started_at")
+        receipt["panes"] = {sid: dict(pane, previousRestore=prior) for sid, pane in panes.items()}
+    write(pending, receipt)
+    sync_dir(STATE)
     try:
         transition(previous.get("current"), updated["current"], undo="held" in updated)
+        verify_panes(receipt.get("panes"))
         write(STATE / "active.json", updated)
         if "held" not in updated and CONFIG.is_file():
             try:
@@ -645,8 +693,9 @@ def activate(previous, updated):
     except ERRORS as exc:
         try:
             restore(previous, updated)
+            verify_panes(receipt.get("panes"))
         except ERRORS:
-            raise Fault("Update failed and the previous version could not restart. Check the user units.") from None
+            raise Fault("Update failed. Could not verify the previous version or its sessions. Check Tether recovery and the user units.") from None
         pending.unlink()
         reason = str(exc) if isinstance(exc, Fault) else "Activation failed."
         raise Fault(f"{reason} Restored the previous installation.") from None
@@ -810,10 +859,11 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
     if action == "update" and queued:
         require(queued["digest"] == payload_digest, "Cancel the queued install before selecting a different release.")
         resume = True
-    # Honor an explicit idle install, including later timer ticks. Only
-    # normal upgrades of an existing signed install may reconnect live panes.
-    live_update = bool(current) and action == "update" and not resume
-    if busy(allow_tmux=live_update):
+    # First activation moves launch links, not the managed tmux or pane
+    # units. A queued idle install always keeps its original promise.
+    live_update = action == "update" and not resume
+    panes = live_panes(live_update)
+    if panes is None:
         return "Deferred", available, ("Aico could not confirm every terminal can reconnect safely."
                                        if live_update else "Waiting for live Tether sessions to finish.")
     if interrupted is None:
@@ -834,7 +884,7 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
             shutil.rmtree(root)
             raise
     try:
-        if busy(allow_tmux=live_update):
+        if live_panes(live_update) != panes:
             return "Deferred", available, "A session started during the build. Update deferred."
         # Re-check pin right before activation under the lock.
         if enforce_pin_unlocked("update") is not None:
@@ -854,7 +904,7 @@ def follow(action, active, temp, selected_digest=None, interrupted=None):
         require(interrupted is None or interrupted == updated,
                 "The interrupted activation receipt does not match this update.")
         try:
-            activate(active, updated)
+            activate(active, updated, panes)
         except ERRORS:
             if resume and not (STATE / "pending.json").exists():
                 clear_queued_install()
@@ -1172,11 +1222,14 @@ def execute(args):
                 interrupted = None
                 if pending.exists():
                     recorded = read(pending)
+                    previous_panes = recorded.pop("panes", None)
                     if recorded == active:
+                        verify_panes(previous_panes)
                         pending.unlink()
-                    elif (args.action == "update" and selected_digest and active.get("current")
+                    elif (args.action == "update" and selected_digest and (active.get("current") or previous_panes)
                           and "held" not in recorded and not queued_install()
                           and CURRENT.resolve().name == recorded["current"].get("folder")):
+                        verify_panes(previous_panes)
                         interrupted = recorded
                     else:
                         require(effective_action != "check" or args.action == "timer",
@@ -1187,6 +1240,7 @@ def execute(args):
                         if service not in (b"inactive", b"failed"):
                             require(not busy(), "Recovery deferred until live Tether sessions finish.")
                         restore(active, recorded)
+                        verify_panes(previous_panes)
                         pending.unlink()
                         raise Fault("Recovered the previous installation after an interrupted update.")
                 checked_source = source_info()
