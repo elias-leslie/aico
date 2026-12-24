@@ -123,6 +123,7 @@ function mockHub(
     stage?: boolean
     changed?: boolean
     reviewTip?: string
+    duplicateReceipt?: boolean
     inspection?: Record<string, unknown>
     waiting?: boolean
   } = {},
@@ -194,6 +195,8 @@ function mockHub(
       if (path.endsWith('/artifacts'))
         return json({
           artifacts: [
+            ...(options.stage ? [{ name: 'public-site' }, { name: 'public-directory' }] : []),
+            ...(options.duplicateReceipt ? [{ name: 'worker-evidence' }] : []),
             {
               id: 9,
               expired: false,
@@ -1381,6 +1384,8 @@ it('binds staging to the current review artifact and unchanged production traffi
   const { ctx, executor } = fixture()
   executor.stageFromReview = true
   const run = () => deployCli(['production', '--revision', revision], ctx)
+  mockHub({ stage: true, duplicateReceipt: true })
+  expect(await run()).toBe(1)
   const changed = mockHub({ stage: true, changed: true })
   expect(await run()).toBe(1)
   expect(changed.at(-1)?.action).toBe('stage')

@@ -464,10 +464,15 @@ async function workflowEvidence(
   name: 'worker-evidence' | 'first-launch-evidence',
 ) {
   const base = `/repos/${executor.repository}/actions`
-  const { artifacts } = await github(key, `${base}/runs/${id}/artifacts`)
-  if (!Array.isArray(artifacts) || artifacts.length !== 1)
-    throw new DeploymentError('No unique Worker inspection receipt.')
-  const receipt = row(artifacts[0])
+  const { artifacts, total_count: total } = await github(key, `${base}/runs/${id}/artifacts`)
+  // Staging also uploads the two build products. Only the named receipt
+  // proves delivery, and we must see the whole listing to exclude duplicates.
+  const matches =
+    Array.isArray(artifacts) && (total === undefined || total === artifacts.length)
+      ? artifacts.filter((artifact) => row(artifact).name === name)
+      : []
+  if (matches.length !== 1) throw new DeploymentError('No unique Worker inspection receipt.')
+  const receipt = row(matches[0])
   if (
     receipt.name !== name ||
     receipt.expired !== false ||
