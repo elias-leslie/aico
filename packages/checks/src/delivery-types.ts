@@ -21,6 +21,8 @@ export type ReviewPrepareRequest = ReviewRoute & {
 export type ReviewRequest = ReviewPreviewRequest | ReviewBackupRequest | ReviewPrepareRequest
 
 export interface DispatchExecutor {
+  /** Explicit opt-in to the private personal preview executor. */
+  development?: { workflow: 'development.yml' }
   production?: {
     branch: 'release/public'
     worker: string

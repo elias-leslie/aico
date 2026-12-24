@@ -12,7 +12,13 @@ import {
   ReviewUnavailable,
 } from './deploy-source'
 
-import { fullCheckout, onGuest, recheckCheckout, reviewGit } from './review-source-guest'
+import {
+  fullCheckout,
+  onGuest,
+  recheckCheckout,
+  reviewGit,
+  taskCheckout,
+} from './review-source-guest'
 
 export type { ReviewSourceRepo } from './deploy-source'
 
@@ -24,6 +30,7 @@ export interface ReviewProjection {
 
 type ReviewSource = {
   branch?: 'release/public'
+  taskBranch?: string
   project?: string
   actor?: string
   ownerGuest?: boolean
@@ -51,8 +58,8 @@ export type ReviewResult = {
 
 const sha = /^[0-9a-f]{40}$/
 const guest = /^collab-[a-z0-9][a-z0-9-]{0,24}$/
-const guestBranch = (opts: Pick<ReviewSource, 'branch'>) =>
-  opts.branch === 'release/public' ? 'refs/heads/release/public' : 'refs/heads/preview/review'
+const guestBranch = (opts: Pick<ReviewSource, 'branch' | 'taskBranch'>) =>
+  `refs/heads/${opts.branch ?? opts.taskBranch ?? 'preview/review'}`
 const pathSegment = /^[A-Za-z0-9_()[\]@-][A-Za-z0-9_.()[\]@-]*$/
 const assetExtension =
   /\.(?:avif|css|gif|html|ico|jpe?g|js|json|jsx|md|mjs|mts|png|svg|ts|tsx|txt|webp|woff2?)$/i
@@ -163,7 +170,7 @@ async function readBlobs(
 
 type ReviewWorkspace = Pick<
   ReviewSource,
-  'root' | 'peer' | 'source' | 'upstream' | 'projection' | 'branch'
+  'root' | 'peer' | 'source' | 'upstream' | 'projection' | 'branch' | 'taskBranch'
 >
 
 async function reviewCheckout(options: ReviewWorkspace, expected?: string) {
@@ -534,10 +541,43 @@ async function filteredRevisions(
 }
 
 export async function publishReviewSource(
-  options: Omit<ReviewSource, 'projection'> & { projection?: ReviewProjection },
+  options: Omit<ReviewSource, 'projection' | 'taskBranch'> & { projection?: ReviewProjection },
 ): Promise<ReviewResult> {
   if (!options.projection) return publishFull(options)
   return publishFiltered({ ...options, projection: options.projection })
+}
+
+// A personal preview uses the same approved projection, integration and
+// acceptance checks. Return the checked candidate without publishing Review.
+export async function prepareReviewTask(
+  options: Pick<
+    ReviewSource,
+    | 'root'
+    | 'peer'
+    | 'project'
+    | 'actor'
+    | 'ownerGuest'
+    | 'source'
+    | 'upstream'
+    | 'revision'
+    | 'recheck'
+  > & { projection?: ReviewProjection },
+  branch: string,
+  repo: ReviewSourceRepo,
+): Promise<ReviewResult> {
+  if (!branch || !guest.test(options.peer) || !sha.test(options.revision)) throw invalid()
+  const task = {
+    ...options,
+    taskBranch: branch,
+    dryRun: true,
+    withSourceRepo: <T>(use: (current: ReviewSourceRepo) => Promise<T>) => use(repo),
+  }
+  const projection = options.projection
+  if (!projection) return publishFull(task)
+  const checkout = await taskCheckout(projection.checkout, branch, options.revision, async (args) =>
+    (await onGuest(options.root, options.peer, args)).toString(),
+  )
+  return publishFiltered({ ...task, projection: { ...projection, checkout } })
 }
 
 async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
@@ -560,7 +600,7 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
     await remote('merge-base', '--is-ancestor', previous, revision)
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
     const recheckGuest = async () => {
-      if (!options.branch) await recheckCheckout(remote, revision)
+      if (!options.branch) await recheckCheckout(remote, revision, options.taskBranch)
       else if (
         (await remote('rev-parse', '--verify', branch)).toString('ascii').trim() !== revision
       )
@@ -748,6 +788,7 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
         recheckGuest,
       }),
     }
+    if (options.taskBranch) return result
     const push = async () => repo.push(candidate, upstream, dryRun)
     if (options.submit && !options.branch && !dryRun) await options.submit(result, push)
     else await push()
@@ -837,12 +878,18 @@ async function publishFull(options: Full): Promise<ReviewResult> {
   )
     throw invalid()
   const run = async (args: string[]) => (await onGuest(root, peer, args)).toString()
-  const full = await fullCheckout(project, actor, source, run)
+  const full = await fullCheckout(
+    project,
+    actor,
+    source,
+    run,
+    options.taskBranch ? { branch: options.taskBranch, revision } : undefined,
+  )
   if (!full || full.revision !== revision) throw stale()
   const { checkout } = full
   const remote = (...args: string[]) => guestGit(root, peer, checkout, args)
   const recheckGuest = async () => {
-    await recheckCheckout(remote, revision)
+    await recheckCheckout(remote, revision, options.taskBranch)
     recheck()
   }
   await recheckGuest()
@@ -1025,6 +1072,7 @@ async function publishFull(options: Full): Promise<ReviewResult> {
       includedRevisions,
       recheckGuest,
     }
+    if (options.taskBranch) return result
     const push = async () => repo.push(candidate, upstream, dryRun, revision)
     if (options.submit && !options.branch && !dryRun) await options.submit(result, push)
     else await push()

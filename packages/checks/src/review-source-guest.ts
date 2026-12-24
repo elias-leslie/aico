@@ -58,21 +58,59 @@ export function reviewGit(checkout: string, ...args: string[]) {
   ]
 }
 
+const checkoutPath = (path: string) =>
+  isAbsolute(path) && normalize(path) === path && !/[\p{C}]/u.test(path)
+
+// Resolve a task only through the registered repository's worktree inventory.
+// No filesystem path from a preview request crosses the hub boundary.
+export async function taskCheckout(
+  registered: string,
+  branch: string,
+  revision: string,
+  run: GuestCommand,
+) {
+  if (!checkoutPath(registered)) throw new DeploymentError('Invalid checkout.')
+  const records = (await run(reviewGit(registered, 'worktree', 'list', '--porcelain', '-z')))
+    .split('\0\0')
+    .map((record) => record.split('\0'))
+    .filter((fields) => fields.includes(`branch refs/heads/${branch}`))
+  const fields = records[0]
+  const path = fields?.[0]?.startsWith('worktree ') ? fields[0].slice('worktree '.length) : ''
+  const conflict = new ReviewTipChanged(
+    'Use the clean, checked task branch in a registered worktree.',
+  )
+  if (records.length !== 1 || !fields?.includes(`HEAD ${revision}`) || !checkoutPath(path))
+    throw conflict
+  const common = async (root: string) =>
+    (
+      await run(reviewGit(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+    ).trimEnd()
+  if (
+    (await common(registered)) !== (await common(path)) ||
+    (await run(reviewGit(path, 'rev-parse', '--show-toplevel'))).trimEnd() !== path
+  )
+    throw conflict
+  return path
+}
+
 export async function fullCheckout(
   project: string,
   actor: string,
   source: string,
   run: GuestCommand,
+  task?: { branch: string; revision: string },
 ) {
-  const checkout = (
+  const registered = (
     await run(['/usr/bin/python3', '-I', '-c', location, project, actor, source])
   ).trimEnd()
-  if (!isAbsolute(checkout) || normalize(checkout) !== checkout || /[\p{C}]/u.test(checkout))
-    throw new DeploymentError('Invalid checkout.')
+  const checkout = task
+    ? await taskCheckout(registered, task.branch, task.revision, run)
+    : registered
+  if (!checkoutPath(checkout)) throw new DeploymentError('Invalid checkout.')
   const read = async (...args: string[]) => (await run(reviewGit(checkout, ...args))).trim()
   if (
     (await read('rev-parse', '--show-toplevel')) !== checkout ||
-    (await read('branch', '--show-current')) !== 'preview/review' ||
+    (await read('branch', '--show-current')) !== (task?.branch ?? 'preview/review') ||
     !matchesReviewSource(await read('remote', 'get-url', '--all', 'origin'), source)
   )
     return
@@ -84,6 +122,7 @@ export async function fullCheckout(
 export async function recheckCheckout(
   read: (...args: string[]) => Promise<Buffer>,
   revision: string,
+  branch = 'preview/review',
 ) {
   const [head, tip, dirty] = await Promise.all([
     read('symbolic-ref', '-q', 'HEAD'),
@@ -99,7 +138,7 @@ export async function recheckCheckout(
     ),
   ])
   if (
-    head.toString().trim() !== 'refs/heads/preview/review' ||
+    head.toString().trim() !== `refs/heads/${branch}` ||
     tip.toString().trim() !== revision ||
     dirty.length
   )

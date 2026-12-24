@@ -1,0 +1,175 @@
+// Personal previews snapshot exactly one checked task over the canonical Review
+// tip. The previous personal tree is never an input to integration.
+import {
+  checkedPreview,
+  checkPreviewBuild,
+  type DeployTarget,
+  personalBranch,
+  ReviewCheckFailed,
+  ReviewDenied,
+  type ReviewSourceRepo,
+  ReviewTipChanged,
+} from './deploy-source'
+import { git } from './git'
+import { ownerCandidate } from './review-owner'
+import { prepareReviewTask, type ReviewProjection, type ReviewResult } from './review-source'
+
+export function previewTaskBranch(branch: string): boolean {
+  return (
+    typeof branch === 'string' &&
+    !/^(?:(?:refs|release|preview)(?:\/|$)|(?:HEAD|main|master|trunk|shared|dev|develop|staging|production|prod|review|deploy)$)/i.test(
+      branch,
+    ) &&
+    !branch.startsWith('-') &&
+    branch !== '@' &&
+    !branch.includes('@{') &&
+    !branch.includes('..') &&
+    !branch.endsWith('.') &&
+    !/[\s\p{C}~^:?*[\\]/u.test(branch) &&
+    branch.split('/').every((part) => !!part && !part.startsWith('.') && !part.endsWith('.lock'))
+  )
+}
+
+export function checkedTaskPreview(root: string, source: string, actor: string) {
+  personalBranch(actor)
+  const branch = git(root, ['branch', '--show-current']).trimEnd()
+  if (!previewTaskBranch(branch))
+    throw new ReviewTipChanged('Switch to a task branch for a personal preview.')
+  const target = { branch: 'preview/review', hostname: '', worker: '' }
+  return { revision: checkedPreview(root, target, source, branch), branch }
+}
+
+type PreviewSource = {
+  project: string
+  root: string
+  peer?: string
+  actor: string
+  ownerGuest?: boolean
+  source: string
+  target: DeployTarget
+  projection?: ReviewProjection
+  upstream: string
+  reviewRevision: string
+  revision: string
+  branch?: string
+  dryRun: boolean
+  recheck(): void
+  submit?(output: ReviewResult, push: () => Promise<void>): Promise<void>
+  withSourceRepo<T>(use: (repo: ReviewSourceRepo) => Promise<T>): Promise<T>
+}
+
+async function localTask(options: PreviewSource, repo: ReviewSourceRepo): Promise<ReviewResult> {
+  const { root, actor, source, revision, reviewRevision, branch, recheck } = options
+  const recheckGuest = async () => {
+    recheck()
+    const live = checkedTaskPreview(root, source, actor)
+    if ((branch && live.branch !== branch) || live.revision !== revision)
+      throw new ReviewTipChanged('The selected local task changed. Check it again.')
+  }
+  await recheckGuest()
+  const candidate =
+    revision === reviewRevision
+      ? revision
+      : await ownerCandidate(root, source, repo, reviewRevision, revision)
+  return { revision: candidate, guestRevision: revision, checkedRevision: candidate, recheckGuest }
+}
+
+const sha = /^[0-9a-f]{40}$/
+
+export async function publishPreviewSource(options: PreviewSource): Promise<ReviewResult> {
+  const {
+    actor,
+    peer,
+    project,
+    root,
+    source,
+    ownerGuest,
+    projection,
+    branch,
+    target,
+    upstream,
+    revision,
+    reviewRevision,
+    dryRun,
+    recheck,
+  } = options
+  if (
+    target.branch !== personalBranch(actor) ||
+    target.workflowSha256 ||
+    (peer === undefined && (projection || ownerGuest))
+  )
+    throw new ReviewDenied('Use the personal preview assigned to this account.')
+  if (
+    !sha.test(reviewRevision) ||
+    !sha.test(revision) ||
+    (upstream && !sha.test(upstream)) ||
+    ((peer !== undefined || branch !== undefined) && !previewTaskBranch(branch ?? ''))
+  )
+    throw new ReviewTipChanged('Select a checked task branch and refresh the current preview tips.')
+  recheck()
+  return options.withSourceRepo(async (repo) => {
+    const result =
+      peer === undefined
+        ? await localTask(options, repo)
+        : await prepareReviewTask(
+            {
+              root,
+              project,
+              actor,
+              peer,
+              source,
+              ownerGuest,
+              projection,
+              revision,
+              upstream: reviewRevision,
+              recheck,
+            },
+            branch!,
+            repo,
+          )
+    if (
+      !result.checkedRevision ||
+      !result.recheckGuest ||
+      repo.git(['ls-tree', '-rz', result.revision, '--', '.github/workflows'])
+    )
+      throw new ReviewCheckFailed(
+        'The personal preview requires a checked tree without push workflows.',
+      )
+    checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', result.revision)
+    // A task forked from a disposable personal commit would carry old changes
+    // into a new preview. Filtered guests never receive those commits.
+    if (upstream && !projection) {
+      const outsideReview = (tip: string) =>
+        repo
+          .git(['rev-list', `${reviewRevision}..${tip}`])
+          .split('\n')
+          .filter(Boolean)
+      const prior = new Set(outsideReview(upstream))
+      if (outsideReview(result.revision).some((id) => prior.has(id)))
+        throw new ReviewTipChanged('Base this task on Review and keep only its intended changes.')
+    }
+    // Preserve prior preview history without carrying its files, or start a
+    // first preview directly from the verified Review base.
+    const tree = repo.git(['rev-parse', `${result.revision}^{tree}`]).trim()
+    const candidate = repo
+      .git([
+        'commit-tree',
+        tree,
+        '-p',
+        upstream || reviewRevision,
+        '-m',
+        `Preview checked task ${revision} on Review ${reviewRevision}`,
+      ])
+      .trim()
+    if (!sha.test(candidate)) throw new ReviewCheckFailed('Could not prepare the personal preview.')
+    const output = { ...result, revision: candidate, baseRevision: upstream }
+    const push = async () => {
+      await result.recheckGuest!()
+      recheck()
+      await repo.push(candidate, upstream, dryRun)
+    }
+    if (!dryRun && options.submit) await options.submit(output, push)
+    else await push()
+    return output
+  })
+}

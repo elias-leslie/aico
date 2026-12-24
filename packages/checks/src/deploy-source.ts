@@ -99,15 +99,20 @@ export function checkPreviewBuild(
   }
 }
 
-export function checkedPreview(root: string, target: DeployTarget, source: string): string {
+export function checkedPreview(
+  root: string,
+  target: DeployTarget,
+  source: string,
+  checkoutBranch = target.branch,
+): string {
   const read = (...args: string[]) =>
     git(root, ['-c', 'core.fsmonitor=false', ...args], undefined, environment())
   if (
     realpathSync(read('rev-parse', '--show-toplevel').trim()) !== realpathSync(root) ||
-    read('symbolic-ref', '-q', 'HEAD').trim() !== `refs/heads/${target.branch}` ||
+    read('symbolic-ref', '-q', 'HEAD').trim() !== `refs/heads/${checkoutBranch}` ||
     (!/^preview\/[a-z][a-z0-9-]*$/.test(target.branch) && target.branch !== 'release/public')
   )
-    throw new DeploymentError(`Use the registered ${target.branch} checkout.`)
+    throw new DeploymentError(`Use the registered ${checkoutBranch} checkout.`)
   const remote = read('config', '--get-all', 'remote.origin.url').trim()
   if (!matchesReviewSource(remote, source))
     throw new DeploymentError('The registered source does not match the project GitHub repository.')
@@ -433,6 +438,12 @@ export function pushPreview(
   }
 }
 
+export function personalBranch(actor: string) {
+  if (!/^[a-z][a-z0-9-]*$/.test(actor) || actor === 'review')
+    throw new ReviewDenied('Invalid personal preview actor.')
+  return `preview/${actor}`
+}
+
 // The privileged side selects the repository and the ref. The guest supplies
 // file contents only, never a Git configuration, repository path or push URL.
 export async function withReviewRepo<T>(
@@ -443,14 +454,31 @@ export async function withReviewRepo<T>(
   dryRun: boolean,
   recheck: () => void,
   use: (repo: ReviewSourceRepo) => Promise<T>,
-  branch: 'preview/review' | 'release/public' = 'preview/review',
+  destination:
+    | 'preview/review'
+    | 'release/public'
+    | { actor: string; reviewRevision: string } = 'preview/review',
 ): Promise<T> {
+  const personal = typeof destination === 'object'
+  const branch = personal ? personalBranch(destination.actor) : destination
+  const base = personal ? destination.reviewRevision : upstream
+  if (!/^[a-f0-9]{40}$/.test(base) || (upstream && !/^[a-f0-9]{40}$/.test(upstream)))
+    throw new ReviewTipChanged('Check the current Review and personal preview revisions.')
   const target = { branch, hostname: '', worker: '' }
   const { bare, run, env, url, ref, hook } = openPreviewRepo(root, target, source, credential)
   let pushStarted = false
   try {
+    const review = 'refs/heads/preview/review'
     const verify = (sha: string) => {
-      if (run('ls-remote', '--refs', url, ref).trim() !== `${sha}\t${ref}`)
+      const expected = [
+        ...(sha ? [`${sha}\t${ref}`] : []),
+        ...(personal ? [`${base}\t${review}`] : []),
+      ]
+      const tips = run('ls-remote', '--refs', url, ref, ...(personal ? [review] : []))
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+      if (expected.length !== tips.length || expected.some((line) => !tips.includes(line)))
         throw new ReviewTipChanged(
           'Review changed. Check the published revision before continuing.',
         )
@@ -461,9 +489,13 @@ export async function withReviewRepo<T>(
       if (!value || /[\r\n]/.test(value)) throw new DeploymentError('Check the hub Git identity.')
       run('config', key, value)
     }
-    run('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', url, ref)
-    if (run('rev-parse', 'FETCH_HEAD').trim() !== upstream)
-      throw new ReviewTipChanged('The remote Review branch changed during fetch.')
+    const fetch = (name: string, expected: string) => {
+      run('fetch', '--quiet', '--no-tags', '--no-recurse-submodules', url, name)
+      if (run('rev-parse', 'FETCH_HEAD').trim() !== expected)
+        throw new ReviewTipChanged('The remote branch changed during fetch.')
+    }
+    if (upstream) fetch(ref, upstream)
+    if (personal) fetch(review, base)
     let submitted = false
     const repo: ReviewSourceRepo = {
       git(args, input) {
@@ -471,7 +503,7 @@ export async function withReviewRepo<T>(
       },
       ownerPack(previous) {
         if (!/^[0-9a-f]{40}$/.test(previous)) throw new DeploymentError('Invalid starting commit.')
-        run('merge-base', '--is-ancestor', previous, upstream)
+        run('merge-base', '--is-ancestor', previous, base)
         // An owner VM may have just one snapshot. Normal ^previous also
         // excludes its ancestors, which leaves a merge's other parent
         // missing from a shallow mirror. Advertise just the known base
@@ -481,7 +513,7 @@ export async function withReviewRepo<T>(
         const pack = spawnSync('git', ['pack-objects', '--stdout', '--revs'], {
           cwd: bare,
           env: { ...env, GIT_SHALLOW_FILE: boundary },
-          input: `${upstream}\n^${previous}\n`,
+          input: `${base}\n^${previous}\n`,
           maxBuffer: 256 * 1024 * 1024,
         })
         if (pack.status !== 0)
@@ -495,7 +527,7 @@ export async function withReviewRepo<T>(
           !/^[a-f0-9]{40}$/.test(candidate) ||
           parent !== upstream ||
           (fullGuest === undefined
-            ? run('show', '-s', '--format=%P', candidate).trim() !== parent
+            ? run('show', '-s', '--format=%P', candidate).trim() !== (parent || base)
             : branch !== 'preview/review' ||
               !/^[a-f0-9]{40}$/.test(fullGuest) ||
               (candidate !== fullGuest &&
@@ -511,7 +543,7 @@ export async function withReviewRepo<T>(
           const result = spawnSync(hook, [url, url], {
             cwd: bare,
             env,
-            input: `${ref} ${candidate} ${ref} ${parent}\n`,
+            input: `${ref} ${candidate} ${ref} ${parent || '0'.repeat(40)}\n`,
             stdio: ['pipe', 'ignore', 'ignore'],
           })
           if (result.status !== 0)
@@ -524,7 +556,9 @@ export async function withReviewRepo<T>(
           '--porcelain',
           '--no-follow-tags',
           '--recurse-submodules=no',
-          ...(branch === 'preview/review' ? [`--force-with-lease=${ref}:${parent}`] : []),
+          ...(branch === 'preview/review' || personal
+            ? [`--force-with-lease=${ref}:${parent}`]
+            : []),
           url,
           `${candidate}:${ref}`,
         )

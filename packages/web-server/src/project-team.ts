@@ -9,6 +9,7 @@ import {
   deliveryPolicy,
   isReviewBackup,
   ownerReviewWork,
+  personalPreviewRequest,
   productionAccess,
   productionRequest,
   ReviewBusy,
@@ -17,6 +18,7 @@ import {
   ReviewTipChanged,
   reviewDelivery,
   reviewRequest,
+  runPersonalPreview,
   runProduction,
   teamDelivery,
 } from '@aico/checks/review'
@@ -110,6 +112,7 @@ interface Deps {
   guestClient?: GuestTeamClient
   teamPeerRole?: (peer: string) => FleetRole | undefined
   reviewDelivery?: (...args: Parameters<typeof reviewDelivery>) => Promise<unknown>
+  personalPreview?: typeof runPersonalPreview
   teamDelivery?: typeof teamDelivery
   reviewRecovery?: (
     project: string,
@@ -1132,6 +1135,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
     return grant
   })
+  router.on('POST', '/api/projects/:id/delivery/personal-preview', async (ctx) => {
+    if (!deps.guestClient || !localTool(ctx) || ctx.req.headers.authorization !== undefined)
+      throw denied()
+    const call = personalPreviewRequest(await ctx.body())
+    const project = registry.get(ctx.params.id)
+    if (
+      !call ||
+      call.project !== ctx.params.id ||
+      !project?.root_path ||
+      project.archived ||
+      project.retired_at != null
+    )
+      throw denied()
+    return deps.guestClient.send(call)
+  })
+
   router.on('POST', '/api/projects/:id/delivery/review', async (ctx) => {
     if (!localTool(ctx)) throw denied()
     const call = reviewRequest(await ctx.body())
@@ -1581,19 +1600,19 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     function review() {
       const root = registry.get(id)?.root_path
       if (!root || !collabGuest.test(peer)) throw denied()
-      const dedicatedEmail = role === 'collaborator' ? users().dedicatedHosts[peer] : undefined
+      const dedicatedEmail = users().dedicatedHosts[peer]
       const authorize = () => {
         if (registry.get(id)?.root_path !== root) throw denied()
+        // A reservation change must never switch an in-flight delivery to another user.
+        const directory = users()
+        const email = directory.dedicatedHosts[peer]
+        if (email !== dedicatedEmail) throw denied()
         if (role === 'worker') {
           const { team } = dedicatedMember()
           if (!team.canSend) throw denied()
           return { actor: team.me, dedicated: true }
         }
         if (role !== 'collaborator') throw denied()
-        const directory = users()
-        const email = directory.dedicatedHosts[peer]
-        // A reservation change cannot switch an in-flight Review to a Team identity.
-        if (email !== dedicatedEmail) throw denied()
         if (email !== undefined) {
           dedicatedUser(directory, email)
           const reviewActor = (deps.dedicatedReviewActor ?? dedicatedReviewActor)(id, peer, email)
@@ -1658,12 +1677,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         )
       }
     }
-    if (call.op === 'review-preview') {
-      const request = reviewRequest(call)
+    if (call.op === 'review-preview' || call.op === 'personal-preview') {
+      const request =
+        call.op === 'personal-preview' ? personalPreviewRequest(call) : reviewRequest(call)
       if (!request) throw denied()
       const { root, authorize } = review()
       try {
-        const backup = isReviewBackup(request)
         const resolve = (route?: { dedicated: boolean; ownerGuest: boolean }) => {
           const project = registry.get(id)
           if (
@@ -1683,6 +1702,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             throw denied()
           return grant.actor
         }
+        if (request.op === 'personal-preview')
+          return await (deps.personalPreview ?? runPersonalPreview)(request, peer, root, resolve)
+        const backup = isReviewBackup(request)
         const receipt = backup
           ? undefined
           : await (deps.reviewDelivery ?? reviewDelivery)(
@@ -1742,15 +1764,21 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           ? { ...receipt, recovery }
           : receipt
       } catch (error) {
+        const target = request.op === 'personal-preview' ? 'personal preview' : 'Review'
         if (error instanceof ReviewBusy)
-          throw new HttpError(423, 'A Review deployment is already in progress.')
+          throw new HttpError(423, `A ${target} deployment is already in progress.`)
         if (error instanceof ReviewTipChanged)
-          throw new HttpError(409, 'The Review branch changed.')
+          throw new HttpError(409, `The ${target} branch changed.`)
         if (error instanceof ReviewCheckFailed)
-          throw new HttpError(422, 'The Review candidate failed its checks.')
+          throw new HttpError(422, `The ${target} candidate failed its checks.`)
         if (error instanceof ReviewDenied || (error instanceof HttpError && error.status === 403))
           throw denied()
-        throw new HttpError(503, 'Review delivery unavailable.')
+        throw new HttpError(
+          503,
+          request.op === 'personal-preview'
+            ? 'Personal preview unavailable.'
+            : 'Review delivery unavailable.',
+        )
       }
     }
     const ownerGuest = role === 'collaborator' && !users().dedicatedHosts[peer]

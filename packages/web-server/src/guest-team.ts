@@ -1,7 +1,7 @@
 // Team requests return to the dispatching hub over the authenticated Fleet
 // connection. No guest supplies a URL, an account, or a hub credential.
 import { join } from 'node:path'
-import type { ProductionRequest, ReviewRequest } from '@aico/checks/review'
+import type { PersonalPreviewRequest, ProductionRequest, ReviewRequest } from '@aico/checks/review'
 import { peerRequest } from '@aico/fleet/peer-http'
 import { type FleetSettings, readSettings } from '@aico/fleet/settings'
 import {
@@ -16,6 +16,7 @@ import { HttpError } from './tether'
 
 export type GuestCall =
   | ReviewRequest
+  | PersonalPreviewRequest
   | ProductionRequest
   | {
       op:
@@ -123,7 +124,9 @@ export function createGuestTeamClient(
           call,
           // Checking a combined commit can outlast a sync metadata request.
           // Fleet owns connection liveness. Disconnects still close the pipe.
-          call.op === 'review-preview' && ['prepare', 'check', 'preview'].includes(call.action)
+          (call.op === 'review-preview' && ['prepare', 'check', 'preview'].includes(call.action)) ||
+            (call.op === 'personal-preview' &&
+              ['check', 'preview', 'rollback'].includes(call.action))
             ? 0
             : config.sync.idleMs,
           { maxResponseBytes: config.uploads.maxBytes },
@@ -139,10 +142,12 @@ export function createGuestTeamClient(
             response.status === 403 || response.status === 409 ? response.status : 503,
             'The project hub could not confirm the production action.',
           )
-        if (call.op === 'review-preview')
+        if (call.op === 'review-preview' || call.op === 'personal-preview')
           throw new HttpError(
             [403, 409, 422, 423].includes(response.status) ? response.status : 503,
-            'Could not confirm the Review request with the project hub.',
+            call.op === 'review-preview'
+              ? 'Could not confirm the Review request with the project hub.'
+              : 'Could not confirm the personal preview request with the project hub.',
           )
         if (response.status === 403)
           throw new HttpError(403, 'This agent cannot use that Team discussion.')
@@ -154,6 +159,11 @@ export function createGuestTeamClient(
       } catch (error) {
         if (error instanceof HttpError) throw error
       }
+      if (call.op === 'personal-preview')
+        throw new HttpError(
+          503,
+          'Check personal preview status on the project hub before trying again.',
+        )
       throw new HttpError(
         503,
         'Could not confirm this Team request with the hub. Check the connection and the thread before sending again.',

@@ -1,0 +1,390 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import type { DispatchExecutor } from './delivery-types'
+import { ReviewDenied, ReviewTipChanged } from './deploy-source'
+import {
+  type PersonalPreviewRequest,
+  personalPreviewRequest,
+  runPersonalPreview,
+} from './development-preview'
+import { publishPreviewSource } from './preview-source'
+import { teamDelivery } from './review-receipt'
+
+vi.mock('./preview-source', async (original) => ({
+  ...(await original<typeof import('./preview-source')>()),
+  publishPreviewSource: vi.fn(),
+}))
+
+const op = 'personal-preview'
+const project = 'seeyousunday'
+const source = 'example/site'
+const requested = '1'.repeat(40)
+const published = '2'.repeat(40)
+const prior = '3'.repeat(40)
+const shared = '4'.repeat(40)
+const task = {
+  op,
+  project,
+  source,
+  action: 'preview',
+  branch: 'task/adjust-copy',
+  revision: requested,
+} as const
+const inspect = { op, project, source, action: 'history' } as const
+const version = '11111111-aaaa-1111-bbbb-111111111111'
+const old = '22222222-aaaa-1111-bbbb-111111111111'
+
+function fixture(actor = 'nate') {
+  const home = mkdtempSync(join(tmpdir(), 'personal-preview-'))
+  const root = join(home, 'checkout')
+  const config = join(home, '.config/aico')
+  mkdirSync(root)
+  mkdirSync(config, { recursive: true })
+  vi.stubEnv('AICO_DATA_DIR', join(home, '.local/state/aico'))
+  onTestFinished(() => {
+    vi.mocked(publishPreviewSource).mockReset()
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const peer = 'collab-' + actor
+  const githubTokenFile = join(home, 'fixture')
+  writeFileSync(githubTokenFile, 'fixture', { mode: 0o600 })
+  const executor: DispatchExecutor = {
+    repository: 'example/private',
+    source,
+    login: 'relay',
+    ref: 'main',
+    workflow: 'deploy.yml',
+    development: { workflow: 'development.yml' },
+    githubTokenFile,
+    sourceTokenFile: githubTokenFile,
+    reviewPeers: { [peer]: actor },
+    reviewMembers: actor === 'hunt' ? { hunt: 'editor@example.org' } : {},
+    reviewSources:
+      actor === 'hunt'
+        ? { [peer]: { checkout: '/fixture', guestBase: requested, sourceBase: shared } }
+        : {},
+    targets: Object.fromEntries(
+      ['nate', 'hunt', 'elias', 'review'].map((target) => [
+        target,
+        {
+          branch: 'preview/' + target,
+          worker: 'seeyousunday-development-' + target,
+          hostname: target + '.seeyousunday.com',
+        },
+      ]),
+    ),
+  }
+  const save = () =>
+    writeFileSync(
+      join(config, 'delivery.json'),
+      JSON.stringify({ projects: { [project]: { actor: 'elias', executor } } }),
+      { mode: 0o600 },
+    )
+  save()
+  const state = {
+    actor,
+    tip: prior,
+    review: shared,
+    candidate: published,
+    wrongEvidence: false,
+    lost: false,
+  }
+  const authorize = vi.fn(() => state.actor)
+  const push = vi.fn(async () => {
+    state.tip = state.candidate
+  })
+  const recheckGuest = vi.fn(async () => {})
+  vi.mocked(publishPreviewSource).mockImplementation(async (opts) => {
+    const output = {
+      revision: state.candidate,
+      baseRevision: opts.upstream,
+      guestRevision: requested,
+      checkedRevision: requested,
+      recheckGuest,
+    }
+    if (!opts.dryRun) await opts.submit?.(output, push)
+    return output
+  })
+  const inputs: Record<string, string>[] = []
+  const archives: Buffer[] = []
+  const run = (input: Record<string, string>, idx: number) => ({
+    id: idx + 1,
+    run_number: idx + 1,
+    head_branch: 'main',
+    event: 'workflow_dispatch',
+    run_attempt: 1,
+    actor: { login: 'relay' },
+    path: '.github/workflows/development.yml',
+    status: 'completed',
+    conclusion: 'success',
+    display_title: [
+      'aico-v1',
+      input.action,
+      project,
+      actor,
+      actor,
+      input.worker,
+      input.hostname,
+      input.revision,
+      input.version,
+    ]
+      .join(' ')
+      .trim(),
+  })
+  const network = vi.fn(async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname
+    if (path === '/user') return Response.json({ login: 'relay' })
+    if (path === '/repos/' + source || path === '/repos/' + executor.repository)
+      return Response.json({
+        full_name: path.slice('/repos/'.length),
+        private: true,
+        archived: false,
+        default_branch: 'main',
+      })
+    if (path.includes('/git/ref/heads/preview/')) {
+      const target = path.split('/').at(-1)
+      const sha = target === 'review' ? state.review : state.tip
+      if (!sha) return new Response(null, { status: 404 })
+      return Response.json({ ref: 'refs/heads/preview/' + target, object: { type: 'commit', sha } })
+    }
+    if (path.endsWith('/development.yml/runs'))
+      return Response.json({ workflow_runs: inputs.map(run) })
+    if (path.endsWith('/development.yml/dispatches')) {
+      const request = JSON.parse(String(init.body))
+      const input = request.inputs
+      const id = inputs.push(input)
+      const item = {
+        version,
+        revision: published,
+        build: String(id),
+        sha256: 'f'.repeat(64),
+        created: '2026-02-01T00:00:00Z',
+      }
+      const data = {
+        ...input,
+        run: String(id),
+        active: input.action === 'rollback' ? old : version,
+        versions: [item, { ...item, version: old, revision: prior }],
+        ...(state.wrongEvidence && { actor: 'other' }),
+      }
+      archives.push(
+        execFileSync(
+          'python3',
+          [
+            '-I',
+            '-c',
+            'import io,sys,zipfile; b=io.BytesIO(); z=zipfile.ZipFile(b,"w"); z.writestr("evidence.json",sys.stdin.buffer.read()); z.close(); sys.stdout.buffer.write(b.getvalue())',
+          ],
+          { input: JSON.stringify(data) },
+        ),
+      )
+      if (state.lost) throw new Error('Lost reply.')
+      return Response.json({
+        workflow_run_id: id,
+        html_url: 'https://github.com/' + executor.repository + '/actions/runs/' + id,
+      })
+    }
+    const id = Number(path.match(/\/(?:runs|artifacts)\/(\d+)/)?.[1])
+    if (path.endsWith('/zip')) return new Response(Uint8Array.from(archives[id - 1]))
+    if (path.endsWith('/artifacts'))
+      return Response.json({
+        artifacts: [
+          {
+            name: 'worker-evidence',
+            id,
+            expired: false,
+            workflow_run: { id },
+            digest:
+              'sha256:' +
+              createHash('sha256')
+                .update(archives[id - 1])
+                .digest('hex'),
+          },
+        ],
+      })
+    if (id) return Response.json(run(inputs[id - 1], id - 1))
+    throw new Error('Unexpected transport request.')
+  })
+  vi.stubGlobal('fetch', network)
+  const call = (request: PersonalPreviewRequest = task, local = false) =>
+    runPersonalPreview(request, local ? undefined : peer, root, authorize, home)
+  return { call, peer, authorize, executor, save, push, inputs, state, network, root, recheckGuest }
+}
+
+it('accepts only task requests with no destination, identity or extra fields', () => {
+  expect(personalPreviewRequest(task)).toEqual(task)
+  for (const extra of [
+    { actor: 'nate' },
+    { target: 'review' },
+    { source: 'bad' },
+    { version },
+    { revision: 'short' },
+    { branch: 'main' },
+    { branch: 'release/public' },
+    { branch: 'preview/review' },
+    { branch: 'preview/nate' },
+    { action: 'status' },
+    { component: 'data' },
+  ])
+    expect(personalPreviewRequest({ ...task, ...extra })).toBeUndefined()
+  expect(personalPreviewRequest({ ...inspect, action: 'rollback', version })).toBeDefined()
+  expect(
+    personalPreviewRequest({ ...inspect, action: 'rollback', version, revision: requested }),
+  ).toBeUndefined()
+})
+
+it('requires explicit installed opt-in, the right peer, member and an unpinned target', async () => {
+  const { call, executor, save, network } = fixture('hunt')
+  await expect(call(task, true)).rejects.toThrow(ReviewDenied)
+  executor.development = undefined
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  executor.development = { workflow: 'development.yml' }
+  executor.targets.hunt.workflowSha256 = 'f'.repeat(64)
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  delete executor.targets.hunt.workflowSha256
+  executor.reviewSources = {}
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  executor.reviewPeers = {}
+  save()
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  expect(network).not.toHaveBeenCalled()
+})
+
+it.each(['nate', 'hunt', 'elias'])(
+  'uses only the installed %s Worker, source and checked private revision',
+  async (actor) => {
+    const { call, inputs, executor, push, root, state } = fixture(actor)
+    if (actor === 'hunt') state.tip = ''
+    expect(await call(task, actor === 'elias')).toMatchObject({
+      actor,
+      target: actor,
+      revision: published,
+      guestRevision: requested,
+      state: 'submitted',
+    })
+    expect(inputs).toEqual([
+      {
+        project,
+        source,
+        actor,
+        target: actor,
+        ...executor.targets[actor],
+        action: 'preview',
+        revision: published,
+        version: '',
+      },
+    ])
+    expect(push).toHaveBeenCalledOnce()
+    expect(publishPreviewSource).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project,
+        actor,
+        source,
+        branch: task.branch,
+        revision: requested,
+        upstream: actor === 'hunt' ? '' : prior,
+        reviewRevision: shared,
+      }),
+    )
+    expect(await call(task, actor === 'elias')).toMatchObject({
+      duplicate: true,
+      delivery: { status: 'verified', target: actor },
+    })
+    expect(inputs).toHaveLength(1)
+    expect(teamDelivery(project, root)).toEqual([])
+  },
+)
+
+it('rechecks the same task when its shared Review base advances', async () => {
+  const { call, state, inputs, push } = fixture()
+  await call()
+  state.review = '6'.repeat(40)
+  state.candidate = '7'.repeat(40)
+  expect(await call()).toMatchObject({ state: 'submitted', revision: state.candidate })
+  expect(push).toHaveBeenCalledTimes(2)
+  expect(inputs.map((i) => i.revision)).toEqual([published, state.candidate])
+})
+
+it('rehearses the selected task without dispatching, pushing or publishing a Team result', async () => {
+  const { call, push, inputs } = fixture()
+  expect(await call({ ...task, action: 'check' })).toMatchObject({
+    state: 'dry_run',
+    deployment: 'unverified',
+    revision: published,
+  })
+  expect(push).not.toHaveBeenCalled()
+  expect(inputs).toEqual([])
+})
+
+it('refuses role changes before the source push', async () => {
+  const { call, state, push, recheckGuest, inputs } = fixture()
+  recheckGuest.mockImplementationOnce(async () => {
+    state.actor = 'hunt'
+  })
+  await expect(call()).rejects.toThrow(ReviewDenied)
+  expect(push).not.toHaveBeenCalled()
+  expect(inputs).toEqual([])
+})
+
+it.each(['tip', 'review'] as const)('refuses a changed %s before the source push', async (key) => {
+  const { call, state, push, recheckGuest, inputs } = fixture()
+  recheckGuest.mockImplementationOnce(async () => {
+    state[key] = 'e'.repeat(40)
+  })
+  await expect(call()).rejects.toThrow(ReviewTipChanged)
+  expect(push).not.toHaveBeenCalled()
+  expect(inputs).toEqual([])
+})
+
+it('rechecks authorization after a push and before dispatch', async () => {
+  const { call, executor, save, push, inputs } = fixture()
+  push.mockImplementationOnce(async () => {
+    executor.development = undefined
+    save()
+  })
+  await expect(call()).rejects.toThrow()
+  expect(inputs).toEqual([])
+})
+
+it('recovers a lost acknowledgement using the exact actor-bound workflow without dispatching twice', async () => {
+  const { call, state, inputs } = fixture()
+  state.lost = true
+  await expect(call()).rejects.toThrow()
+  state.lost = false
+  expect(await call()).toMatchObject({ duplicate: true, delivery: { status: 'verified' } })
+  expect(inputs).toHaveLength(1)
+})
+
+it('verifies history and rolls back to a version inspected on this Worker only', async () => {
+  const { call, inputs } = fixture()
+  expect(await call(inspect)).toMatchObject({
+    state: 'observed',
+    active: { version },
+    versions: [{ version }, { version: old }],
+  })
+  await expect(
+    call({ ...inspect, action: 'rollback', version: '0'.repeat(8) + old.slice(8) }),
+  ).rejects.toThrow()
+  expect(await call({ ...inspect, action: 'rollback', version: old })).toMatchObject({
+    state: 'submitted',
+    revision: prior,
+    version: old,
+  })
+  expect(inputs.map((i) => i.action)).toEqual(['inspect', 'inspect', 'inspect', 'rollback'])
+  expect(inputs.at(-1)).toMatchObject({ revision: prior, version: old, target: 'nate' })
+})
+
+it('does not return another actor’s Worker evidence', async () => {
+  const { call, state } = fixture()
+  state.wrongEvidence = true
+  await expect(call(inspect)).rejects.toThrow()
+})

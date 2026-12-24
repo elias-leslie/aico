@@ -15,10 +15,16 @@ import {
   reviewBackupRoute,
 } from './deploy'
 import { checkedPreview, DeploymentError, ReviewDenied } from './deploy-source'
+import { type ReviewActor, reviewAccess } from './review-access'
 import { reviewSync } from './review-sync'
 
 export { deliveryPolicy } from './delivery-policy'
 export { ReviewBusy, ReviewCheckFailed, ReviewDenied, ReviewUnavailable } from './deploy-source'
+export {
+  type PersonalPreviewRequest,
+  personalPreviewRequest,
+  runPersonalPreview,
+} from './development-preview'
 export { firstLaunchDelivery } from './first-launch-delivery'
 export { teamDelivery } from './review-receipt'
 export { sharedReviewPath } from './review-source'
@@ -224,51 +230,6 @@ function reviewProblem(status?: number) {
   }
 }
 
-type ReviewActor = (route?: { dedicated: boolean; ownerGuest: boolean }) => string
-
-function reviewAccess(
-  call: ReviewRequest,
-  peer: string,
-  root: string,
-  resolveActor: ReviewActor,
-  home: string,
-) {
-  const actor = resolveActor()
-  function policy() {
-    let selected: ReturnType<typeof deliveryPolicy>
-    try {
-      selected = deliveryPolicy(call.project, home)
-    } catch {
-      throw new ReviewDenied('Review access denied.')
-    }
-    const { executor, actor: owner } = selected
-    if (
-      !executor ||
-      executor.sourceGithubCli ||
-      executor.source !== call.source ||
-      !executor.reviewPeers ||
-      !Object.hasOwn(executor.reviewPeers, peer) ||
-      executor.reviewPeers[peer] !== actor
-    )
-      throw new ReviewDenied('Review access denied.')
-    return { project: call.project, actor: owner, root, executor }
-  }
-  const ctx = policy()
-  function recheck() {
-    const route = {
-      dedicated: !!ctx.executor.reviewSources?.[peer],
-      ownerGuest: ctx.actor === actor,
-    }
-    try {
-      if (resolveActor(route) === actor && JSON.stringify(policy()) === JSON.stringify(ctx)) return
-    } catch {
-      // A revoked grant cannot be substituted with the original actor.
-    }
-    throw new ReviewDenied('Review access changed.')
-  }
-  return { ctx, actor, recheck }
-}
-
 // The owner's managed VM is a Team reader. Only its designated Review
 // route permits the hub to announce the owner's own authenticated edits.
 export function ownerReviewWork(
@@ -281,7 +242,7 @@ export function ownerReviewWork(
 ) {
   try {
     const { recheck } = reviewAccess(
-      { op: 'review-preview', project, action: 'status', source },
+      { project, source },
       peer,
       root,
       (route) => {

@@ -24,6 +24,8 @@ export type ReviewInputs = {
 export type ReviewReceipt = TeamDelivery & {
   inputs: ReviewInputs
   before: number
+  /** A personal snapshot includes the task and this exact shared base. */
+  reviewRevision?: string
   awaitingIndex?: boolean
   ambiguous?: boolean
   run?: number
@@ -40,11 +42,12 @@ const digest = /^[0-9a-f]{64}$/
 const valid = (value: unknown, pattern: RegExp) => typeof value === 'string' && pattern.test(value)
 const actions = ['preview', 'rollback', 'directory-preview', 'directory-data', 'directory-schema']
 
-function path(project: string, data = aicoDataDir()) {
-  if (!/^[a-z][a-z0-9-]*$/.test(project)) throw new DeploymentError('Invalid Review project.')
-  return join(data, 'delivery', project, 'review.json')
+function path(project: string, data = aicoDataDir(), target = 'review') {
+  if (![project, target].every((name) => /^[a-z][a-z0-9-]*$/.test(name)))
+    throw new DeploymentError('Invalid Review project.')
+  return join(data, 'delivery', project, target + '.json')
 }
-function read(file: string): Journal | undefined {
+function read(file: string, target = 'review'): Journal | undefined {
   const info = lstatSync(file, { throwIfNoEntry: false })
   if (!info) return
   if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o077)
@@ -54,11 +57,12 @@ function read(file: string): Journal | undefined {
     !Array.isArray(data.entries) ||
     !data.entries.every(
       (e) =>
-        e.target === 'review' &&
-        e.inputs.target === 'review' &&
-        e.inputs.branch === 'preview/review' &&
+        e.target === target &&
+        e.inputs.target === target &&
+        e.inputs.branch === 'preview/' + target &&
         actions.includes(e.inputs.action) &&
         sha.test(e.inputs.revision) &&
+        (e.reviewRevision === undefined || valid(e.reviewRevision, sha)) &&
         (e.includedRevisions === undefined ||
           (Array.isArray(e.includedRevisions) &&
             e.includedRevisions.every((item) => valid(item, sha)))) &&
@@ -105,20 +109,24 @@ export function hasReviewRun(ctx: Context) {
   return latest?.status === 'deploying' || latest?.awaitingIndex === true
 }
 
-export function lockedReview<T>(ctx: Context, use: (log: ReviewLog) => Promise<T>) {
+export function lockedReview<T>(
+  ctx: Context,
+  use: (log: ReviewLog) => Promise<T>,
+  target = 'review',
+) {
   const { project, executor } = ctx
-  const file = path(project, ctx.reviewDataDir)
+  const file = path(project, ctx.reviewDataDir, target)
   const route = JSON.stringify([
     executor.repository,
     executor.workflow,
     executor.ref,
     executor.login,
     executor.source,
-    executor.targets.review.worker,
-    executor.targets.review.hostname,
+    executor.targets[target].worker,
+    executor.targets[target].hostname,
   ])
   return withFileLock(file, async () => {
-    const previous = read(file)
+    const previous = read(file, target)
     if (
       previous?.route !== route &&
       (previous?.entries[0]?.status === 'deploying' || previous?.entries[0]?.awaitingIndex)
@@ -165,7 +173,14 @@ export function matchingRun(
   entry: ReviewReceipt,
   run: Record<string, unknown>,
 ) {
-  const i = entry.inputs
+  return matchingInputs(executor, entry.inputs, run)
+}
+
+export function matchingInputs(
+  executor: DispatchExecutor,
+  i: Record<string, string>,
+  run: Record<string, unknown>,
+) {
   const title = [
     'aico-v1',
     i.action,

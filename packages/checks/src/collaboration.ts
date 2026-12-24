@@ -8,6 +8,7 @@ import { deployCli } from './deploy'
 import { DeploymentError } from './deploy-source'
 import { firstLaunchPreflight } from './first-launch-delivery'
 import { commonDir, git, repoRoot } from './git'
+import { personalCli } from './personal-cli'
 import { productionCli } from './production-delivery'
 import { planningHelp, planningRequest } from './project-planning'
 import { deliveryPolicy, guestReview } from './review'
@@ -38,6 +39,8 @@ Use --until-blocked to stay available through progress. Returns all reports on a
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
+On projects with personal development enabled, select one clean task branch and run st check --acceptance there.
+Use delivery preview --target mine --dry-run first. Check delivery status --target mine after dispatch or reconnect.
 st -P PROJECT delivery preview --target review [--component directory|schema|data] --dry-run
 st -P PROJECT delivery backup --target review [--status]
 On a dedicated Review guest, --status reads backup evidence. Omit --status to request a fresh copy of the writable Review database. Check for a verified copy before a migration.
@@ -400,6 +403,19 @@ export async function collaborationCli(
       )
         return 1
       return 0
+    }
+    const personal = await personalCli(
+      args,
+      selected.id,
+      selected.root,
+      policy,
+      webUrl({ ...env, AICO_WEB_URL: undefined }),
+      (root) => selectedCheckout(root, process.cwd()),
+    )
+    if (personal) {
+      console.log(JSON.stringify(personal))
+      const status = (personal.delivery as { status?: string } | undefined)?.status
+      return status === 'failed' || status === 'unverified' ? 1 : 0
     }
     if (policy.reviewHub) {
       const result = await guestReview(

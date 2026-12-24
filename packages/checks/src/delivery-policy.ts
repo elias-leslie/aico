@@ -73,7 +73,9 @@ export function deliveryPolicy(project: string, home = homedir()) {
   return {
     actor: row.actor as string,
     executor: row.executor as DeployExecutor | undefined,
-    reviewHub: row.reviewHub as { source: string; checkout?: string } | undefined,
+    reviewHub: row.reviewHub as
+      | { source: string; checkout?: string; development?: boolean }
+      | undefined,
     productionCheckout:
       typeof row.productionCheckout === 'string' && isAbsolute(row.productionCheckout)
         ? row.productionCheckout

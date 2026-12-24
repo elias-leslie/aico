@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import * as transport from '@aico/fleet/peer-http'
 import type { FleetSettings } from '@aico/fleet/settings'
 import * as fleet from '@aico/fleet/settings'
@@ -57,38 +58,56 @@ it('uses configured primary order on a worker, without selecting WAN peers as fu
   expect(teamHub(settings, pins.reverse(), 0)).toBe('primary')
 })
 
-it('forwards safe Review outcomes once without relaying private details or trying a standby', async () => {
-  const settings = {
-    machine: 'collab-test',
-    mode: 'worker',
-    peerRoot: '/fixture',
-    peers: [{ name: 'primary' }, { name: 'spare' }],
-  } as FleetSettings
-  onTestFinished(() => {
-    vi.restoreAllMocks()
-  })
-  vi.spyOn(fleet, 'readSettings').mockReturnValue(settings)
-  vi.spyOn(trust, 'readPins').mockReturnValue(
-    settings.peers.map(({ name }) => ({ name, role: 'full', publicKey: 'fixture' })),
-  )
-  const post = vi.spyOn(transport, 'peerRequest')
-  const client = createGuestTeamClient(
-    { sync: { idleMs: 100 }, uploads: { maxBytes: 1024 } } as WebConfig,
-    false,
-  )!
-  for (const status of [403, 409, 422, 423, 503]) {
-    post.mockResolvedValueOnce({ status, body: { error: 'private server details' } })
-    const result = client.send({
-      op: 'review-preview',
-      project: 'app',
-      action: 'preview',
-      source: 'org/app',
-      revision: 'a'.repeat(40),
+it.each(['review-preview', 'personal-preview'] as const)(
+  'forwards safe %s outcomes once without relaying private details or trying a standby',
+  async (op) => {
+    const settings = {
+      machine: 'collab-test',
+      mode: 'worker',
+      peerRoot: '/fixture',
+      peers: [{ name: 'primary' }, { name: 'spare' }],
+    } as FleetSettings
+    onTestFinished(() => {
+      vi.restoreAllMocks()
     })
-    await expect(result).rejects.toMatchObject({ status })
-    await expect(result).rejects.not.toThrow('private server details')
-  }
-  expect(post.mock.calls.map(([socket]) => socket)).toEqual(
-    Array(5).fill('/fixture/primary/sync.sock'),
-  )
-})
+    vi.spyOn(fleet, 'readSettings').mockReturnValue(settings)
+    vi.spyOn(trust, 'readPins').mockReturnValue(
+      settings.peers.map(({ name }) => ({ name, role: 'full', publicKey: 'fixture' })),
+    )
+    const post = vi.spyOn(transport, 'peerRequest')
+    const client = createGuestTeamClient(
+      { sync: { idleMs: 100 }, uploads: { maxBytes: 1024 } } as WebConfig,
+      false,
+    )!
+    for (const status of [403, 409, 422, 423, 503]) {
+      post.mockResolvedValueOnce({ status, body: { error: 'private server details' } })
+      const result = client.send({
+        ...(op === 'personal-preview' ? { op, branch: 'task/design' } : { op }),
+        project: 'seeyousunday',
+        action: 'preview',
+        source: 'org/app',
+        revision: 'a'.repeat(40),
+      })
+      await expect(result).rejects.toMatchObject({ status })
+      await expect(result).rejects.not.toThrow('private server details')
+    }
+    expect(post.mock.calls.map(([socket]) => socket)).toEqual(
+      Array(5).fill('/fixture/primary/sync.sock'),
+    )
+    expect(post.mock.calls.every((args) => args[4] === 0)).toBe(true)
+    if (op === 'personal-preview') {
+      post.mockRejectedValueOnce(new Error('private host details'))
+      await expect(
+        client.send({
+          op,
+          project: 'seeyousunday',
+          source: 'org/app',
+          action: 'rollback',
+          version: randomUUID(),
+        }),
+      ).rejects.toMatchObject({ status: 503 })
+      expect(post).toHaveBeenCalledTimes(6)
+      expect(post.mock.calls[5][4]).toBe(0)
+    }
+  },
+)

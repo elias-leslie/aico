@@ -29,6 +29,7 @@ import { ownerCandidate } from './review-owner'
 import {
   hasReviewRun,
   lockedReview,
+  matchingInputs,
   type ReviewInputs,
   type ReviewLog,
   type ReviewReceipt,
@@ -131,6 +132,8 @@ function token(root: string, file: string) {
   return value
 }
 
+class MissingReference extends ReviewReadUnavailable {}
+
 async function github(key: string, path: string, body?: object) {
   const result = await fetch(config.githubApi + path, {
     redirect: 'error',
@@ -143,7 +146,9 @@ async function github(key: string, path: string, body?: object) {
     },
     body: body ? JSON.stringify(body) : undefined,
   })
-  if (!body && (result.status === 429 || result.status >= 500 || result.status === 404))
+  if (!body && result.status === 404)
+    throw new MissingReference('The requested GitHub resource was not found.')
+  if (!body && (result.status === 429 || result.status >= 500))
     throw new ReviewReadUnavailable('GitHub evidence is temporarily unavailable.')
   if (body && result.status >= 400 && result.status < 500)
     throw new ReviewRejected(
@@ -312,7 +317,7 @@ export async function reconcileReviewDelivery(ctx: PairedContext, recheck: () =>
   }
 }
 
-function reviewCandidate(
+export function reviewCandidate(
   log: ReviewLog,
   inputs: ReviewInputs,
   component?: ReviewComponent,
@@ -322,7 +327,7 @@ function reviewCandidate(
   const at = Date.now()
   return {
     inputs,
-    target: 'review',
+    target: inputs.target,
     component,
     guestRevision,
     revision: inputs.revision,
@@ -575,7 +580,8 @@ async function inspectionReceipt(
       run.head_branch !== executor.ref ||
       run.event !== 'workflow_dispatch' ||
       run.path !== `.github/workflows/${executor.workflow}` ||
-      run.run_attempt !== 1
+      run.run_attempt !== 1 ||
+      (executor.workflow === 'development.yml' && !matchingInputs(executor, inputs, run))
     )
       throw new DeploymentError('Unexpected GitHub inspection run.')
     if (run.status === 'completed') {
@@ -801,6 +807,73 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
   if (!active || new Set(versions.map((item) => item.version)).size !== versions.length)
     throw new DeploymentError('Active Worker version is missing or ambiguous.')
   return { active, versions, url: run.url }
+}
+
+// Keep both credentials inside the trusted transport. The development
+// workflow can target only the caller's installed, non-push personal route.
+export async function developmentTransport(ctx: PairedContext, recheck: () => void) {
+  const { executor, project, actor, root } = ctx
+  let target: ReturnType<typeof targetFor>
+  let review: ReturnType<typeof targetFor>
+  try {
+    target = targetFor(ctx, actor)
+    review = targetFor(ctx, 'review')
+  } catch {
+    throw new ReviewDenied('No private personal preview route is configured.')
+  }
+  const file = executor.sourceTokenFile
+  if (
+    !file ||
+    !executor.development ||
+    executor.development.workflow !== executor.workflow ||
+    target.workflowSha256 ||
+    review.workflowSha256
+  )
+    throw new ReviewDenied('No private personal preview route is configured.')
+  const { branch, worker, hostname } = target
+  const route = { project, source: executor.source, actor, target: actor, branch, worker, hostname }
+  const { key, defaultBranch } = await authorized(
+    root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  if (defaultBranch !== executor.ref) throw new ReviewDenied('Use the trusted delivery workflow.')
+  recheck()
+  return {
+    route,
+    collect: (log: ReviewLog) => collectReview(ctx, key, log, recheck),
+    inspect: () =>
+      inspect(executor, key, { ...route, action: 'inspect', revision: '', version: '' }),
+    watermark: () => reviewWatermark(executor, key),
+    submit: ({ action, revision, version }: ReviewInputs) =>
+      dispatch(executor, key, { ...route, action, revision, version }),
+    async source() {
+      const auth = await authorized(
+        root,
+        executor.sourceLogin ?? executor.login,
+        executor.source,
+        file,
+      )
+      if (!auth.defaultBranch || [branch, review.branch].includes(String(auth.defaultBranch)))
+        throw new ReviewDenied('Use a non-default personal preview branch.')
+      recheck()
+      return {
+        file,
+        reviewTip: () => publishedReview(executor.source, review.branch, auth.key),
+        // A first personal deployment can create its own ref. The source
+        // transport also verifies absence and uses a compare-and-swap push.
+        tip: async () => {
+          try {
+            return await publishedReview(executor.source, branch, auth.key)
+          } catch (error) {
+            if (error instanceof MissingReference) return ''
+            throw error
+          }
+        },
+      }
+    },
+  }
 }
 
 // The owner's CLI and Fleet requests share exactly the same Review journal.
