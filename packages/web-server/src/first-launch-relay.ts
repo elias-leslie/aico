@@ -129,7 +129,7 @@ async function resume(options: Options, signal: AbortSignal) {
         const pending = state.phase === 'submitting-' + action
         if (issued || (pending && action === 'preflight')) {
           requireCurrent(pending)
-          id = await transport.locate(action, Date.parse(vote.at))
+          id = await transport.locate(action, Date.parse(vote.at), signal)
         } else {
           id = await transport.submit(action, () => {
             recheck(action !== 'rollback')

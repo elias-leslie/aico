@@ -1,5 +1,6 @@
 import { generateKeyPairSync, randomUUID, sign, verify } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import type { IncomingHttpHeaders } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { firstLaunchDelivery } from '@aico/checks/review'
@@ -174,8 +175,46 @@ it('recovers an interrupted dispatch acknowledgement without a second authorized
   await f.hub().start()
   expect(f.sent).toEqual(['preflight', 'launch'])
   expect(f.locate).toHaveBeenCalledOnce()
+  expect(f.locate).toHaveBeenCalledWith('launch', expect.any(Number), expect.any(AbortSignal))
   expect(f.status().phase).toBe('launched')
 })
+
+it.each(['900', '901'])(
+  'recovers an interrupted rollback once and checks its build %s',
+  async (build) => {
+    const f = fixture()
+    f.arm()
+    const first = f.hub()
+    f.check.mockResolvedValueOnce(false)
+    f.submit.mockImplementation(async (action, authorize) => {
+      authorize()
+      f.sent.push(action)
+      if (action === 'rollback') first.stop()
+      return actions[action]
+    })
+    await first.start()
+    expect(f.status().phase).toBe('submitting-rollback')
+    f.current.mockReturnValue(false)
+    f.observe.mockImplementation(async (action, run) => ({
+      state: states[action],
+      run,
+      build: action === 'rollback' ? build : '900',
+    }))
+    await f.hub().start()
+    expect(f.locate).toHaveBeenCalledWith('rollback', expect.any(Number), expect.any(AbortSignal))
+    expect(f.sent).toEqual(['preflight', 'launch', 'rollback'])
+    expect(f.check).toHaveBeenCalledOnce()
+    expect(f.enable).not.toHaveBeenCalled()
+    const id = f.status().decisionId
+    expect(f.observe).toHaveBeenCalledWith(
+      'rollback',
+      actions.rollback,
+      id,
+      expect.any(AbortSignal),
+    )
+    expect(f.status().phase).toBe(build === '900' ? 'rolled-back' : 'unconfirmed')
+  },
+)
 
 it('only requests rollback after a confirmed switch and unsuccessful public probes', async () => {
   const f = fixture()
@@ -198,7 +237,23 @@ it('only requests rollback after a confirmed switch and unsuccessful public prob
   expect(compensated.enable).not.toHaveBeenCalled()
 })
 
-it('checks the served revision, staff Access boundary and full www redirect', async () => {
+type Page = { code: number; headers: IncomingHttpHeaders; body: string }
+const firstEdge = '192.0.2.1'
+const secondEdge = '192.0.2.2'
+const redirect = 'https://seeyousunday.com/about/?check=launch'
+
+function healthy(path: string, www?: boolean): Page {
+  if (www) return { code: 308, headers: { location: redirect }, body: '' }
+  if (path === '/directory/session')
+    return { code: 200, headers: { 'content-type': 'application/json' }, body: '{}' }
+  if (path === '/directory/staff')
+    return {
+      code: 302,
+      headers: {
+        location: 'https://seeyousunday.cloudflareaccess.com/cdn-cgi/access/login/seeyousunday.com',
+      },
+      body: '',
+    }
   const headers = {
     'content-type': 'text/html',
     'content-security-policy': "frame-ancestors 'none'",
@@ -206,33 +261,106 @@ it('checks the served revision, staff Access boundary and full www redirect', as
     'referrer-policy': 'no-referrer',
     'cache-control': 'no-store',
   }
-  let staff = 302
-  let redirect = 'https://seeyousunday.com/about/?check=launch'
+  return {
+    code: 200,
+    headers,
+    body: path === '/robots.txt' ? 'Disallow: /directory/' : '<body data-release="abc">',
+  }
+}
+
+function health(mutate: (page: Page, path: string, edge: string) => void) {
+  const edges: string[] = []
+  const controller = new AbortController()
   const probe = (revision = 'abc') =>
-    firstLaunchHealth(revision, new AbortController().signal, async () => async (path, www) => {
-      if (www) return { code: 308, headers: { location: redirect }, body: '' }
-      if (path === '/directory/session')
-        return { code: 200, headers: { 'content-type': 'application/json' }, body: '{}' }
-      if (path === '/directory/staff')
-        return {
-          code: staff,
-          headers: {
-            location:
-              'https://seeyousunday.cloudflareaccess.com/cdn-cgi/access/login/seeyousunday.com',
-          },
-          body: '',
+    firstLaunchHealth(
+      revision,
+      controller.signal,
+      (_, edge) => {
+        edges.push(edge)
+        return async (path, www) => {
+          const page = healthy(path, www)
+          mutate(page, path, edge)
+          return page
         }
-      return {
-        code: 200,
-        headers,
-        body: path === '/robots.txt' ? 'Disallow: /directory/' : '<body data-release="abc">',
+      },
+      async () => [firstEdge, firstEdge, secondEdge],
+    )
+  return { probe, edges, controller }
+}
+
+function stale(page: Page, path: string) {
+  if (path === '/directory/staff') return
+  page.body = ''
+  page.headers['x-vercel-id'] = 'old-route'
+  if (path === '/') {
+    page.body = '<title>SeeYouSunday | Find a Church That Feels Like Home</title>'
+    page.headers['cache-control'] = 'public, max-age=0, must-revalidate'
+  } else page.code = page.headers.location ? 307 : 404
+}
+
+it('uses one edge when healthy and fails a mismatched revision without fallback', async () => {
+  const f = health(() => {})
+  expect(await f.probe()).toBe(true)
+  expect(f.edges).toEqual([firstEdge])
+  expect(await f.probe('changed')).toBe(false)
+  expect(f.edges).toEqual([firstEdge, firstEdge])
+})
+
+it('checks each distinct address once for old Vercel routes or a dropped connection', async () => {
+  for (const mode of ['all', 'redirect', 'network']) {
+    const f = health((page, path, edge) => {
+      if (edge !== firstEdge) return
+      if (mode === 'network' && path === '/')
+        throw Object.assign(new Error(), { code: 'ECONNRESET' })
+      if (mode === 'all' || (mode === 'redirect' && page.headers.location === redirect))
+        stale(page, path)
+    })
+    expect(await f.probe()).toBe(true)
+    expect(f.edges).toEqual([firstEdge, secondEdge])
+  }
+  const neither = health(stale)
+  expect(await neither.probe()).toBe(false)
+  expect(neither.edges).toEqual([firstEdge, secondEdge])
+})
+
+it('never combines partial successes across edges or accepts another host, bad headers or exposed staff', async () => {
+  const mixed = health((page, path, edge) => {
+    if (path === (edge === firstEdge ? '/' : '/about/')) stale(page, path)
+  })
+  expect(await mixed.probe()).toBe(false)
+  for (const invalid of ['redirect', 'staff', 'security', 'release', 'missing-id', 'cookie']) {
+    const f = health((page, path, edge) => {
+      if (edge !== firstEdge) return
+      if (path === '/directory/session') throw Object.assign(new Error(), { code: 'ETIMEDOUT' })
+      if (invalid === 'staff' && path === '/directory/staff') page.code = 200
+      if (invalid === 'redirect' && page.headers.location === redirect) {
+        stale(page, path)
+        page.headers.location = 'https://seeyousunday.com/about/'
+      }
+      if (path !== '/') return
+      if (invalid === 'security') delete page.headers['content-security-policy']
+      if (invalid === 'release') {
+        stale(page, path)
+        page.body = '<body data-release="wrong">'
+      }
+      if (invalid === 'missing-id' || invalid === 'cookie') {
+        stale(page, path)
+        if (invalid === 'missing-id') delete page.headers['x-vercel-id']
+        else page.headers['set-cookie'] = ['unexpected=1']
       }
     })
-  expect(await probe()).toBe(true)
-  expect(await probe('changed')).toBe(false)
-  staff = 200
-  expect(await probe()).toBe(false)
-  staff = 302
-  redirect = 'https://seeyousunday.com/about/'
-  expect(await probe()).toBe(false)
+    expect(await f.probe()).toBe(false)
+    expect(f.edges).toEqual([firstEdge])
+  }
+})
+
+it('does not move to another edge on cancellation or a TLS failure', async () => {
+  const f = health(() => {
+    throw Object.assign(new Error('certificate'), { code: 'ERR_TLS_CERT_ALTNAME_INVALID' })
+  })
+  await expect(f.probe()).rejects.toThrow('certificate')
+  expect(f.edges).toEqual([firstEdge])
+  const cancelled = health(() => cancelled.controller.abort())
+  await expect(cancelled.probe()).rejects.toThrow()
+  expect(cancelled.edges).toEqual([firstEdge])
 })
