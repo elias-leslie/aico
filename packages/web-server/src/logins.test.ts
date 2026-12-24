@@ -68,6 +68,25 @@ it('lists no values, records each reveal and refuses malformed writes without lo
   expect((await post('/api/logins/scratch/remove', { confirm: 'wrong' })).status).toBe(400)
   expect((await post('/api/logins/scratch/remove', { confirm: 'scratch' })).status).toBe(200)
 })
+it('creates logins with the chosen grants in the first write and rejects invalid choices', async () => {
+  const access = { machines: [loginMachine()], roles: ['agent'], deniedRoles: [] }
+  const item = { name: 'example', kind: 'API key', value: 'fixture', access }
+  const saved = await post('/api/logins', item)
+  expect(await saved.json()).toMatchObject({ entry: access })
+  const account = await post('/api/logins/lab', {
+    target: 'example',
+    actor: 'viewer',
+    kind: 'account',
+    values: { username: 'fixture-user', password: 'fixture' },
+    access: { ...access, roles: [] },
+  })
+  expect(await account.json()).toMatchObject({ entry: { roles: [] } })
+  for (const invalid of [{ machines: [] }, { ...access, roles: ['bad value'] }]) {
+    expect((await post('/api/logins', { ...item, name: 'rejected', access: invalid })).status).toBe(
+      400,
+    )
+  }
+})
 it('supports lab partial edits and assignments without returning field values', async () => {
   expect(
     (

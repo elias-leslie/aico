@@ -24,9 +24,9 @@ import {
   AccessChecklist,
   type AccessChoices,
   accessOf,
+  accessSummary,
   applyAccess,
   applySessions,
-  knownRoles,
   planAccess,
   planSessions,
   sessionsOf,
@@ -36,7 +36,7 @@ import { Actions, Form, Quiet, Row, Switch } from './settings/kit'
 import kit from './settings/kit.module.css'
 
 const HUNTERS_TIP =
-  'Hunters assigned this site can use this account. Off: closed to them even when assigned.'
+  'Restricted roles need this switch and either an explicit role grant or an allowed role with a site assignment.'
 
 export function LoginRow({
   entry,
@@ -138,6 +138,9 @@ export function LoginRow({
         {entry.ownerEmail && ` · Owner ${entry.ownerEmail}`}
         {entry.localOnly && ' · Local only'}
       </small>
+      {panel !== 'grants' && !entry.verifierOnly && (
+        <small>{accessSummary(accessOf(entry), !!entry.lab && !account)}</small>
+      )}
       {entry.lab?.username && <small>Username: {entry.lab.username}</small>}
       {entry.lab?.login_url && <small>Login page: {entry.lab.login_url}</small>}
       {check}
@@ -202,7 +205,7 @@ export function LoginRow({
         >
           Edit
         </button>
-        {entry.lab && !account && (
+        {entry.lab && !account && entry.lab.kind !== 'temporary' && (
           <button
             type="button"
             className="lantern-btn small"
@@ -215,6 +218,7 @@ export function LoginRow({
         <button
           type="button"
           className="lantern-btn small"
+          aria-expanded={panel === 'grants'}
           disabled={readOnly}
           onClick={() => toggle('grants')}
         >
@@ -226,7 +230,7 @@ export function LoginRow({
           disabled={readOnly}
           onClick={() => toggle('remove')}
         >
-          Remove
+          Delete login
         </button>
       </Actions>
       {value !== null && (
@@ -335,7 +339,7 @@ export function LoginRow({
           }
         />
       )}
-      {panel === 'grants' && (
+      {panel === 'grants' && !readOnly && (
         <AccessPanel
           entry={entry}
           choices={choices}
@@ -365,7 +369,13 @@ export function LoginRow({
         >
           <label>
             Type {shownName} to remove it
-            <input name="confirm" required autoComplete="off" />
+            <input
+              name="confirm"
+              required
+              autoComplete="off"
+              autoCapitalize="none"
+              spellCheck={false}
+            />
           </label>
           <Actions>
             <button
@@ -404,13 +414,12 @@ function AccessPanel({
   onCancel(): void
   events: Event[]
 }) {
-  const known = knownRoles(choices),
-    current = accessOf(entry, known, sessionsOf(choices, entry.lab?.target))
+  const current = accessOf(entry, sessionsOf(choices, entry.lab?.target))
   const [edited, setEdited] = useState<Access | null>(null),
     [busy, setBusy] = useState(false),
     [failed, setFailed] = useState<string[]>([])
   const access = edited ?? current
-  const ops = planAccess(entry, access, known)
+  const ops = planAccess(entry, access)
   const assigns = entry.lab
     ? planSessions(choices, entry.lab.target, access.sessions)
     : []
@@ -425,7 +434,7 @@ function AccessPanel({
           ...(await applySessions(assigns, api)),
         ])()
           .then(async (errors) => {
-            setFailed(errors)
+            setFailed([...new Set(errors)])
             setEdited(null)
             await onSaved(
               errors.length ? 'Access partly saved.' : 'Access saved.',
@@ -434,12 +443,6 @@ function AccessPanel({
           .finally(() => setBusy(false))
       }}
     >
-      <small>
-        Created: {when(entry.created)} ·{' '}
-        {entry.rotated
-          ? `Replaced: ${when(entry.rotated)}`
-          : 'Not replaced yet'}
-      </small>
       <AccessChecklist
         choices={choices}
         value={access}
@@ -448,19 +451,10 @@ function AccessPanel({
         disabled={busy}
         lab={!!entry.lab}
         account={entry.lab?.kind === 'account'}
+        expires={entry.lab?.expires_at}
+        localOnly={entry.localOnly}
+        huntersOk={entry.lab?.huntersOk}
       />
-      {events.length > 0 && (
-        <ul className={kit.activity} aria-label="This login's activity">
-          {events
-            .slice(-5)
-            .reverse()
-            .map((e) => (
-              <li key={`${e.at}-${e.action}-${e.actor}`}>
-                {eventLine(e, false, choices.sessions)}
-              </li>
-            ))}
-        </ul>
-      )}
       {failed.map((text) => (
         <Quiet role="alert" key={text}>
           {text}
@@ -478,6 +472,27 @@ function AccessPanel({
           {busy ? 'Saving…' : 'Save access'}
         </button>
       </Actions>
+      <details>
+        <summary>Activity and dates</summary>
+        <small>
+          Created: {when(entry.created)} ·{' '}
+          {entry.rotated
+            ? `Replaced: ${when(entry.rotated)}`
+            : 'Not replaced yet'}
+        </small>
+        {events.length > 0 && (
+          <ul className={kit.activity} aria-label="This login's activity">
+            {events
+              .slice(-5)
+              .reverse()
+              .map((e) => (
+                <li key={`${e.at}-${e.action}-${e.actor}`}>
+                  {eventLine(e, false, choices.sessions)}
+                </li>
+              ))}
+          </ul>
+        )}
+      </details>
     </Form>
   )
 }

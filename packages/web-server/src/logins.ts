@@ -17,6 +17,17 @@ import type { TetherClient } from '@aico/tether-client'
 import { objectBody, type Router, requiredString } from './http'
 import { HttpError } from './tether'
 
+// Apply the owner's choices in the store's initial write. Creating with the
+// defaults and narrowing afterwards would briefly grant every role access.
+function initialAccess(value: unknown) {
+  if (value === undefined) return {}
+  const { machines, roles, deniedRoles } = objectBody(value)
+  if (!Array.isArray(machines) || !Array.isArray(roles) || !Array.isArray(deniedRoles))
+    throw new LoginError('Choose machines and roles for this login.')
+  // LoginStore validates each grant in the same transaction as the login.
+  return { machines, roles, deniedRoles }
+}
+
 export function registerLoginRoutes(
   router: Router,
   env = process.env,
@@ -50,6 +61,7 @@ export function registerLoginRoutes(
         machine: loginMachine(),
         assignments,
         revealSeconds: loginPolicy.revealSeconds,
+        restrictedRoles: loginPolicy.restrictedRoles,
         warning: warning || client.warning,
         readOnly: readOnly || client.offline,
       }
@@ -101,7 +113,11 @@ export function registerLoginRoutes(
         const entry = await client.set(
           requiredString(body, 'name'),
           requiredString(body, 'value'),
-          { kind: body.kind as LoginKind, notes: typeof body.notes === 'string' ? body.notes : '' },
+          {
+            kind: body.kind as LoginKind,
+            notes: typeof body.notes === 'string' ? body.notes : '',
+            ...initialAccess(body.access),
+          },
           owner,
         )
         return { entry, warning: client.warning }
@@ -134,6 +150,7 @@ export function registerLoginRoutes(
           JSON.stringify(p),
           {
             kind: 'lab login',
+            ...(body.replace === true ? {} : initialAccess(body.access)),
             notes: typeof body.notes === 'string' ? body.notes : '',
             lab: {
               target,

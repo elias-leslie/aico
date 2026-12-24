@@ -1,3 +1,6 @@
+/** Sessions without a work role use this role when asking for saved logins. */
+export const DEFAULT_LOGIN_ROLE = 'agent'
+
 /** A tool's sign-in state on a host. `unknown` is never "signed out". */
 export type ToolLoginState = 'signed_in' | 'needs_sign_in' | 'expired' | 'not_installed' | 'unknown'
 

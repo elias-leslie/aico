@@ -304,6 +304,75 @@ const openAccess = async (name: string) => {
   fireEvent.click(screen.getByRole('button', { name: new RegExp(name) }))
   fireEvent.click(screen.getByRole('button', { name: 'Access' }))
 }
+it('allows the default agent role on Workstation without a custom role or broader grant', async () => {
+  const fetcher = lists([
+    { ...entry, machines: ['davion-sidarli'], roles: [], localOnly: true },
+  ])
+  vi.stubGlobal('fetch', fetcher)
+  render(<LoginsPage />)
+  await openAccess('scratch')
+  expect(screen.getByLabelText('Workstation')).toBeChecked()
+  expect(screen.getByLabelText('Default agents')).not.toBeChecked()
+  fireEvent.click(screen.getByLabelText('Default agents'))
+  expect(screen.getByLabelText('All roles')).not.toBeChecked()
+  expect(screen.getByText(/Default agents on Workstation/)).toHaveTextContent(
+    'until removed',
+  )
+  expect(fetcher.mock.calls.filter(([, o]) => o?.method)).toHaveLength(0)
+  fireEvent.click(screen.getByRole('button', { name: 'Save access' }))
+  await screen.findByText('Access saved.')
+  expect(
+    fetcher.mock.calls
+      .filter(([, o]) => o?.method)
+      .map(([path, o]) => [path, JSON.parse(String(o?.body))]),
+  ).toEqual([
+    [
+      '/api/logins/scratch/grants',
+      { type: 'role', value: 'agent', granted: true },
+    ],
+  ])
+})
+it('turning All roles off retains only explicitly granted roles, then removes access without deleting the login', async () => {
+  const fetcher = lists([{ ...entry, roles: ['*', 'review'] }, focus])
+  vi.stubGlobal('fetch', fetcher)
+  render(<LoginsPage />)
+  await openAccess('scratch')
+  fireEvent.click(screen.getByLabelText('All roles'))
+  expect(screen.getByLabelText('Default agents')).not.toBeChecked()
+  expect(screen.getByLabelText('review')).toBeChecked()
+  expect(screen.getByLabelText('implementation')).not.toBeChecked()
+  fireEvent.click(screen.getByRole('button', { name: 'Remove agent access' }))
+  expect(screen.getByLabelText('review')).not.toBeChecked()
+  expect(screen.getByText(/No agent access/)).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Save access' }))
+  await screen.findByText('Access saved.')
+  expect(
+    fetcher.mock.calls
+      .filter(([, o]) => o?.method)
+      .map(([path, o]) => [path, JSON.parse(String(o?.body))]),
+  ).toEqual([
+    [
+      '/api/logins/scratch/grants',
+      { type: 'role', value: '*', granted: false },
+    ],
+    [
+      '/api/logins/scratch/grants',
+      { type: 'role', value: 'review', granted: false },
+    ],
+  ])
+})
+it('finds a saved account by its email and site URL', async () => {
+  vi.stubGlobal('fetch', lists([school, entry]))
+  render(<LoginsPage />)
+  await screen.findByText('school')
+  for (const term of ['ME@EXAMPLE.TEST', 'school.example.test']) {
+    fireEvent.change(screen.getByLabelText('Find a login'), {
+      target: { value: term },
+    })
+    expect(screen.getByText('school')).toBeInTheDocument()
+    expect(screen.queryByText('scratch')).toBeNull()
+  }
+})
 it('copies another login access with one choice and saves only the difference', async () => {
   machines.list = [
     { name: 'aico', state: 'connected' },
@@ -334,10 +403,6 @@ it('copies another login access with one choice and saves only the difference', 
   expect(sent).toEqual([
     [
       '/api/logins/canvas-pcsb/grants',
-      { type: 'machine', value: 'neri', granted: true },
-    ],
-    [
-      '/api/logins/canvas-pcsb/grants',
       { type: 'role', value: '*', granted: false },
     ],
     [
@@ -347,6 +412,10 @@ it('copies another login access with one choice and saves only the difference', 
     [
       '/api/logins/canvas-pcsb/grants',
       { type: 'role', value: 'implementation', granted: true },
+    ],
+    [
+      '/api/logins/canvas-pcsb/grants',
+      { type: 'machine', value: 'neri', granted: true },
     ],
   ])
 })
@@ -400,13 +469,17 @@ it('sets access in the Add login form and saves it with the login', async () => 
   fireEvent.click(screen.getByLabelText('implementation'))
   fireEvent.click(screen.getByRole('button', { name: 'Save login' }))
   await screen.findByText('Saved, 12 characters')
-  const grants = fetcher.mock.calls.filter(([p]) => p.endsWith('/grants'))
-  expect(grants.map(([p, o]) => [p, JSON.parse(String(o?.body))])).toEqual([
-    [
-      '/api/logins/site/grants',
-      { type: 'role', value: 'implementation', granted: false },
-    ],
-  ])
+  expect(
+    fetcher.mock.calls.filter(([p]) => p.endsWith('/grants')),
+  ).toHaveLength(0)
+  const first = fetcher.mock.calls.find(
+    ([p, o]) => p === '/api/logins' && o?.method,
+  )
+  expect(JSON.parse(String(first?.[1]?.body)).access).toEqual({
+    machines: ['aico'],
+    roles: ['*'],
+    deniedRoles: ['implementation'],
+  })
 })
 const labEntry = (target: string, roles: string[]) => ({
   ...entry,
@@ -521,6 +594,56 @@ const openSchool = async () => {
   fireEvent.click(await screen.findByRole('button', { name: /school/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Access' }))
 }
+it('updates both views when a site assignment is removed and keeps other targets', async () => {
+  const data = {
+    entries: [school],
+    assignments: { a1b2c3d4: ['school', 'second-site'] },
+    machine: 'aico',
+    revealSeconds: 30,
+  }
+  const responses = schoolApi({ '/api/logins': data })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string, opts?: { method?: string; body?: string }) => {
+      if (path === '/api/logins/assign') {
+        data.assignments.a1b2c3d4 = JSON.parse(opts?.body ?? '{}').targets
+        return Response.json({ saved: true })
+      }
+      return responses(path, opts)
+    }),
+  )
+  render(<LoginsPage />)
+  await openSchool()
+  fireEvent.click(screen.getByLabelText('Session · Dadbot'))
+  fireEvent.click(screen.getByRole('button', { name: 'Save access' }))
+  await waitFor(() => expect(screen.getByLabelText('school')).not.toBeChecked())
+  expect(screen.getByLabelText('second-site')).toBeChecked()
+  expect(screen.getByText('Save assignments')).toBeDisabled()
+})
+it('preserves exceptions when switching All roles off and on and surfaces delivery warnings', async () => {
+  const normal = accessApi()
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (path: string, opts?: { method?: string; body?: string }) =>
+      opts?.method
+        ? Response.json({ warning: 'The remote machine is offline.' })
+        : normal(path, opts),
+    ),
+  )
+  render(<LoginsPage />)
+  await openAccess('canvas-pcsb')
+  const all = screen.getByLabelText('All roles')
+  fireEvent.click(all)
+  fireEvent.click(all)
+  expect(screen.getByLabelText('review')).not.toBeChecked()
+  const save = screen.getByRole('button', { name: 'Save access' })
+  expect(save).toBeDisabled()
+  fireEvent.click(screen.getByLabelText('Default agents'))
+  fireEvent.click(save)
+  expect(
+    await screen.findByText('The remote machine is offline.'),
+  ).toHaveAttribute('role', 'alert')
+})
 it('lists roles and sessions together under Roles and sessions, with All roles for an account login', async () => {
   vi.stubGlobal(
     'fetch',
@@ -728,7 +851,7 @@ it('removes a lab login by the site name its row shows, not its stored name', as
   render(<LoginsPage />)
   await screen.findByRole('button', { name: /school/ })
   fireEvent.click(screen.getByRole('button', { name: /school/ }))
-  fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Delete login' }))
   const confirm = screen.getByLabelText(
     `Type ${school.lab.target} to remove it`,
   )
@@ -801,7 +924,10 @@ it('marks an account login hunters OK from its row, and shows the badge', async 
   fireEvent.click(toggle)
   expect(
     await screen.findByRole('img', { name: 'Allow assigned hunters' }),
-  ).toHaveAttribute('title', expect.stringContaining('Off: closed to them'))
+  ).toHaveAttribute(
+    'title',
+    expect.stringContaining('Restricted roles need this switch'),
+  )
   expect(
     screen.getByRole('switch', { name: 'Allow assigned hunters' }),
   ).toBeChecked()

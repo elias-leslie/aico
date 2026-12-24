@@ -200,15 +200,40 @@ button.rowHead:focus-visible {
 }
 .checks {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 144px), 1fr));
   column-gap: 8px;
 }
-.sessionMark {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border: 1px solid var(--mist);
-  border-radius: 2px;
+.restricted {
+  font-size: 11px;
+  color: var(--mist);
+}
+.roleOptions {
+  margin-top: 6px;
+}
+.form .roleOptions summary {
+  display: list-item;
+  align-content: center;
+  font-size: 13px;
+}
+.customRole,
+.grantSummary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-end;
+}
+.customRole label {
+  flex: 1 1 150px;
+}
+.grantSummary {
+  align-items: center;
+  overflow-wrap: anywhere;
+}
+.grantSummary p {
+  flex: 1 1 200px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--bone);
 }
 .huntersOk {
   display: inline-flex;

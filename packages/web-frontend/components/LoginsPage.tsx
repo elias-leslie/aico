@@ -17,6 +17,7 @@ import {
   title,
   type Who,
 } from '@/lib/logins'
+import { machineLabel } from '@/lib/machine-name'
 import { AddLogin } from './AddLogin'
 import type { AccessChoices } from './LoginAccess'
 import { LoginRow } from './LoginRow'
@@ -30,9 +31,6 @@ import {
   SectionHead,
 } from './settings/kit'
 import kit from './settings/kit.module.css'
-
-/** The long list gets a find box from here. */
-const FIND_FROM = 8
 
 /** A titled block that holds a form or free content, not rows. */
 function Block({
@@ -154,9 +152,10 @@ export function LoginsPage() {
     await load()
   }
   const targets = [
-    ...new Set(
-      data?.entries.flatMap((e) => (e.lab ? [e.lab.target] : [])) || [],
-    ),
+    ...new Set([
+      ...(data?.entries.flatMap((e) => (e.lab ? [e.lab.target] : [])) ?? []),
+      ...Object.values(data?.assignments ?? {}).flat(),
+    ]),
   ]
   const choices: AccessChoices = {
     sources: (data?.entries ?? []).map((e) => ({
@@ -174,17 +173,34 @@ export function LoginsPage() {
         ? 'error'
         : 'ready',
     registered,
+    restricted: data?.restrictedRoles,
     registeredFailed,
     machine: data?.machine ?? '',
     sessions,
     sessionsFailed: !!sessionError,
     assignments: data?.assignments ?? {},
   }
-  const shown = data
-    ? data.entries.filter((e) =>
-        `${e.name} ${e.kind}`.toLowerCase().includes(search.toLowerCase()),
-      )
-    : []
+  const query = search.trim().toLowerCase()
+  const shown = (data?.entries ?? []).filter(
+    (e) =>
+      !query ||
+      [
+        e.name,
+        e.kind,
+        title(groupOf(e)),
+        e.notes,
+        e.state,
+        e.lab?.username,
+        e.lab?.login_url,
+        ...e.machines,
+        ...e.machines.map(machineLabel),
+        ...e.roles,
+        ...(e.projects ?? []),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(query),
+  )
   return (
     // A notice about the last change stays until the next thing the owner does on the page.
     <section
@@ -211,7 +227,7 @@ export function LoginsPage() {
         <button
           type="button"
           className="lantern-btn small"
-          disabled={data?.readOnly}
+          disabled={!data || data.readOnly}
           onClick={() => setAdding(!adding)}
         >
           {adding ? 'Close' : 'Add login'}
@@ -239,9 +255,10 @@ export function LoginsPage() {
       {data?.warning && <Notice>{data.warning}</Notice>}
       {message && <Notice>{message}</Notice>}
       {checked && !checked.inRow && pageCheck(checked)}
-      {adding && (
+      {adding && !data?.readOnly && (
         <AddLogin
           choices={choices}
+          onCancel={() => setAdding(false)}
           onSaved={(saved, warning, probe) => {
             setAdding(false)
             if (probe) check(probe.name, probe)
@@ -249,23 +266,14 @@ export function LoginsPage() {
           }}
         />
       )}
-      {data && !data.readOnly && <BrowserSessions />}
-      <Block title="Coding agents">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Quiet>Coding-agent sign-ins live in Settings → AI providers.</Quiet>
-          <Link href="/ai-providers" className="lantern-btn small">
-            Open AI providers
-          </Link>
-        </div>
-      </Block>
       {data && (
         <>
-          {data.entries.length >= FIND_FROM && (
+          {data.entries.length > 0 && (
             <Find
               value={search}
               onChange={setSearch}
               label="Find a login"
-              placeholder="Name or kind"
+              placeholder="Find by name, email, site or machine"
             />
           )}
           {data.entries.length === 0 && (
@@ -307,28 +315,50 @@ export function LoginsPage() {
               )
             )
           })}
-          <Block title="Lab assignments">
-            <Quiet>
-              A session can add, refresh and use logins only for its assigned
-              targets. Removing a target ends that access.
-            </Quiet>
-            {sessionError ? (
-              <Quiet role="alert">{sessionError}</Quiet>
-            ) : sessions.length === 0 ? (
-              <Quiet>No sessions are available to assign.</Quiet>
-            ) : (
-              <Assignment
-                sessions={sessions}
-                targets={targets}
-                assignments={data.assignments}
-                onSaved={(warning) =>
-                  void changed(warning || 'Lab targets saved.')
-                }
-              />
-            )}
-          </Block>
+          {targets.length > 0 && (
+            <Block title="Site assignments">
+              <details>
+                <summary className="lantern-btn small">
+                  Manage sites by session
+                </summary>
+                <Quiet>
+                  Assign sites to a session. Each login’s machine and role rules
+                  still apply. Removing a site leaves other role access in
+                  place.
+                </Quiet>
+                {sessionError ? (
+                  <Quiet role="alert">{sessionError}</Quiet>
+                ) : sessions.length === 0 ? (
+                  <Quiet>No sessions are available to assign.</Quiet>
+                ) : (
+                  <Assignment
+                    key={JSON.stringify([
+                      data.assignments,
+                      sessions.map((s) => s.id),
+                    ])}
+                    readOnly={data.readOnly}
+                    sessions={sessions}
+                    targets={targets}
+                    assignments={data.assignments}
+                    onSaved={(warning) =>
+                      void changed(warning || 'Site assignments saved.')
+                    }
+                  />
+                )}
+              </details>
+            </Block>
+          )}
         </>
       )}
+      {data && !data.readOnly && <BrowserSessions />}
+      <Block title="Coding agents">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Quiet>Coding-agent sign-ins live in Settings → AI providers.</Quiet>
+          <Link href="/ai-providers" className="lantern-btn small">
+            Open AI providers
+          </Link>
+        </div>
+      </Block>
       <Group title="Activity" label="Activity">
         <Row name="Recent activity" meta="The last 30 changes to logins">
           <Audit events={events} failed={eventsFailed} who={choices.sessions} />
@@ -339,11 +369,13 @@ export function LoginsPage() {
 }
 
 function Assignment({
+  readOnly,
   sessions,
   targets,
   assignments,
   onSaved,
 }: {
+  readOnly?: boolean
   sessions: { id: string; label: string }[]
   targets: string[]
   assignments: Record<string, string[]>
@@ -377,6 +409,7 @@ function Assignment({
       <label>
         Session
         <select
+          disabled={busy || readOnly}
           value={session}
           onChange={(e) => {
             setSession(e.target.value)
@@ -390,11 +423,8 @@ function Assignment({
           ))}
         </select>
       </label>
-      <fieldset>
-        <legend>Allowed targets</legend>
-        {targets.length === 0 && (
-          <Quiet>Add a lab login to assign its target.</Quiet>
-        )}
+      <fieldset disabled={readOnly || busy}>
+        <legend>Sites</legend>
         {targets.map((t) => (
           <label className={kit.check} key={t}>
             <input
@@ -413,8 +443,17 @@ function Assignment({
         ))}
       </fieldset>
       {error && <Quiet role="alert">{error}</Quiet>}
-      <button type="submit" className="lantern-btn small" disabled={busy}>
-        Save targets
+      <button
+        type="submit"
+        className="lantern-btn small"
+        disabled={
+          busy ||
+          readOnly ||
+          JSON.stringify(selected) ===
+            JSON.stringify(assignments[session] ?? [])
+        }
+      >
+        Save assignments
       </button>
     </Form>
   )

@@ -3,6 +3,7 @@ import { fstatSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { localBackendPort } from '@aico/shared/data-dir'
+import { DEFAULT_LOGIN_ROLE } from '@aico/shared/tool-login'
 import { probeLoginPage } from './login-probe'
 import {
   LOGIN_KINDS,
@@ -254,7 +255,7 @@ export function loginCaller(
 
   return {
     machine,
-    role: role || 'agent',
+    role: role || DEFAULT_LOGIN_ROLE,
     ...(session ? { session } : {}),
     ...(project ? { project } : {}),
     ...(userEmail ? { userEmail } : {}),

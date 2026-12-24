@@ -1,5 +1,6 @@
 'use client'
 
+import { DEFAULT_LOGIN_ROLE } from '@aico/shared/tool-login'
 import { useState } from 'react'
 import { machineLabel } from '@/lib/machine-name'
 import { Quiet } from './settings/kit'
@@ -11,16 +12,12 @@ export interface Grants {
   roles: string[]
   deniedRoles?: string[]
 }
-/**
- * What the checklists show: ticked machines, whether every role is allowed, the ticked roles,
- * the roles named on the login itself (kept next to "All roles"; a lab login needs one), and the
- * sessions assigned to a lab login's target.
- */
+// Keep the saved rules, never a snapshot of the roles that happened to load.
 export interface Access {
   machines: string[]
   all: boolean
-  roles: string[]
   named: string[]
+  blocked: string[]
   sessions: string[]
 }
 /** One grant or revoke the server needs to turn the current access into the chosen one. */
@@ -44,6 +41,7 @@ export interface AccessChoices {
   hostsStatus: 'loading' | 'error' | 'ready'
   /** Work roles the server registers. */
   registered: string[]
+  restricted?: string[]
   registeredFailed: boolean
   /** This computer's name: where a new login is allowed until changed. */
   machine: string
@@ -57,25 +55,18 @@ const ALL = '*'
 const unique = (items: string[]) => [...new Set(items)]
 const NAME = /^[A-Za-z0-9_.-]{1,128}$/
 
-/** The ticks for a login: with "All roles" on, every known role is ticked except the blocked ones. */
-export function accessOf(
-  grants: Grants,
-  known: string[],
-  sessions: string[] = [],
-): Access {
-  const all = grants.roles.includes(ALL),
-    explicit = grants.roles.filter((r) => r !== ALL),
-    denied = grants.deniedRoles ?? []
+export function accessOf(grants: Grants, sessions: string[] = []): Access {
   return {
-    machines: [...grants.machines],
-    all,
-    roles: all
-      ? unique([...explicit, ...known.filter((r) => !denied.includes(r))])
-      : explicit,
-    named: explicit,
+    machines: grants.machines,
+    all: grants.roles.includes(ALL),
+    named: grants.roles.filter((r) => r !== ALL),
+    blocked: grants.deniedRoles ?? [],
     sessions,
   }
 }
+
+const ticked = (value: Access, role: string) =>
+  value.named.includes(role) || (value.all && !value.blocked.includes(role))
 
 /** The sessions whose assignments include this lab target. */
 export const sessionsOf = (choices: AccessChoices, target?: string) =>
@@ -118,15 +109,16 @@ export function planSessions(
 /** Runs the assignments through the owner-only assign endpoint; returns what failed and why. */
 export async function applySessions(
   ops: AssignOp[],
-  send: (path: string, body: unknown) => Promise<unknown>,
+  send: (path: string, body: unknown) => Promise<{ warning?: string }>,
 ): Promise<string[]> {
   const failed: string[] = []
   for (const op of ops)
     try {
-      await send('/api/logins/assign', {
+      const response = await send('/api/logins/assign', {
         session: op.session,
         targets: op.targets,
       })
+      if (response?.warning) failed.push(response.warning)
     } catch (error) {
       failed.push(
         `Could not ${op.granted ? 'give' : 'take away'} access for ${op.label} (session): ${(error as Error).message}`,
@@ -136,11 +128,7 @@ export async function applySessions(
 }
 
 /** The grants and revokes that turn `current` into `wanted`, following the server's own rules for "All roles". */
-export function planAccess(
-  current: Grants,
-  wanted: Access,
-  known: string[],
-): GrantOp[] {
+export function planAccess(current: Grants, wanted: Access): GrantOp[] {
   const ops: GrantOp[] = []
   const machines = new Set(current.machines)
   const roles = new Set(current.roles)
@@ -153,25 +141,22 @@ export function planAccess(
     else if (value !== ALL && roles.has(ALL)) denied.add(value)
   }
   const allowed = (value: string) =>
-    roles.has(value) || (roles.has(ALL) && !denied.has(value))
+    !denied.has(value) && (roles.has(value) || roles.has(ALL))
   for (const value of current.machines)
     if (!wanted.machines.includes(value)) {
       ops.push({ type: 'machine', value, granted: false })
       machines.delete(value)
     }
-  for (const value of wanted.machines)
-    if (!machines.has(value))
-      ops.push({ type: 'machine', value, granted: true })
   if (wanted.all !== roles.has(ALL)) role(ALL, wanted.all)
   const names = unique([
-    ...known,
     ...current.roles,
     ...(current.deniedRoles ?? []),
-    ...wanted.roles,
+    ...wanted.named,
+    ...wanted.blocked,
   ]).filter((r) => r !== ALL)
   const named = new Set(wanted.named)
   for (const value of names) {
-    const want = wanted.roles.includes(value)
+    const want = ticked(wanted, value)
     if (want && !allowed(value)) role(value, true)
     // A named role stays named next to "All roles": a lab login is opened by it, not by "*".
     else if (want && wanted.all && named.has(value) && !roles.has(value))
@@ -180,32 +165,34 @@ export function planAccess(
   }
   // Exact copy: a role named here but not on the wanted login goes back to counting through "All roles".
   const drop = [...roles].filter(
-    (r) => r !== ALL && wanted.all && wanted.roles.includes(r) && !named.has(r),
+    (r) => r !== ALL && wanted.all && ticked(wanted, r) && !named.has(r),
   )
   if (drop.length) {
     role(ALL, false)
     for (const value of drop) role(value, false)
     role(ALL, true)
   }
+  // A newly selected machine must not receive the old, broader role grants.
+  for (const value of wanted.machines)
+    if (!machines.has(value))
+      ops.push({ type: 'machine', value, granted: true })
   return ops
 }
 
 /** Every role the checklist can offer: the registered ones, then any already on a login. */
-export const knownRoles = (choices: AccessChoices) =>
+const knownRoles = (choices: AccessChoices) =>
   unique([
+    DEFAULT_LOGIN_ROLE,
     ...choices.registered,
     ...choices.sources.flatMap((s) => [...s.roles, ...(s.deniedRoles ?? [])]),
   ]).filter((r) => r !== ALL)
 
 /** A new login starts where the server puts it: this computer, every role. */
 export const defaultAccess = (choices: AccessChoices): Access =>
-  accessOf(
-    {
-      machines: choices.machine ? [choices.machine] : [],
-      roles: [ALL],
-    },
-    knownRoles(choices),
-  )
+  accessOf({
+    machines: choices.machine ? [choices.machine] : [],
+    roles: [ALL],
+  })
 
 const describe = (op: GrantOp) =>
   `${op.granted ? 'allow' : 'remove'} ${op.value === ALL ? 'all roles' : op.value}`
@@ -214,17 +201,26 @@ const describe = (op: GrantOp) =>
 export async function applyAccess(
   path: string,
   ops: GrantOp[],
-  send: (path: string, body: unknown) => Promise<unknown>,
+  send: (path: string, body: unknown) => Promise<{ warning?: string }>,
 ): Promise<string[]> {
   const failed: string[] = []
+  let incomplete = false
   for (const op of ops)
     try {
-      await send(`${path}/grants`, {
+      if (incomplete && op.granted) {
+        failed.push(
+          'Some grants were skipped because an earlier change failed.',
+        )
+        continue
+      }
+      const response = await send(`${path}/grants`, {
         type: op.type,
         value: op.value,
         granted: op.granted,
       })
+      if (response?.warning) failed.push(response.warning)
     } catch (error) {
+      incomplete = true
       failed.push(
         `Could not ${describe(op)} (${op.type}): ${(error as Error).message}`,
       )
@@ -232,7 +228,39 @@ export async function applyAccess(
   return failed
 }
 
-/** Machines and roles to tick, plus "Copy access from" to copy another login's. */
+const roleLabel = (role: string) =>
+  role === DEFAULT_LOGIN_ROLE ? 'Default agents' : role
+
+/** The store accepts the initial grants as part of creation. No temporary wildcard. */
+export function grantsFor(access: Access): Grants {
+  return {
+    machines: access.machines,
+    roles: access.all ? [ALL, ...access.named] : access.named,
+    deniedRoles: access.all ? access.blocked : [],
+  }
+}
+
+export function accessSummary(value: Access, assignedOnly: boolean) {
+  if (!value.machines.length) return 'No agent access. No machines selected.'
+  const where = value.machines.map(machineLabel).join(', ')
+  const except = value.blocked
+  const named = value.named.map(roleLabel)
+  if (value.all) {
+    const scope = assignedOnly
+      ? [...named, 'Assigned sessions'].join(', ')
+      : 'All roles'
+    return (
+      scope +
+      (except.length ? ' except ' + except.map(roleLabel).join(', ') : '') +
+      ' on ' +
+      where
+    )
+  }
+  if (!named.length) return 'No agent access. The login stays saved.'
+  return named.join(', ') + ' on ' + where
+}
+
+/** A grant is a role across the selected machines. A site assignment is a separate rule. */
 export function AccessChecklist({
   choices,
   value,
@@ -241,83 +269,100 @@ export function AccessChecklist({
   disabled,
   lab,
   account,
+  expires,
+  localOnly,
+  huntersOk,
 }: {
   choices: AccessChoices
   value: Access
   onChange(next: Access): void
-  /** A lab login: sessions join its roles in one "Used by" list. */
   lab?: boolean
-  /** An account login: "All roles" opens it too (other lab logins need a named role or session). */
   account?: boolean
-  /** The login being edited, left out of "Copy access from". */
   exclude?: string
   disabled?: boolean
+  expires?: string | null
+  localOnly?: boolean
+  huntersOk?: boolean
 }) {
-  const [other, setOther] = useState(''),
-    [copied, setCopied] = useState(''),
-    [extra, setExtra] = useState<string[]>([])
-  const { sources, registered } = choices
+  const [other, setOther] = useState('')
+  const [extra, setExtra] = useState<string[]>([])
+  const { sources, machine } = choices
   const machines = unique([
-    ...choices.hosts,
-    ...sources.flatMap((s) => s.machines),
+    ...(machine ? [machine] : []),
+    ...(localOnly
+      ? (sources.find((s) => s.name === exclude)?.machines ?? [])
+      : [...choices.hosts, ...sources.flatMap((s) => s.machines)]),
     ...value.machines,
   ])
-  const roles = unique([
-    ...registered,
-    ...sources.flatMap((s) => [...s.roles, ...(s.deniedRoles ?? [])]),
-    ...extra,
-    ...value.roles,
-  ]).filter((r) => r !== ALL)
+  const roles = unique([...knownRoles(choices), ...extra, ...value.named])
+  const assignedOnly = !!lab && !account
   const copyFrom = (name: string) => {
-    setCopied(name)
     const source = sources.find((s) => s.name === name)
     if (!source) return
-    const known = unique([...registered, ...roles])
-    onChange(
-      accessOf(
-        source,
-        known,
-        lab && source.target
-          ? sessionsOf(choices, source.target)
-          : value.sessions,
-      ),
+    const copied = accessOf(
+      source,
+      lab && source.target
+        ? sessionsOf(choices, source.target)
+        : value.sessions,
     )
+    if (localOnly) copied.machines = value.machines
+    onChange(copied)
   }
-  // A lab login other than an account login opens only for a role named on it, never "All roles".
-  const allRoles = !lab || !!account
-  const ticked = (role: string) =>
-    allRoles ? value.roles.includes(role) : value.named.includes(role)
   const toggle = (list: string[], item: string, on: boolean) =>
     on ? unique([...list, item]) : list.filter((v) => v !== item)
+  function toggleRole(role: string, on: boolean) {
+    onChange({
+      ...value,
+      named: toggle(value.named, role, on),
+      blocked: toggle(value.blocked, role, value.all && !on),
+    })
+  }
+  function addOther() {
+    const name = other.trim()
+    if (!NAME.test(name)) return
+    setExtra(unique([...extra, name]))
+    toggleRole(name, true)
+    setOther('')
+  }
+  function roleOption(r: string) {
+    const named = value.named.includes(r)
+    const restricted = !!choices.restricted?.includes(r)
+    const closed = restricted && (!lab || (account && !huntersOk))
+    const checked = assignedOnly ? named : ticked(value, r)
+    return (
+      <label className={kit.check} key={r}>
+        <input
+          type="checkbox"
+          checked={checked}
+          aria-label={roleLabel(r)}
+          onChange={(e) => toggleRole(r, e.target.checked)}
+        />
+        {roleLabel(r)}
+        {closed && <span className={kit.restricted}>Restricted</span>}
+        {!assignedOnly && value.all && named && (
+          <span
+            className={kit.named}
+            role="img"
+            aria-label="Explicit role"
+            title="Stays selected when you turn off All roles."
+          />
+        )}
+      </label>
+    )
+  }
+  const hasRoles = value.all || value.named.length > 0
+  const scope = accessSummary(value, assignedOnly)
   return (
     <>
-      <label>
-        Copy access from
-        <select
-          value={copied}
-          disabled={disabled}
-          onChange={(e) => copyFrom(e.target.value)}
-        >
-          <option value="">Choose a login</option>
-          {sources
-            .filter((s) => s.name !== exclude)
-            .map((s) => (
-              <option key={s.name} value={s.name}>
-                {s.label}
-              </option>
-            ))}
-        </select>
-      </label>
-      <Quiet>Copies these choices once.</Quiet>
       <fieldset disabled={disabled}>
         <legend>Machines</legend>
-        {choices.hostsStatus === 'loading' && (
+        {!localOnly && choices.hostsStatus === 'loading' && (
           <Quiet role="status">Checking machines…</Quiet>
         )}
-        {choices.hostsStatus === 'error' && (
+        {!localOnly && choices.hostsStatus === 'error' && (
           <Quiet role="alert">Machines could not load.</Quiet>
         )}
-        {choices.hostsStatus === 'ready' && machines.length === 0 && (
+        {choices.hostsStatus === 'ready' && !machines.length && (
           <Quiet>No linked machines are available.</Quiet>
         )}
         <div className={kit.checks}>
@@ -326,13 +371,12 @@ export function AccessChecklist({
               <input
                 type="checkbox"
                 checked={value.machines.includes(m)}
-                onChange={(e) => {
-                  setCopied('')
+                onChange={(e) =>
                   onChange({
                     ...value,
                     machines: toggle(value.machines, m, e.target.checked),
                   })
-                }}
+                }
               />
               {machineLabel(m)}
             </label>
@@ -341,137 +385,174 @@ export function AccessChecklist({
       </fieldset>
       <fieldset disabled={disabled}>
         <legend>{lab ? 'Roles and sessions' : 'Roles'}</legend>
+        <div className={kit.checks}>
+          {roleOption(DEFAULT_LOGIN_ROLE)}
+          <label className={kit.check}>
+            <input
+              type="checkbox"
+              checked={value.all}
+              onChange={(e) =>
+                onChange({
+                  ...value,
+                  all: e.target.checked,
+                })
+              }
+            />
+            {assignedOnly ? 'Allow assigned sessions' : 'All roles'}
+          </label>
+        </div>
         <Quiet>
-          {allRoles
-            ? 'Explicit roles still apply if All roles is turned off.'
-            : 'For non-account lab logins, name a role or session explicitly.'}
+          All sessions and jobs without a work role use the “agent” role.
         </Quiet>
+        {value.all && !assignedOnly && (
+          <Quiet>
+            All current and future roles are included.{' '}
+            {value.named.length
+              ? 'Turning it off keeps ' +
+                value.named.map(roleLabel).join(', ') +
+                '.'
+              : 'Turning it off clears the selection.'}
+          </Quiet>
+        )}
+        {assignedOnly && (
+          <Quiet>Named roles can use this login without an assignment.</Quiet>
+        )}
         {choices.registeredFailed && (
           <Quiet role="alert">Roles could not load.</Quiet>
         )}
-        {lab && choices.sessionsFailed && (
-          <Quiet role="alert">Sessions could not load.</Quiet>
-        )}
-        <div className={kit.checks}>
-          {allRoles && (
-            <label className={kit.check}>
-              <input
-                type="checkbox"
-                checked={value.all}
-                onChange={(e) => {
-                  setCopied('')
-                  onChange({
-                    ...value,
-                    all: e.target.checked,
-                    roles: e.target.checked ? roles : value.roles,
-                    named: value.all ? value.named : value.roles,
-                  })
-                }}
-              />
-              All roles
-            </label>
+        <details className={kit.roleOptions}>
+          <summary>Other roles</summary>
+          {!!choices.restricted?.length && !assignedOnly && (
+            <Quiet>
+              {account
+                ? huntersOk
+                  ? 'Restricted roles also need a site assignment or an explicit grant.'
+                  : 'Restricted roles need Allow assigned hunters turned on.'
+                : 'Restricted roles cannot read saved keys or passwords.'}
+            </Quiet>
           )}
-          {roles.map((r) => (
-            <label
-              className={kit.check}
-              key={r}
-              title={
-                allRoles && value.all && !value.roles.includes(r)
-                  ? 'Blocked'
-                  : undefined
-              }
-            >
+          <div className={kit.checks}>
+            {roles.filter((r) => r !== DEFAULT_LOGIN_ROLE).map(roleOption)}
+          </div>
+          <div className={kit.customRole}>
+            <label>
+              Custom role
               <input
-                type="checkbox"
-                checked={ticked(r)}
-                onChange={(e) => {
-                  setCopied('')
-                  onChange({
-                    ...value,
-                    roles: toggle(value.roles, r, e.target.checked),
-                    // Allowing a role by hand names it, also under "All roles".
-                    named: toggle(value.named, r, e.target.checked),
-                  })
+                value={other}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                placeholder="Role name"
+                onChange={(e) => setOther(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addOther()
+                  }
                 }}
               />
-              {r}
-              {allRoles &&
-                value.all &&
-                value.roles.includes(r) &&
-                isNamed(r) && (
-                  <span
-                    className={kit.named}
-                    role="img"
-                    aria-label="Explicit role"
-                    title="Named on this login. It still counts if All roles is turned off, and a lab login needs it."
-                  />
-                )}
             </label>
-          ))}
-          {lab &&
-            choices.sessions.map((s) => (
-              <label
-                className={kit.check}
-                key={`session-${s.id}`}
-                title="Session"
-              >
-                <input
-                  type="checkbox"
-                  checked={value.sessions.includes(s.id)}
-                  onChange={(e) => {
-                    setCopied('')
-                    onChange({
-                      ...value,
-                      sessions: toggle(value.sessions, s.id, e.target.checked),
-                    })
-                  }}
-                />
-                <span
-                  className={kit.sessionMark}
-                  role="img"
-                  aria-label="Session"
-                />
-                Session · {s.label}
-              </label>
-            ))}
-        </div>
-        <label>
-          Other role
-          <input
-            value={other}
-            autoComplete="off"
-            placeholder="Role name"
-            onChange={(e) => setOther(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key !== 'Enter') return
-              e.preventDefault()
-              addOther()
-            }}
-          />
-        </label>
-        <button
-          type="button"
-          className="lantern-btn small"
-          disabled={!NAME.test(other.trim())}
-          onClick={addOther}
-        >
-          Add role
-        </button>
+            <button
+              type="button"
+              className="lantern-btn small"
+              disabled={!NAME.test(other.trim())}
+              onClick={addOther}
+            >
+              Add role
+            </button>
+          </div>
+        </details>
+        {lab && (
+          <>
+            {choices.sessionsFailed && (
+              <Quiet role="alert">Sessions could not load.</Quiet>
+            )}
+            <details className={kit.roleOptions}>
+              <summary>
+                Sessions for this site ({value.sessions.length})
+              </summary>
+              <Quiet>
+                Assignments apply to every login for this site. The machine and
+                role must also be allowed. Removing an assignment leaves role
+                access in place.
+              </Quiet>
+              <div className={kit.scroll}>
+                {choices.sessions.map((s) => (
+                  <label className={kit.check} key={s.id}>
+                    <input
+                      type="checkbox"
+                      checked={value.sessions.includes(s.id)}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          sessions: toggle(
+                            value.sessions,
+                            s.id,
+                            e.target.checked,
+                          ),
+                        })
+                      }
+                    />
+                    Session · {s.label}
+                  </label>
+                ))}
+                {!choices.sessions.length && !choices.sessionsFailed && (
+                  <Quiet>No sessions available.</Quiet>
+                )}
+              </div>
+            </details>
+          </>
+        )}
       </fieldset>
+      {sources.some((s) => s.name !== exclude) && (
+        <details>
+          <summary>Copy access from another login</summary>
+          <label>
+            Copy access from
+            <select
+              value=""
+              disabled={disabled}
+              onChange={(e) => copyFrom(e.target.value)}
+            >
+              <option value="">Choose a login</option>
+              {sources
+                .filter((s) => s.name !== exclude)
+                .map((s) => (
+                  <option key={s.name} value={s.name}>
+                    {s.label}
+                  </option>
+                ))}
+            </select>
+          </label>
+          <Quiet>
+            Copies {localOnly ? 'roles' : 'machines and roles'}
+            {lab ? ' and any site assignments' : ''} once. Check your choices
+            before saving.
+          </Quiet>
+        </details>
+      )}
+      <div className={kit.grantSummary}>
+        <p role="status">
+          {scope}
+          {hasRoles &&
+            value.machines.length > 0 &&
+            (expires
+              ? (Date.parse(expires) <= Date.now()
+                  ? ' · Login expired '
+                  : ' · Login expires ') + new Date(expires).toLocaleString()
+              : ' · until removed')}
+        </p>
+        {hasRoles && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            disabled={disabled}
+            onClick={() => onChange({ ...value, all: false, named: [] })}
+          >
+            Remove agent access
+          </button>
+        )}
+      </div>
     </>
   )
-  function isNamed(role: string) {
-    return value.named.includes(role)
-  }
-  function addOther() {
-    const name = other.trim()
-    if (!NAME.test(name)) return
-    setExtra(unique([...extra, name]))
-    onChange({
-      ...value,
-      roles: unique([...value.roles, name]),
-      named: unique([...value.named, name]),
-    })
-    setOther('')
-  }
 }

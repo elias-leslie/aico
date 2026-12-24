@@ -70,6 +70,7 @@ export interface Checked extends Probe {
 }
 export interface Data {
   entries: Entry[]
+  restrictedRoles?: string[]
   /** This computer's name: where a new login is allowed until changed. */
   machine?: string
   assignments: Record<string, string[]>

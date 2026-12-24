@@ -2,35 +2,30 @@
 import { expect, it } from 'vitest'
 import { accessOf, planAccess, planSessions } from './LoginAccess'
 
-const known = ['coordinator', 'review', 'implementation']
-it('ticks every known role except the blocked ones when all roles are on', () => {
+it('retains wildcard exceptions independently of the loaded role list', () => {
   expect(
-    accessOf({ machines: ['a'], roles: ['*'], deniedRoles: ['review'] }, known),
+    accessOf({ machines: ['a'], roles: ['*'], deniedRoles: ['review'] }),
   ).toEqual({
     machines: ['a'],
     all: true,
-    roles: ['coordinator', 'implementation'],
     named: [],
     sessions: [],
+    blocked: ['review'],
   })
 })
 it('plans nothing when nothing changed', () => {
   const grants = { machines: ['a'], roles: ['*'], deniedRoles: ['review'] }
-  expect(planAccess(grants, accessOf(grants, known), known)).toEqual([])
+  expect(planAccess(grants, accessOf(grants))).toEqual([])
 })
 it('blocks a role under all roles and allows it again', () => {
   const grants = { machines: [], roles: ['*'] }
-  const blocked = planAccess(
-    grants,
-    {
-      machines: [],
-      all: true,
-      roles: ['coordinator', 'implementation'],
-      named: [],
-      sessions: [],
-    },
-    known,
-  )
+  const blocked = planAccess(grants, {
+    machines: [],
+    all: true,
+    blocked: ['review'],
+    named: [],
+    sessions: [],
+  })
   expect(blocked).toEqual([{ type: 'role', value: 'review', granted: false }])
   expect(
     planAccess(
@@ -38,11 +33,10 @@ it('blocks a role under all roles and allows it again', () => {
       {
         machines: [],
         all: true,
-        roles: known,
+        blocked: [],
         named: ['review'],
         sessions: [],
       },
-      known,
     ),
   ).toEqual([{ type: 'role', value: 'review', granted: true }])
 })
@@ -53,32 +47,29 @@ it('turning all roles off keeps the ticked roles as explicit grants', () => {
       {
         machines: ['b'],
         all: false,
-        roles: ['review'],
+        blocked: [],
         named: ['review'],
         sessions: [],
       },
-      known,
     ),
   ).toEqual([
     { type: 'machine', value: 'a', granted: false },
-    { type: 'machine', value: 'b', granted: true },
     { type: 'role', value: '*', granted: false },
     { type: 'role', value: 'review', granted: true },
+    { type: 'machine', value: 'b', granted: true },
   ])
 })
 it('keeps a named role next to all roles when copying a login that has one', () => {
   const source = { machines: ['a'], roles: ['*', 'school-check'] },
-    target = { machines: ['a'], roles: ['*'] },
-    all = [...known, 'school-check']
-  expect(planAccess(target, accessOf(source, all), all)).toEqual([
+    target = { machines: ['a'], roles: ['*'] }
+  expect(planAccess(target, accessOf(source))).toEqual([
     { type: 'role', value: 'school-check', granted: true },
   ])
 })
 it('turns a named role back into a plain all-roles one when the copied login does not name it', () => {
   const source = { machines: [], roles: ['*'] },
-    target = { machines: [], roles: ['*', 'school-check'] },
-    all = [...known, 'school-check']
-  expect(planAccess(target, accessOf(source, all), all)).toEqual([
+    target = { machines: [], roles: ['*', 'school-check'] }
+  expect(planAccess(target, accessOf(source))).toEqual([
     { type: 'role', value: '*', granted: false },
     { type: 'role', value: 'school-check', granted: false },
     { type: 'role', value: '*', granted: true },
