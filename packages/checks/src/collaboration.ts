@@ -64,7 +64,7 @@ st -P PROJECT delivery production --revision FULL_SHA --version STAGED_SITE_UUID
 st -P PROJECT delivery rollback --target production --revision FULL_SHA --version PREVIOUS_SITE_UUID
 st -P PROJECT delivery production --schema --revision FULL_SHA
 st -P seeyousunday delivery first-launch-preflight --revision SHA --site-version UUID --directory-version UUID --delivery-revision SHA (owner hub, read only)
-Staging cannot attach public domains. Public release and schema changes use the project's live release setting.`,
+Staging cannot attach public domains. Before SeeYouSunday's first decision, activating an explicitly requested staged pair updates private Launch and its approval card only. Use the staged revision and candidate.site. One human confirms public launch in Aico Needs You. After launch, activation updates the public site. Schema changes require the live release setting.`,
   records: `st -P PROJECT records list|sync [--kind KIND] [--id ID] [--full | --history]
 st -P PROJECT records save|remove|share < record.json
 st -P PROJECT records device > device.json

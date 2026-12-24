@@ -13,10 +13,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
+import { ReviewRejected } from '@aico/checks/review'
 import type { TeamThread } from '@aico/shared/team-threads'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { matchesLaunchThread, registerFirstLaunch } from './first-launch'
 import { candidate as readCandidate } from './first-launch-record'
+import { privateLaunchRefresh } from './first-launch-refresh'
 import { Router } from './http'
 import { type RequestUser, resolvePermissions } from './users'
 
@@ -171,6 +173,8 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
   const requests = async (headers = {}) =>
     (await request(undefined, headers, '', true)).data.requests
   return {
+    folder,
+    dataDir,
     config,
     configure,
     request,
@@ -186,6 +190,210 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
     pin,
   }
 }
+
+function updateFixture(actor: 'elias' | 'nate' | 'hunt' = 'hunt') {
+  const ui = setup(actor)
+  ui.configure()
+  ui.pin()
+  const pair = {
+    site: randomUUID(),
+    directory: randomUUID(),
+    revision: 'f'.repeat(40),
+    build: '305',
+  }
+  function gate() {
+    let resolve!: () => void
+    const promise = new Promise<void>((done) => {
+      resolve = done
+    })
+    return { promise, resolve }
+  }
+  const first = gate()
+  const ready = gate()
+  const receipt = vi.fn(async () => {
+    await ready.promise
+    return {
+      state: 'published',
+      run: 208,
+      active: pair.site,
+      directory: { active: pair.directory },
+      candidate: pair,
+      checks: {
+        routesChanged: false,
+        site: true,
+        directory: true,
+        mail: true,
+        projections: true,
+        alternateUrlsDisabled: true,
+        source: true,
+      },
+    }
+  })
+  const enable = vi.fn()
+  const submit = vi.fn(async (action: string, auth: () => string) => {
+    expect(action).toBe('preflight')
+    expect(auth()).toBe('')
+    return 104
+  })
+  const observe = vi.fn(async () => {
+    await first.promise
+    return { state: 'verified' as const, run: 104, build: pair.build }
+  })
+  const connect = vi.fn(async () => ({ enable, submit, observe, locate: async () => 104 }))
+  const current = vi.fn(() => true)
+  const hub = () =>
+    privateLaunchRefresh({ dataDir: ui.dataDir, root: () => '/fixture', current, connect, receipt })
+  const service = hub()
+  const invoke = service.forPeer(actor === 'elias' ? undefined : 'collab-' + actor + '-mac')
+  const call = {
+    op: 'production-delivery' as const,
+    project: 'seeyousunday',
+    source: 'Example/source',
+    action: 'production' as const,
+    revision: pair.revision,
+    version: pair.site,
+  }
+  const publish = vi.fn(async (before: () => void) => {
+    before()
+    return 208
+  })
+  const recheck = vi.fn()
+  const send = (run?: number) => invoke(actor, { ...call, run }, recheck, publish)
+  return {
+    ui,
+    first,
+    ready,
+    receipt,
+    enable,
+    submit,
+    observe,
+    hub,
+    service,
+    pair,
+    send,
+    publish,
+    current,
+  }
+}
+
+it.each(['hunt', 'nate', 'elias'] as const)(
+  'updates private Launch for %s without reusing an old confirmation',
+  async (actor) => {
+    const { ui, first, ready, enable, pair, send, publish, receipt, submit } = updateFixture(actor)
+    const old = readCandidate(ui.folder)
+    const prior = (await ui.request()).data.proof
+    expect(await send()).toMatchObject({ state: 'submitted', run: 104 })
+    expect(await send(104)).toMatchObject({ state: 'pending' })
+    expect(await send()).toMatchObject({ state: 'submitted', run: 104 })
+    expect(submit).toHaveBeenCalledTimes(1)
+    first.resolve()
+    await vi.waitFor(() => expect(receipt).toHaveBeenCalledOnce())
+    expect(await ui.requests()).toEqual([])
+    expect((await ui.request({ choice: 'approve', proof: prior })).status).toBe(409)
+    ready.resolve()
+    await vi.waitFor(async () =>
+      expect(await send(104)).toMatchObject({
+        state: 'published',
+        privatePreview: true,
+        decisionUpdated: true,
+        run: 208,
+      }),
+    )
+    const next = readCandidate(ui.folder)
+    expect(next.details).toEqual({
+      ...old.details,
+      revision: pair.revision,
+      siteVersion: pair.site,
+      directoryVersion: pair.directory,
+    })
+    expect(next.approvers).toEqual(old.approvers)
+    expect(next.threadId).toBe(old.threadId)
+    expect(next.expiresAt).toBe(old.expiresAt)
+    expect((await ui.request({ choice: 'approve', proof: prior })).status).toBe(403)
+    expect(await ui.requests()).toHaveLength(1)
+    expect(await send()).toMatchObject({ state: 'unchanged' })
+    const { proof } = (await ui.request()).data
+    expect((await ui.request({ choice: 'hold', proof })).status).toBe(200)
+    await expect(send()).rejects.toThrow()
+    expect(publish).toHaveBeenCalledOnce()
+    expect(enable).not.toHaveBeenCalled()
+  },
+)
+
+it('reconciles a lost dispatch response using the signed workflow and preflight without replay', async () => {
+  const { first, ready, receipt, send, publish, ui, pair } = updateFixture()
+  publish.mockImplementationOnce(async (before) => {
+    before()
+    throw Error('lost response')
+  })
+  await send()
+  first.resolve()
+  ready.resolve()
+  await vi.waitFor(async () =>
+    expect(await send(104)).toMatchObject({ state: 'published', run: 208 }),
+  )
+  expect(receipt).toHaveBeenCalledWith(
+    '/fixture',
+    'hunt',
+    'collab-hunt-mac',
+    expect.objectContaining({ run: undefined, version: pair.site }),
+    expect.objectContaining({ ticket: 104 }),
+  )
+  expect(readCandidate(ui.folder).details.siteVersion).toBe(pair.site)
+  expect(publish).toHaveBeenCalledOnce()
+})
+
+it('keeps the original approval available after a definitive dispatch rejection', async () => {
+  const { first, send, publish, receipt, ui } = updateFixture()
+  const initial = readCandidate(ui.folder)
+  publish.mockImplementationOnce(async (before) => {
+    before()
+    throw new ReviewRejected('rejected')
+  })
+  await send()
+  first.resolve()
+  await vi.waitFor(() => expect(existsSync(join(ui.folder, 'last-refresh.json'))).toBe(true))
+  expect(readCandidate(ui.folder).id).toBe(initial.id)
+  expect(receipt).not.toHaveBeenCalled()
+  expect(await ui.requests()).toHaveLength(1)
+})
+
+it('stops before activation when access changes during preflight', async () => {
+  const { first, send, current, publish, ui } = updateFixture()
+  await send()
+  current.mockReturnValue(false)
+  first.resolve()
+  await vi.waitFor(() => expect(existsSync(join(ui.folder, 'last-refresh.json'))).toBe(true))
+  expect(publish).not.toHaveBeenCalled()
+  expect(await ui.requests()).toHaveLength(1)
+})
+
+it('honors an intervening human decision during a read-only preflight', async () => {
+  const { ui, first, send, publish } = updateFixture()
+  await send()
+  const { proof } = (await ui.request()).data
+  await ui.request({ choice: 'hold', proof })
+  first.resolve()
+  await vi.waitFor(() => expect(existsSync(join(ui.folder, 'last-refresh.json'))).toBe(true))
+  expect(publish).not.toHaveBeenCalled()
+  expect((await ui.request()).data.decision.choice).toBe('hold')
+})
+
+it('resumes the existing receipt after restart without a second private publication', async () => {
+  const { first, ready, receipt, send, publish, hub, service, ui, pair } = updateFixture()
+  await send()
+  first.resolve()
+  await vi.waitFor(() => expect(receipt).toHaveBeenCalledOnce())
+  service.stop()
+  const recovered = hub()
+  const finished = recovered.start()
+  ready.resolve()
+  await finished
+  expect(readCandidate(ui.folder).details.siteVersion).toBe(pair.site)
+  expect(publish).toHaveBeenCalledOnce()
+  expect(existsSync(ui.file)).toBe(false)
+  expect(await ui.requests()).toHaveLength(1)
+})
 
 it('requires a private, configured candidate and active authenticated same-origin session', async () => {
   const { config, configure, request, user, file, team } = setup()

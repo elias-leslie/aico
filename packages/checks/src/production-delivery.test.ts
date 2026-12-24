@@ -1,6 +1,11 @@
-import { afterEach, expect, it, vi } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { type DispatchExecutor, productionDelivery, productionTarget } from './deploy'
 import { productionCli, productionRequest } from './production-delivery'
+
+vi.mock('node:timers/promises', () => ({ setTimeout: async () => {} }))
 
 const src = 'Example/private'
 const route = { op: 'production-delivery' as const, project: 'fixture', source: src }
@@ -111,6 +116,119 @@ it('the private staging policy blocks production writes even from a trusted deve
     ).rejects.toThrow(/pending approval/)
   }
   expect(fetcher).not.toHaveBeenCalled()
+})
+
+it('sends only the selected staged pair from an existing guest and polls the hub ticket', async () => {
+  const expected = {
+    ...route,
+    project: 'seeyousunday',
+    action: 'production',
+    revision: rev,
+    version,
+  }
+  const request = vi.fn(async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body))
+    expect(body).toEqual(body.run ? { ...expected, run: 42 } : expected)
+    return Response.json({
+      ...expected,
+      actor: 'alice',
+      target: 'production',
+      liveEnabled: false,
+      ...(body.run
+        ? { state: 'published', privatePreview: true, decisionUpdated: true, run: 55 }
+        : { state: 'submitted', run: 42 }),
+    })
+  })
+  vi.stubGlobal('fetch', request)
+  const policy = {
+    actor: 'alice',
+    reviewHub: { source: src },
+    productionCheckout: '/guest/project',
+    executor: undefined,
+    productionGate: undefined,
+  }
+  const result = await productionCli(
+    ['production', '--revision', rev, '--version', version],
+    'seeyousunday',
+    '/',
+    policy,
+    'http://localhost',
+    () => {
+      throw Error('no new source push')
+    },
+  )
+  expect(result).toMatchObject({
+    state: 'published',
+    privatePreview: true,
+    decisionUpdated: true,
+    run: 55,
+  })
+  expect(request).toHaveBeenCalledTimes(2)
+  for (const key of ['privateLaunch', 'beforePublish', 'observe', 'liveEnabled', 'privatePreview'])
+    expect(productionRequest({ ...expected, [key]: true })).toBeUndefined()
+})
+
+it('finds a lost private activation only by an exact, unique subsequent run and never dispatches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'private-activation-'))
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const root = join(dir, 'source')
+  mkdirSync(root)
+  const githubTokenFile = join(dir, 'fixture')
+  writeFileSync(githubTokenFile, 'fixture-only', { mode: 0o600 })
+  const project = 'seeyousunday'
+  const deliveryRevision = 'e'.repeat(40)
+  const title = `aico-v1 production ${project} alice production fixture-production fixture.org ${rev} ${version}`
+  const run = {
+    id: 43,
+    head_sha: deliveryRevision,
+    head_branch: 'main',
+    actor: { login: 'hub' },
+    event: 'workflow_dispatch',
+    path: '.github/workflows/production.yml',
+    run_attempt: 1,
+    display_title: title,
+    status: 'completed',
+    conclusion: 'failure',
+  }
+  let matches = [run]
+  const fetcher = vi.fn(async (url: string, init: RequestInit) => {
+    expect(init.method).toBe('GET')
+    if (url.endsWith('/user')) return Response.json({ login: 'hub' })
+    if (url.endsWith('/repos/Example/delivery'))
+      return Response.json({
+        full_name: executor.repository,
+        private: true,
+        archived: false,
+        default_branch: 'main',
+      })
+    if (url.includes('/production.yml/runs?'))
+      return Response.json({
+        workflow_runs: [
+          { ...run, id: 40 },
+          { ...run, id: 47, head_sha: rev },
+          { ...run, id: 49, display_title: title.replace('alice', 'bob') },
+          ...matches,
+        ],
+      })
+    if (url.endsWith('/runs/43')) return Response.json(run)
+    throw Error('unexpected request')
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const recover = () =>
+    productionDelivery(
+      { ...ctx, root, project, executor: { ...executor, githubTokenFile } },
+      'alice',
+      peer,
+      { ...route, project, action: 'production', revision: rev, version },
+      () => {},
+      { observe: { ticket: 42, deliveryRevision } },
+    )
+  await expect(recover()).resolves.toMatchObject({ state: 'failed', run: 43 })
+  matches = []
+  await expect(recover()).rejects.toThrow(/unique/)
+  matches = [run, { ...run, id: 44 }]
+  await expect(recover()).rejects.toThrow(/unique/)
+  expect(fetcher.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true)
 })
 
 it('backup status from a guest never schedules a capture or selects Review', async () => {

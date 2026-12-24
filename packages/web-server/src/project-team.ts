@@ -35,6 +35,7 @@ import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import { matchesLaunchThread, registerFirstLaunch } from './first-launch'
+import { privateLaunchRefresh } from './first-launch-refresh'
 import { firstLaunchRelay } from './first-launch-relay'
 import type { GuestTeamClient } from './guest-team'
 import {
@@ -1129,10 +1130,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     )
       throw denied()
     if (deps.guestClient) return deps.guestClient.send(call)
-    if (collabGuest.test(hostName) || !['backup', 'backup-status'].includes(call.action))
+    const privatePublish =
+      refreshLaunch &&
+      id === 'seeyousunday' &&
+      call.action === 'production' &&
+      productionAccess(id, project.root_path).target.live === false
+    if (
+      collabGuest.test(hostName) ||
+      (!privatePublish && !['backup', 'backup-status'].includes(call.action))
+    )
       throw denied()
-    return runProduction(call, project.root_path, undefined, undefined, async (request, recheck) =>
-      deps.reviewRecovery?.(id, request, recheck, 'production'),
+    return runProduction(
+      call,
+      project.root_path,
+      undefined,
+      undefined,
+      async (request, recheck) => deps.reviewRecovery?.(id, request, recheck, 'production'),
+      refreshLaunch?.forPeer(),
     )
   })
   router.on('POST', '/api/projects/:id/delivery/production-sync/authorize', async (ctx) => {
@@ -1699,8 +1713,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         return authorize().actor
       }
       try {
-        return await runProduction(request, root, peer, resolve, async (trigger, recheck) =>
-          deps.reviewRecovery?.(id, trigger, recheck, 'production'),
+        return await runProduction(
+          request,
+          root,
+          peer,
+          resolve,
+          async (trigger, recheck) => deps.reviewRecovery?.(id, trigger, recheck, 'production'),
+          refreshLaunch?.forPeer(peer),
         )
       } catch (error) {
         if (error instanceof ReviewTipChanged)
@@ -2281,21 +2300,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
-  const firstLaunch =
+  const launchOptions =
     deps.ownerLaunch && !collabGuest.test(hostName)
-      ? firstLaunchRelay({
+      ? {
           dataDir: deps.dataDir,
           root() {
             const path = registry.get('seeyousunday')?.root_path
             if (!path) throw denied()
             return path
           },
-          current(actor, email, id, version) {
+          current(actor: string, email: string, id: string, version: string) {
             const { me, thread } = launchMember(email, id)
             return me === actor && matchesLaunchThread(thread, id, version)
           },
-        })
+        }
       : undefined
+  const firstLaunch = launchOptions && firstLaunchRelay(launchOptions)
+  const refreshLaunch = launchOptions && privateLaunchRefresh(launchOptions)
 
   const pendingLaunch = registerFirstLaunch(
     router,
@@ -2804,10 +2825,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         console.warn('[aico-web] Could not match active sessions to Team work.'),
       )
       void firstLaunch?.start()
+      void refreshLaunch?.start()
       return relay.start()
     },
     stop() {
       firstLaunch?.stop()
+      refreshLaunch?.stop()
       relay.stop()
       agents?.stop()
       events.stop()

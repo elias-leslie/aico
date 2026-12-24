@@ -320,5 +320,11 @@ export {
   type ReviewRequest,
   ReviewTipChanged,
 } from './deploy'
-export { productionAccess, productionRequest, runProduction } from './production-delivery'
+export {
+  privateLaunchReceipt,
+  productionAccess,
+  productionRequest,
+  runProduction,
+} from './production-delivery'
+export { ReviewRejected } from './review-run'
 export { DeploymentError }

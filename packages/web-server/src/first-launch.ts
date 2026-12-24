@@ -65,7 +65,7 @@ export function matchesLaunchThread(
   )
 }
 
-function boundRelay(folder: string, candidateId: string) {
+export function boundRelay(folder: string, candidateId: string) {
   const relay = readPrivate(join(folder, 'relay.json'))
   if (
     relay.candidateId !== candidateId ||
@@ -208,6 +208,7 @@ export function registerFirstLaunch(
     // No awaits between resolving the current signed-in member, re-reading
     // the candidate and making the exclusive write.
     try {
+      if (existsSync(join(folder, 'refresh.json'))) throw stale()
       if (!post && !existsSync(join(folder, 'candidate.json'))) return null
       const spec = candidate(folder)
       if (spec.threadId !== params.thread) {
@@ -292,7 +293,13 @@ export function registerFirstLaunch(
   ) {
     if (team.id !== project || !team.canSend) return
     const email = browserEmail(ctx)
-    if (!email || team.emails.get(email) !== team.me || existsSync(file)) return
+    if (
+      !email ||
+      team.emails.get(email) !== team.me ||
+      existsSync(file) ||
+      existsSync(join(folder, 'refresh.json'))
+    )
+      return
     try {
       const spec = candidate(folder)
       if (!eligible(spec, team.me, email, new Date().toISOString()) || !boundRelay(folder, spec.id))

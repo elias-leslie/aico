@@ -75,6 +75,27 @@ export function productionAccess(
   return { ...permission, recheck }
 }
 
+// Recovery only observes an existing run. No caller can turn it into a dispatch.
+export async function privateLaunchReceipt(
+  root: string,
+  member: string,
+  peer: string | undefined,
+  call: ProductionRequest,
+  observe: { deliveryRevision: string; ticket: number },
+): Promise<Record<string, unknown>> {
+  if (
+    !observe ||
+    call.action !== 'production' ||
+    call.project !== 'seeyousunday' ||
+    !productionRequest(call)
+  )
+    throw new DeploymentError('Missing private activation receipt.')
+  const { ctx, target, recheck } = productionAccess(call.project, root, peer, () => member)
+  if (target.live !== false || (!peer && ctx.actor !== member))
+    throw new DeploymentError('Expected private Launch.')
+  return productionDelivery(ctx, member, peer, call, recheck, { observe })
+}
+
 export async function runProduction(
   call: ProductionRequest,
   root: string,
@@ -83,6 +104,12 @@ export async function runProduction(
   backup?: (
     request: boolean,
     recheck: () => Promise<void>,
+  ) => Promise<Record<string, unknown> | undefined>,
+  refresh?: (
+    member: string,
+    call: ProductionRequest,
+    recheck: () => void,
+    publish: (beforePublish: () => void) => Promise<number>,
   ) => Promise<Record<string, unknown> | undefined>,
 ) {
   const { ctx, member, target, recheck } = productionAccess(call.project, root, peer, authorize)
@@ -100,8 +127,47 @@ export async function runProduction(
       recovery,
     }
   }
+  if (
+    refresh &&
+    call.project === 'seeyousunday' &&
+    call.action === 'production' &&
+    target.live === false
+  ) {
+    const update = await refresh(member, call, recheck, async (beforePublish) => {
+      const result = await productionDelivery(ctx, member, peer, call, recheck, { beforePublish })
+      if (result.state !== 'submitted' || !('run' in result) || !result.run)
+        throw new DeploymentError('No private activation run.')
+      return result.run
+    })
+    if (update)
+      return {
+        project: call.project,
+        target: 'production',
+        actor: member,
+        action: call.action,
+        source: call.source,
+        revision: call.revision,
+        version: call.version,
+        liveEnabled: false,
+        ...update,
+      }
+    if (!call.run) throw new DeploymentError('Public release is pending approval.')
+  }
   const result = await productionDelivery(ctx, member, peer, call, recheck)
   recheck()
+  if (
+    refresh &&
+    target.live === false &&
+    call.project === 'seeyousunday' &&
+    call.action === 'stage' &&
+    result.state === 'staged'
+  ) {
+    return {
+      ...result,
+      liveEnabled: false,
+      next: 'Only when asked to update private Launch, while the first decision is pending, use delivery production --revision <revision> --version <candidate.site> from this receipt. Check privatePreview and decisionUpdated. Public launch is a separate human decision in Needs You. After launch this command publishes publicly.',
+    }
+  }
   return { ...result, liveEnabled: target.live === true }
 }
 
@@ -212,7 +278,16 @@ export async function productionCli(
     return here
   })
   const send = async (body: ProductionRequest): Promise<Record<string, unknown>> => {
-    if (!guest && body.action !== 'backup' && body.action !== 'backup-status')
+    if (
+      !guest &&
+      body.action !== 'backup' &&
+      body.action !== 'backup-status' &&
+      !(
+        body.action === 'production' &&
+        project === 'seeyousunday' &&
+        executor?.production?.live === false
+      )
+    )
       return runProduction(body, here, undefined, undefined)
     const response = await fetch(`${origin}/api/projects/${project}/delivery/production`, {
       method: 'POST',

@@ -574,18 +574,27 @@ async function inspectionReceipt(
   inputs: Record<string, string>,
   { id, url }: Awaited<ReturnType<typeof dispatch>>,
   wait: boolean,
+  pinned?: string,
 ) {
   const base = `/repos/${executor.repository}/actions`
   const path = `${base}/runs/${id}`
   const personal = executor.development?.workflow === executor.workflow
   let observed = false
+  // As with first-launch preflight, dispatch can precede run visibility.
+  if (wait && inputs.target === 'production') await delay(config.observeIntervalMs)
   for (;;) {
     let run: Record<string, unknown>
     try {
       run = await github(key, path)
     } catch (error) {
       // The creation response can precede visibility on the runs API.
-      if (!(error instanceof MissingReference) || !personal || observed || !wait) throw error
+      if (
+        !(error instanceof MissingReference) ||
+        (!personal && inputs.target !== 'production') ||
+        observed ||
+        !wait
+      )
+        throw error
       observed = true
       await delay(config.observeIntervalMs)
       continue
@@ -597,10 +606,13 @@ async function inspectionReceipt(
       run.event !== 'workflow_dispatch' ||
       run.path !== `.github/workflows/${executor.workflow}` ||
       run.run_attempt !== 1 ||
-      (personal && run.status === 'completed' && !matchingInputs(executor, inputs, run))
+      (pinned && run.head_sha !== pinned) ||
+      ((personal || pinned) && run.status === 'completed' && !matchingInputs(executor, inputs, run))
     )
       throw new DeploymentError('Unexpected GitHub inspection run.')
     if (run.status === 'completed') {
+      if (wait && inputs.target === 'production' && run.conclusion !== 'success')
+        return { state: 'failed' }
       if (run.conclusion !== 'success')
         throw new DeploymentError(`The Worker inspection failed. ${url}`)
       break
@@ -1372,6 +1384,11 @@ export async function productionDelivery(
   peer: string | undefined,
   call: ProductionRequest,
   recheck: () => void,
+  privateLaunch?: {
+    // Supplied only by the owner hub, never a field of a guest request.
+    beforePublish?: () => void
+    observe?: { deliveryRevision: string; ticket: number }
+  },
 ) {
   const { root, executor, project } = ctx
   const target = productionTarget(ctx, actor, peer)
@@ -1383,10 +1400,27 @@ export async function productionDelivery(
     call.action === 'backup-status'
   )
     throw new DeploymentError('Incorrect production route.')
+  const observe = privateLaunch?.observe
+  if (
+    observe &&
+    (target.live !== false ||
+      project !== 'seeyousunday' ||
+      call.action !== 'production' ||
+      !commit.test(observe.deliveryRevision) ||
+      !Number.isSafeInteger(observe.ticket) ||
+      observe.ticket < 1)
+  )
+    throw new DeploymentError('Invalid private Launch observation.')
   if (
     !call.run &&
     ['production', 'rollback', 'schema'].includes(call.action) &&
-    target.live !== true
+    target.live !== true &&
+    !(
+      target.live === false &&
+      project === 'seeyousunday' &&
+      call.action === 'production' &&
+      (privateLaunch?.beforePublish || observe)
+    )
   )
     throw new DeploymentError(
       'Public release is pending approval. Production staging and tests are available.',
@@ -1413,14 +1447,41 @@ export async function productionDelivery(
     action: call.action,
     version,
   }
-  if (call.run) {
-    const run = {
-      id: call.run,
-      url: `https://github.com/${executor.repository}/actions/runs/${call.run}`,
+  if (call.run || observe) {
+    let id = call.run
+    if (!id && observe) {
+      // A hub restart may interrupt the dispatch response. Never submit again.
+      const { workflow_runs } = await github(
+        key,
+        `/repos/${executor.repository}/actions/workflows/${workflow}/runs?event=workflow_dispatch&branch=main&head_sha=${observe.deliveryRevision}`,
+      )
+      const matches = Array.isArray(workflow_runs)
+        ? workflow_runs.filter(
+            (item) =>
+              item.id > observe.ticket &&
+              item.head_sha === observe.deliveryRevision &&
+              matchingInputs(publisher, { ...route, revision }, item),
+          )
+        : []
+      if (matches.length === 1) id = matches[0].id
     }
-    const data = await inspectionReceipt(publisher, key, { ...route, revision }, run, false)
+    if (!id || (observe && id <= observe.ticket))
+      throw new DeploymentError('No unique private activation receipt.')
+    const run = {
+      id,
+      url: `https://github.com/${executor.repository}/actions/runs/${id}`,
+    }
+    const data = await inspectionReceipt(
+      publisher,
+      key,
+      { ...route, revision },
+      run,
+      !!observe,
+      observe?.deliveryRevision,
+    )
     recheck()
-    if (!data) return { ...route, revision, run: call.run, state: 'pending' }
+    if (!data) return { ...route, revision, run: id, state: 'pending' }
+    if (observe && data.state === 'failed') return { ...route, revision, run: id, state: 'failed' }
     const directory = row(data.directory)
     if (
       typeof directory.active !== 'string' ||
@@ -1446,7 +1507,7 @@ export async function productionDelivery(
       checks,
       databases,
       directory: { active: directory.active, versions: directory.versions },
-      run: call.run,
+      run: id,
     }
   }
   const file = executor.sourceTokenFile!
@@ -1502,6 +1563,11 @@ export async function productionDelivery(
       return { ...route, revision, localRevision, state: 'source_verified' }
   }
   recheck()
+  if (privateLaunch?.beforePublish) {
+    if (target.live !== false || project !== 'seeyousunday' || call.action !== 'production')
+      throw new DeploymentError('Private launch is no longer available.')
+    privateLaunch.beforePublish()
+  }
   const result = await dispatch(publisher, key, { ...route, revision })
   return { ...route, revision, localRevision, state: 'submitted', run: result.id, url: result.url }
 }

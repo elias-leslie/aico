@@ -56,7 +56,10 @@ export function candidate(folder: string) {
     info.mode & 0o077
   )
     throw stale()
-  const config = readPrivate(join(folder, 'candidate.json'))
+  return parseCandidate(readPrivate(join(folder, 'candidate.json')))
+}
+
+export function parseCandidate(config: Record<string, unknown>) {
   const field = (key: string, pattern?: RegExp) => {
     const value = config[key]
     if (typeof value !== 'string' || !value.trim() || (pattern && !pattern.test(value)))
