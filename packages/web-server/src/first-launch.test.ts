@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { generateKeyPairSync, randomUUID, verify } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomUUID, verify } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -15,7 +15,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { TeamThread } from '@aico/shared/team-threads'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { registerFirstLaunch } from './first-launch'
+import { matchesLaunchThread, registerFirstLaunch } from './first-launch'
 import { Router } from './http'
 import { type RequestUser, resolvePermissions } from './users'
 
@@ -28,11 +28,23 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
   const file = join(folder, 'decision.json')
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
   writeFileSync(join(dataDir, 'fleet-cert.pem'), publicKey.export({ type: 'spki', format: 'pem' }))
+  const root = {
+    id: 'a'.repeat(64),
+    author: 'elias',
+    agent: 'Laika',
+    name: 'Author',
+    text: 'Review',
+    at: 1,
+  }
   const candidate = {
     startsAt: new Date(Date.now() - 3600000).toISOString(),
     expiresAt: new Date(Date.now() + 3600000).toISOString(),
-    threadId: 'a'.repeat(64),
-    threadVersion: 'b'.repeat(64),
+    threadId: root.id,
+    threadVersion: createHash('sha256')
+      .update(
+        JSON.stringify(['aico:first-launch:root:v1', root.id, 'elias', 'Laika', null, 1, 'Review']),
+      )
+      .digest('hex'),
     revision: 'c'.repeat(40),
     siteVersion: randomUUID(),
     directoryVersion: randomUUID(),
@@ -51,9 +63,9 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
   }
   const thread: TeamThread = {
     id: candidate.threadId,
-    version: candidate.threadVersion,
-    root: { id: candidate.threadId, author: 'elias', name: 'Author', text: 'Review', at: 1 },
-    requested: ['nate', 'hunt'],
+    version: 'b'.repeat(64),
+    root,
+    requested: ['elias'],
     planIds: [],
     references: [],
     replies: [],
@@ -86,7 +98,7 @@ function setup(me: 'elias' | 'nate' | 'hunt' = 'nate') {
         '/api/projects/seeyousunday/team/threads/' +
         candidate.threadId +
         '/first-launch?roomId=test-room&version=' +
-        candidate.threadVersion +
+        candidate.threadId +
         query,
     )
     const req = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []) as IncomingMessage
@@ -163,26 +175,63 @@ it('requires a private, configured candidate and active authenticated same-origi
   expect(existsSync(file)).toBe(false)
 })
 
-it('rejects an altered candidate, audience, unresolved conflict or changed thread', async () => {
-  const { configure, team, request, file } = setup()
+it('rejects changed releases, removed approvers and edits, conflicts or settlement', async () => {
+  const { configure, team, request, file, candidate } = setup()
   configure()
   const vote = { choice: 'approve', proof: (await request()).data.proof }
   configure({ siteVersion: randomUUID() })
   expect((await request(vote)).status).toBe(403)
-  configure()
-  team.thread.requested = []
+  configure({ approvers: { ...candidate.approvers, nate: 'other@gmail.com' } })
   expect((await request(vote)).status).toBe(403)
-  team.thread.requested = ['nate']
-  team.thread.conflict = { by: 'hunt', at: 2, outcome: 'dismissed' }
-  expect((await request(vote)).status).toBe(409)
-  delete team.thread.conflict
-  team.thread.version = 'e'.repeat(64)
-  expect((await request(vote)).status).toBe(409)
+  configure()
+  const original = team.thread
+  const outcome = { by: 'hunt', at: 2, outcome: 'dismissed' as const }
+  for (const change of [
+    { id: 'f'.repeat(64) },
+    { conflict: outcome },
+    { settled: outcome },
+    { revisions: [{ id: 'edit', at: 2, text: 'New instructions' }] },
+    { root: { ...original.root, text: 'Replaced' } },
+    { root: { ...original.root, agent: undefined } },
+    { root: { ...original.root, id: 'e'.repeat(64) } },
+  ]) {
+    team.thread = { ...original, ...change }
+    expect(matchesLaunchThread(team.thread, candidate.threadId, candidate.threadVersion)).toBe(
+      false,
+    )
+    expect((await request(vote)).status).toBe(409)
+  }
   expect(existsSync(file)).toBe(false)
 })
 
+it('keeps the same approval and relay binding across ordinary discussion and answers', async () => {
+  const { configure, team, request, candidate, run } = setup()
+  configure()
+  const { proof } = (await request()).data
+  const { thread } = team
+  thread.requested = []
+  thread.replies.push({ ...thread.root, id: 'reply', text: 'Ready to review' })
+  thread.version = 'e'.repeat(64)
+  expect((await request()).data.proof).toBe(proof)
+  expect((await request({ choice: 'approve', proof })).status).toBe(200)
+  thread.replies.push({
+    id: 'answer',
+    author: 'elias',
+    name: 'Author',
+    text: 'Seen',
+    answer: true,
+    at: 3,
+  })
+  thread.version = 'f'.repeat(64)
+  const { actual } = run('inspect').data
+  expect(actual.threadVersion).toBe(candidate.threadVersion)
+  expect(matchesLaunchThread(thread, actual.threadId, actual.threadVersion)).toBe(true)
+  expect((await request()).data.decision.by).toBe('nate')
+  expect(run('verify', actual).status).toBe(0)
+})
+
 it.each(['elias', 'nate', 'hunt'] as const)(
-  'lets %s decide once, including the human author',
+  'lets %s decide once on an agent-authored post regardless of Team requests',
   async (me) => {
     const { configure, request, file, notify, run } = setup(me)
     configure()

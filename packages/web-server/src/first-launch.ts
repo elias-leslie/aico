@@ -11,15 +11,9 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { FirstLaunchView, TeamThread } from '@aico/shared/team-threads'
-import {
-  canDecide,
-  candidate,
-  decision,
-  delivery,
-  readPrivate,
-  statement,
-} from './first-launch-record'
+import { candidate, decision, delivery, readPrivate, statement } from './first-launch-record'
 import { objectBody, type RequestContext, type Router } from './http'
+import { allowsProjectDecision } from './project-delegation'
 import { recordIdentity } from './project-record-config'
 import { HttpError } from './tether'
 
@@ -30,7 +24,7 @@ type Options = {
   identity?: KeyObject
 }
 type Member = { me: string; roomId: string; canSend: boolean; thread?: TeamThread }
-type Resolve = (ctx: RequestContext, threadId: string) => Member
+type Resolve = (email: string, threadId: string) => Member
 
 const project = 'seeyousunday'
 const path = '/api/projects/:id/team/threads/:thread/first-launch'
@@ -40,6 +34,36 @@ const hash = /^[a-f0-9]{64}$/
 
 const denied = () => new HttpError(403, 'Open this request in your signed-in Aico browser.')
 const stale = () => new HttpError(409, 'This launch decision is unavailable. Reopen the thread.')
+
+// The opening post is signed. Replies, answers and the mutable Team request
+// list change the discussion version, but never grant or withdraw launch rights.
+export function matchesLaunchThread(
+  thread: TeamThread | undefined,
+  id: string,
+  version: string,
+): thread is TeamThread {
+  if (
+    !thread ||
+    thread.id !== id ||
+    thread.root.id !== id ||
+    thread.settled ||
+    thread.conflict ||
+    thread.revisions?.length
+  )
+    return false
+  const { root } = thread
+  return (
+    digest([
+      'aico:first-launch:root:v1',
+      root.id,
+      root.author,
+      root.agent ?? null,
+      root.agentRole ?? null,
+      root.at,
+      root.text,
+    ]) === version
+  )
+}
 
 // A signed approval is not evidence of a successful switch. Expose only a
 // coarse state from the private checkpoint for this exact decision and executor.
@@ -169,24 +193,15 @@ export function registerFirstLaunch(
         if (post) throw denied()
         return null
       }
-      const { thread, me, roomId, canSend } = resolve(ctx, params.thread)
+      const { thread, me, roomId, canSend } = resolve(user.email, params.thread)
       if (
         !canSend ||
-        !thread ||
-        thread.id !== spec.threadId ||
-        thread.settled ||
-        thread.conflict ||
-        thread.version !== spec.threadVersion ||
-        query.get('version') !== thread.version ||
+        !matchesLaunchThread(thread, spec.threadId, spec.threadVersion) ||
+        query.get('version') !== thread.root.id ||
         roomId !== query.get('roomId')
       )
         throw stale()
-      if (
-        !Object.hasOwn(spec.approvers, me) ||
-        spec.approvers[me] !== user.email ||
-        (!thread.requested.includes(me) && (thread.root.author !== me || thread.root.agent))
-      )
-        throw denied()
+      if (!Object.hasOwn(spec.approvers, me) || spec.approvers[me] !== user.email) throw denied()
       const result: FirstLaunchView = { candidate: spec.details }
       if (existsSync(file)) {
         if (post) throw stale()
@@ -204,7 +219,17 @@ export function registerFirstLaunch(
         }
       }
       const at = new Date().toISOString()
-      if (!canDecide(spec, me, user.email, at)) throw stale()
+      if (
+        !allowsProjectDecision(spec.authority, {
+          project: params.id,
+          action: 'first-launch',
+          targetDigest: spec.id,
+          member: me,
+          email: user.email,
+          at,
+        })
+      )
+        throw stale()
       const value = headers.cookie
         ?.split(/;\s*/)
         .find((part) => part.startsWith(cookie + '='))
@@ -231,7 +256,7 @@ export function registerFirstLaunch(
           id: spec.id,
           email: user.email,
           threadId: thread.id,
-          threadVersion: thread.version,
+          threadVersion: spec.threadVersion,
           candidate: spec.details,
         },
         spec,

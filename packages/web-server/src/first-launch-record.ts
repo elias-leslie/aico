@@ -112,7 +112,15 @@ export function candidate(folder: string) {
     expiresAt,
     members.sort(),
   ])
-  return { id, threadId, threadVersion, zoneId, details, approvers, startsAt, expiresAt }
+  const authority = {
+    project,
+    action: 'first-launch',
+    targetDigest: id,
+    startsAt,
+    expiresAt,
+    approvers,
+  }
+  return { id, threadId, threadVersion, zoneId, details, approvers, startsAt, expiresAt, authority }
 }
 
 export function statement(payload: unknown) {
@@ -120,20 +128,6 @@ export function statement(payload: unknown) {
 }
 
 type Candidate = ReturnType<typeof candidate>
-
-export function canDecide(
-  spec: Candidate,
-  by: string,
-  email: string,
-  at = new Date().toISOString(),
-) {
-  return (
-    Object.hasOwn(spec.approvers, by) &&
-    spec.approvers[by] === email &&
-    spec.startsAt <= at &&
-    at < spec.expiresAt
-  )
-}
 
 export function actual(spec: Candidate, signature?: string) {
   const {
@@ -191,8 +185,8 @@ export function decision(folder: string, spec: Candidate, key: KeyObject) {
     (choice !== 'approve' && choice !== 'hold') ||
     typeof at !== 'string' ||
     new Date(at).toISOString() !== at ||
-    typeof email !== 'string' ||
-    !canDecide(spec, by, email, at) ||
+    at < spec.startsAt ||
+    at >= spec.expiresAt ||
     typeof signature !== 'string' ||
     Buffer.from(signature, 'base64').toString('base64') !== signature ||
     !verify(null, statement(payload), key, Buffer.from(signature, 'base64'))

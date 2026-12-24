@@ -25,7 +25,7 @@ import {
 import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
-import { registerFirstLaunch } from './first-launch'
+import { matchesLaunchThread, registerFirstLaunch } from './first-launch'
 import { firstLaunchRelay } from './first-launch-relay'
 import type { GuestTeamClient } from './guest-team'
 import {
@@ -1938,6 +1938,27 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
+  // Resolve current membership at the vote and again before delivery. An
+  // ordinary Team request or answer is never evidence of launch authority.
+  function launchMember(email: string, threadId: string) {
+    const resolved = users().resolve({ viaCloudflare: true, email })
+    if (
+      !resolved.ok ||
+      !resolved.user.multiUser ||
+      resolved.user.mode !== 'cloudflare-access' ||
+      resolved.user.email !== email
+    )
+      throw denied()
+    const team = room('seeyousunday', resolved.user)
+    if (!team.canSend || team.emails.get(email) !== team.me) throw denied()
+    return {
+      me: team.me,
+      roomId: team.roomId,
+      canSend: team.canSend,
+      thread: threadState(discussion(team, resolved.user)).byId.get(threadId),
+    }
+  }
+
   const firstLaunch =
     deps.ownerLaunch && !collabGuest.test(hostName)
       ? firstLaunchRelay({
@@ -1948,39 +1969,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             return path
           },
           current(actor, email, id, version) {
-            // Re-resolve the member recorded in the signed decision. This grants
-            // no browser session and cannot create or modify a decision.
-            const resolved = users().resolve({ viaCloudflare: true, email })
-            if (!resolved.ok || !resolved.user.multiUser || resolved.user.email !== email)
-              return false
-            const team = room('seeyousunday', resolved.user)
-            if (team.me !== actor || !team.canSend) return false
-            const thread = threadState(discussion(team, resolved.user)).byId.get(id)
-            return (
-              !!thread &&
-              thread.version === version &&
-              !thread.settled &&
-              !thread.conflict &&
-              (thread.requested.includes(actor) ||
-                (thread.root.author === actor && !thread.root.agent))
-            )
+            const { me, thread } = launchMember(email, id)
+            return me === actor && matchesLaunchThread(thread, id, version)
           },
         })
       : undefined
 
   registerFirstLaunch(
     router,
-    deps,
-    (ctx, threadId) => {
-      const user = currentUser(ctx.user)
-      const team = room(ctx.params.id, user)
-      return {
-        me: team.me,
-        roomId: team.roomId,
-        canSend: team.canSend,
-        thread: threadState(discussion(team, user)).byId.get(threadId),
-      }
-    },
+    { ...deps, publicHost: firstLaunch ? deps.publicHost : null },
+    launchMember,
     (ctx) => {
       void firstLaunch?.start()
       events.notify(room(ctx.params.id, ctx.user).scope)
