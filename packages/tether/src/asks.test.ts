@@ -197,6 +197,17 @@ describe('POST /v1/asks', () => {
     expect(((await call('GET', '/v1/asks')).body.items as unknown[]).length).toBe(2)
   })
 
+  it('promotes an explicitly blocking update once and keeps the same open question blocking on retry', async () => {
+    const input = { session: '0123abcd', question: 'Ship this change?' }
+    const first = await ask(input)
+    const updated = await ask({ ...input, blocking: true })
+    expect(updated.status).toBe(200)
+    expect(updated.body).toMatchObject({ id: first.body.id, blocking: true })
+    await ask({ ...input, blocking: true })
+    expect((await ask(input)).body).toMatchObject({ id: first.body.id, blocking: true })
+    expect(events.replay(0)!.filter((event) => event.data.becameBlocking)).toHaveLength(1)
+  })
+
   it('keeps the https link an ask opens and refuses any other', async () => {
     const link = 'https://jobinator.example/followups'
     const created = await ask({ requester: 'jobinator', question: 'Follow-ups due', open: link })

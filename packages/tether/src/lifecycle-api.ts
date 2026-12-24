@@ -1767,7 +1767,11 @@ function registerRootRoutes(router: Router, context: LifecycleApiContext): void 
     .add('POST', '/v1/widgets/:id/:action', root)
 }
 
-export function registerLifecycleRoutes(router: Router, context: LifecycleApiContext): void {
+export function registerLifecycleRoutes(
+  router: Router,
+  context: LifecycleApiContext,
+  onAskWait: (id: string, session: string) => void,
+): void {
   if (context.continuity) registerRebootRoutes(router, context.continuity)
   if (context.recovery) registerRecoveryRoutes(router, context.recovery)
   if (context.wakes) registerWakeRoutes(router, context.wakes)
@@ -1780,6 +1784,7 @@ export function registerLifecycleRoutes(router: Router, context: LifecycleApiCon
     router,
     () => context.waits ?? null,
     (id) => getWidget(id) !== undefined,
+    onAskWait,
   )
   registerPlacementRoutes(router, context)
   registerSessionCatalogRoutes(router, context)

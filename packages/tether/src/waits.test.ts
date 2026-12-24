@@ -1,8 +1,17 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { adoptLineage, bindCatalog, insertWidget, removeWidget } from '@aico/session-engine/catalog'
+import { EventBus } from '@aico/session-engine/events'
+import { resolvePaths } from '@aico/session-engine/paths'
 import { Store } from '@aico/session-engine/store'
 import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { bindAskStore } from './asks'
+import { callSocket } from './client'
 import { LaneReporter, LaneReportStore, type LaneView } from './lane-reports'
+import { ProjectProvider } from './projects'
+import { createTetherServer } from './server'
 import type { PullRead } from './wait-kinds'
 import {
   LONG_POLL_MAX_SECONDS,
@@ -160,6 +169,79 @@ function harness(operations: Partial<WaitOperations> = {}) {
     arm,
   }
 }
+
+it.each([WAITER, null])(
+  'signals one Needs You alert when a quiet owner question becomes a real wait (waiter %s)',
+  async (waiter) => {
+    vi.useRealTimers()
+    const h = harness()
+    insertWidget(OTHER, 'codex', T0)
+    const dir = mkdtempSync(join(tmpdir(), 'tether-question-'))
+    const paths = resolvePaths({
+      instance: 'test',
+      env: { HOME: dir, TETHER_STATE_DIR: dir, TETHER_RUNTIME_DIR: dir },
+    })
+    const events = new EventBus()
+    const context = {
+      paths,
+      events,
+      store: h.store,
+      waits: h.waits,
+      projects: new ProjectProvider({ localFile: join(dir, 'projects.json') }),
+      projectRoots: new Map<string, string>(),
+      startedAt: T0,
+    }
+    const server = createTetherServer(context)
+    const socket = join(dir, 'test.sock')
+    const post = (path: string, body: unknown) => callSocket(socket, 'POST', path, body)
+    try {
+      await new Promise<void>((resolve) => server.listen(socket, resolve))
+      const question = await post('/v1/asks', { session: WAITER, question: 'Which design?' })
+      expect(question.body).toMatchObject({ state: 'open', blocking: false })
+      const ref = (question.body as { id: string }).id
+      h.pulls.set('ask:' + ref, { state: 'open', detail: null, title: 'Which design?' })
+      const arm = () => post('/v1/waits', { kind: 'ask', ref, waiter, by: WAITER })
+      expect((await post('/v1/waits', { kind: 'ask', ref, waiter: OTHER })).body).toMatchObject({
+        state: 'armed',
+      })
+      expect((await callSocket(socket, 'GET', '/v1/asks/' + ref)).body).toMatchObject({
+        blocking: false,
+      })
+      expect(
+        (await post('/v1/waits', { kind: 'ask', ref, waiter: WAITER, until: 'invalid' })).status,
+      ).toBe(400)
+      expect(events.replay(0)!.filter((e) => e.type === 'asks.changed')).toHaveLength(1)
+      expect((await arm()).body).toMatchObject({ state: 'armed' })
+      expect((await arm()).body).toMatchObject({ state: 'armed' })
+      const changes = events.replay(0)!.filter((e) => e.type === 'asks.changed')
+      expect(changes.filter((e) => (e.data.ask as { blocking: boolean }).blocking)).toHaveLength(1)
+      expect(changes[1]?.data).toMatchObject({
+        created: false,
+        becameBlocking: true,
+        ask: { id: ref, session: WAITER },
+      })
+      expect((await callSocket(socket, 'GET', '/v1/asks/' + ref)).body).toMatchObject({
+        blocking: true,
+        state: 'open',
+      })
+      const late = await post('/v1/asks', { session: WAITER, question: 'Answered already?' })
+      const closed = (late.body as { id: string }).id
+      expect((await post('/v1/asks/' + closed + '/answer', { note: 'Done' })).status).toBe(200)
+      h.pulls.set('ask:' + closed, { state: 'answered', detail: null, title: 'Answered already?' })
+      expect(
+        (await post('/v1/waits', { kind: 'ask', ref: closed, waiter, by: WAITER })).body,
+      ).toMatchObject({ state: 'fired' })
+      expect((await callSocket(socket, 'GET', '/v1/asks/' + closed)).body).toMatchObject({
+        state: 'answered',
+        blocking: false,
+      })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      bindAskStore(null)
+      rmSync(dir, { recursive: true, force: true })
+    }
+  },
+)
 
 describe('handled session delivery', () => {
   function deliveryHarness() {

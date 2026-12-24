@@ -5,6 +5,7 @@
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { NotesStore } from '@aico/notes/db'
+import { NeedsYou, Notifier, NotifyStore, Outbox, type PhoneSender } from '@aico/notify'
 import { describe, expect, it } from 'vitest'
 import { type Ask, Asks, askNotice, registerAskRoutes, validateAsk } from './asks'
 import { WebStore } from './db'
@@ -122,6 +123,79 @@ describe('the push', () => {
       primary: 'answer',
     })
     expect(JSON.stringify(received[0])).not.toContain(ASK.question)
+  })
+
+  it('pushes an owner question once when its agent starts waiting, never on an ordinary edit or replay', async () => {
+    const { sink, received, resolved } = recorder()
+    const asks = new Asks({
+      tether: fakeTether().client as never,
+      publicHost: 'aico.example',
+      notices: sink,
+    })
+    await asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+    await asks.receive({ ask: { ...ASK, blocking: false }, created: false })
+    expect(received).toHaveLength(0)
+    const promoted = { ask: ASK, created: false, becameBlocking: true }
+    await asks.receive(promoted)
+    await asks.receive(promoted)
+    await asks.receive({ ask: ASK, created: false })
+    expect(received).toEqual([askNotice(ASK, 'Disk merge & history', 'aico.example')])
+    await asks.receive({ ask: { ...ASK, state: 'answered' }, created: false })
+    expect(resolved).toEqual([['aico', 'ask:' + ASK.id, 'The ask was answered.']])
+  })
+
+  it('drops a pending push when the owner answers during the session lookup', async () => {
+    const { sink, received } = recorder()
+    const asks = new Asks({
+      tether: fakeTether().client as never,
+      publicHost: 'aico.example',
+      notices: sink,
+    })
+    const push = asks.receive({ ask: ASK, created: false, becameBlocking: true })
+    await asks.receive({ ask: { ...ASK, state: 'answered' }, created: false })
+    await push
+    await asks.receive({ ask: ASK, created: false, becameBlocking: true })
+    expect(received).toEqual([])
+    expect(asks.snapshot().asks[0].state).toBe('answered')
+  })
+
+  it('routes one private Android item to the original question through the real phone outbox', async () => {
+    const store = new NotifyStore(':memory:')
+    const items: unknown[] = []
+    const sender: PhoneSender = {
+      devices: () => [{ id: 'fixture', fcmToken: '', encPub: '', auth: '' }],
+      send: async (_device, plaintext, _ttl, type) => {
+        if (type !== 'c') items.push(JSON.parse(plaintext.toString()))
+        return 'sent'
+      },
+    }
+    const publicHost = 'aico.example'
+    const outbox = new Outbox({ store, sender, publicHost })
+    const needsYou = new NeedsYou({
+      store,
+      asks: {
+        create: async () => {
+          throw new Error('Unexpected second question')
+        },
+        close: async () => {},
+      },
+    })
+    const notices = new Notifier({ store, sender, outbox, needsYou })
+    const asks = new Asks({ tether: fakeTether().client as never, publicHost, notices })
+    try {
+      await asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+      await outbox.kick()
+      expect(items).toEqual([])
+      await asks.receive({ ask: ASK, created: false, becameBlocking: true })
+      await asks.receive({ ask: ASK, created: false, becameBlocking: true })
+      await outbox.kick()
+      expect(items).toMatchObject([
+        { title: 'An agent is waiting on you', url: 'https://aico.example/?ask=' + ASK.id },
+      ])
+      expect(JSON.stringify(items)).not.toContain(ASK.question)
+    } finally {
+      store.close()
+    }
   })
 
   it('resolves the notice when a blocking ask is answered or withdrawn', async () => {
@@ -521,6 +595,7 @@ describe('asks from a chat another session started', () => {
       answerUrl: 'http://127.0.0.1:1',
     })
     await asks.receive({ ask: ASK, created: true })
+    await asks.receive({ ask: ASK, created: false, becameBlocking: true })
     expect(runs).toEqual([])
     const sent = tether.calls.find((call) => call.path === `/v1/sessions/${STARTER}/deliveries`)
     const body = sent?.body as { source: string; line: string }
@@ -552,6 +627,7 @@ describe('local snooze annotation and cleanup', () => {
   it('annotates active snoozed asks without mutating state, supports excludeSnoozed, and keeps new same-session asks unsnoozed', async () => {
     let wall = 1_700_000_000_000
     const store = new WebStore(':memory:', { hostName: 'davion-sidarli', now: () => wall })
+    const { sink, received } = recorder()
     const secondAsk: Ask = {
       ...ASK,
       id: '111122223333',
@@ -566,7 +642,7 @@ describe('local snooze annotation and cleanup', () => {
     const asks = new Asks({
       tether: tether.client as never,
       publicHost: null,
-      notices: QUIET,
+      notices: sink,
       snoozes: store,
       now: () => wall,
     })
@@ -580,6 +656,8 @@ describe('local snooze annotation and cleanup', () => {
       const { port } = server.address() as AddressInfo
       const until = wall + 3_600_000
       store.upsertSnooze(ASK.id, until, wall)
+      await asks.receive({ ask: ASK, created: false, becameBlocking: true })
+      expect(received).toEqual([])
 
       // GET /api/asks annotates the snoozed ask while keeping ask.state === 'open';
       // a second ask from the same session stays unsnoozed immediately.

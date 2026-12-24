@@ -13,8 +13,10 @@ export const ASK_USAGE = `Usage:
                     [--file PATH]... [--share ID]
                     [--files N|MIN-MAX [--files-hint TEXT]] [--session ID | --from LABEL]
       One line that stands alone. --option up to 5 choices, --recommend N marks
-      choice N (from 1). --blocking: you stopped and wait on the answer (the
-      owner gets a phone push). Asking the same open question again updates it.
+      choice N (from 1). Use --blocking when you need the answer to continue.
+      Waiting on your own open ask with st aico wait ask ID also marks it
+      blocking. Aico alerts once, subject to notification settings. Repeating
+      the same open question updates it without clearing its blocking status.
       --files N (exactly N) or MIN-MAX (0 to 20): the owner takes or chooses
       photos and files in the card. --files-hint: one line, up to 100
       characters, on what to send. The answer lists each file (id, path);

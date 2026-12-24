@@ -504,6 +504,16 @@ export class AskStore {
     return row && fromRow(row)
   }
 
+  /** Only an accepted wait from the asking session can turn a quiet
+   * question into a blocking one. Never revive an answer or refresh a retry. */
+  markWaiting(id: string, session: string, now: number): Ask | undefined {
+    const result = prepareCached(
+      this.db,
+      "UPDATE asks SET blocking = 1, updated_at = ? WHERE id = ? AND session_id = ? AND state = 'open' AND blocking = 0",
+    ).run(now, id, session)
+    return result.changes ? this.get(id) : undefined
+  }
+
   /** The pending check-in carrying this ask's answer, if any. */
   wakeOf(id: string): string | null {
     return this.row(id)?.wake_id ?? null
@@ -518,7 +528,7 @@ export class AskStore {
   /** A new ask, or the asker's open (or still unclosed answered) ask with the
    * same question: an open one takes the new details, an answered one comes
    * back as it is so the asker reads the answer. */
-  add(request: AskRequest, now: number): { ask: Ask; created: boolean } {
+  add(request: AskRequest, now: number): { ask: Ask; created: boolean; becameBlocking?: boolean } {
     const hash = questionHash(request.question)
     const existing = prepareCached(
       this.db,
@@ -539,7 +549,7 @@ export class AskStore {
       request.open,
       request.origin,
       request.share,
-      request.blocking ? 1 : 0,
+      request.blocking || existing?.blocking ? 1 : 0,
     ]
     const ownerOnly = isOwnerOnlyAsk(request) || (existing && isOwnerOnlyAsk(fromRow(existing)))
     const wants = [
@@ -554,7 +564,11 @@ export class AskStore {
            command = ?, open_url = ?, origin = ?, share_id = ?, blocking = ?, files_min = ?, files_max = ?, files_hint = ?,
            owner_only = ?, updated_at = ? WHERE id = ?`,
       ).run(...values, ...wants, ownerOnly ? 1 : 0, now, existing.id)
-      return { ask: this.get(existing.id) as Ask, created: false }
+      return {
+        ask: this.get(existing.id) as Ask,
+        created: false,
+        becameBlocking: !existing.blocking && request.blocking,
+      }
     }
     const id = this.random()
     prepareCached(
@@ -971,7 +985,7 @@ export function registerAskRoutes(
     }
     now?: () => number
   },
-): AskStore {
+): (id: string, session: string) => void {
   const asks = new AskStore(options.db)
   const now = options.now ?? Date.now
   const { events, delivery, feed } = options
@@ -1016,8 +1030,12 @@ export function registerAskRoutes(
     ...(ask.state === 'open' ? { answerTo: answerTarget(ask, delivery) } : {}),
     attached: attachedOf(ask),
   })
-  const changed = (ask: Ask, created = false) => {
-    events.publish('asks.changed', { ask: present(ask), created })
+  const changed = (ask: Ask, created = false, becameBlocking = false) => {
+    events.publish('asks.changed', {
+      ask: present(ask),
+      created,
+      ...(becameBlocking && { becameBlocking }),
+    })
     if (ask.session) delivery?.sessionChanged(ask.session)
     writeFeed()
   }
@@ -1057,7 +1075,7 @@ export function registerAskRoutes(
       }
       const at = now()
       asks.prune(at - options.show.retentionDays * 24 * 60 * 60 * 1000)
-      let { ask, created } = asks.add(request, at)
+      let { ask, created, becameBlocking } = asks.add(request, at)
       if (created && ask.session) {
         // Lineage when filed; the launcher hears of it so it relays or closes
         // the ask instead of asking the owner again.
@@ -1084,7 +1102,7 @@ export function registerAskRoutes(
             )
         }
       }
-      if (created || ask.state === 'open') changed(ask, created)
+      if (created || ask.state === 'open') changed(ask, created, becameBlocking)
       sendJson(res, created ? 201 : 200, present(ask))
     })
     .add('GET', '/v1/asks', (_req, res, _params, query) => {
@@ -1185,5 +1203,8 @@ export function registerAskRoutes(
       changed(closed)
       sendJson(res, 200, present(closed))
     })
-  return asks
+  return (id, session) => {
+    const ask = asks.markWaiting(id, session, now())
+    if (ask) changed(ask, false, true)
+  }
 }

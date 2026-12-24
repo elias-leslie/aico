@@ -485,15 +485,20 @@ export class Asks {
   }
   private readonly undelivered = new Set<string>()
 
-  /** An `asks.changed` event's data from the trusted Tether: push a new blocking ask once. */
+  /** Push once when a question starts blocking, at creation or on a later wait. */
   async receive(data: unknown): Promise<void> {
     const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
     const ask = validateAsk(record.ask)
+    // An answered or closed ID never reopens. Ignore a replay of the
+    // original create or promotion even if it arrives after the answer.
+    const key = ask && `${ask.host ?? ''}:${ask.id}`
+    const prior = key && this.known.get(key)
+    if (ask?.state === 'open' && prior && prior.state !== 'open') return
     if (ask) this.remember(ask)
     if (ask && record.created === true && ask.state === 'open' && this.routed(ask)) {
       if (await this.tellStarter(ask)) return
     }
-    if (record.created !== true) {
+    if (record.created !== true && record.becameBlocking !== true) {
       // Once an ask leaves 'open', any local snooze on it is moot and removed.
       if (ask && ask.state !== 'open') this.options.snoozes?.deleteSnooze(ask.id)
       // A blocking ask that is no longer open stops being a waiting notice.
@@ -505,7 +510,13 @@ export class Asks {
       console.log('[aico-web] ask rejected')
       return
     }
-    if (!ask.blocking || ask.state !== 'open' || this.pushed.has(ask.id) || !this.isPersonal(ask))
+    if (
+      !ask.blocking ||
+      ask.state !== 'open' ||
+      this.pushed.has(ask.id) ||
+      !this.isPersonal(ask) ||
+      this.routed(ask)
+    )
       return
     this.pushed.add(ask.id)
     if (this.pushed.size > PUSHED_KEPT) this.pushed.delete(this.pushed.values().next().value ?? '')
@@ -519,7 +530,9 @@ export class Asks {
         // The push still goes out, naming no session.
       }
     } else who = ask.requester
-    await sendNotice(this.options.notices, askNotice(ask, who, this.options.publicHost))
+    // A remote session lookup can finish after the owner has answered.
+    if (key && this.known.get(key)?.state === 'open' && !this.activeSnoozes().has(ask.id))
+      await sendNotice(this.options.notices, askNotice(ask, who, this.options.publicHost))
   }
 
   /** The question as one line for the session that started the chat; false when it could not be told. */

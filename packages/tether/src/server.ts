@@ -540,11 +540,10 @@ function buildRouter(context: ServerContext): Router {
     })
     return hostAdmin
   })
-  registerLifecycleRoutes(router, context)
   if (context.history) registerHistoryRoutes(router, context.history)
   const show = context.show ?? resolveShowConfig({})
   registerShowRoute(router, events, context.store, show, context.hub)
-  registerAskRoutes(router, {
+  const onAskWait = registerAskRoutes(router, {
     db: context.store.db,
     events,
     show,
@@ -563,6 +562,7 @@ function buildRouter(context: ServerContext): Router {
     },
     now: context.now,
   })
+  registerLifecycleRoutes(router, context, onAskWait)
   registerCoordinationRoutes(
     router,
     context.coordDocs ?? new CoordinationDocs(context.store.db, context.now),

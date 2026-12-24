@@ -1382,6 +1382,7 @@ export function registerWaitRoutes(
   router: Router,
   service: () => WaitService | null,
   exists: (id: string) => boolean,
+  onAskWait: (id: string, session: string) => void,
 ): void {
   const current = (): WaitService => {
     const waits = service()
@@ -1466,6 +1467,10 @@ export function registerWaitRoutes(
           thread,
           cmd,
         })
+        // Use the accepted wait's identity, including a blocking CLI's
+        // armedBy. A watcher or an already answered ask cannot page the owner.
+        const asker = wait.waiter ?? wait.armedBy
+        if (wait.kind === 'ask' && wait.state === 'armed' && asker) onAskWait(wait.ref, asker)
         sendJson(res, created ? 201 : 200, { ...waitJson(wait), created })
       } catch (error) {
         if (error instanceof WaitRefused)

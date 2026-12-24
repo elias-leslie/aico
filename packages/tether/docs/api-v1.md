@@ -456,7 +456,12 @@ names the asker. `question` is one line of at most 200 characters that stands
 alone; `options` up to 5 one-line choices of at most 100 characters,
 `recommended` the index of one. `body` (4000) and `command` (2000) may span
 lines. `open` is one https link (300) the card opens. `origin` is `notice` or `status` when an app filed the ask (a notice that asks something, a failed Status row), else null: the card has no agent to reply to. `share` is a `tether share` ID. `blocking` says the agent stopped and
-waits: the owner's app marks the session as needing them and pushes once.
+waits. Use `--blocking` when the answer is required. When the asking session arms
+`st aico wait ask ID` on its own open question, Tether also marks it blocking.
+This includes a `--block` client with that session as `by`. Other watchers, rejected
+waits and answered questions do not trigger alerts. A blocking question stays
+blocking across edits until answered or withdrawn. Aico alerts once, subject to
+the recipient's notification settings.
 `state` is `open`, `answered`, `done` or `withdrawn`. One ask per asker and
 question while it is open or answered (question compared without case or
 extra spaces). Done and withdrawn asks go after `TETHER_SHARE_RETENTION_DAYS`.
@@ -520,8 +525,9 @@ check-in that has not gone out yet.
 `[{id, question, blocking, createdAt}]`. A blocking one marks the session as
 needing the owner in the apps, whatever state its agent reports.
 
-**Events.** `asks.changed` `{ask, created}` on every create, update, answer
-and close. Not relayed from remote hosts; asks stay on the asking session's
+**Events.** `asks.changed` `{ask, created, becameBlocking?}` on every create, update,
+answer and close. Only a transition from a quiet open question to a blocking
+one includes `becameBlocking: true`. It keeps the original ID and `created: false`. Not relayed from remote hosts; asks stay on the asking session's
 own Tether.
 
 **Tray feed.** The daemon keeps `<stateDir>/needs-you.json` (0600, written
@@ -560,7 +566,7 @@ Event types:
 - `tools.changed` (`{slug|ref, change}`)
 - `projects.changed` (`{id, change: "registered"}`)
 - `wakes.changed` (`{sessionId}`; null for a kept wake of an ended session)
-- `asks.changed` (`{ask, created}`): see [Asks](#asks-post-cutover)
+- `asks.changed` (`{ask, created, becameBlocking?}`): see [Asks](#asks-post-cutover)
 - `peer.state` (8, `{host, state, since}`) and `peer.resync` (8, `{host}`): see [Remote hosts](#remote-hosts)
 
 A remote host's relayed events carry `data.host` (and `host` on `data.session`); this computer's own events have no `data.host`.
