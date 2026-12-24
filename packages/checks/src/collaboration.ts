@@ -7,6 +7,7 @@ import { registryProjects } from '@aico/tasks'
 import { deployCli } from './deploy'
 import { DeploymentError } from './deploy-source'
 import { commonDir, repoRoot } from './git'
+import { productionCli } from './production-delivery'
 import { planningHelp, planningRequest } from './project-planning'
 import { deliveryPolicy, guestReview } from './review'
 import { reviewSync } from './review-sync'
@@ -44,7 +45,17 @@ Preview without --dry-run publishes. Use it only when explicitly requested.
 st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
 st -P PROJECT delivery rollback --target mine|review|production --version VERSION
-Use the selected project's checked worktree. Production changes require owner approval.`,
+Use the selected project's checked worktree. Production changes require owner approval unless an explicit paired production policy delegates them.
+On a paired production project, use the separate release/public checkout.
+st -P PROJECT delivery sync --target production [--peer HOST] [--provision --peer HOST] [--dry-run] (owner hub)
+st -P PROJECT delivery production --dry-run  (local acceptance, check deployed bindings for an existing remote tip)
+st -P PROJECT delivery production --stage    (share the source and stage both Workers privately)
+st -P PROJECT delivery status|history --target production   (active versions, data and email checks)
+st -P PROJECT delivery backup --target production [--status]   (request or verify encrypted recovery)
+st -P PROJECT delivery production --revision FULL_SHA --version STAGED_SITE_UUID
+st -P PROJECT delivery rollback --target production --revision FULL_SHA --version PREVIOUS_SITE_UUID
+st -P PROJECT delivery production --schema --revision FULL_SHA
+Staging cannot attach public domains. Public release and schema changes use the project's live release setting.`,
   records: `st -P PROJECT records list|sync [--kind KIND] [--id ID] [--full | --history]
 st -P PROJECT records save|remove|share < record.json
 st -P PROJECT records device > device.json
@@ -331,6 +342,25 @@ export async function collaborationCli(
       }
     }
     const policy = deliveryPolicy(selected.id)
+    const paired = await productionCli(
+      args,
+      selected.id,
+      selected.root,
+      policy,
+      webUrl({ ...env, AICO_WEB_URL: undefined }),
+      (registered) => selectedCheckout(registered, process.cwd()),
+    )
+    if (paired) {
+      console.log(JSON.stringify(paired))
+      if (
+        paired.state === 'backup' &&
+        ['inactive', 'unavailable'].includes(
+          String((paired.recovery as { request?: string })?.request),
+        )
+      )
+        return 1
+      return 0
+    }
     if (policy.reviewHub) {
       const result = await guestReview(
         args,

@@ -1,7 +1,7 @@
 // Team requests return to the dispatching hub over the authenticated Fleet
 // connection. No guest supplies a URL, an account, or a hub credential.
 import { join } from 'node:path'
-import type { ReviewRequest } from '@aico/checks/review'
+import type { ProductionRequest, ReviewRequest } from '@aico/checks/review'
 import { peerRequest } from '@aico/fleet/peer-http'
 import { type FleetSettings, readSettings } from '@aico/fleet/settings'
 import {
@@ -16,6 +16,7 @@ import { HttpError } from './tether'
 
 export type GuestCall =
   | ReviewRequest
+  | ProductionRequest
   | {
       op: 'read' | 'threads' | 'requests' | 'work-list' | 'work-check' | 'plan-list'
       project: string
@@ -109,6 +110,11 @@ export function createGuestTeamClient(
           { maxResponseBytes: config.uploads.maxBytes },
         )
         if (response.status === 200) return response.body
+        if (call.op === 'production-delivery')
+          throw new HttpError(
+            response.status === 403 || response.status === 409 ? response.status : 503,
+            'The project hub could not confirm the production action.',
+          )
         if (call.op === 'review-preview')
           throw new HttpError(
             response.status === 403 || response.status === 409 ? response.status : 503,

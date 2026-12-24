@@ -557,8 +557,8 @@ function serve(): void {
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
-    reviewRecovery: (project, request, recheck) =>
-      reviewRecovery(project, request, recheck, status.read().rows, runs.ids()),
+    reviewRecovery: (project, request, recheck, target) =>
+      reviewRecovery(project, request, recheck, status.read().rows, runs.ids(), target),
     guestClient,
     teamPeerRole: config.ownerTether && !standby ? (peer) => liveTeamRole(config, peer) : undefined,
     records: projectRecords,

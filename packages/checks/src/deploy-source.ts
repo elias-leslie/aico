@@ -52,7 +52,7 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
   if (
     realpathSync(read('rev-parse', '--show-toplevel').trim()) !== realpathSync(root) ||
     read('symbolic-ref', '-q', 'HEAD').trim() !== `refs/heads/${target.branch}` ||
-    !/^preview\/[a-z][a-z0-9-]*$/.test(target.branch)
+    (!/^preview\/[a-z][a-z0-9-]*$/.test(target.branch) && target.branch !== 'release/public')
   )
     throw new DeploymentError(`Use the registered ${target.branch} checkout.`)
   const remote = read('config', '--get-all', 'remote.origin.url').trim()
@@ -380,8 +380,9 @@ export async function withReviewRepo<T>(
   dryRun: boolean,
   recheck: () => void,
   use: (repo: ReviewSourceRepo) => Promise<T>,
+  branch: 'preview/review' | 'release/public' = 'preview/review',
 ): Promise<T> {
-  const target = { branch: 'preview/review', hostname: '', worker: '' }
+  const target = { branch, hostname: '', worker: '' }
   const { bare, run, env, url, ref, hook } = openPreviewRepo(root, target, source, credential)
   let pushStarted = false
   try {

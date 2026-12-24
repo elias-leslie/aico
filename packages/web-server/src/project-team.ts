@@ -7,9 +7,12 @@ import {
   DeploymentError,
   dedicatedReviewActor,
   isReviewBackup,
+  productionAccess,
+  productionRequest,
   ReviewTipChanged,
   reviewDelivery,
   reviewRequest,
+  runProduction,
 } from '@aico/checks/review'
 import { collabGuest, type FleetRole } from '@aico/fleet/trust'
 import { maskSecrets } from '@aico/shared/secrets'
@@ -100,6 +103,7 @@ interface Deps {
     project: string,
     request: boolean,
     recheck: () => Promise<void>,
+    target?: 'review' | 'production',
   ) => Promise<Record<string, unknown> | undefined>
   authorizeReviewBackup?: typeof authorizeReviewBackup
   dedicatedReviewActor?: typeof dedicatedReviewActor
@@ -1038,6 +1042,57 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return isLocalDesktopRequest(ctx) && !ctx.req.headers.origin
   }
 
+  router.on('POST', '/api/projects/:id/delivery/production', async (ctx) => {
+    if (!localTool(ctx) || ctx.req.headers.authorization !== undefined) throw denied()
+    const call = productionRequest(await ctx.body())
+    const id = ctx.params.id
+    const project = registry.get(id)
+    if (
+      !call ||
+      call.project !== id ||
+      !project?.root_path ||
+      project.archived ||
+      project.retired_at != null
+    )
+      throw denied()
+    if (deps.guestClient) return deps.guestClient.send(call)
+    if (collabGuest.test(hostName) || !['backup', 'backup-status'].includes(call.action))
+      throw denied()
+    return runProduction(call, project.root_path, undefined, undefined, async (request, recheck) =>
+      deps.reviewRecovery?.(id, request, recheck, 'production'),
+    )
+  })
+  router.on('POST', '/api/projects/:id/delivery/production-sync/authorize', async (ctx) => {
+    if (
+      deps.guestClient ||
+      collabGuest.test(hostName) ||
+      !localTool(ctx) ||
+      ctx.req.headers.authorization !== undefined
+    )
+      throw denied()
+    const body = objectBody(await ctx.body())
+    const { peer } = body
+    const { id } = ctx.params
+    const project = registry.get(id)
+    if (
+      !project ||
+      project.archived ||
+      project.retired_at != null ||
+      Object.keys(body).length !== 1 ||
+      typeof peer !== 'string' ||
+      !collabGuest.test(peer) ||
+      deps.teamPeerRole?.(peer) !== 'collaborator'
+    )
+      throw denied()
+    const { root, authorize } = guestAccess(id, peer, 'collaborator').review()
+    const grant = authorize()
+    try {
+      productionAccess(id, root, peer, () => grant.actor)
+    } catch {
+      throw denied()
+    }
+    return grant
+  })
   router.on('POST', '/api/projects/:id/delivery/review', async (ctx) => {
     if (!deps.guestClient || !localTool(ctx)) throw denied()
     const call = reviewRequest(await ctx.body())
@@ -1463,6 +1518,40 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const call = objectBody(input)
     const id = requiredString(call, 'project', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/ })
     const { ownerReader, dedicatedMember, review } = guestAccess(id, peer, role)
+    if (call.op === 'production-delivery') {
+      const request = productionRequest(call)
+      if (!request || role !== 'collaborator') throw denied()
+      const { root, authorize } = review()
+      const resolve = () => {
+        const project = registry.get(id)
+        if (
+          !project ||
+          project.archived ||
+          project.retired_at != null ||
+          deps.teamPeerRole?.(peer) !== 'collaborator'
+        )
+          throw denied()
+        return authorize().actor
+      }
+      try {
+        return await runProduction(request, root, peer, resolve, async (trigger, recheck) =>
+          deps.reviewRecovery?.(id, trigger, recheck, 'production'),
+        )
+      } catch (error) {
+        if (error instanceof ReviewTipChanged)
+          throw new HttpError(409, 'Production source changed.')
+        if (error instanceof HttpError) throw error
+        if (
+          error instanceof DeploymentError &&
+          /No production route|Incorrect production source|pending approval/.test(error.message)
+        )
+          throw denied()
+        throw new HttpError(
+          503,
+          'Check the production workflow and the exact selected branch on the hub.',
+        )
+      }
+    }
     if (call.op === 'review-preview') {
       const request = reviewRequest(call)
       if (!request) throw denied()

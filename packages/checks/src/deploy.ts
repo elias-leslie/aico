@@ -32,7 +32,16 @@ export type ReviewPreviewRequest = ReviewRoute &
   )
 export type ReviewRequest = ReviewPreviewRequest | ReviewBackupRequest
 
-interface DispatchExecutor {
+export interface DispatchExecutor {
+  production?: {
+    branch: 'release/public'
+    worker: string
+    hostname: string
+    workflow: string
+    actors: string[]
+    sources: Record<string, ReviewProjection>
+    live: boolean
+  }
   sourceGithubCli?: false
   repository: string
   workflow: string
@@ -766,4 +775,214 @@ export async function deployCli(argv: string[], ctx: DeployContext): Promise<num
     )
     return 1
   }
+}
+
+// The paired site workflow is explicitly provisioned in the owner policy.
+// It never reuses the main-branch promotion path or any Review destination.
+type PairedContext = DeployContext & { executor: DispatchExecutor }
+export function productionTarget(ctx: PairedContext, actor: string, peer?: string) {
+  const { executor } = ctx
+  const target = executor.production
+  if (
+    !validExecutor(executor) ||
+    !executor.sourceTokenFile ||
+    !target ||
+    target.branch !== 'release/public' ||
+    !/^[\w.-]+\.ya?ml$/.test(target.workflow) ||
+    target.workflow === executor.workflow ||
+    !slug.test(target.worker) ||
+    !/^(?:[a-z0-9][a-z0-9-]*\.)+[a-z]+$/.test(target.hostname) ||
+    Object.values(executor.targets).some(
+      (t) =>
+        t.worker === target.worker || t.hostname === target.hostname || t.branch === target.branch,
+    ) ||
+    !Array.isArray(target.actors) ||
+    !target.actors.includes(actor) ||
+    !slug.test(actor) ||
+    (peer !== undefined
+      ? !(
+          executor.reviewPeers &&
+          own(executor.reviewPeers, peer) &&
+          executor.reviewPeers[peer] === actor &&
+          own(target.sources, peer) &&
+          isAbsolute(target.sources[peer].checkout)
+        )
+      : actor !== ctx.actor)
+  )
+    throw new DeploymentError('No production route for this member and machine.')
+  return target
+}
+
+export async function productionReader(ctx: PairedContext) {
+  const { root, executor } = ctx
+  const target = productionTarget(ctx, ctx.actor)
+  const source = await authorized(
+    root,
+    executor.sourceLogin ?? executor.login,
+    executor.source,
+    executor.sourceTokenFile!,
+  )
+  if (!source.defaultBranch || source.defaultBranch === target.branch)
+    throw new DeploymentError('Invalid production source.')
+  return () => publishedReview(executor.source, target.branch, source.key)
+}
+
+export type ProductionAction =
+  | 'source'
+  | 'inspect'
+  | 'check'
+  | 'stage'
+  | 'production'
+  | 'rollback'
+  | 'schema'
+  | 'backup'
+  | 'backup-status'
+export type ProductionRequest = {
+  op: 'production-delivery'
+  project: string
+  source: string
+  action: ProductionAction
+  revision?: string
+  version?: string
+  run?: number
+}
+
+export async function productionDelivery(
+  ctx: PairedContext,
+  actor: string,
+  peer: string | undefined,
+  call: ProductionRequest,
+  recheck: () => void,
+) {
+  const { root, executor, project } = ctx
+  const target = productionTarget(ctx, actor, peer)
+  const { branch, worker, hostname, workflow } = target
+  if (
+    call.project !== project ||
+    call.source !== executor.source ||
+    call.action === 'backup' ||
+    call.action === 'backup-status'
+  )
+    throw new DeploymentError('Incorrect production route.')
+  if (
+    !call.run &&
+    ['production', 'rollback', 'schema'].includes(call.action) &&
+    target.live !== true
+  )
+    throw new DeploymentError(
+      'Public release is pending approval. Production staging and tests are available.',
+    )
+  const publisher = { ...executor, workflow }
+  const { key, defaultBranch } = await authorized(
+    root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  if (defaultBranch !== executor.ref)
+    throw new DeploymentError('Use the trusted delivery workflow.')
+  let revision = call.revision ?? ''
+  const version = call.version ?? ''
+  const route = {
+    project,
+    actor,
+    source: executor.source,
+    branch,
+    worker,
+    hostname,
+    target: 'production',
+    action: call.action,
+    version,
+  }
+  if (call.run) {
+    const run = {
+      id: call.run,
+      url: `https://github.com/${executor.repository}/actions/runs/${call.run}`,
+    }
+    const data = await inspectionReceipt(publisher, key, { ...route, revision }, run, false)
+    recheck()
+    if (!data) return { ...route, revision, run: call.run, state: 'pending' }
+    const directory = row(data.directory)
+    if (
+      typeof directory.active !== 'string' ||
+      !versionId.test(directory.active) ||
+      data.directoryWorker !== worker + '-directory' ||
+      !['inspected', 'verified', 'staged', 'published', 'rolled-back', 'schema'].includes(
+        String(data.state),
+      )
+    )
+      throw new DeploymentError('No verified production pair in the delivery receipt.')
+    // Only the trusted private executor can produce this artifact. Do not
+    // relay its raw log, step outputs, account identifiers or authentication.
+    const { state, observedAt, active, versions, pairs, candidate, checks, databases } = data
+    return {
+      ...route,
+      revision,
+      state,
+      observedAt,
+      active,
+      versions,
+      pairs,
+      candidate,
+      checks,
+      databases,
+      directory: { active: directory.active, versions: directory.versions },
+      run: call.run,
+    }
+  }
+  const file = executor.sourceTokenFile!
+  const source = await authorized(
+    root,
+    executor.sourceLogin ?? executor.login,
+    executor.source,
+    file,
+  )
+  if (!source.defaultBranch || source.defaultBranch === branch)
+    throw new DeploymentError('Unexpected default branch.')
+  let localRevision: string | undefined
+  if (call.action === 'source' || call.action === 'stage' || call.action === 'check') {
+    if (!commit.test(revision)) throw new DeploymentError('Select the exact production checkout.')
+    localRevision = revision
+    if (peer) {
+      const upstream = await publishedReview(executor.source, branch, source.key)
+      const dryRun = call.action === 'check'
+      const result = await publishReviewSource({
+        root,
+        peer,
+        branch,
+        source: executor.source,
+        upstream,
+        revision,
+        projection: target.sources[peer],
+        dryRun,
+        recheck,
+        withSourceRepo: (use) =>
+          withReviewRepo(root, executor.source, file, upstream, dryRun, recheck, use, branch),
+      })
+      if (result.guestRevision !== revision || !commit.test(result.revision))
+        throw new DeploymentError('Production source verification failed.')
+      revision = result.revision
+      if (dryRun && revision !== upstream)
+        return { ...route, state: 'verified_local', revision, localRevision, upstream }
+    } else {
+      const destination = { worker, branch, hostname }
+      if (checkedPreview(root, destination, executor.source) !== revision)
+        throw new DeploymentError('Local production source changed.')
+      recheck()
+      if (call.action !== 'check') pushPreview(root, destination, revision, executor.source, file)
+    }
+  }
+  if (call.action !== 'inspect' && call.action !== 'rollback') {
+    const upstream = await publishedReview(executor.source, branch, source.key)
+    if (revision !== upstream) {
+      if (call.action === 'check')
+        return { ...route, state: 'verified_local', revision, localRevision, upstream }
+      throw new ReviewTipChanged('Refresh the public source before publishing.')
+    }
+    if (call.action === 'source')
+      return { ...route, revision, localRevision, state: 'source_verified' }
+  }
+  recheck()
+  const result = await dispatch(publisher, key, { ...route, revision })
+  return { ...route, revision, localRevision, state: 'submitted', run: result.id, url: result.url }
 }
