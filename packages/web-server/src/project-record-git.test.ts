@@ -9,6 +9,7 @@ import { type ProjectRecordRow, WebStore } from './db'
 import type { RecordProject } from './project-record-config'
 import { decodeChange, signedRecord } from './project-record-format'
 import {
+  gitRunner,
   RecordsAccessError,
   RecordsBlocked,
   RecordsOffline,
@@ -392,4 +393,12 @@ check team/records.git sam '${digest('username=sam\npassword=' + marker + '\n\n'
   const dir = join(a.options.dataDir, 'project-record-repos', 'app-1234')
   expect(existsSync(join(dir, 'aico-records.auth'))).toBe(false)
   expect(readFileSync(join(dir, 'config'), 'utf8')).not.toContain(marker)
+})
+
+it('does not treat a closed-pipe EPIPE on stdin as a git failure when git exits cleanly', async () => {
+  const { root } = fixture()
+  const run = gitRunner(root, url)
+  // Exceed the pipe buffer against a git command that never reads stdin so stdin reliably emits EPIPE.
+  const out = await run(['--version'], 'x'.repeat(256 * 1024))
+  expect(out.toString('utf8')).toMatch(/^git version /)
 })

@@ -244,7 +244,9 @@ async function withCredentials(
           timeout: 15000,
         })
         child.on('error', () => socket.destroy())
-        child.stdin.on('error', () => socket.destroy())
+        child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+          if (error.code !== 'EPIPE') socket.destroy()
+        })
         child.stdout.pipe(socket)
         child.stdin.end(
           'protocol=https\nhost=github.com\npath=' + path + '\nusername=' + username + '\n\n',
@@ -314,7 +316,7 @@ function gitFailure(command: string, stderr: string) {
 }
 
 const maxBuffer = 8 << 20
-function gitRunner(dir: string, url: string, socket?: string) {
+export function gitRunner(dir: string, url: string, socket?: string) {
   const env: NodeJS.ProcessEnv = {
     HOME: process.env.HOME,
     PATH: process.env.PATH,
@@ -343,7 +345,11 @@ function gitRunner(dir: string, url: string, socket?: string) {
         },
       )
       if (!child.stdin) return
-      child.stdin.on('error', () => reject(configuration()))
+      // Fast git commands that do not read stdin can exit before end() closes the pipe,
+      // emitting EPIPE even when git exits 0; let the execFile callback decide the outcome.
+      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EPIPE') reject(configuration())
+      })
       if (typeof input === 'string') child.stdin.end(input)
       else Readable.from(input).pipe(child.stdin)
     })
