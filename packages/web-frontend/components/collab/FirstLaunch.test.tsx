@@ -1,9 +1,15 @@
+import type { TeamThread, ThreadSnapshot } from '@aico/shared/team-threads'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { apiFetch } from '@/lib/api-fetch'
 import { FirstLaunch } from './FirstLaunch'
+import { ThreadDetail } from './ThreadDetail'
 
 vi.mock('@/lib/api-fetch', () => ({ apiFetch: vi.fn() }))
+vi.mock('@/lib/hooks/use-auth-session', () => ({
+  useAuthSession: () => ({ status: 'ready', role: 'collaborator' }),
+}))
 const api = vi.mocked(apiFetch)
 afterEach(() => {
   cleanup()
@@ -25,6 +31,76 @@ const candidate = {
   scope: 'Only the two web addresses',
 }
 const props = { roomId: 'room', threadId: 'thread', version: 'revision' }
+
+it('keeps a pending choice on the signed root when a team reply changes the discussion', async () => {
+  api.mockResolvedValueOnce({ candidate, proof: 'test' })
+  const root = {
+    id: 'root',
+    author: 'elias',
+    agent: 'Laika',
+    name: 'Author',
+    at: 1,
+    text: 'Review the site',
+  }
+  const thread: TeamThread = {
+    id: root.id,
+    root,
+    version: 'first',
+    requested: ['elias'],
+    replies: [],
+    updatedAt: 1,
+    planIds: [],
+    references: [],
+  }
+  const snapshot: ThreadSnapshot = {
+    project: 'seeyousunday',
+    me: 'hunt',
+    roomId: 'room',
+    canSend: true,
+    canAskAgent: false,
+    members: [],
+    plans: [],
+    threads: [thread],
+    untrusted: true,
+  }
+  const detail = (current: TeamThread) => (
+    <ThreadDetail
+      snapshot={snapshot}
+      thread={current}
+      positions={new Map()}
+      busy={false}
+      draft=""
+      setDraft={vi.fn()}
+      go={vi.fn()}
+      openPlan={vi.fn()}
+      save={vi.fn()}
+    />
+  )
+  const client = new QueryClient()
+  const { rerender } = render(detail(thread), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Approve launch' }))
+  rerender(
+    detail({
+      ...thread,
+      version: 'second',
+      requested: [],
+      replies: [{ ...root, id: 'reply', text: 'Reply' }],
+    }),
+  )
+  expect(screen.getByRole('button', { name: 'Confirm approval' })).toBeVisible()
+  expect(api).toHaveBeenCalledOnce()
+  expect(api.mock.calls[0][0]).toContain(
+    '/threads/root/first-launch?roomId=room&version=root',
+  )
+  rerender(
+    detail({ ...thread, revisions: [{ id: 'edit', at: 2, text: 'Changed' }] }),
+  )
+  expect(screen.queryByRole('button', { name: 'Confirm approval' })).toBeNull()
+})
 
 it('stays hidden away from an active launch request', async () => {
   api.mockResolvedValueOnce(null)

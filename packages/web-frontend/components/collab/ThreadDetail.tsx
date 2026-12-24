@@ -93,11 +93,12 @@ export function ThreadDetail({
           <small>{timestamp(root.at)}</small>
           {snapshot.project === 'seeyousunday' &&
             write &&
-            (needs || root.author === snapshot.me) && (
+            !revision &&
+            !conflict && (
               <FirstLaunch
-                key={snapshot.roomId + thread.version}
+                key={snapshot.roomId + root.id}
                 threadId={thread.id}
-                version={thread.version}
+                version={root.id}
                 roomId={snapshot.roomId}
               />
             )}
