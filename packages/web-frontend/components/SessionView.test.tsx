@@ -13,6 +13,7 @@ import { useShownSessionInput } from '@/lib/frame/session-input'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
 import { addToDraft, currentDraft } from '@/lib/insert-chat'
+import { terminalLinkHandler } from '@/lib/terminal-path-links'
 import { type ActiveSession, fromPane, fromSession } from '@/lib/utils/slot'
 import {
   getWorkbenchDockState,
@@ -810,6 +811,37 @@ describe('SessionView', () => {
     expect(open).not.toHaveBeenCalled()
     expect(screen.getByTitle('Rendered: out.md')).toBeVisible()
     open.mockRestore()
+  })
+
+  it('opens the hub report through Aico but never resolves a peer’s outside-project path on the hub', async () => {
+    const name = 'SeeYouSunday-Security-and-Performance-2026-12-24.pdf'
+    const path = '/mnt/data/' + name
+    const click = () =>
+      terminalLinkHandler.activate(new MouseEvent('click'), 'file://' + path)
+    files.stat.mockClear().mockResolvedValue({ kind: 'file', path })
+    files.content.mockReturnValue({
+      data: { name, path: name, size: 123, is_binary: true },
+    })
+    const local = renderView({
+      sessions: [ownSession('1')],
+      activeSessionId: 'session-1',
+    })
+    await act(async () => click())
+    expect(await screen.findByText('Open PDF')).toHaveAttribute(
+      'href',
+      '/api/files/view?root=%2Fmnt%2Fdata&path=' + name,
+    )
+    expect(files.stat).toHaveBeenCalledExactlyOnceWith(path)
+    local.unmount()
+
+    const peer = fromSession(
+      session('aabbccdd', { host: 'studio', working_dir: '/work/site' }),
+      { as: 'project', place: 'free' },
+    )
+    renderView({ sessions: [peer], activeSessionId: 'aabbccdd' })
+    await act(async () => click())
+    expect(screen.getByText(/Only files in the session folder/)).toBeVisible()
+    expect(files.stat).toHaveBeenCalledTimes(1)
   })
 
   it('reads remote terminal paths from that session while local history stays local', async () => {

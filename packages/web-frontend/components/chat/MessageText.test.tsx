@@ -72,3 +72,20 @@ it('keeps an open code block readable while the reply is streaming or stopped', 
   )
   expect(container).not.toHaveTextContent('```ts')
 })
+
+it('sends the exact absolute report destination to Files, leaving punctuation and quoted code alone', () => {
+  const open = vi.fn()
+  setFilesOpener(open)
+  try {
+    const pdf = '/mnt/data/SeeYouSunday-Security-and-Performance-2026-12-24.pdf'
+    const label = 'SeeYouSunday Security & Performance Report (PDF)'
+    const { getByRole, container } = render(
+      <MessageText text={`[${label}](${pdf}).\n\x60${pdf}\x60`} />,
+    )
+    fireEvent.click(getByRole('button', { name: label }))
+    expect(open).toHaveBeenCalledExactlyOnceWith({ kind: 'path', path: pdf })
+    expect(container.querySelector('code')).toHaveTextContent(pdf)
+  } finally {
+    setFilesOpener(null)
+  }
+})

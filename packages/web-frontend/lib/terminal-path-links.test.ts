@@ -167,6 +167,129 @@ describe('a tap in a real terminal buffer', () => {
     term.resize(22, 4)
     expect(terminalImagePaths(term)).toEqual(['/right.png'])
   })
+  const pdf = '/mnt/data/SeeYouSunday-Security-and-Performance-2026-12-24.pdf'
+  const ink = (s: string) => '\x1b[4m' + s + '\x1b[0m'
+  const label = 'SeeYouSunday Security & Performance Report (PDF)'
+  it.each([40, 60, 96, 120, 150])(
+    'preserves the exact report link and omits the trailing period at %i columns',
+    async (cols) => {
+      const text = `[${label}](${pdf}).`
+      const { term, open } = await write(text, cols, 8)
+      for (const click of [
+        desktop(term),
+        (x: number, y: number) => openTappedLink(term, x, y),
+      ]) {
+        for (const pos of [1, 38, 53, text.length - 3]) {
+          expect(click((pos % cols) + 1, Math.floor(pos / cols) + 1)).toBe(true)
+          expect(open).toHaveBeenLastCalledWith({
+            kind: 'path',
+            path: pdf,
+            terminal: true,
+          })
+        }
+      }
+    },
+  )
+  it('retains a parenthesized caption when the rendered link wraps onto a separate line', async () => {
+    const { term, open } = await write(
+      '  ' +
+        label +
+        ' (' +
+        ink(pdf.slice(0, 31)) +
+        '\r\n  ' +
+        ink(pdf.slice(31)) +
+        ').',
+      92,
+    )
+    const click = desktop(term)
+    for (const [x, y] of [
+      [5, 1],
+      [63, 1],
+      [5, 2],
+    ]) {
+      expect(click(x, y)).toBe(true)
+      expect(open).toHaveBeenLastCalledWith({
+        kind: 'path',
+        path: pdf,
+        terminal: true,
+      })
+    }
+  })
+  it.each([
+    ['printed', '  Download PDF (', '', ')'],
+    ['inline code', '  `', '', '`'],
+    ['Markdown', '  [' + label + '](', '', ').'],
+    ['sandbox', '  Download PDF (', 'sandbox:', ')'],
+  ])(
+    'opens the entire %s file path on either side of a hard line break',
+    async (_kind, start, scheme, end) => {
+      const cut = pdf.indexOf('Performance')
+      const { term, open } = await write(
+        start + scheme + pdf.slice(0, cut) + '\r\n    ' + pdf.slice(cut) + end,
+        80,
+      )
+      for (const click of [
+        desktop(term),
+        (x: number, y: number) => openTappedLink(term, x, y),
+      ]) {
+        for (const [x, y] of [
+          [start.length + 4, 1],
+          [9, 2],
+        ]) {
+          expect(click(x, y)).toBe(true)
+          expect(open).toHaveBeenLastCalledWith({
+            kind: 'path',
+            path: pdf,
+            terminal: true,
+          })
+        }
+      }
+    },
+  )
+
+  it('keeps underline padding out of addresses and opens a caption on the previous row on desktop too', async () => {
+    const cut = pdf.indexOf('Performance')
+    const { term, open } = await write(
+      '  Download PDF\r\n  (' +
+        ink(pdf.slice(0, cut) + '  ') +
+        '\r\n' +
+        ink('  ' + pdf.slice(cut)) +
+        ')',
+      80,
+    )
+    for (const click of [
+      desktop(term),
+      (x: number, y: number) => openTappedLink(term, x, y),
+    ]) {
+      for (const [x, y] of [
+        [12, 2],
+        [5, 1],
+        [5, 3],
+      ]) {
+        expect(click(x, y)).toBe(true)
+        expect(open).toHaveBeenLastCalledWith({
+          kind: 'path',
+          path: pdf,
+          terminal: true,
+        })
+      }
+    }
+  })
+
+  it('does not join two consecutive underlined documents or include a sentence ending', async () => {
+    const { term, open } = await write(
+      ink(pdf) + '\r\n' + ink('/tmp/next.pdf.'),
+      80,
+    )
+    const click = desktop(term)
+    expect(click(8, 1)).toBe(true)
+    expect(click(8, 2)).toBe(true)
+    expect(open.mock.calls.map(([request]) => request.path)).toEqual([
+      pdf,
+      '/tmp/next.pdf',
+    ])
+  })
+
   it('opens either half or the label when the agent prints an underlined address on separate indented lines', async () => {
     const underline = (v: string) => '\x1b[4m' + v + '\x1b[0m'
     const { open, term } = await write(

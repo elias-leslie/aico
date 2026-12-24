@@ -76,15 +76,18 @@ function paintedRow(buffer: IBuffer, y: number, cols: number) {
     const start = x
     while (cell(x + 1)?.isUnderline()) x++
     const end = x + 1
-    const value = read(start, end)
-    if (!value.trim()) continue
+    const value = read(start, end).trim()
+    if (!value) continue
     let left = start
     if (char(start - 1) === '(') {
-      // Stop at a column gutter, a previous link or a printed separator.
+      // Captions can themselves end with a format such as "(PDF)".
       left--
+      let depth = 0
       while (left > 0) {
         const c = char(left - 1)
-        if (cell(left - 1)?.isUnderline() || /[()·│|]/.test(c)) break
+        if (cell(left - 1)?.isUnderline() || /[·│|]/.test(c)) break
+        if (c === ')') depth++
+        if (c === '(' && --depth < 0) break
         if (!c.trim() && !char(left - 2).trim()) break
         left--
       }
@@ -108,6 +111,7 @@ type PaintedPart = PaintedRow['parts'][number]
 function continues(above: PaintedPart, below: PaintedPart, single: boolean) {
   if (
     below.start !== below.left ||
+    (below.value.startsWith('/') && /\.[\w]+[.,;:!?]*$/.test(above.value)) ||
     /^(?:https?:\/\/|sandbox:\/|file:\/|~\/)/i.test(below.value)
   )
     return false
@@ -146,7 +150,7 @@ function paintedAddress(term: Terminal, row: PaintedRow, part: PaintedPart) {
     current = below
     cursor = next
   }
-  return address
+  return isWebLink(address) ? address : address.replace(/[.,:;!?]+$/, '')
 }
 
 /** Read once when opening the gallery. OSC 8 puts a marker on its rows, so
@@ -245,26 +249,6 @@ export function openTappedLink(
     openTarget(hit.path, hit.fileUri)
     return true
   }
-  // A label can also sit on its own line above "(address)".
-  if (
-    line
-      .getCell?.(column - 1)
-      ?.getChars()
-      .trim() &&
-    !/[()·│|]/.test(line.translateToString(true, column - 1)) &&
-    y + 1 < buffer.length
-  ) {
-    const below = paintedRow(buffer, y + 1, term.cols)
-    const next = below.parts[0]
-    if (next && /^\s*\($/.test(next.before)) {
-      const address = paintedAddress(term, below, next)
-      const path = destination(address, true)
-      if (path) {
-        openTarget(path, fileScheme(address))
-        return true
-      }
-    }
-  }
   return false
 }
 
@@ -298,6 +282,61 @@ export function wrappedRows(
   return { first, lines }
 }
 
+// A terminal program may insert a newline itself inside a printed address.
+// Only remove hard breaks inside a paired Markdown destination, "(path)"
+// or inline code. Keep the characters' original offsets for hit testing.
+function printedRow(
+  buffer: IBuffer,
+  row: PaintedRow,
+  cols: number,
+  text: string,
+) {
+  const start = /([(\x60])(?:sandbox:|file:|~)?\/[^\s()\x60]+$/i
+  const fragment = /^\s*[\w.%+@-][\w.%+@/-]*([)\x60]|$)/
+  const logical = (at: number) => {
+    const { first, lines } = wrappedRows(buffer, at, cols)
+    return {
+      first,
+      next: first + lines.length,
+      value: lines
+        .map((line, i) => line.translateToString(i === lines.length - 1))
+        .join(''),
+    }
+  }
+  const plain = { text, prefix: 0 }
+  let joined = text
+  let first = row.first
+  let next = row.next
+  let prefix = 0
+  let opening = start.exec(text)
+  let closing = fragment.exec(text)?.[1]
+  if (!opening && closing === undefined) return plain
+  while (!opening && first > 0 && joined.length < MAX_LINK_SCAN_CHARS) {
+    const previous = logical(first - 1)
+    opening = start.exec(previous.value)
+    if (!opening && fragment.exec(previous.value)?.[1] !== '') return plain
+    const before = joined.length
+    joined = previous.value + joined.trimStart()
+    prefix += joined.length - before
+    first = previous.first
+  }
+  if (!opening) return plain
+  while (
+    !closing &&
+    next < buffer.length &&
+    joined.length < MAX_LINK_SCAN_CHARS
+  ) {
+    const following = logical(next)
+    closing = fragment.exec(following.value)?.[1]
+    if (closing === undefined) return plain
+    joined += following.value.trimStart()
+    next = following.next
+  }
+  return closing === (opening[1] === '(' ? ')' : '\x60')
+    ? { text: joined, prefix }
+    : plain
+}
+
 /** The mouse and touch use the same row ranges. A complete painted address
  * replaces a plain-text match for just one fragment of that address. */
 function linksOnRow(term: Terminal, y: number) {
@@ -307,7 +346,13 @@ function linksOnRow(term: Terminal, y: number) {
   const line = lines[y - first]
   if (!line) return []
   const parts = lines.map((l, i) => l.translateToString(i === lines.length - 1))
-  const offset = parts.slice(0, y - first).join('').length
+  const { text, prefix } = printedRow(
+    buffer,
+    painted,
+    term.cols,
+    parts.join(''),
+  )
+  const offset = prefix + parts.slice(0, y - first).join('').length
   const limit = offset + parts[y - first].length
   // Printed offsets count UTF-16 units. Terminal cells can contain a wide
   // character, a combined character or an empty space.
@@ -322,7 +367,7 @@ function linksOnRow(term: Terminal, y: number) {
     }
     return x
   }
-  const hits = printedLinks(parts.join(''))
+  const hits = printedLinks(text)
     .filter((p) => p.start < limit && p.end > offset)
     .map((p) => ({ ...p, start: column(p.start), end: column(p.end) }))
   const left = (y - first) * term.cols
@@ -346,6 +391,35 @@ function linksOnRow(term: Terminal, y: number) {
       end,
       ...(fileScheme(address) ? { fileUri: true as const } : {}),
     })
+  }
+  // A separate caption immediately above the address is clickable on a
+  // laptop too. Keep an earlier link or another column out of its range.
+  if (
+    y + 1 === painted.next &&
+    painted.next < buffer.length &&
+    /^\s*\(/.test(buffer.getLine(painted.next)?.translateToString(true) ?? '')
+  ) {
+    const below = paintedRow(buffer, painted.next, term.cols)
+    const next = below.parts[0]
+    const caption = /[^·│|]+$/.exec(parts[y - first])?.[0].trim()
+    if (
+      caption &&
+      next &&
+      /^\s*\($/.test(next.before) &&
+      !namedLink(term, below.lines[0], next.start)
+    ) {
+      const address = paintedAddress(term, below, next)
+      const path = destination(address, true)
+      const start = column(limit - caption.length)
+      if (path && !hits.some((hit) => hit.end > start)) {
+        hits.push({
+          path,
+          start,
+          end: column(limit),
+          ...(fileScheme(address) ? { fileUri: true as const } : {}),
+        })
+      }
+    }
   }
   return hits
 }
