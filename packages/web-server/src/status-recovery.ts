@@ -14,7 +14,6 @@ type Evidence = NonNullable<NonNullable<StatusAsset['recovery']>['evidence']>[nu
 
 import {
   checkIds,
-  count,
   iso,
   object,
   type Reading,
@@ -77,6 +76,13 @@ const coverageGaps: Readonly<Record<string, string>> = {
   'uncovered-worker-d1-binding': 'Additional Worker database binding needs coverage',
   'uncovered-d1-database': 'An additional database needs coverage',
   'uncovered-r2-storage': 'Additional object storage needs coverage',
+  'worker-inventory-changed': 'The Worker inventory changed',
+  'unrecognized-d1-identifier': 'A database identity needs verification',
+  'seeyousunday-production-d1-not-verified': 'Production backup job needs verification',
+  'production-export-mismatch': 'Production backup and receipt differ',
+  'production-evidence-unavailable': 'Production backup evidence unavailable',
+  'native-retention-shortened': 'Disk retention is below the project minimum',
+  'drive-retention-shortened': 'Drive retention is below the project minimum',
   'missing-online-workspace': 'A connected workspace needs a verified receipt',
 }
 
@@ -173,8 +179,7 @@ async function workspaceEvidence(
   }
 }
 
-function retention(target: 'native' | 'drive', metrics: Record<string, unknown> | undefined) {
-  const points = count(metrics?.[`${target}Retained`])
+function retention(points: number | undefined) {
   return points === undefined
     ? 'No verified retention preview'
     : `${points} retained point${points === 1 ? '' : 's'} at the last verified retention preview`
@@ -191,30 +196,25 @@ export async function projectRecovery(
   if (project !== recoveryProject) return []
   const source = await recoveryEvidence(rows, active)
   if (!source) return []
-  const { root, jobs, reading, db, git, sites } = source
-  const [report, workspace] = await Promise.all([
-    readRecord(join(root, 'coverage.json')),
-    workspaceEvidence(
-      root,
-      audience,
-      new Set(allowedHosts),
-      new Set(rows.filter((r) => r.kind === 'machine' && r.shown === 'off').map((r) => r.machine)),
-    ),
-  ])
+  const { root, jobs, reading, db, production, coverage, git, sites } = source
+  const workspace = await workspaceEvidence(
+    root,
+    audience,
+    new Set(allowedHosts),
+    new Set(rows.filter((r) => r.kind === 'machine' && r.shown === 'off').map((r) => r.machine)),
+  )
   // An audit only replaces this receipt when healthy. Its time stays attached to those results.
-  const auditAt =
-    report?.state === 'ok' && Array.isArray(report.gaps) && !report.gaps.length
-      ? iso(report.captured)
-      : undefined
-  const metrics = auditAt ? object(report?.metrics) : undefined
+  const auditAt = coverage?.verifiedAt
   const disk = reading('disk-checkpoint')
   const drive = reading('drive-proof')
   const auditCheck = reading('coverage')
   const receiptMissing =
     auditCheck.state === 'ok' && (!auditAt || (auditCheck.at && auditAt < auditCheck.at))
-  const audit: Reading = receiptMissing
-    ? { ...auditCheck, state: 'unknown', passedAt: undefined }
-    : auditCheck
+  const productionPending = jobs.has('production-d1') && !coverage?.includesProduction
+  const audit: Reading =
+    receiptMissing || (auditCheck.state === 'ok' && productionPending)
+      ? { ...auditCheck, state: 'unknown', passedAt: undefined }
+      : auditCheck
   const diskStep: RecoveryStep = { label: 'T7 disk', state: disk.state, at: disk.at }
   const driveStep: RecoveryStep = drive.passedAt
     ? { label: 'Drive', state: drive.state, at: drive.passedAt, earlier: true }
@@ -225,20 +225,25 @@ export async function projectRecovery(
   const captures: Record<string, string | undefined> = {
     workspaces: workspace?.captured,
     'review-d1': db?.capturedAt,
+    'production-d1': production?.capturedAt,
     source: git?.capturedAt,
     sites,
   }
-  const receipts: Record<string, Evidence[]> = {
-    workspaces: workspace?.evidence ?? [],
-    'review-d1': db
+  function databaseEvidence(copy: typeof db): Evidence[] {
+    return copy
       ? [
           {
-            label: db.tables + ' tables in verified encrypted copy',
+            label: `${copy.tables} table${copy.tables === 1 ? '' : 's'} in verified encrypted copy`,
             state: 'ok',
-            at: db.capturedAt,
+            at: copy.capturedAt,
           },
         ]
-      : [],
+      : []
+  }
+  const receipts: Record<string, Evidence[]> = {
+    workspaces: workspace?.evidence ?? [],
+    'review-d1': databaseEvidence(db),
+    'production-d1': databaseEvidence(production),
     source: git
       ? [
           {
@@ -291,7 +296,7 @@ export async function projectRecovery(
     {
       ...asset('disk', 'Shared disk checkpoint', 'backup', disk, 'disk-checkpoint'),
       detail: disk.state === 'ok' ? 'Project checkpoint passed' : stateDetail[disk.state],
-      retention: retention('native', metrics),
+      retention: retention(coverage?.retention?.nativeRetained),
       recovery: {
         summary: true,
         description:
@@ -306,7 +311,7 @@ export async function projectRecovery(
         drive.state === 'ok' ? 'Restore matched an earlier disk copy' : stateDetail[drive.state],
       lastRestore: drive.passedAt,
       dependsOn: [diskId],
-      retention: retention('drive', metrics),
+      retention: retention(coverage?.retention?.driveRetained),
       recovery: {
         summary: true,
         description:
@@ -335,7 +340,10 @@ export async function projectRecovery(
             ? [{ label: 'Verified audit receipt unavailable', state: 'unknown' as const }]
             : evidence('Coverage audit', audit, 'Coverage audit passed')),
           ...uncovered(jobs.get('coverage')),
-          ...(auditAt
+          ...(productionPending
+            ? [{ label: 'Production coverage audit pending', state: 'pending' as const }]
+            : []),
+          ...(coverage?.retention
             ? [{ label: 'Last verified retention preview', state: 'ok' as const, at: auditAt }]
             : []),
         ],

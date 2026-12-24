@@ -3,12 +3,18 @@ import type { ShownRow } from '@aico/status'
 import { type RecoveryCheck, recoveryProject } from './status-recovery-config'
 import { object, recoveryEvidence } from './status-recovery-evidence'
 
-const routine = `${recoveryProject}-review-d1`
 const limits = [
   'DB is the encrypted Review database copy on the coordinator. A request covers only DB. Check the capture time again before relying on a new copy.',
   'NATIONAL is a pinned offline rebuild. Later live changes require separate recovery.',
   'Git checks cover shared source and managed changes. Settings cover DNS, Access rules, routes and Worker metadata.',
   'This does not verify deployed Worker code, live bindings, secrets, mail delivery settings or an independent restore.',
+]
+
+const productionLimits = [
+  'DB is the encrypted production directory copy. A request covers only that database. Check the capture time again after the job finishes.',
+  'NATIONAL is a pinned offline rebuild. Later live changes require separate recovery.',
+  'Disk and Drive results cover earlier project captures. Retention counts describe shared restore points at the last verified preview.',
+  'Check includesProduction before relying on a coverage audit. Verify the live bindings, routes, mail and access settings separately.',
 ]
 
 function command(args: string[]) {
@@ -46,14 +52,18 @@ function schedule(list: unknown, check: RecoveryCheck) {
   return 'idle'
 }
 
-async function requestBackup(state: string, recheck: () => Promise<void>) {
+async function requestBackup(
+  check: 'review-d1' | 'production-d1',
+  state: string,
+  recheck: () => Promise<void>,
+) {
   if (state === 'paused') return 'inactive'
   if (state === 'running') return 'running'
   if (state === 'queued') return 'already-due'
   if (state === 'unavailable' || state === 'off') return 'unavailable'
   await recheck()
   // The scheduler checks pause and lease state atomically. Never fall back to a forced run.
-  const outcome = await command(['routines', 'request', routine])
+  const outcome = await command(['routines', 'request', recoveryProject + '-' + check])
   switch (outcome) {
     case 'running':
     case 'already-due':
@@ -71,8 +81,9 @@ export async function reviewRecovery(
   recheck: () => Promise<void>,
   rows: readonly ShownRow[],
   active: readonly string[] = [],
+  target: 'review' | 'production' = 'review',
 ): Promise<Record<string, unknown> | undefined> {
-  if (project !== recoveryProject) return
+  if (project !== recoveryProject || (target !== 'review' && target !== 'production')) return
   try {
     const [source, raw] = await Promise.all([
       recoveryEvidence(rows, active),
@@ -80,7 +91,9 @@ export async function reviewRecovery(
     ])
     if (!source) return
     const list: unknown = JSON.parse(raw ?? 'null')
-    const { jobs, reading, db, git, sites } = source
+    const { jobs, reading, git, sites, coverage } = source
+    const db = target === 'production' ? source.production : source.db
+    const check = target === 'production' ? 'production-d1' : 'review-d1'
     function summary(check: RecoveryCheck) {
       const report = reading(check)
       const job = jobs.get(check)
@@ -88,22 +101,39 @@ export async function reviewRecovery(
       const state = !pending ? 'unavailable' : pending === 'idle' ? report.state : pending
       return { state, ...(job && report.at && { lastRunAt: report.at, lastResult: job.state }) }
     }
-    const status = summary('review-d1')
+    const status = summary(check)
     const national = summary('national-restore')
     const history = summary('git-recovery')
     const settings = summary('sites')
     if (!db && [status, national, history, settings].every((s) => s.state === 'unavailable')) return
-    const outcome = request && (await requestBackup(status.state, recheck))
+    const outcome = request && (await requestBackup(check, status.state, recheck))
     if (outcome === 'queued' || outcome === 'already-due') status.state = 'queued'
     if (outcome === 'running') status.state = 'running'
     if (outcome === 'inactive') status.state = 'paused'
-    return {
+    const result = {
       ...(outcome && { request: outcome }),
       db: { ...status, receipt: db ? 'verified' : 'unavailable', ...db },
       national: { ...national, ...source.national },
-      git: { ...history, ...git },
       settings: { ...settings, ...(sites && { capturedAt: sites }) },
-      limits,
+    }
+    if (target === 'review') return { ...result, git: { ...history, ...git }, limits }
+    const audit = summary('coverage')
+    if (
+      audit.state === 'ok' &&
+      (!coverage?.includesProduction || !audit.lastRunAt || coverage.verifiedAt < audit.lastRunAt)
+    )
+      audit.state = 'unknown'
+    return {
+      ...result,
+      coverage: {
+        ...audit,
+        verifiedAt: coverage?.verifiedAt,
+        includesProduction: coverage?.includesProduction ?? false,
+      },
+      ...(coverage?.retention && { retention: coverage.retention }),
+      disk: summary('disk-checkpoint'),
+      drive: summary('drive-proof'),
+      limits: productionLimits,
     }
   } catch {
     return undefined

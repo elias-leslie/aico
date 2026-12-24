@@ -150,6 +150,32 @@ describe('SeeYouSunday recovery projection', () => {
     }
   })
 
+  it('keeps pre-production retention evidence distinct from production coverage', async () => {
+    await writeFile(
+      join(root, 'coverage.json'),
+      JSON.stringify({
+        state: 'ok',
+        captured: at,
+        gaps: [],
+        metrics: { nativeRetained: 14, driveRetained: 8 },
+      }),
+    )
+    const result = await projectRecovery(
+      'seeyousunday',
+      [job('production-d1'), job('coverage')],
+      'project',
+    )
+    expect(asset(result, 'production-d1').state).toBe('unknown')
+    expect(asset(result, 'coverage').state).toBe('unknown')
+    expect(asset(result, 'coverage').recovery?.evidence).toContainEqual({
+      label: 'Production coverage audit pending',
+      state: 'pending',
+    })
+    expect(asset(result, 'disk').retention).toMatch(/^14 retained points/)
+    expect(asset(result, 'drive').retention).toMatch(/^8 retained points/)
+    expect(JSON.stringify(result)).not.toContain(hidden)
+  })
+
   it('tracks a failed audit separately from the older healthy retention preview', async () => {
     await writeFile(
       join(root, 'coverage.json'),

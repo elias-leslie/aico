@@ -24,12 +24,18 @@ vi.mock('node:child_process', () => ({
 const project = 'seeyousunday'
 const database = 'seeyousunday-review-directory'
 const kind = 'seeyousunday-review-d1'
+const productionKind = 'seeyousunday-production-d1'
+const productionDb = 'seeyousunday-production-directory'
 const request = ['routines', 'request', kind]
 const capture = '2026-01-02T03:04:05.123456+00:00'
 const archive = `${database}-20260102T030405.123456Z.sqlite`
 const started = Date.parse('2026-01-02T03:04:00Z')
 const messages: Record<string, string> = {
   [kind]: 'Encrypted and verified 2 tables. Match with confidential.',
+  [productionKind]: 'Encrypted and verified production copy. Private message.',
+  'seeyousunday-coverage': 'SeeYouSunday coverage ok',
+  'seeyousunday-disk-checkpoint': 'confidential',
+  'seeyousunday-drive-proof': 'confidential',
   'seeyousunday-national-restore':
     'Rebuilt pinned search SQL byte-for-byte offline, 12345 listings and 123 counties.',
   'seeyousunday-git-recovery': 'Verified signed guest installer 20.',
@@ -39,10 +45,14 @@ const messages: Record<string, string> = {
 let root: string
 let folder: string
 let db: Record<string, unknown>
+let productionState: Record<string, unknown>
 let reply: [number, string]
+function overrides(id: string) {
+  return id === kind ? db : id === productionKind ? productionState : {}
+}
 function rows(): ShownRow[] {
   return Object.entries(messages).map(([id, meaning]) => {
-    const patched = id === kind ? db : {}
+    const patched = overrides(id)
     const state = patched.lastState === 'failed' ? 'failed' : 'ok'
     const at = new Date(Number(patched.lastRun ?? started)).toISOString()
     return {
@@ -67,15 +77,16 @@ function reviewRecovery(projectId: string, request: boolean, check: () => Promis
 const recheck = vi.fn(async () => {})
 const calls = () => run.mock.calls.filter(([args]) => args[0] === 'routines')
 
-async function pair(edit: Record<string, unknown> = {}) {
-  await writeFile(join(folder, `${archive}.age`), 'encrypted fixture')
+async function pair(edit: Record<string, unknown> = {}, name = database) {
+  const stem = archive.replace(database, name)
+  await writeFile(join(folder, `${stem}.age`), 'encrypted fixture')
   await writeFile(
-    join(folder, `${archive}.receipt.json`),
+    join(folder, `${stem}.receipt.json`),
     JSON.stringify({
       version: 1,
-      database,
+      database: name,
       captured: capture,
-      edition: 'confidential',
+      edition: name === productionDb ? 'seeyousunday-production-search' : 'confidential',
       schemaSha256: '1'.repeat(64),
       sha256: createHash('sha256').update('encrypted fixture').digest('hex'),
       tables: { confidential: 2, internal: 3 },
@@ -117,6 +128,7 @@ describe('Review recovery for a delegated guest', () => {
       }),
     )
     db = {}
+    productionState = {}
     reply = [0, 'queued\n']
     run.mockImplementation((args) => {
       if (args[0] === 'routines') return reply
@@ -134,7 +146,7 @@ describe('Review recovery for a delegated guest', () => {
           lastRun: started,
           lastMeaning: messages[key],
           lastMachine: 'confidential',
-          ...(key === kind ? db : {}),
+          ...overrides(key),
         },
       }))
       return [0, JSON.stringify([{ kind: kind + '-other', state: null }, ...jobs])]
@@ -145,6 +157,102 @@ describe('Review recovery for a delegated guest', () => {
     vi.unstubAllEnvs()
     vi.clearAllMocks()
     await rm(root, { recursive: true })
+  })
+
+  const readProduction = (request = false) =>
+    readReview(project, request, recheck, rows(), [], 'production')
+
+  it('shares only production receipt aggregates and verified project retention with agents', async () => {
+    await pair()
+    await pair({ tables: { internal: 3 } }, productionDb)
+    await writeFile(
+      join(root, 'coverage.json'),
+      JSON.stringify({
+        state: 'ok',
+        gaps: [],
+        captured: capture,
+        metrics: {
+          nativeRetained: 15,
+          driveRetained: 11,
+          productionTables: 1,
+          productionBytes: 999,
+          private: 'confidential',
+        },
+      }),
+    )
+    const verifiedAt = new Date(capture).toISOString()
+    const result = await readProduction()
+    expect(result).toMatchObject({
+      db: { state: 'ok', receipt: 'verified', capturedAt: verifiedAt, tables: 1 },
+      coverage: { state: 'ok', includesProduction: true, verifiedAt },
+      retention: { nativeRetained: 15, driveRetained: 11, verifiedAt },
+      disk: { state: 'ok' },
+      drive: { state: 'ok' },
+    })
+    expect(result).not.toHaveProperty('git')
+    const review = await reviewRecovery(project, false, recheck)
+    expect(review?.db).toMatchObject({ tables: 2 })
+    expect(review).not.toHaveProperty('coverage')
+    const assets = await projectRecovery(project, rows(), 'project')
+    expect(assets.find((a) => a.id === project + '/production-d1')).toMatchObject({
+      state: 'ok',
+      lastCapture: verifiedAt,
+    })
+    expect(JSON.stringify([result, assets])).not.toMatch(
+      /confidential|internal|\.sqlite|sha256|productionBytes|lastMeaning|Private message/i,
+    )
+    expect(calls()).toEqual([])
+  })
+
+  it('never treats earlier or malformed coverage as a verified production audit', async () => {
+    await pair()
+    await writeFile(
+      join(root, 'coverage.json'),
+      JSON.stringify({
+        state: 'ok',
+        captured: capture,
+        gaps: [],
+        metrics: { nativeRetained: 15, driveRetained: 11 },
+      }),
+    )
+    expect(await readProduction()).toMatchObject({
+      db: { state: 'unknown', receipt: 'unavailable' },
+      coverage: { state: 'unknown', includesProduction: false },
+      retention: { nativeRetained: 15, driveRetained: 11 },
+    })
+    await pair({ edition: 'wrong search edition' }, productionDb)
+    await writeFile(join(root, 'coverage.json'), '{confidential')
+    const result = await readProduction()
+    expect(result).not.toHaveProperty('retention')
+    expect(result?.db).toMatchObject({ state: 'unknown', receipt: 'unavailable' })
+    expect((await reviewRecovery(project, false, recheck))?.db).toMatchObject({ state: 'ok' })
+  })
+
+  it('keeps the earlier verified production copy visible after a failed scheduled read', async () => {
+    productionState = { lastState: 'failed', lastRun: started + 30_000 }
+    await pair({}, productionDb)
+    expect((await readProduction())?.db).toMatchObject({
+      state: 'failed',
+      lastResult: 'failed',
+      receipt: 'verified',
+      capturedAt: new Date(capture).toISOString(),
+    })
+  })
+
+  it('only requests the selected production backup after rechecking membership', async () => {
+    db.paused = true
+    expect((await readProduction(true))?.request).toBe('queued')
+    expect(calls()).toEqual([[['routines', 'request', productionKind]]])
+    expect(recheck).toHaveBeenCalledTimes(1)
+    productionState.paused = true
+    expect((await readProduction(true))?.request).toBe('inactive')
+    productionState.paused = false
+    recheck.mockRejectedValueOnce(new Error('confidential'))
+    expect(await readProduction(true)).toBeUndefined()
+    expect(
+      await readReview(project, true, recheck, rows(), [], 'other' as 'review'),
+    ).toBeUndefined()
+    expect(calls()).toHaveLength(1)
   })
 
   it('reports verified capture evidence separately from run time and pending work', async () => {

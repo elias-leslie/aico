@@ -71,7 +71,7 @@ async function matches(path: string, sha256: unknown) {
   }
 }
 
-export function count(value: unknown): number | undefined {
+function count(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
 }
 
@@ -98,10 +98,10 @@ function readCheck(row: ShownRow | undefined, running: Set<string>): Reading {
   }
 }
 
-const database = `${recoveryProject}-review-directory`
 // Match the archive installed last by directory.py. Its receipt is produced after decrypting,
 // rebuilding and checking the snapshot. Check ciphertext integrity without opening the database.
-async function capture(root: string) {
+async function capture(root: string, target: 'review' | 'production') {
+  const database = `${recoveryProject}-${target}-directory`
   try {
     const folder = join(root, 'directory')
     if (!(await lstat(folder)).isDirectory()) return
@@ -132,6 +132,7 @@ async function capture(root: string) {
     if (
       proof.version !== 1 ||
       proof.database !== database ||
+      (target === 'production' && proof.edition !== `${recoveryProject}-production-search`) ||
       !capturedAt ||
       capturedAt.slice(0, 19) !== stamp[1] ||
       archive !==
@@ -152,6 +153,26 @@ async function capture(root: string) {
 function captureTime(raw: unknown) {
   const at = iso(raw)
   return at && Date.parse(at) > 0 && Date.parse(at) <= Date.now() ? at : undefined
+}
+
+// A failed audit keeps the previous good receipt. Its retention counts describe
+// the shared backup generation, which may predate the first production capture.
+async function coverageReceipt(root: string) {
+  const report = await readRecord(join(root, 'coverage.json'))
+  const verifiedAt = captureTime(report?.captured)
+  if (!verifiedAt || report?.state !== 'ok' || !Array.isArray(report.gaps) || report.gaps.length)
+    return
+  const metrics = object(report.metrics)
+  const nativeRetained = count(metrics?.nativeRetained)
+  const driveRetained = count(metrics?.driveRetained)
+  return {
+    verifiedAt,
+    includesProduction: Boolean(
+      count(metrics?.productionTables) && count(metrics?.productionBytes),
+    ),
+    retention:
+      nativeRetained && driveRetained ? { verifiedAt, nativeRetained, driveRetained } : undefined,
+  }
 }
 
 // The verified delivery journal, not the last line printed by the installer,
@@ -218,10 +239,17 @@ export async function recoveryEvidence(rows: readonly ShownRow[], active: readon
   }
   if (!jobs.size) return
   const root = process.env.AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT?.trim() || defaultRecoveryRoot
-  const [db, git, sites] = await Promise.all([capture(root), journal(root), settingsTime(root)])
+  const [db, production, git, sites, coverage] = await Promise.all([
+    capture(root, 'review'),
+    capture(root, 'production'),
+    journal(root),
+    settingsTime(root),
+    coverageReceipt(root),
+  ])
 
   const copies = new Map<RecoveryCheck, string | undefined>([
     ['review-d1', db?.capturedAt],
+    ['production-d1', production?.capturedAt],
     ['sites', sites],
     ['git-recovery', git?.capturedAt],
   ])
@@ -239,6 +267,8 @@ export async function recoveryEvidence(rows: readonly ShownRow[], active: readon
     jobs,
     reading,
     db,
+    production,
+    coverage,
     git,
     sites,
     national: nationalCounts(jobs.get('national-restore')),
