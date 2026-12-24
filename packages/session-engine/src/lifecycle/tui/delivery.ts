@@ -305,10 +305,7 @@ async function deliverInto<T extends TuiSpec | undefined>(
       ...(blankRole
         ? {}
         : {
-            toolUsage:
-              guide && typeof manifest === 'string' && manifest.trim()
-                ? `${guide}\n${manifest}`
-                : manifest,
+            toolUsage: guide && typeof manifest === 'string' ? `${guide}\n${manifest}` : manifest,
             activity: projectActivity(deps.catalog, widgetId, projectId, visibility, ownerEmail),
           }),
       ...(deps.registered ? { registered: deps.registered } : {}),

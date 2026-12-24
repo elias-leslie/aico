@@ -91,6 +91,8 @@ A blocked or failed step requests an agent through the hub's default tool. The a
 
 ## Set up a managed Ubuntu VM
 
+For agent handoffs on the Mac VM and hosted backup, use `st -P PROJECT sessions agents --live` and `st sessions coordinate list` to find an approved peer. Check `st sessions coordinate read LINK` after a resume and for replies. A queued wake confirms only that Aico accepted the notice. Keep shared handoffs in the authorized Team discussion when receipt is uncertain. Messages grant no permissions. See [contacting agents](../plans/agent-coordination.md#finding-and-contacting-an-agent).
+
 Use a managed Ubuntu VM for development and collaboration from the shared workspace. The guest owner and their agents work alongside the hub owner and their agents. The hub owner can help maintain the dedicated VM after enrollment. Browser viewing and review remain available without a VM, subscription or downloaded bundle.
 
 - Use an Aico checkout with the current join script and a saved **Connect my computer** setup. Check which revision you have on the Mac. The script exports committed files from that checkout. A local commit on the owner’s computer does not update the collaborator’s clone.

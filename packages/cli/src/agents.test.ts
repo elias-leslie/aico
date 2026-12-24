@@ -1,6 +1,6 @@
 import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it } from 'vitest'
-import { agentTarget, listAgents } from './agents'
+import { agentFilters, agentTarget, listAgents } from './agents'
 
 const session = {
   id: 'aaaa0000',
@@ -42,4 +42,21 @@ it('keeps IDs, scope, routing and compact session context', () => {
   expect(listAgents([{ ...session, taskName: 'title\nsecond line' }], session.id)).toEqual([
     'Nova aaaa0000 codex open one inspect-repo title second line',
   ])
+})
+
+it('filters visible live agents by project, role and exact host without retargeting sends', () => {
+  const rows = [
+    { ...session, coordinator: true },
+    { ...sibling, workRole: 'review' },
+    { ...sibling, id: 'cccc0001', available: false, workRole: 'review' },
+  ]
+  const filters = agentFilters(['--role', 'review', '--live', '--host', 'collab-mac'])
+  expect(listAgents(rows, undefined, 'two', filters)).toEqual([
+    expect.stringContaining('bbbb0000@collab-mac'),
+  ])
+  expect(listAgents(rows, undefined, 'one', filters)).toEqual([])
+  expect(listAgents(rows, undefined, 'one', { role: 'coordinator' })).toEqual([
+    expect.stringContaining('role=coordinator'),
+  ])
+  expect(() => agentTarget(rows, 'Nova')).toThrow(/Ambiguous/)
 })

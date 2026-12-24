@@ -11,8 +11,15 @@ import { registryProjects } from '@aico/tasks'
 import { withOwnWidget } from '@aico/tether-client/own-session'
 import config from '../data/cli.json' with { type: 'json' }
 import usage from '../data/usage.json' with { type: 'json' }
-import { agentTarget, directory, listAgents, namedTarget } from './agents'
-import { coordinate } from './coordinate'
+import {
+  agentFilters,
+  agentTarget,
+  directory,
+  includePeers,
+  listAgents,
+  namedTarget,
+} from './agents'
+import { approvedPeers, coordinate } from './coordinate'
 import {
   catalog,
   checkExtension,
@@ -801,12 +808,17 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       err(`${name} ${verb}: ${config.removed[verb as keyof typeof config.removed]}.`)
       return 2
     }
-    if (verb === 'sessions' && rest[0] === 'coordinate') {
+    const localSession = () => {
       const local = (options.ownEnv ?? withOwnWidget)(env)
-      return coordinate(rest.slice(1), {
+      return {
         port: localBackendPort(env, join(root, 'project.identity.json')),
         widget: local.AICO_WIDGET_ID || local.AICO_SESSION_ID,
         fetcher: options.fetcher ?? fetch,
+      }
+    }
+    if (verb === 'sessions' && rest[0] === 'coordinate') {
+      return coordinate(rest.slice(1), {
+        ...localSession(),
         readStdin,
         out,
         err,
@@ -863,11 +875,20 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       })
     if (verb === 'sessions') {
       if (rest[0] === 'agents') {
-        if (rest.length > 2) throw new Error('Use st sessions agents [NAME@HOST].')
+        const filters = agentFilters(rest.slice(1))
+        const sessions = await (options.agents ?? directory)(env)
+        if (cli.collab) {
+          try {
+            includePeers(sessions, await approvedPeers(localSession()))
+          } catch {
+            err('Showing local agents only. Check st sessions coordinate list for approved peers.')
+          }
+        }
         const rows = listAgents(
-          await (options.agents ?? directory)(env),
-          rest[1],
+          sessions,
+          filters.target,
           explicitProject ? projectId : undefined,
+          filters,
         )
         out(rows.join('\n') || 'No open agents.')
         return 0

@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { agentName } from '@aico/shared/agent-name'
 import { type SessionDescriptor, type TetherClient, TetherError } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -17,11 +20,18 @@ const otherHost = 'collab-remote'
 const ask = { action: 'request', target: agent }
 const message = 'Please check the shared plan.'
 const cleanup: (() => Promise<void>)[] = []
+const directories: string[] = []
+function state() {
+  const dir = mkdtempSync(join(tmpdir(), 'aico-link-'))
+  directories.push(dir)
+  return Object.assign(new Map<string, string>(), { dir })
+}
 afterEach(async () => {
   for (const close of cleanup.splice(0)) await close()
+  for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-async function fixture(guest?: GuestTeamClient, local = new Map<string, string>()) {
+async function fixture(guest?: GuestTeamClient, local = state()) {
   const sessions: Record<typeof owner | typeof agent | typeof otherAgent, SessionDescriptor> = {
     [owner]: {
       ...descriptor({
@@ -66,9 +76,23 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
     ],
     dedicatedHosts: { [host]: 'guest@example.test' },
   })
+  const deliveries = new Map<
+    string,
+    { id: string; sessionId: string; source: string; state: string }
+  >()
+  const receipts = vi.fn(async () => ({ body: { items: [...deliveries.values()] } }))
   const requests = vi.fn(async (_method: string, path: string, _body?: { source: string }) => {
+    if (_method === 'GET') return receipts()
     const receiver = sessions[path.split('/')[3] as keyof typeof sessions]
-    return { body: { id: 'b'.repeat(12), sessionId: receiver.id, host: receiver.host } }
+    const body = {
+      id: 'b'.repeat(12),
+      sessionId: receiver.id,
+      host: receiver.host,
+      source: _body?.source ?? '',
+      state: 'queued',
+    }
+    if (_method === 'POST') deliveries.set(body.id, body)
+    return { body }
   })
   const otherOwner = { email: 'guest@example.test', name: 'Guest', machineScoped: false }
   const access = { missingPeer: 0, state: 'pending', prove: true, stored: true }
@@ -89,6 +113,8 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
   const server = await serveRoutes((router) => {
     links = registerAgentCoordination(router, {
       host: guest ? host : 'main',
+      mailboxDir: local.dir,
+      receipts: () => ({ request: receipts as unknown as TetherClient['request'] }),
       guest,
       users: () => users,
       store: {
@@ -143,6 +169,8 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
     access,
     call,
     requests,
+    deliveries,
+    receipts,
     grant,
     incoming,
     other,
@@ -155,8 +183,46 @@ async function fixture(guest?: GuestTeamClient, local = new Map<string, string>(
 }
 
 describe('live agent message links', () => {
+  it('keeps a guest note and its silent read receipt through hub restarts', async () => {
+    const local = state()
+    let hub = await fixture(undefined, local)
+    const guest = await fixture({ hosted: true, send: (input) => hub.links.remote(host, input) })
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    const send = await guest.call({ action: 'send', session: agent, id, text: message })
+    expect(send.ok).toBe(true)
+    const read = () => guest.call({ action: 'read', session: agent, id }).then((r) => r.json())
+    expect(await read()).toMatchObject({ messages: [{ text: message }] })
+    const file = join(local.dir, id)
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    const source = hub.requests.mock.calls[0][2]?.source
+    await hub.links.shutdown()
+    expect(hub.requests.mock.calls.map(([method]) => method)).toEqual(['POST', 'GET'])
+    hub = await fixture(undefined, local)
+    expect(await (await hub.call({ action: 'list' })).json()).toMatchObject({
+      links: [{ id, unread: 1, host }],
+    })
+    expect(hub.requests).not.toHaveBeenCalled()
+    const delivered = (await (await hub.call({ action: 'read', id })).json()) as {
+      messages: unknown[]
+    }
+    expect(delivered).toMatchObject({
+      messages: [{ from: agent, text: message, readAt: expect.any(Number) }],
+    })
+    expect(hub.requests).toHaveBeenCalledWith(
+      'DELETE',
+      expect.stringContaining(encodeURIComponent(String(source))),
+    )
+    await hub.links.shutdown()
+    hub = await fixture(undefined, local)
+    expect(await read()).toMatchObject({ messages: delivered.messages })
+    await hub.links.revoke(id)
+    expect(existsSync(file)).toBe(false)
+  })
+
   it('carries only signed links through hub and verified pane recovery without reauthorizing a replacement', async () => {
-    const local = new Map<string, string>()
+    const local = state()
     const first = await fixture(undefined, local)
     await first.call(ask)
     expect(local.size).toBe(0)
@@ -180,6 +246,9 @@ describe('live agent message links', () => {
     expect((await restored.call({ action: 'send', id, text: message })).status).toBe(403)
     peer.continuityPending = false
     peer.continuityGeneration = 'g1'
+    expect(await restored.incoming({ action: 'read' }, host, 'new')).toMatchObject({
+      messages: [{ text: message, readAt: expect.any(Number) }],
+    })
     expect((await restored.call({ action: 'send', id, text: message })).ok).toBe(true)
     expect(restored.grant).not.toHaveBeenCalled()
     delete peer.continuityGeneration
@@ -187,6 +256,125 @@ describe('live agent message links', () => {
     expect(local.get('session_coordination')).toBe('[]')
     const later = await fixture(undefined, local)
     expect(later.links.active()).toEqual([])
+  })
+
+  it('checks the receiving Tether on demand, preserves both directions and never requeues a duplicate', async () => {
+    const local = state()
+    const first = await fixture(undefined, local)
+    await first.call(ask)
+    first.access.state = 'confirmed'
+    await first.links.tick()
+    const send = { action: 'send', id, text: message, sourceKey: 'request-1' }
+    const sent = (await (await first.call(send)).json()) as { id: string }
+    expect(sent).toMatchObject({ notice: 'queued' })
+    const receipt = first.deliveries.get('b'.repeat(12))!
+    expect(first.receipts).not.toHaveBeenCalled()
+    // Process loss, with no graceful shutdown.
+    const hub = await fixture(undefined, local)
+    const check = async () =>
+      ((await (await hub.call({ action: 'read', id })).json()) as { messages: unknown[] }).messages
+    expect(await check()).toMatchObject([{ notice: 'unconfirmed' }])
+    hub.deliveries.set(receipt.id, receipt)
+    expect(await check()).toMatchObject([{ notice: 'queued' }])
+    receipt.state = 'delivered'
+    receipt.sessionId = otherAgent
+    expect(await check()).toMatchObject([{ notice: 'unconfirmed' }])
+    receipt.sessionId = agent
+    expect(await check()).toMatchObject([{ notice: 'delivered' }])
+    expect((await check())[0]).not.toHaveProperty('readAt')
+    receipt.state = 'dropped'
+    expect(await check()).toMatchObject([{ notice: 'dropped' }])
+    expect(await (await hub.call({ ...send, sourceKey: undefined })).json()).toMatchObject({
+      id: sent.id,
+      duplicate: true,
+    })
+    expect(hub.requests).not.toHaveBeenCalled()
+    const received = await hub.incoming({ action: 'read' })
+    expect(received).toMatchObject({ messages: [{ id: sent.id, readAt: expect.any(Number) }] })
+    expect(hub.requests).toHaveBeenCalledTimes(1)
+    const retry = (await (await hub.call(send)).json()) as { readAt: number }
+    expect(retry).toMatchObject({ id: sent.id, duplicate: true, readAt: expect.any(Number) })
+    expect((await hub.call({ ...send, text: 'different' })).status).toBe(422)
+    expect(hub.requests).toHaveBeenCalledTimes(1)
+    await hub.incoming({ action: 'send', text: 'Received, thanks.' })
+    await hub.links.shutdown()
+    const again = await fixture(undefined, local)
+    expect(await (await again.call({ action: 'read', id })).json()).toMatchObject({
+      messages: [
+        { id: sent.id, readAt: retry.readAt },
+        { from: agent, text: 'Received, thanks.' },
+      ],
+    })
+    expect(again.requests).not.toHaveBeenCalled()
+  })
+
+  it('flags missing or truncated history, cancels stale wakes and forgets the window on revocation', async () => {
+    const local = state()
+    let hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.links.shutdown()
+    const file = join(local.dir, id)
+    rmSync(file)
+    hub = await fixture(undefined, local)
+    expect(await hub.incoming({ action: 'read' })).toMatchObject({ partial: true, messages: [] })
+    await hub.incoming({ action: 'send', text: 'oldest' })
+    const old = hub.requests.mock.calls[0][2]?.source
+    for (let i = 0; i < 20; i++) await hub.call({ action: 'send', id, text: 'update ' + i })
+    expect(hub.requests).toHaveBeenCalledWith(
+      'DELETE',
+      expect.stringContaining(encodeURIComponent(String(old))),
+    )
+    const read = await hub.incoming({ action: 'read' })
+    expect(read).toMatchObject({ partial: true, messages: expect.any(Array) })
+    if (!('messages' in read) || !read.messages) throw new Error('missing history')
+    expect(read.messages).toHaveLength(20)
+    expect(read.messages[0].text).toBe('update 0')
+    hub.sessions[agent].generation = 'replacement'
+    expect((await hub.call({ action: 'read', id })).status).toBe(403)
+    expect(existsSync(file)).toBe(false)
+    expect((await fixture(undefined, local)).links.active()).toEqual([])
+  })
+
+  it('keeps Stop available without overwriting an unreadable window or breaking the hub', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    await hub.links.shutdown()
+    writeFileSync(join(local.dir, id), '{')
+    const restored = await fixture(undefined, local)
+    expect(await restored.incoming({ action: 'list' })).toMatchObject({
+      links: [{ id, state: 'unavailable' }],
+    })
+    expect((await restored.call({ action: 'send', id, text: message })).status).toBe(503)
+    expect(restored.requests).not.toHaveBeenCalled()
+    expect(await restored.links.revoke(id)).toBe(true)
+    expect(existsSync(join(local.dir, id))).toBe(false)
+  })
+
+  it('retains an accepted note through an ambiguous wake without retry or a false receipt', async () => {
+    const local = state()
+    const hub = await fixture(undefined, local)
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    hub.requests.mockRejectedValueOnce(new Error('lost response'))
+    const send = { action: 'send', text: message }
+    expect(await hub.incoming(send)).toMatchObject({ notice: 'unconfirmed' })
+    await hub.links.shutdown()
+    const restored = await fixture(undefined, local)
+    expect(await restored.incoming(send)).toMatchObject({ duplicate: true, notice: 'unconfirmed' })
+    expect(await restored.incoming({ action: 'read' })).toMatchObject({
+      messages: [{ text: message, notice: 'unconfirmed' }],
+    })
+    expect(restored.requests).not.toHaveBeenCalled()
+    expect(await (await restored.call({ action: 'read', id })).json()).toMatchObject({
+      messages: [{ readAt: expect.any(Number) }],
+    })
+    expect(restored.requests.mock.calls.map(([method]) => method)).toEqual(['DELETE'])
   })
 
   it('requires local process proof before routing a guest request through the hub', async () => {
@@ -345,7 +533,7 @@ describe('live agent message links', () => {
     expect(grant).not.toHaveBeenCalled()
   })
   it.each(['stop', 'shutdown'])(
-    'coalesces unread notices per recipient and retires them on read or %s',
+    'coalesces per recipient, cancels on read or stop and preserves unread notices on shutdown (%s)',
     async (end) => {
       const { access, call, incoming, requests, links } = await fixture()
       await call(ask)
@@ -370,7 +558,12 @@ describe('live agent message links', () => {
       const next = requests.mock.calls.at(-1)?.[2]?.source
       expect(next).not.toBe(first)
       if (end === 'stop') await incoming({ action: 'stop' })
-      else await links.shutdown()
+      else {
+        await links.shutdown()
+        expect(requests).not.toHaveBeenCalledWith('DELETE', path(agent, reverse))
+        expect(requests).not.toHaveBeenCalledWith('DELETE', path(owner, next))
+        return
+      }
       expect(requests).toHaveBeenCalledWith('DELETE', path(agent, reverse))
       expect(requests).toHaveBeenCalledWith('DELETE', path(owner, next))
     },
@@ -384,7 +577,9 @@ describe('live agent message links', () => {
     requests.mockImplementationOnce(async () => {
       await incoming({ action: 'read' })
       await call({ action: 'send', id, text: 'Still unread' })
-      return { body: { id: 'b'.repeat(12), sessionId: agent, host } }
+      return {
+        body: { id: 'b'.repeat(12), sessionId: agent, host, source: 'late', state: 'queued' },
+      }
     })
     await call({ action: 'send', id, text: 'Already read' })
     const [first, read, next, late] = requests.mock.calls

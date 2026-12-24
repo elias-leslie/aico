@@ -43,14 +43,28 @@ it('only sends stdin to local Aico with this widget and refuses a redirect', asy
   }
   expect(await coordinate(['send', id], { ...io, widget: undefined })).toBe(1)
   expect(await coordinate(['send', id, 'text'], io)).toBe(2)
+  expect(await coordinate(['send', id, '--source-key', 'bad key'], io)).toBe(2)
   expect(io.readStdin).not.toHaveBeenCalled()
+  expect(await coordinate(['send', id, '--source-key', 'test-1'], io)).toBe(0)
+  expect(fetcher).toHaveBeenCalledWith(
+    expect.any(String),
+    expect.objectContaining({
+      body: JSON.stringify({
+        session: 'abcd1234',
+        action: 'send',
+        id,
+        text: 'example note',
+        sourceKey: 'test-1',
+      }),
+    }),
+  )
   expect(await coordinate(['send', id], io)).toBe(0)
   expect(fetcher).toHaveBeenCalledWith(
     'http://127.0.0.1:9876/api/agent-coordination',
     expect.objectContaining({
       method: 'POST',
       redirect: 'error',
-      body: JSON.stringify({ action: 'send', session: 'abcd1234', id, text: 'example note' }),
+      body: JSON.stringify({ session: 'abcd1234', action: 'send', id, text: 'example note' }),
     }),
   )
 })

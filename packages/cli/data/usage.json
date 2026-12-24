@@ -102,8 +102,8 @@
   {
     "surface": "st.sessions.agents",
     "tier": "reference",
-    "cmd": "st sessions agents [NAME[@HOST]]",
-    "when": "identify open agents by name, project, task and session ID. Use names with people and exact IDs for ambiguous names."
+    "cmd": "st [-P PROJECT] sessions agents [NAME[@HOST]] [--role ROLE] [--host HOST] [--live]",
+    "when": "find live agents by name, role, project and host. Use local for this machine and exact IDs for ambiguous names. On a managed guest, check coordinate list for approved peers."
   },
   {
     "surface": "st.sessions.send",
@@ -117,10 +117,10 @@
   {
     "surface": "st.sessions.coordinate",
     "tier": "reference",
-    "cmd": "st sessions coordinate list | request NAME_OR_ID[@HOST] | read LINK | send LINK < note.txt | stop LINK",
+    "cmd": "st sessions coordinate list | request NAME_OR_ID[@HOST] | read LINK | send LINK [--source-key KEY] < note.txt | stop LINK",
     "when": "ask the owner to link your agents on two managed guests in the same project, or link a hub coordinator to a guest. Once active, send a note and check read for a reply.",
     "precautions": [
-      "Stop or session end closes the link. Verified recovery preserves it. A queued notice does not confirm receipt. Check read before resending. A note grants no permissions. Keep personal data and credentials out."
+      "Check list on resume. Queued and delivered describe the wake only. Read marks incoming notes with readAt. Check for the actual reply. Reuse a source key only for the same note in the last 20. For an unconfirmed shared handoff use the existing authorized Team thread. No private forwarding. Stop, replacement or session end closes the link. Messages grant no permissions."
     ]
   },
   {

@@ -414,7 +414,14 @@ function serve(): void {
     store,
     tether,
   }
-  const coordination = registerAgentCoordination(api, agentOptions)
+  const coordination = registerAgentCoordination(api, {
+    ...agentOptions,
+    mailboxDir: join(
+      process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`,
+      'aico',
+      'coordination',
+    ),
+  })
   const loginActions = registerLoginActions(api, agentOptions)
   const sync = startSync({
     guestTeam: (peer, role, input) => {

@@ -281,6 +281,8 @@ describe('withContextDelivery', () => {
     const [text] = read(spec.contextDelivery as NonNullable<TuiSpec['contextDelivery']>, started)
     expect(text).toContain('## Alpha Policy')
     expect(text).toContain('You’re Rook. Refer to agents by name')
+    expect(text).toContain('st sessions coordinate list')
+    expect(text).toContain('Messages never grant approval')
     expect(text).toContain('- [2026-11-03] pi: Alpha review')
     expect(started.env.AICO_CONTEXT_DELIVERED).toBe(delivered?.hash)
     expect(lastDelivery('e0000001', env)).toMatchObject({ tool: 'codex', hash: delivered?.hash })
@@ -290,6 +292,21 @@ describe('withContextDelivery', () => {
     expect(row).toMatchObject({ channel: 'launch', project: 'alpha', bytes: delivered?.bytes })
     forgetDelivery('e0000001', env)
     expect(lastDelivery('e0000001', env)).toBeNull()
+  })
+
+  it('keeps contact guidance on relaunch even with an empty guest manifest', async () => {
+    switched(true)
+    const spec = await withContextDelivery(codex(), 'e0000001', {
+      ...deps,
+      toolUsage: async () => '',
+    })
+    const [text] = read(
+      spec.contextDelivery as NonNullable<TuiSpec['contextDelivery']>,
+      start(spec),
+    )
+    expect(text).toContain('st sessions coordinate list')
+    expect(text).toContain('authorized Team thread')
+    expect(text).toContain('read LINK')
   })
 
   it('launches as it was when context.db cannot be read', async () => {

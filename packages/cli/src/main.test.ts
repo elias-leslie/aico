@@ -11,7 +11,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { openTasksDb } from '@aico/tasks'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import config from '../data/cli.json' with { type: 'json' }
 import { catalog, extensionEnvironment, parseBinding, passiveHelp } from './extensions'
 import { apiBase, main, monitorSummary, NATIVE } from './main'
@@ -337,6 +337,66 @@ describe('CLI cutover', () => {
     expect(await go('send', 'cc:abcdef', 'hi')).toBe(0)
     expect(calls[1]).toEqual(['aico-hook', 'sessions', 'send', 'cc:abcdef', 'hi'])
   })
+  it.each(['collab-test-mac', 'collab-test-gem'])(
+    'includes only this session’s approved hub contacts in %s discovery',
+    async (host) => {
+      const output: string[] = []
+      const lookup = vi.fn(
+        async (_url: string | URL | Request, _init?: RequestInit) =>
+          new Response(
+            JSON.stringify({
+              links: [
+                {
+                  state: 'active',
+                  peer: 'f0000000',
+                  project: 'demo',
+                  host: 'main',
+                  role: 'coordinator',
+                  unread: 1,
+                },
+                {
+                  state: 'pending',
+                  peer: 'ffff0001',
+                  project: 'demo',
+                  host: 'main',
+                  role: 'coordinator',
+                },
+              ],
+            }),
+          ),
+      )
+      const go = (...args: string[]) =>
+        main(['-P', 'demo', 'sessions', 'agents', ...args], {
+          root,
+          env: {
+            AICO_HOST_NAME: host,
+            AICO_WIDGET_ID: '11111111',
+            AICO_WEB_PORT: '4321',
+            AICO_WEB_URL: 'https://ignored.invalid',
+          },
+          cwd: temp(),
+          out: (text) => output.push(text),
+          err: (text) => output.push(text),
+          agents: async () => [],
+          fetcher: lookup,
+        })
+      expect(await go('--live', '--host', 'main', '--role', 'coordinator')).toBe(0)
+      expect(output[0]).toContain('Nova f0000000@main')
+      expect(output[0]).toContain('coordinate list')
+      expect(output[0]).toContain('unread=1')
+      expect(output[0]).not.toContain('ffff0001')
+      expect(await go('Nova@main')).toBe(0)
+      expect(output[1]).toBe(output[0])
+      expect(lookup).toHaveBeenCalledWith(
+        'http://127.0.0.1:4321/api/agent-coordination',
+        expect.objectContaining({ redirect: 'error' }),
+      )
+      expect(JSON.parse(String(lookup.mock.calls[0][1]?.body))).toEqual({
+        session: '11111111',
+        action: 'list',
+      })
+    },
+  )
   it('sessions send and wait answer --help themselves', async () => {
     const h = harness()
     await h.go(['sessions', 'send', 'x', '--help'])

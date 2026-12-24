@@ -1,6 +1,9 @@
+import { parseArgs } from 'node:util'
 import { agentName, isAgentName } from '@aico/shared/agent-name'
 import { maskSecrets } from '@aico/shared/secrets'
 import { type SessionDescriptor, TetherClient, tetherSocketPath } from '@aico/tether-client'
+
+import type { approvedPeers } from './coordinate'
 
 type Agent = Pick<
   SessionDescriptor,
@@ -14,7 +17,9 @@ type Agent = Pick<
   | 'peer'
   | 'state'
   | 'taskName'
->
+  | 'workRole'
+  | 'coordinator'
+> & { linked?: boolean; unread?: number }
 const address = (s: Agent) => s.id + (s.host ? '@' + s.host : '')
 const label = (s: Agent) => agentName(s.id, s.tool)
 const online = (s: Agent) => !s.peer && s.available && s.status === 'running'
@@ -42,8 +47,64 @@ export function namedTarget(target: string) {
   return isAgentName(target.split('@')[0])
 }
 
-export function listAgents(sessions: Agent[], target?: string, project?: string | null) {
-  const rows = sessions.filter((s) => label(s) && (!project || s.projectId === project))
+// Supplement display only. Never let an approved guest link change the
+// canonical address or permissions of a direct send.
+export function includePeers(sessions: Agent[], links: Awaited<ReturnType<typeof approvedPeers>>) {
+  for (const link of links) {
+    const found = sessions.find((s) => s.id === link.peer && s.host === link.host)
+    if (found) {
+      found.linked = true
+      found.unread = link.unread
+    } else
+      sessions.push({
+        id: link.peer,
+        host: link.host,
+        projectId: link.project,
+        tool: 'agent',
+        status: 'running',
+        available: true,
+        workRole: link.role,
+        rootRequestId: null,
+        linked: true,
+        unread: link.unread,
+      })
+  }
+}
+
+export function agentFilters(args: string[]) {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      host: { type: 'string' },
+      role: { type: 'string' },
+      live: { type: 'boolean' },
+    },
+  })
+  if (positionals.length > 1 || values.host === '' || values.role === '')
+    throw new Error(
+      'Use st -P PROJECT sessions agents [NAME@HOST] [--host HOST] [--role ROLE] [--live].',
+    )
+  return { ...values, target: positionals[0] }
+}
+const role = (s: Agent) => s.workRole || (s.coordinator ? 'coordinator' : 'agent')
+
+export function listAgents(
+  sessions: Agent[],
+  target?: string,
+  project?: string | null,
+  filters: { host?: string; role?: string; live?: boolean } = {},
+) {
+  const rows = sessions.filter(
+    (s) =>
+      label(s) &&
+      (!project || s.projectId === project) &&
+      (!filters.host || (s.host || 'local') === filters.host) &&
+      (!filters.role ||
+        role(s) === filters.role ||
+        (filters.role === 'coordinator' && s.coordinator)) &&
+      (!filters.live || online(s)),
+  )
   return (target ? [resolveAgent(rows, target)] : rows).map((s) => {
     const text = [
       label(s),
@@ -51,6 +112,12 @@ export function listAgents(sessions: Agent[], target?: string, project?: string 
       s.tool,
       online(s) ? (s.state ?? 'open') : 'unavailable',
       s.projectId,
+      (s.workRole || s.coordinator) && 'role=' + role(s),
+      s.linked
+        ? 'coordinate list · unread=' + (s.unread ?? 0)
+        : s.host?.startsWith('collab-')
+          ? 'coordinate list'
+          : undefined,
       s.rootRequestId,
       s.taskName && maskSecrets(s.taskName).slice(0, 90),
     ]
