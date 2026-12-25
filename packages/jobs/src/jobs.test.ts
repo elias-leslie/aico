@@ -755,6 +755,60 @@ describe('a command job is told its schedule', () => {
 })
 
 describe('Runner steady-state tick efficiency', () => {
+  it('drains queued Status without waiting on the network or overlapping another drain', async () => {
+    const store = new JobStore(':memory:')
+    const log = vi.fn()
+    let fail: (error: Error) => void = () => {}
+    const slow = new Promise<void>((_, reject) => (fail = reject))
+    const drain = vi.fn().mockReturnValueOnce(slow).mockResolvedValue(undefined)
+    const runner = new Runner({
+      store,
+      jobs: [],
+      machine: A.machine,
+      holder: A.holder,
+      drain,
+      log,
+      act: async () => ({ state: 'ok', meaning: 'done' }),
+      postRows: async () => {},
+    })
+    await runner.tick()
+    await runner.tick()
+    expect(drain).toHaveBeenCalledTimes(1)
+    fail(new Error('outbox read failed'))
+    await runner.idle()
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('outbox read failed'))
+    await runner.tick()
+    await runner.idle()
+    expect(drain).toHaveBeenCalledTimes(2)
+    store.close()
+  })
+
+  it('reconciles a failed post-completion lookup without repeating the job', async () => {
+    const store = new JobStore(':memory:')
+    const clock = { now: new Date(2026, 10, 3, 3, 0).getTime() }
+    const read = vi.spyOn(store, 'get')
+    const act = vi.fn(async () => ({ state: 'ok' as const, meaning: 'archive saved' }))
+    const { runner, posted, logs } = runnerFor(A, store, clock, act)
+    const complete = store.complete.bind(store)
+    vi.spyOn(store, 'complete').mockImplementation((...args) => {
+      const done = complete(...args)
+      read.mockImplementationOnce(() => {
+        throw new Error('result unavailable')
+      })
+      return done
+    })
+    runner.start()
+    clock.now = new Date(2026, 10, 3, 3, 30).getTime()
+    await runner.tick()
+    await runner.idle()
+    expect(logs.some((line) => line.includes('result unavailable'))).toBe(true)
+    await runner.tick()
+    await runner.idle()
+    expect(act).toHaveBeenCalledTimes(1)
+    expect(posted.at(-1)?.[0]?.meaning).toBe('archive saved')
+    store.close()
+  })
+
   it('loads jobs once per tick, skips redundant store.ensure writes, and picks up newly added kinds', async () => {
     const clock = { now: new Date(2026, 10, 3, 3, 0).getTime() }
     const store = new JobStore(':memory:')

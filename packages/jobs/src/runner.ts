@@ -69,6 +69,7 @@ const iso = (ms: number) => new Date(ms).toISOString()
 
 export class Runner {
   private readonly running = new Map<string, Promise<void>>()
+  private draining?: Promise<void>
   private readonly unsent = new Map<string, StatusRow>()
   /** What each queued row last said (see rowSignature), so a state another machine changed is sent again. */
   private readonly announced = new Map<string, { signature: string; refreshAt: number }>()
@@ -211,8 +212,26 @@ export class Runner {
       } catch (error) {
         this.log(`${job.kind}: could not read its active lease: ${(error as Error).message}`)
       }
-      const work = this.run(job, lease, authority).finally(() => this.running.delete(job.kind))
+      const work = this.run(job, lease, authority)
+        .catch((error) => {
+          // A lost reply after completion must not crash the scheduler or cause
+          // another run. Reconcile from the lease authority on the next tick.
+          this.announced.delete(job.kind)
+          this.log(`${job.kind}: could not finish tracking the run: ${String(error)}`)
+        })
+        .finally(() => this.running.delete(job.kind))
       this.running.set(job.kind, work)
+    }
+    // The shared outbox can contain work even when the scheduler has no new
+    // rows. Keep a slow drain off the scheduling path, with one in flight.
+    const drain = this.options.drain
+    if (drain && !this.draining) {
+      this.draining = Promise.resolve()
+        .then(() => drain())
+        .catch((error) => this.log(`could not send queued Status rows: ${String(error)}`))
+        .finally(() => {
+          this.draining = undefined
+        })
     }
     await this.flush()
     // Last: a hung aico-web must not hold up what is due.
@@ -327,6 +346,7 @@ export class Runner {
   /** Resolves once every job started so far has finished (tests, shutdown). */
   async idle(): Promise<void> {
     await Promise.all(this.running.values())
+    await this.draining
     await this.flush()
   }
 
