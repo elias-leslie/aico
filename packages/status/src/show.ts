@@ -108,6 +108,7 @@ export interface Summary {
 
 /** A row that has stayed failed or late past its class's window (major.ts). */
 export interface Sustained {
+  group?: { id: string; target: string; count: number }
   row: ShownRow
   major: Major
   /** Epoch ms since the row has been in this state. */

@@ -140,7 +140,9 @@ function serve(): void {
     hostName: config.hostName,
     revisionWindowMs: config.notes.revisionWindowMs,
   })
+  let registryRef: Registry | undefined
   const status = new StatusStore(statusDbPath(config.dataDir), Date.now, {
+    retiredProjects: () => registryRef?.retiredIds(),
     server: true,
     settleMs: config.status.settleMs,
   })
@@ -166,7 +168,6 @@ function serve(): void {
     tether,
   })
   let monthly: ((project: string, owner: string) => Promise<void>) | undefined
-  let registryRef: Registry | undefined
   const directory = loadUsersConfig(config.usersFile)
   const missingDirectory =
     !directory && (Boolean(process.env.AICO_USERS_CONFIG?.trim()) || store.hasSharedAccessHistory())

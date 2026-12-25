@@ -293,13 +293,13 @@ export const sustainedKey = (rowId: string) => `status-sustained:${rowId}`.slice
 /**
  * The phone notice for a major row that stayed failed or late past its window (status/major.ts):
  * a backup that did not recover on its retry, an always-on machine or a service still down. One
- * per row until it is well again.
+ * per shared backup failure or individual row until recovery.
  */
 export function sustainedNotice(
   item: Sustained,
   publicHost: string | null,
 ): Record<string, unknown> {
-  const { row, major } = item
+  const { row, major, group } = item
   // A late row's meaning is its last good report ("up and pushing its checks"), not what's wrong now.
   const now = row.shown === 'late' ? `${row.what} didn’t report when due.` : row.meaning || row.what
   const since = new Date(item.since).toLocaleString('en-US', {
@@ -313,12 +313,15 @@ export function sustainedNotice(
     source: 'aico',
     kind: 'alert',
     severity: 'critical',
-    title: `${row.what} ${SUSTAINED_REASON[major]}`.slice(0, 200),
+    title: (group && group.count > 1
+      ? `${group.count} ${group.target} backup sources on ${row.machine} still need attention`
+      : `${row.what} ${SUSTAINED_REASON[major]}`
+    ).slice(0, 200),
     body: `${now} Since ${since}.`.slice(0, 1000),
-    key: sustainedKey(row.id),
+    key: sustainedKey(group?.id ?? row.id),
     cooldown: 7 * 24 * 3600,
     push: 'phone',
-    ...aboutRows([row]),
+    ...aboutRows(group && group.count > 1 ? [{ machine: row.machine }] : [row]),
     interrupt: major,
     ...(publicHost ? { open: `https://${publicHost}/status` } : {}),
   }

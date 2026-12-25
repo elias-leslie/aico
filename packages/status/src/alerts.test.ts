@@ -39,6 +39,44 @@ function watched(path = ':memory:', clock = { now: T0 }) {
 }
 
 describe('alerts', () => {
+  it('keeps membership of a shared backup failure across restarts and resolves once', () => {
+    dir = mkdtempSync(join(tmpdir(), 'status-shared-'))
+    const path = join(dir, 'status.db')
+    let now = T0
+    const windows = { 'data-risk': 26 * HOUR, outage: HOUR }
+    const rows = ['one', 'two'].map((name) =>
+      row({
+        id: 'a/backup/native/' + name,
+        what: name,
+        kind: 'backup',
+        state: 'failed',
+        meaning: 'Same cause',
+        actions: [{ kind: 'run', ref: 'aico backups request native' }],
+      }),
+    )
+    const first = new StatusStore(path, () => now)
+    let key: string | undefined
+    first.onSustained(windows, ({ stayed }) => {
+      key = stayed[0]?.group?.id
+    })
+    const titles: string[] = []
+    first.onAlert((batch) => titles.push(alertText(batch).title))
+    first.upsert([machine('a', 'ok', T0 + 10 * DAY), ...rows])
+    expect(titles).toEqual(['2 native backup sources failed on a'])
+    now += 27 * HOUR
+    first.checkAlerts()
+    expect(key).toBeTruthy()
+    first.close()
+    const second = new StatusStore(path, () => now)
+    const cleared: string[] = []
+    second.onSustained(windows, ({ recovered }) => cleared.push(...recovered))
+    second.upsert([{ ...rows[0], state: 'ok' }])
+    expect(cleared).toEqual([])
+    second.upsert([{ ...rows[1], state: 'ok' }])
+    expect(cleared).toEqual([key])
+    second.close()
+  })
+
   it('sends one batch when rows turn failed, and nothing for warnings or repeats', () => {
     const { store, batches } = watched()
     store.upsert([

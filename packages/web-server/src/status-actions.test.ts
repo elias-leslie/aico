@@ -301,6 +301,27 @@ describe('statusNotice', () => {
     })
   })
 
+  it('names the shared failure without attributing all backups to one project', () => {
+    const row = shown({
+      id: 'here/backup/native/app',
+      kind: 'backup',
+      project: 'app',
+      meaning: 'Nested volume missing',
+    })
+    const group = { id: 'backup-failure/group', target: 'native', count: 49 }
+    const notice = parseNotice(
+      sustainedNotice({ row, major: 'data-risk', since: Date.now(), group }, null),
+    )
+    expect(notice).toMatchObject({
+      title: '49 native backup sources on here still need attention',
+      interrupt: 'data-risk',
+      key: 'status-sustained:backup-failure/group',
+      machine: 'here',
+    })
+    expect(notice.body).toContain('Nested volume missing')
+    expect(notice.project).toBeUndefined()
+  })
+
   it('a late machine says it went quiet, not its last good report', () => {
     const row: ShownRow = {
       ...shown({

@@ -43,6 +43,44 @@ function world() {
 }
 
 describe('major rows that stay bad', () => {
+  it('keeps one shared backup notice until the last affected source recovers', () => {
+    const w = world()
+    const source = (id: string, meaning = 'Nested subvolume', target = 'native') =>
+      row({
+        id: 'host/backup/' + target + '/' + id,
+        kind: 'backup',
+        state: 'failed',
+        meaning,
+        actions: [{ kind: 'run', ref: 'aico backups request ' + target }],
+      })
+    const affected = Array.from({ length: 49 }, (_, i) => source('source-' + i))
+    w.store.upsert([
+      host(),
+      ...affected,
+      source('different', 'Disk missing'),
+      source('copy', 'Nested subvolume', 'drive'),
+    ])
+    w.step(25 * HOUR)
+    expect(w.stayed()).toEqual([])
+    w.step(2 * HOUR)
+    const reports = w.told.flatMap((item) => item.stayed)
+    expect(reports).toHaveLength(3)
+    const group = reports.find((r) => r.group?.count === 49)!.group!
+    expect(w.store.read().rows.filter((r) => r.shown === 'failed')).toHaveLength(51)
+    w.store.upsert(affected.slice(0, -1).map((r) => ({ ...r, state: 'ok' })))
+    expect(w.told.flatMap((item) => item.recovered)).toEqual([])
+    w.store.upsert([source('later')])
+    w.step(27 * HOUR)
+    expect(w.stayed()).toHaveLength(3)
+    w.store.upsert([{ ...affected.at(-1)!, state: 'ok' }])
+    expect(w.told.flatMap((item) => item.recovered)).toEqual([])
+    w.store.upsert([{ ...source('later'), state: 'ok' }])
+    expect(w.told.flatMap((item) => item.recovered)).toEqual([group.id])
+    w.store.upsert(affected)
+    w.step(27 * HOUR)
+    expect(w.stayed()).toHaveLength(4)
+  })
+
   it('a backup failing is told only after its window, once, and again never until it recovered', () => {
     const w = world()
     w.store.upsert([host(), row({ id: 'host/backup/a', kind: 'backup', state: 'ok' })])

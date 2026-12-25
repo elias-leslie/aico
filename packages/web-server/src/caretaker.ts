@@ -11,7 +11,7 @@
 // that sustained notice, after its retry window.
 
 import { maskSecrets } from '@aico/shared/secrets'
-import { type Action, majorOf } from '@aico/status'
+import { type Action, backupFailure, majorOf } from '@aico/status'
 import policyData from '../data/caretaker.json' with { type: 'json' }
 import { MODEL_REPAIR_PREFIX } from './model-health'
 
@@ -144,7 +144,10 @@ export interface CaretakerDeps {
   /** The rows as a reader sees them. */
   rows(): Promise<ProblemRow[]>
   /** One question through the chain, or why nothing answered. */
-  ask(question: string, project: string): Promise<ModelAnswer | { failed: string }>
+  ask(
+    question: string,
+    project: string,
+  ): Promise<ModelAnswer | { failed: string } | { blocked: string }>
   /** Runs a command from the policy, or a read-only evidence command; exit code and output. */
   run(argv: string[]): Promise<{ code: number; output: string }>
   notify(notice: Record<string, unknown>): Promise<void>
@@ -437,7 +440,15 @@ export async function pass(
   }
 
   const rows = await deps.rows()
-  const bad = new Map(rows.filter((row) => isProblem(policy, row)).map((row) => [row.id, row]))
+  // A managed backup runs in Aico. Its source may be an unregistered
+  // directory or a retired project. Keep the actual row for action matching.
+  const bad = new Map<string, ProblemRow>()
+  for (const row of rows) {
+    if (!isProblem(policy, row)) continue
+    const group = backupFailure(row)
+    const key = group?.id ?? row.id
+    if (!bad.has(key)) bad.set(key, group ? { ...row, project: 'aico' } : row)
+  }
   const byId = new Map(rows.map((row) => [row.id, row]))
 
   if (state.unanswered?.length && state.unanswered.every((id) => byId.get(id)?.shown === 'ok')) {
@@ -649,7 +660,7 @@ export async function pass(
     const earlier = state.episodes[id]
     if (earlier && !earlier.untried) return
     if (now - (state.seen[id] as number) < policy.settle_minutes * 60_000) return
-    const candidates = actionsFor(policy, id)
+    const candidates = actionsFor(policy, row.id)
     const serious = isSerious(policy, row)
     const wakeable = Boolean(deps.wakeFixAgent && canWakeFixAgent(policy, row))
     if (!candidates.length && !serious && !wakeable) {
@@ -684,16 +695,22 @@ export async function pass(
       if (serious) await tellUntried(row, 'No model answered, so nothing was tried.')
       return
     }
-    state.calls += 1
     const logs = await evidence(policy, row, deps)
     const answer = await deps
       .ask(question(policy, row, candidates, logs), projectOf(row))
       .catch((error: Error) => ({ failed: error.message }))
+    if ('blocked' in answer) {
+      // A local routing failure used no model and says nothing about other projects.
+      sayOnce('preflight:' + id, { row: row.id, what: 'skipped', text: answer.blocked })
+      if (serious) await tellUntried(row, answer.blocked)
+      return
+    }
+    state.calls += 1
     if ('failed' in answer) {
       if (deps.diagnosisEnabled?.() === false) return
       state.askAfter = now + policy.no_model_wait_minutes * 60_000
       state.unanswered ??= []
-      if (!state.unanswered.includes(id)) state.unanswered.push(id)
+      if (!state.unanswered.includes(row.id)) state.unanswered.push(row.id)
       sayOnce('no-model', {
         row: id,
         what: 'no-model',

@@ -9,6 +9,7 @@
 // so a restart neither repeats nor loses a change) and hands one AlertBatch to the hook. One write
 // (a POST of many rows) or one timer pass is one batch.
 
+import { backupFailure } from './major'
 import { PROBLEMS, type Problem, type Shown, type ShownRow, type Summary } from './show'
 
 export interface AlertChange {
@@ -67,8 +68,12 @@ export function alertText(batch: AlertBatch): { title: string; body: string } {
   const failed = batch.changes.filter((change) => change.to === 'failed')
   const lead = failed.length ? failed : batch.changes
   const state = lead[0]?.to ?? 'failed'
-  const title = `${count(lead.length, state)}: ${lead.map((change) => change.row.what).join(', ')}`
   const first = lead[0]?.row
+  const group = first && lead.length > 1 && backupFailure(first)
+  const title =
+    group && lead.every(({ row }) => backupFailure(row)?.id === group.id)
+      ? `${lead.length} ${group.target} backup sources failed on ${first.machine}`
+      : `${count(lead.length, state)}: ${lead.map((change) => change.row.what).join(', ')}`
   const detail = !first
     ? ''
     : state === 'failed'

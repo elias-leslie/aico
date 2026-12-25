@@ -94,6 +94,35 @@ function harness(
 const whats = (events: CaretakerEvent[]) => events.map((event) => event.what)
 
 describe('caretaker pass', () => {
+  it('diagnoses one managed backup cause once in the backup service project across source churn', async () => {
+    const sources = Array.from({ length: 49 }, (_, i) => ({
+      ...job,
+      kind: 'backup',
+      id: 'here/backup/native/' + i,
+      project: 'not-registered-' + i,
+      actions: [{ kind: 'run' as const, ref: 'aico backups request native' }],
+    }))
+    const h = harness(sources, () => ({ diagnosis: 'Retry', action: 'backup-native' }))
+    const ask = vi.spyOn(h.deps, 'ask')
+    const go = () => pass(POLICY, h.state, h.deps)
+    await go()
+    h.advance(11)
+    await go()
+    expect(h.state.calls).toBe(1)
+    expect(ask).toHaveBeenCalledWith(expect.any(String), 'aico')
+    expect(h.ran).toEqual([['aico', 'backups', 'request', 'native']])
+    h.box.rows = sources.slice(1).reverse()
+    h.advance(241)
+    await go()
+    expect(h.state.calls).toBe(1)
+    expect(h.notices).toEqual([])
+    h.box.rows[0] = { ...h.box.rows[0], meaning: 'A different failure' }
+    await go()
+    h.advance(11)
+    await go()
+    expect(h.state.calls).toBe(2)
+  })
+
   it('waits for self-healing, acts once, then sees it cleared', async () => {
     const h = harness([job], () => ({ diagnosis: 'Flaky.', action: 'rerun-x' }))
     await h.go()

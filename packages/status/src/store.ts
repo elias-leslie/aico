@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { type Database, type Migration, openDatabase, transaction } from '@aico/store'
 import { type AlertBatch, type AlertHook, transitions } from './alerts'
 import { expectedOffSince, type Intent, type MachineIntent, showsBack } from './intent'
-import { type MajorWindows, majorOf } from './major'
+import { backupFailure, type MajorWindows, majorOf } from './major'
 import { parseRow, type StatusRow } from './row'
 import {
   type Filter,
@@ -105,7 +105,18 @@ function migrations(now: () => number): Migration[] {
         `UPDATE status_rows SET off_at = updated_at WHERE json_extract(doc, '$.state') = 'off'`,
       )
     },
+    // An open backup alert can belong to several sources. Older alerts keep
+    // their individual keys until their sources recover.
+    'ALTER TABLE status_seen ADD COLUMN notice_id TEXT',
   ]
+}
+
+type SeenRow = {
+  id: string
+  shown: Shown
+  since: number | null
+  escalated: number
+  notice_id: string | null
 }
 
 /** This host's id on its rows: the short host name in lower case ('davion-sidarli'). */
@@ -140,7 +151,11 @@ export class StatusStore {
   constructor(
     path: string,
     private readonly now: () => number = Date.now,
-    options: { settleMs?: number; server?: boolean } = {},
+    private readonly options: {
+      settleMs?: number
+      server?: boolean
+      retiredProjects?: () => ReadonlySet<string> | undefined
+    } = {},
   ) {
     this.db = openDatabase(path, migrations(now))
     this.settleMs = options.settleMs ?? SETTLE_MS
@@ -409,17 +424,12 @@ export class StatusStore {
   checkAlerts(): AlertBatch | null {
     const now = this.now()
     const intents = this.intents()
-    const rows = show(this.rows(), now, this.expectedOffFrom(intents), this.settling(intents))
-    const seenRows = this.db
-      .prepare('SELECT id, shown, since, escalated FROM status_seen')
-      .all() as {
-      id: string
-      shown: Shown
-      since: number | null
-      escalated: number
-    }[]
+    const rows = show(this.activeRows(), now, this.expectedOffFrom(intents), this.settling(intents))
+    const seenRows = this.seenRows()
     const seen = new Map(seenRows.map(({ id, shown }) => [id, shown]))
-    const escalated = new Set(seenRows.filter((r) => r.escalated === 1).map((r) => r.id))
+    const escalated = new Map(
+      seenRows.filter((r) => r.escalated === 1).map((r) => [r.id, r.notice_id ?? r.id]),
+    )
     const changes = transitions(seen, rows)
     const batch = changes.length
       ? { generated_at: new Date(now).toISOString(), changes, summary: summary(rows) }
@@ -454,8 +464,14 @@ export class StatusStore {
     return batch
   }
 
+  private seenRows() {
+    return this.db
+      .prepare('SELECT id, shown, since, escalated, notice_id FROM status_seen')
+      .all() as SeenRow[]
+  }
+
   /**
-   * The sustained pass (major.ts): one notice per row until the row itself is well again. `escalated`
+   * The sustained pass (major.ts): keep each source's window and notice membership. `escalated`
    * is 0 (not told), 1 (told, its notice open) or 2 (told, its notice ended because its machine went
    * off; not told again, since the row hasn't said it's well). A row whose machine is off or silent
    * says nothing, so its window starts over when the machine is back.
@@ -463,25 +479,13 @@ export class StatusStore {
   private checkSustained(
     rows: readonly ShownRow[],
     now: number,
-    wasTold: ReadonlySet<string>,
+    wasTold: ReadonlyMap<string, string>,
     loadedIntents: readonly MachineIntent[],
-    preloadedSeen?: readonly {
-      id: string
-      shown: Shown
-      since: number | null
-      escalated: number
-    }[],
+    preloadedSeen?: readonly SeenRow[],
   ): void {
     if (!this.sustained) return
     const { windows, hook } = this.sustained
-    const seenList =
-      preloadedSeen ??
-      (this.db.prepare('SELECT id, shown, since, escalated FROM status_seen').all() as {
-        id: string
-        shown: Shown
-        since: number | null
-        escalated: number
-      }[])
+    const seenList = preloadedSeen ?? this.seenRows()
     const kept = new Map(seenList.map((r) => [r.id, r]))
     const intents = new Map(loadedIntents.map((m) => [m.machine, m.intent]))
     const stayed: Sustained[] = []
@@ -515,17 +519,40 @@ export class StatusStore {
       })
     }
     if (!stayed.length && !recovered.length && !ended.length) return
+    // Count membership across passes and restarts, including sources that
+    // reach their own retry window after a sibling was already reported.
+    const active = new Map(wasTold)
+    const open = new Set(wasTold.values())
+    const fresh = new Map<string, Sustained>()
+    for (const item of stayed) {
+      const group = backupFailure(item.row)
+      const key = group?.id ?? item.row.id
+      active.set(item.row.id, key)
+      if (open.has(key)) continue
+      const prior = fresh.get(key)
+      if (prior?.group) {
+        prior.group.count++
+        prior.since = Math.min(prior.since, item.since)
+      } else fresh.set(key, group ? { ...item, group: { ...group, count: 1 } } : item)
+    }
+    for (const id of [...recovered, ...ended]) active.delete(id)
+    const stillOpen = new Set(active.values())
+    const closed = (ids: string[]) =>
+      new Set(ids.map((id) => wasTold.get(id)!).filter((key) => !stillOpen.has(key)))
+    const off = closed(ended)
+    const well = [...closed(recovered)].filter((key) => !off.has(key))
     try {
-      hook({ stayed, recovered, ended })
+      if (fresh.size || well.length || off.size)
+        hook({ stayed: [...fresh.values()], recovered: well, ended: [...off] })
     } catch (error) {
       console.error('[status] sustained hook failed; the next pass tries again:', error)
       return
     }
-    const mark = this.db.prepare('UPDATE status_seen SET escalated = ? WHERE id = ?')
+    const mark = this.db.prepare('UPDATE status_seen SET escalated = ?, notice_id = ? WHERE id = ?')
     transaction(this.db, () => {
-      for (const { row } of stayed) mark.run(1, row.id)
-      for (const id of recovered) mark.run(0, id)
-      for (const id of ended) mark.run(2, id)
+      for (const { row } of stayed) mark.run(1, active.get(row.id)!, row.id)
+      for (const id of recovered) mark.run(0, null, id)
+      for (const id of ended) mark.run(2, null, id)
     })
   }
 
@@ -533,11 +560,28 @@ export class StatusStore {
     return readRows(this.db)
   }
 
+  // Keep the last repository check on disk for history and reactivation.
+  // Backup coverage and other operational checks outlive project retirement.
+  private activeRows() {
+    const rows = this.rows()
+    const retired = this.options.retiredProjects?.()
+    if (!retired?.size) return rows
+    return rows.filter(
+      ({ row }) =>
+        !(
+          row.kind === 'check' &&
+          row.project &&
+          row.id === 'check:' + row.project &&
+          retired.has(row.project)
+        ),
+    )
+  }
+
   /** The rows as a reader sees them now. */
   read(filter: Filter = {}): StatusView {
     const intents = this.intents()
     return view(
-      this.rows(),
+      this.activeRows(),
       this.now(),
       filter,
       this.expectedOffFrom(intents),

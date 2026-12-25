@@ -14,6 +14,39 @@ const row = (fields: Record<string, unknown> = {}) =>
   })
 
 describe('StatusStore', () => {
+  it('omits retired repo checks from alerts and totals while retaining their results and backup failures', () => {
+    const retired = new Set(['old'])
+    const store = new StatusStore(':memory:', Date.now, { retiredProjects: () => retired })
+    const notify = vi.fn()
+    store.onAlert(notify)
+    const check = row({ kind: 'check', project: 'old', id: 'check:old', state: 'failed' })
+    store.upsert([
+      row({
+        id: 'a/machine',
+        kind: 'machine',
+        next_run: new Date(Date.now() + 3600000).toISOString(),
+      }),
+      check,
+    ])
+    expect(notify).not.toHaveBeenCalled()
+    expect(store.read().rows.map((r) => r.id)).toEqual(['a/machine'])
+    store.upsert([
+      { ...check, meaning: 'Late check report' },
+      { ...check, id: 'a/backup/native/old', kind: 'backup' },
+      { ...check, id: 'check:unregistered', project: 'unregistered' },
+    ])
+    expect(
+      store
+        .read()
+        .rows.map((r) => r.id)
+        .sort(),
+    ).toEqual(['a/backup/native/old', 'a/machine', 'check:unregistered'])
+    expect(store.rows()).toHaveLength(4)
+    retired.clear()
+    expect(store.read().rows.find((r) => r.id === check.id)?.meaning).toBe('Late check report')
+    store.close()
+  })
+
   it('replaces a row by id and stamps when it was written', () => {
     let now = Date.parse('2026-11-03T12:00:00Z')
     const store = new StatusStore(':memory:', () => now)

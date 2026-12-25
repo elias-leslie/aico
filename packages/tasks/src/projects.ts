@@ -258,6 +258,16 @@ export class Registry {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** Status needs only the retired IDs, without loading every project's settings. */
+  retiredIds(): Set<string> {
+    return new Set(
+      this.db
+        .prepare('SELECT id FROM projects WHERE retired_at IS NOT NULL')
+        .all()
+        .map((row) => String(row.id)),
+    )
+  }
+
   /** Open projects by default; `all` includes retired ones. Ordered by id. */
   list(options: { all?: boolean } = {}): Project[] {
     const where = options.all ? '' : 'WHERE retired_at IS NULL'

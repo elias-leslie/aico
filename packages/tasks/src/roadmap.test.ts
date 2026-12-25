@@ -145,10 +145,12 @@ describe('project runtime', () => {
 
     registry.retire('sys', 'Done for now', 'owner@example.com')
     expect(registry.get('sys')?.retired_at).not.toBeNull()
+    expect(registry.retiredIds().has('sys')).toBe(true)
     expect(registry.get('sys')?.retired_reason).toBe('Done for now')
 
     registry.reactivate('sys', 'owner@example.com', 'Back in action')
     expect(registry.get('sys')?.retired_at).toBeNull()
+    expect(registry.retiredIds().has('sys')).toBe(false)
     expect(registry.get('sys')?.retired_reason).toBeNull()
     expect(registry.events('sys').map((e) => e.action)).toEqual([
       'registered',

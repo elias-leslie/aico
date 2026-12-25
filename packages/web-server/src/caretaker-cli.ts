@@ -222,15 +222,20 @@ async function askModels(
   skipSub: boolean,
   project: string,
   manual = false,
-): Promise<ModelAnswer | { failed: string }> {
+): Promise<ModelAnswer | { failed: string } | { blocked: string }> {
   const health: ModelHealth[] = []
   const cwd = projectRoot(io, project)
-  if (!cwd && !skipSub) return { failed: 'Cannot verify the local project for diagnosis' }
+  if (!cwd && !skipSub) return { blocked: 'Cannot verify the local project for diagnosis' }
   const via = routes(policy, io, cwd, health, manual)
-  const choices = skipSub
-    ? []
-    : diagnosisModels(policy, await availableRoutes(io, policy.role, project))
-  if (!skipSub && !choices.length) return { failed: 'No eligible subscription for diagnosis' }
+  let choices: Choice[] = []
+  if (!skipSub) {
+    try {
+      choices = diagnosisModels(policy, await availableRoutes(io, policy.role, project))
+    } catch {
+      return { blocked: 'Cannot verify the available diagnosis routes' }
+    }
+    if (!choices.length) return { blocked: 'No eligible subscription for diagnosis' }
+  }
   try {
     return await askChain(
       { ...policy, models: choices.map((choice) => choice.model) },
@@ -535,6 +540,7 @@ function deps(
 async function report(io: CaretakerIo, state: CaretakerState, failure?: string): Promise<void> {
   const log = readLog(io, !state.said.includes('no-model'))
   const last = log.at(-1)
+  const priorLimit = last?.what === 'limit' && last.at.slice(0, 10) !== state.day
   // Older state kept the daily notice marker even after a successful diagnosis.
   const noModel =
     state.said.includes('no-model') &&
@@ -542,9 +548,11 @@ async function report(io: CaretakerIo, state: CaretakerState, failure?: string):
       'diagnosed'
   const meaning = failure
     ? `Couldn't finish a pass: ${failure}`
-    : last
-      ? `${last.row ? `${last.row}: ` : ''}${last.text} (${last.at})`
-      : 'Nothing has needed it yet.'
+    : priorLimit
+      ? 'The daily budget has reset.'
+      : last
+        ? `${last.row ? `${last.row}: ` : ''}${last.text} (${last.at})`
+        : 'Nothing has needed it yet.'
   await postStatusRows(
     `${io.baseUrl}`,
     [

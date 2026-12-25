@@ -10,6 +10,7 @@
 // - outage: a machine row late on a machine expected up (declared always, or not declared at all:
 //   the Proxmox host; a link to an undeclared guest doesn't count), or a service row failed. Sustained for a shorter window.
 
+import { createHash } from 'node:crypto'
 import type { Intent } from './intent'
 import type { Action } from './row'
 
@@ -23,6 +24,25 @@ export interface MajorRow {
   shown: string
   machine_off?: true
   actions?: Action[]
+}
+
+// A managed target runs once for all its sources. Match only the same explicit
+// retry, machine and failure. A late row's meaning can still be its last success.
+export function backupFailure(row: MajorRow & { meaning?: string }) {
+  if (row.kind !== 'backup' || row.shown !== 'failed' || !row.meaning || row.machine_off) return
+  const target = row.id?.split('/')[2]
+  if (
+    !target ||
+    !row.id?.startsWith(row.machine + '/backup/' + target + '/') ||
+    !row.actions?.some(
+      (a) => a.kind === 'run' && !a.owner_only && a.ref === 'aico backups request ' + target,
+    )
+  )
+    return
+  const digest = createHash('sha256')
+    .update(JSON.stringify([row.machine, target, row.meaning]))
+    .digest('hex')
+  return { id: 'backup-failure/' + digest, target }
 }
 
 /** How long a row must stay failed or late before it interrupts, per class (ms). Config, not code. */

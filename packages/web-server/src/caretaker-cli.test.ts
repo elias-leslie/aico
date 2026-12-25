@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { modelActivity, saveAutomaticAi } from '@aico/agent'
@@ -174,6 +174,79 @@ const io = {
   projects: [],
   env: {},
 }
+it('a blocked diagnosis preflight spends no calls and does not block another project', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-preflight-'))
+  dirs.push(dataDir)
+  const directory = join(dataDir, 'caretaker')
+  mkdirSync(directory)
+  const rows = ['missing', 'aico'].map((project, i) => ({
+    id: i ? 'jobs/usage-collect' : 'deploy:missing',
+    project,
+    what: 'Test',
+    kind: 'job',
+    machine: 'ws',
+    shown: 'failed',
+  }))
+  const file = join(directory, 'state.json')
+  writeFileSync(
+    file,
+    JSON.stringify({
+      routesAt: Date.now(),
+      seen: Object.fromEntries(rows.map((r) => [r.id, Date.now() - POLICY.settle_minutes * 60000])),
+    }),
+  )
+  vi.stubGlobal('fetch', async (url: string) =>
+    String(url).includes('/api/agent-tools')
+      ? Response.json([
+          { slug: 'codex', enabled: true, launchable: true, accepts_first_message: true },
+        ])
+      : Response.json({ rows }),
+  )
+  const run = vi.fn(async () => ({
+    code: 0,
+    output: JSON.stringify({ rows: [choice('codex', 'gpt-6.3-astra')] }),
+  }))
+  ask.mockResolvedValueOnce({
+    outcome: { kind: 'done', data: { diagnosis: 'Observed', action: 'none' } },
+  })
+  expect(await runCaretakerCli(['run'], { ...io, dataDir, run })).toBe(0)
+  expect(ask).toHaveBeenCalledTimes(1)
+  const state = JSON.parse(readFileSync(file, 'utf8'))
+  expect(state.calls).toBe(1)
+  expect(state.askAfter).toBeUndefined()
+})
+it('does not display yesterday’s limit as today’s status after the normal reset', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-rollover-'))
+  dirs.push(dataDir)
+  const directory = join(dataDir, 'caretaker')
+  mkdirSync(directory)
+  writeFileSync(
+    join(directory, 'state.json'),
+    JSON.stringify({
+      routesAt: Date.now(),
+      day: '2020-01-01',
+      said: ['limit:calls'],
+      calls: POLICY.max_model_calls_per_day,
+    }),
+  )
+  writeFileSync(
+    join(directory, 'log.jsonl'),
+    JSON.stringify({
+      at: '2020-01-01T15:00:00Z',
+      what: 'limit',
+      text: 'Daily limit on model calls reached.',
+    }),
+  )
+  const sent: StatusRow[] = []
+  vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.body) sent.push(...JSON.parse(String(init.body)))
+    return Response.json({ rows: [] })
+  })
+  expect(await runCaretakerCli(['run'], { ...io, dataDir })).toBe(0)
+  expect(sent).toMatchObject([{ state: 'ok', meaning: 'The daily budget has reset.' }])
+  expect(ask).not.toHaveBeenCalled()
+})
+
 const baseReq = {
   requestId: 'caretaker-fix-deploy-myapp-1234',
   row: {
