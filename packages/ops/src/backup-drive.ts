@@ -32,6 +32,7 @@ export interface BackupJob {
   command?: string[]
   filename?: string
   offline?: boolean
+  inputError?: string
   prepare?: boolean
   /** Where the source owner stages its payload on a machine without the usual disk. */
   prepareEnv?: Record<string, string>
@@ -49,7 +50,15 @@ export type GuestPower =
 export function volumeJobs(cfg: BackupConfig, state: BackupState): BackupJob[] {
   return Object.entries(cfg.subvolumes).map(([id, spec]) => {
     const p = state.points.find((p) => p.source === spec.mount)
-    if (!p) throw new Error(`No verified native snapshot of ${spec.mount} to read for Drive.`)
+    // Never fall back to the live path or abandon unrelated copies.
+    if (!p)
+      return {
+        id,
+        paths: [],
+        binds: [],
+        dataAt: '',
+        inputError: `No verified native snapshot of ${spec.mount} to read for Drive.`,
+      }
     return {
       id,
       paths: spec.paths,
@@ -437,6 +446,7 @@ export async function backupJob(
     error: undefined,
   })
   try {
+    if (job.inputError) throw new Error(job.inputError)
     if (job.offline || (job.prepare && !(await prepareFolder(rt, job, state)))) return off()
     if (job.prepare) job.dataAt = payloadTime(job.paths[0] as string) ?? ''
     if (!Number.isFinite(Date.parse(job.dataAt)))
@@ -581,6 +591,31 @@ export function stageSqlite(cfg: BackupConfig, now: Date): { paths: string[]; da
     dataAt: now.toISOString(),
   }
 }
+/** Persist capture failures against the Aico source as well as the run.
+ * Leave the last verified snapshot and its data timestamp available. */
+export function stageAicoCopy(
+  rt: Runtime,
+  state: BackupState,
+  machine: string,
+  target: 'drive' | 'append',
+) {
+  const at = rt.now()
+  try {
+    return stageSqlite(rt.cfg, at)
+  } catch (error) {
+    const source = `aico-${machine}`
+    const key = copyKey(source, target)
+    state.copies[key] = {
+      ...state.copies[key],
+      source,
+      target,
+      attemptedAt: at.toISOString(),
+      observed: 'failed',
+      error: (error as Error).message,
+    }
+    throw error
+  }
+}
 /** The standby's own work that exists, or nothing on the workstation (its Btrfs and T7 copies cover it). */
 export function standbyWork(cfg: BackupConfig, machine: string): string[] {
   return machine === cfg.workstation ? [] : cfg.sqlite.standbyWork.map(homePath).filter(existsSync)
@@ -595,7 +630,7 @@ export async function driveBackup(
   // The configured Drive clients own their guest sources; the workstation copies its own data.
   const sources = driveSources(rt.cfg, machine)
   // Its owner stages its own live SQLite files without a round trip through an admin SSH key.
-  const sqlite = stageSqlite(rt.cfg, rt.now())
+  const sqlite = stageAicoCopy(rt, state, machine, 'drive')
   let ok = true
   for (const s of sources) {
     const stage = rt.cfg.drive?.stages?.[s.id as keyof typeof rt.cfg.drive.stages]

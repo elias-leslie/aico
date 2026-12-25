@@ -24,7 +24,13 @@ import {
   statusRowsUrl,
 } from '@aico/status'
 import { fleetBackupCoverage, localBackupCoverage } from './backup-coverage'
-import { appendMachine, BackupDeferred, backupJob, driveBackup, stageSqlite } from './backup-drive'
+import {
+  appendMachine,
+  BackupDeferred,
+  backupJob,
+  driveBackup,
+  stageAicoCopy,
+} from './backup-drive'
 import { observeExternal } from './backup-external'
 import { nativeBackup } from './backup-native'
 import { checkNativeMount, nativeHistory } from './backup-native-history'
@@ -358,7 +364,7 @@ export async function runBackup(
       if (scheduled && ok) await retainDrive(rt, state, machine)
     } else if (target === 'verify') await verifyDrive(rt, scheduled)
     else if (target === 'append') {
-      const staged = stageSqlite(rt.cfg, rt.now()),
+      const staged = stageAicoCopy(rt, state, machine, 'append'),
         id = `aico-${machine}`
       const ct = await appendMachine(rt)
       const result = await backupJob(
@@ -592,15 +598,16 @@ export function failedSourcesLine(
   cfg: Pick<BackupConfig, 'displayNames'> = config(),
 ): string {
   const started = state.runs[target as BackupTarget]?.started
-  const failed = Object.values(state.copies)
+  const failed = Object.entries(state.copies)
     .filter(
-      (copy) =>
+      ([key, copy]) =>
+        !key.startsWith('external/') &&
         copy.target === target &&
         copy.error &&
         (!started || (copy.attemptedAt && copy.attemptedAt >= started)),
     )
     .map(
-      ({ source }) =>
+      ([, { source }]) =>
         (cfg.displayNames as Record<string, string>)[source] ??
         migrated.sources.find((s) => s.id === source)?.name ??
         source,

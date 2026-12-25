@@ -122,7 +122,7 @@ it('migrates all 67 source records, both backend records and the three external 
     legacyAfterGoodRuns: 3,
   })
 })
-it('plans host reads from verified frozen points at their real paths', () => {
+it('plans host reads from verified frozen points at their real paths', async () => {
   const c = cfg(),
     s = emptyState()
   s.points = Object.values(c.subvolumes).map((spec) => ({
@@ -136,8 +136,52 @@ it('plans host reads from verified frozen points at their real paths', () => {
     ['/frozen/srv/workspaces', '/srv/workspaces'],
   ])
   expect(jobs.find((j) => j.id === 'root')?.paths).toContain('/etc')
-  expect(() => volumeJobs(c, emptyState())).toThrow('No verified native snapshot')
+  const incomplete = { ...s, points: s.points.filter((p) => p.source !== '/home') }
+  const partial = volumeJobs(c, incomplete)
+  expect(partial.find((job) => job.id === 'workspaces')).toEqual(
+    jobs.find((job) => job.id === 'workspaces'),
+  )
+  const missing = partial.find((job) => job.id === 'home')
+  if (!missing) throw new Error('Missing input must be accounted for')
+  const run = vi.fn()
+  const result = await backupJob({ cfg: c, run, now: () => new Date(now) }, incomplete, missing)
+  expect(result.error).toContain('No verified native snapshot')
+  expect(run).not.toHaveBeenCalled()
 })
+it.each(['append', 'drive'] as const)(
+  'keeps the last good %s copy and reports a failed database capture',
+  async (target) => {
+    const c = cfg()
+    c.sqlite.stagingDir = temp()
+    c.sqlite.otherDirs = []
+    const state = emptyState()
+    const source = 'aico-' + c.workstation
+    const key = copyKey(source, target)
+    const dataAt = new Date(now - 3600000).toISOString()
+    state.copies[key] = { source, target, dataAt, snapshot: 'last' }
+    const run = vi.fn()
+    vi.stubEnv('AICO_DATA_DIR', temp())
+    try {
+      expect(
+        await runBackup(
+          { cfg: c, run, now: () => new Date(now) },
+          state,
+          target,
+          c.workstation,
+          false,
+        ),
+      ).toBe(false)
+      expect(readState(c).copies[key]).toMatchObject({
+        dataAt,
+        snapshot: 'last',
+        error: expect.stringContaining('No Aico databases'),
+      })
+      expect(run).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  },
+)
 it('freshness uses saved payload age, even after a successful upload today', () => {
   const p = temp()
   writeFileSync(join(p, 'old.sql'), 'backup')

@@ -166,6 +166,8 @@ it('a failed run names its first few sources and how many in all, by name, and o
         copies: {
           // Retired two days ago, its error still in the state file: this run never tried it.
           retired: copy('postgres', '2026-11-06T15:53:19Z'),
+          // External observations use the same receipt shape, but are not Drive jobs.
+          'external/missing': copy('unrelated', after),
           ...Object.fromEntries(sources.map((s) => [s, copy(s, after)])),
         },
         runs: { drive: { started, ok: false } },
