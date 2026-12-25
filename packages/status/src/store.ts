@@ -142,7 +142,8 @@ export class StatusStore {
   private sustained: { windows: MajorWindows; hook: SustainedHook } | null = null
   private readonly settleMs: number
   private readonly startedUntil: number | undefined
-  private readonly delivering = new Set<string>()
+  /** In-flight notice key → sources still waiting for a healthy report after going off. */
+  private readonly delivering = new Map<string, Set<string>>()
 
   /**
    * Opens `path` (`':memory:'` for tests); `now` stamps updated_at. The server passes `server`: for
@@ -554,6 +555,9 @@ export class StatusStore {
     const remaining = new Map(wasTold)
     const open = new Set(wasTold.values())
     const fresh = new Map<string, Sustained>()
+    // An offline close may still be pending when a source recovers. Don't
+    // suppress its next failure, even if it fails again before the close finishes.
+    for (const id of recovered) this.delivering.get(wasTold.get(id)!)?.delete(id)
     const off = new Set(ended)
     for (const id of [...recovered, ...ended]) {
       change(wasTold.get(id)!, id)
@@ -607,7 +611,7 @@ export class StatusStore {
               })
             : undefined
         if (result instanceof Promise) {
-          this.delivering.add(key)
+          this.delivering.set(key, off)
           void result
             .then(acknowledge)
             .catch(failed)

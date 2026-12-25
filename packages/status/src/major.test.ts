@@ -76,6 +76,37 @@ describe('major rows that stay bad', () => {
     }
   })
 
+  it.each(['before', 'after'])(
+    'rearms only the recovered backup when it fails again %s the offline notice closes',
+    async (when) => {
+      const w = world()
+      const a = managed('a')
+      const b = managed('b')
+      w.store.upsert([host(), a, b])
+      w.step(27 * HOUR)
+      expect(w.told[0].stayed[0].group?.count).toBe(2)
+      w.store.onSustained(WINDOWS, (item) => {
+        w.told.push(item)
+        if (item.ended.length) return Promise.resolve()
+      })
+      // Keep the close callback pending until the synchronous reports have landed.
+      w.store.upsert([
+        { ...a, state: 'off' },
+        { ...b, state: 'off' },
+      ])
+      w.store.upsert([{ ...a, state: 'ok' }])
+      if (when === 'before') w.store.upsert([a, b])
+      await new Promise((resolve) => setImmediate(resolve))
+      if (when === 'after') w.store.upsert([a, b])
+      w.step(25 * HOUR)
+      expect(w.stayed()).toEqual([a.id])
+      w.step(2 * HOUR)
+      expect(w.stayed()).toEqual([a.id, a.id])
+      expect(w.told.at(-1)!.stayed[0].group?.count).toBe(1)
+      expect(w.told.flatMap((item) => item.ended)).toHaveLength(1)
+    },
+  )
+
   it('rearms a source added back while its old notice is closing', async () => {
     const w = world()
     const a = managed('a')
