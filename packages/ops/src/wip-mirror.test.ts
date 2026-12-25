@@ -1,7 +1,17 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { outboxDir, postOrKeep } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import wipConfig from '../data/wip-mirror.json' with { type: 'json' }
 import { run } from './sh'
@@ -109,12 +119,12 @@ const brokenPush: WipDeps['git'] = (cmd, args, opts) =>
     ? { code: 128, out: '', err: 'remote rejected the push' }
     : run(cmd, args, opts)
 
-function fakeStatus(ids: string[], onPost?: () => Promise<void>) {
+function fakeStatus(ids: string[], onPost?: (firstId: string) => Promise<void>) {
   const rows = new Map(ids.map((id) => [id, 'failed']))
   const request = vi.fn(async (url: URL, init?: RequestInit) => {
     if (init?.method === 'POST') {
-      await onPost?.()
       const posted = JSON.parse(String(init.body)) as { id: string; state: string }[]
+      await onPost?.(posted[0]?.id ?? '')
       for (const { id, state } of posted) rows.set(id, state)
     } else if (init?.method === 'DELETE') {
       rows.delete(url.searchParams.get('id') ?? '')
@@ -128,6 +138,66 @@ function fakeStatus(ids: string[], onPost?: () => Promise<void>) {
 }
 
 describe('wip run Status reconciliation', () => {
+  it.each([200, 400])(
+    'keeps a newer copy failure queued when an older delivery returns %i',
+    async (status) => {
+      const d = deps([{ id: 'app', root: repo('app') }], { git: brokenPush })
+      const { request } = fakeStatus([])
+      request.mockRejectedValueOnce(new Error('Status unavailable'))
+      await runMirror(d, statusEnv())
+      request.mockResolvedValueOnce(Response.json({})).mockImplementationOnce(async () => {
+        request.mockRejectedValueOnce(new Error('Status unavailable'))
+        await runMirror(d, statusEnv())
+        return Response.json({}, { status })
+      })
+      await postOrKeep(
+        statusEnv().AICO_WEB_URL,
+        [{ id: 'sync', what: 'Sync', machine: 'home', kind: 'job', state: 'ok', meaning: 'Done' }],
+        { dir: outboxDir(dir) },
+      )
+      expect(readdirSync(outboxDir(dir))).toHaveLength(1)
+    },
+  )
+
+  it('supersedes only the recovered project’s queued failure before delivery', async () => {
+    const d = deps([
+      { id: 'app', root: repo('app') },
+      { id: 'other', root: repo('other') },
+    ])
+    const { request } = fakeStatus([])
+    request.mockRejectedValueOnce(new Error('Status unavailable'))
+    await runMirror({ ...d, git: brokenPush }, statusEnv())
+    const pending = () =>
+      readdirSync(outboxDir(dir))
+        .map((file) => JSON.parse(readFileSync(join(outboxDir(dir), file), 'utf8')).id)
+        .sort()
+    expect(pending()).toEqual([mirrorRow('app'), mirrorRow('other')])
+    await runMirror({ ...d, only: ['app'] }, statusEnv())
+    expect(pending()).toEqual([mirrorRow('other')])
+  })
+
+  it('skips a queued failure cleared while the previous row is being sent', async () => {
+    const d = deps([
+      { id: 'app', root: repo('app') },
+      { id: 'other', root: repo('other') },
+    ])
+    let recovered = ''
+    const { request, rows } = fakeStatus([], async (id) => {
+      if (recovered || id === 'sync') return
+      recovered = id === mirrorRow('app') ? 'other' : 'app'
+      await runMirror({ ...d, only: [recovered] }, statusEnv())
+    })
+    request.mockRejectedValueOnce(new Error('Status unavailable'))
+    await runMirror({ ...d, git: brokenPush }, statusEnv())
+    await postOrKeep(
+      statusEnv().AICO_WEB_URL,
+      [{ id: 'sync', what: 'Sync', machine: 'home', kind: 'job', state: 'ok', meaning: 'Done' }],
+      { dir: outboxDir(dir) },
+    )
+    expect(recovered).not.toBe('')
+    expect(rows.has(mirrorRow(recovered))).toBe(false)
+  })
+
   it('clears an untracked failure after copying and again if it arrives after recovery', async () => {
     const d = deps([{ id: 'app', root: repo('app') }])
     const app = mirrorRow('app')
@@ -190,6 +260,37 @@ describe('wip run Status reconciliation', () => {
     expect(removed).not.toContain(app)
   })
 
+  it('keeps a tracked failure quiet through an outage until the copy really succeeds', async () => {
+    const d = deps([{ id: 'app', root: repo('app') }])
+    const { rows } = fakeStatus([])
+    const app = mirrorRow('app')
+    await runMirror({ ...d, git: brokenPush }, statusEnv())
+    expect(rows.get(app)).toBe('failed')
+
+    const off: Peer = { ...fakePeer(), exec: async () => ({ code: 255, out: '' }) }
+    const down = await runMirror(
+      { ...d, peers: async () => ({ peers: [off], off: null }) },
+      statusEnv(),
+    )
+    expect(down.problems.map((p) => p.state)).toEqual(['off'])
+    expect(rows.get(app)).toBe('failed')
+    await runMirror(d, statusEnv())
+    expect(rows.has(app)).toBe(false)
+  })
+
+  it('removes stale rows for inactive projects only on a full online run', async () => {
+    const old = repo('old', { 'a.txt': 'x\n' }, '2020-01-01T00:00:00Z')
+    const projects = [{ id: 'old', root: old }]
+    const stale = [mirrorRow('old'), mirrorRow('retired-standby')]
+    const unrelated = ['peer/wip-mirror/old', 'home/worktree/old']
+    const { rows } = fakeStatus([...stale, ...unrelated])
+    const off: Peer = { ...fakePeer(), exec: async () => ({ code: 255, out: '' }) }
+    await runMirror(deps(projects, {}, {}, [off]), statusEnv())
+    expect(stale.every((key) => rows.has(key))).toBe(true)
+    await runMirror(deps(projects), statusEnv())
+    expect([...rows.keys()]).toEqual(unrelated)
+  })
+
   it('serializes the scheduled run through Status publication before a targeted run starts', async () => {
     const projects = [{ id: 'app', root: repo('app') }]
     const d = deps(projects)
@@ -230,11 +331,89 @@ describe('wip run Status reconciliation', () => {
 })
 
 describe('wip mirror', () => {
+  it.each([
+    'failed activity check',
+    'failed branch list',
+    'partial list',
+    'warning',
+    'missing branch',
+  ])('leaves mirrored branches intact and reports a failed copy on a %s', async (failure) => {
+    const root = repo('app')
+    git(root, 'branch', 'side')
+    const d = deps([{ id: 'app', root }])
+    await mirror(d)
+    const before = refs('app')
+    const { rows } = fakeStatus([])
+    const gitWithError: WipDeps['git'] = (cmd, args, opts) => {
+      const result = run(cmd, args, opts)
+      if (
+        !args.includes('for-each-ref') ||
+        args.includes('--count=1') !== (failure === 'failed activity check')
+      )
+        return result
+      return {
+        code: failure === 'warning' || failure === 'missing branch' ? 0 : 128,
+        out: failure.startsWith('failed') ? '' : `${result.out.split('\n')[0]}\n`,
+        err: failure === 'warning' ? 'warning: ignoring broken ref refs/heads/side' : '',
+      }
+    }
+    const report = await runMirror({ ...d, git: gitWithError }, statusEnv())
+    expect(refs('app')).toEqual(before)
+    expect(report.mirrored).toEqual([])
+    expect(report.idle).toBe(0)
+    expect(report.verified.has('app')).toBe(false)
+    expect(rows.get(mirrorRow('app'))).toBe('failed')
+  })
+
+  it('removes a branch only after it is gone locally', async () => {
+    const root = repo('app')
+    git(root, 'branch', 'side')
+    const d = deps([{ id: 'app', root }])
+    await mirror(d)
+    git(root, 'branch', '-d', 'side')
+    expect((await mirror(d)).problems).toEqual([])
+    expect(refs('app')).toEqual(['refs/aico/wip/home/heads/main'])
+  })
+
+  it('copies an unchanged project again when the peer has lost its mirror', async () => {
+    const d = deps([{ id: 'app', root: repo('app') }])
+    await mirror(d)
+    renameSync(mirrorRepo('app'), join(dir, 'previous.git'))
+    const failed = await mirror({ ...d, git: brokenPush })
+    expect(failed.mirrored).toEqual([])
+    expect(failed.problems.map((p) => p.state)).toEqual(['failed'])
+    expect((await mirror(d)).mirrored).toEqual(['app'])
+    expect(refs('app')).toEqual(['refs/aico/wip/home/heads/main'])
+  })
+
+  it.each([
+    '{',
+    '{"repos":[],"rows":[]}',
+    '{"repos":{"app":{}},"rows":[]}',
+    '{"repos":{},"rows":[null]}',
+  ])('preserves invalid mirror state %s', async (raw) => {
+    const d = deps([{ id: 'app', root: repo('app') }])
+    writeFileSync(d.state, raw)
+    await expect(mirror(d)).rejects.toThrow(/repo copy state/)
+    expect(readFileSync(d.state, 'utf8')).toBe(raw)
+    expect(existsSync(mirrorRepo('app'))).toBe(false)
+  })
+
+  it('stops on a read error before attempting a copy', async () => {
+    const d = deps([{ id: 'app', root: repo('app') }])
+    mkdirSync(d.state)
+    await expect(mirror(d)).rejects.toThrow(/EISDIR/)
+    expect(existsSync(mirrorRepo('app'))).toBe(false)
+  })
+
   it('copies branches and uncommitted work without touching the repo', async () => {
     const root = repo('app')
     writeFileSync(join(root, 'a.txt'), 'one\nedited\n')
     writeFileSync(join(root, 'new.txt'), 'untracked\n')
     writeFileSync(join(root, '.env'), 'SECRET=1\n')
+    mkdirSync(join(root, 'nested'))
+    writeFileSync(join(root, 'nested', 'staged.key'), 'fixture\n')
+    git(root, 'add', 'nested/staged.key')
     git(root, 'branch', 'side')
     git(root, 'add', 'a.txt') // a staged change must stay staged
     writeFileSync(join(root, 'a.txt'), 'one\nedited\nmore\n')
@@ -260,6 +439,9 @@ describe('wip mirror', () => {
     expect(git(mirrorRepo('app'), 'show', `${stash}:a.txt`)).toBe('one\nedited\nmore')
     expect(git(mirrorRepo('app'), 'show', `${stash}:new.txt`)).toBe('untracked')
     expect(git(mirrorRepo('app'), 'ls-tree', '--name-only', stash)).not.toContain('.env')
+    expect(git(mirrorRepo('app'), 'ls-tree', '-r', '--name-only', stash)).not.toContain(
+      'staged.key',
+    )
     expect(git(mirrorRepo('app'), 'rev-parse', `${stash}^`)).toBe(before.head)
   })
 
@@ -550,6 +732,28 @@ describe('wip mirror', () => {
 
       expect((await runMirror(d, statusEnv())).unchanged).toBe(1)
 
+      expect(rows.has(id)).toBe(false)
+    })
+
+    it('does not repeat or clear a standby failure when the peer is off', async () => {
+      const d = standbyDeps([{ id: 'app', root: repo('app') }])
+      const { rows } = fakeStatus([])
+      const peer = fakePeer()
+      let code = 1
+      const failing: Peer = {
+        ...peer,
+        exec: async (script) =>
+          script.includes('standby:') ? { code, out: '' } : peer.exec(script),
+      }
+      const flaky = { ...d, peers: async () => ({ peers: [failing], off: null }) }
+      const id = mirrorRow('app-standby')
+      await runMirror(flaky, statusEnv())
+      expect(rows.get(id)).toBe('failed')
+      code = 255
+      const down = await runMirror(flaky, statusEnv())
+      expect(down.problems.map((p) => p.state)).toEqual(['off'])
+      expect(rows.get(id)).toBe('failed')
+      await runMirror(d, statusEnv())
       expect(rows.has(id)).toBe(false)
     })
 

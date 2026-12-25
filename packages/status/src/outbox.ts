@@ -3,7 +3,15 @@
 // row for the same id replaces the waiting one, and a row that did go out clears its file.
 
 import { createHash } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import type { StatusRow } from './row'
 import { postStatusRows } from './rows-api'
@@ -44,37 +52,53 @@ function keep(dir: string, rows: StatusRow[]): void {
   }
 }
 
-function waiting(dir: string): { file: string; row: StatusRow }[] {
+/** A writer retiring its own rows can cancel their pending reports before removing them from Status. */
+export function discardQueuedRows(dir: string, ids: readonly string[]): void {
+  for (const id of ids) rmSync(fileFor(dir, id), { force: true })
+}
+
+// keep() replaces the file by rename. A reply for an older send must not remove
+// a newer report queued for the same id while that send was in flight.
+function pendingRemoval(file: string): () => void {
+  const before = statSync(file, { bigint: true, throwIfNoEntry: false })
+  return () => {
+    if (!before) return
+    const now = statSync(file, { bigint: true, throwIfNoEntry: false })
+    if (now?.ino === before.ino && now.ctimeNs === before.ctimeNs) rmSync(file, { force: true })
+  }
+}
+
+// Read each row just before sending it. A previous send may have waited while a
+// writer replaced or removed a later row.
+function* waiting(dir: string): Generator<{ clear: () => void; row: StatusRow }> {
   let names: string[]
   try {
     names = readdirSync(dir).filter((name) => name.endsWith('.json'))
   } catch {
-    return []
+    return
   }
-  const found: { file: string; row: StatusRow }[] = []
   for (const name of names) {
     const file = join(dir, name)
+    const clear = pendingRemoval(file)
     try {
-      found.push({ file, row: JSON.parse(readFileSync(file, 'utf8')) as StatusRow })
+      yield { clear, row: JSON.parse(readFileSync(file, 'utf8')) as StatusRow }
     } catch {
-      rmSync(file, { force: true })
+      clear()
     }
   }
-  return found
 }
 
 /** Sends the rows waiting from earlier attempts. Stops at the first unreachable answer; a row
  * aico-web refuses outright (4xx) will never be accepted, so it is dropped. Returns how many went out. */
 export async function drainOutbox(url: string | URL, options: OutboxOptions): Promise<number> {
   let sent = 0
-  for (const { file, row } of waiting(options.dir)) {
+  for (const { clear, row } of waiting(options.dir)) {
     try {
       await send(url, [row], options)
       sent += 1
-      rmSync(file, { force: true })
+      clear()
     } catch (error) {
-      if (error instanceof Refused && error.status >= 400 && error.status < 500)
-        rmSync(file, { force: true })
+      if (error instanceof Refused && error.status >= 400 && error.status < 500) clear()
       else return sent
     }
   }
@@ -90,6 +114,7 @@ export async function postOrKeep(
   rows: StatusRow[],
   options: OutboxOptions,
 ): Promise<string | null> {
+  const pending = rows.map((row) => pendingRemoval(fileFor(options.dir, row.id)))
   try {
     await send(url, rows, options)
   } catch (error) {
@@ -97,7 +122,7 @@ export async function postOrKeep(
     keep(options.dir, rows)
     return (error as Error).message
   }
-  for (const row of rows) rmSync(fileFor(options.dir, row.id), { force: true })
+  for (const clear of pending) clear()
   await drainOutbox(url, options)
   return null
 }

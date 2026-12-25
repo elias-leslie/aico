@@ -19,7 +19,7 @@ export {
   showsBack,
 } from './intent'
 export { backupFailure, type Major, type MajorWindows, majorOf, needsOwner } from './major'
-export { drainOutbox, type OutboxOptions, outboxDir, postOrKeep } from './outbox'
+export { discardQueuedRows, drainOutbox, type OutboxOptions, outboxDir, postOrKeep } from './outbox'
 export {
   ACTION_KINDS,
   type Action,

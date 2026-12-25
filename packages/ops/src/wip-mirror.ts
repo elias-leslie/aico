@@ -18,6 +18,7 @@ import { aicoDataDir } from '@aico/shared/data-dir'
 import { withFileLock, writeFileDurable } from '@aico/shared/durable-file'
 import {
   deleteStatusRow,
+  discardQueuedRows,
   machineId,
   outboxDir,
   postOrKeep,
@@ -89,6 +90,10 @@ export interface WipReport {
   rows: string[]
   /** Repos and standbys verified current on every peer, even if their old row was untracked. */
   verified: Set<string>
+  /** A full scan with all peers available can also clear rows for inactive projects. */
+  reconcileAll: boolean
+  /** Previous rows superseded by this run, including reports still waiting in the outbox. */
+  cleared: string[]
   /** Repos outside the pinned list with no commits or uncommitted work in the active window. */
   idle: number
 }
@@ -107,13 +112,41 @@ interface WipState {
   rows: string[]
 }
 
+const record = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+const fingerprints = (value: unknown) =>
+  record(value) && Object.values(value).every((print) => typeof print === 'string')
+const validProblem = (value: unknown) =>
+  value === undefined ||
+  (record(value) &&
+    typeof value.key === 'string' &&
+    typeof value.what === 'string' &&
+    typeof value.reason === 'string' &&
+    (value.state === 'off' || value.state === 'warn' || value.state === 'failed'))
+
 function readState(path: string): WipState {
   try {
-    const value = JSON.parse(readFileSync(path, 'utf8')) as Partial<WipState>
-    return { repos: value.repos ?? {}, rows: value.rows ?? [] }
-  } catch {
-    return { repos: {}, rows: [] }
+    const value = JSON.parse(readFileSync(path, 'utf8')) as WipState
+    if (
+      record(value?.repos) &&
+      Object.values(value.repos).every(
+        (repo) =>
+          record(repo) &&
+          fingerprints(repo.pushed) &&
+          (repo.standby === undefined || fingerprints(repo.standby)) &&
+          validProblem(repo.problem) &&
+          validProblem(repo.standbyProblem),
+      ) &&
+      Array.isArray(value.rows) &&
+      value.rows.every((key) => typeof key === 'string')
+    )
+      return value
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return { repos: {}, rows: [] }
+    if (code) throw new Refusal(`Could not read the repo copy state (${code}).`, 1)
   }
+  throw new Refusal('The repo copy state is invalid. The saved file was left alone.', 1)
 }
 function writeState(path: string, state: WipState): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
@@ -209,6 +242,24 @@ function wipCommit(
       const read = git('git', ['-C', root, 'read-tree', head], { env })
       if (read.code) return { error: `git read-tree failed: ${tail(read, 3)}` }
     }
+    // An add exclusion leaves staged blobs in the copied index. Restore only those paths
+    // to their committed versions before taking the working-tree snapshot.
+    if (seeded && cfg.excludeFiles.length) {
+      const reset = git(
+        'git',
+        [
+          '-C',
+          root,
+          'reset',
+          '-q',
+          ...(head ? [head] : []),
+          '--',
+          ...cfg.excludeFiles.map((name) => `:(glob)**/${name}`),
+        ],
+        { env },
+      )
+      if (reset.code) return { error: 'could not apply file exclusions to the temporary index' }
+    }
     const add = git(
       'git',
       [
@@ -297,6 +348,8 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       problems: [],
       rows: readState(deps.state).rows,
       verified: new Set(),
+      reconcileAll: false,
+      cleared: [],
       idle: 0,
     }
   const state = readState(deps.state)
@@ -308,6 +361,8 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     problems: [],
     rows: [],
     verified: new Set(),
+    reconcileAll: false,
+    cleared: [],
     idle: 0,
   }
   const disks = new Map<string, Disk>()
@@ -344,11 +399,19 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     project: WipProject,
     entry: RepoState,
     fingerprint: string,
-    heads: RunResult,
+    heads: string,
   ) => {
-    const standby = await keepStandby(deps, project, entry, fingerprint, heads.out, targets, report)
+    const standby = await keepStandby(
+      deps,
+      project,
+      entry,
+      fingerprint,
+      heads,
+      targets,
+      report,
+      wentOff,
+    )
     if (
-      !heads.code &&
       targets.length > 0 &&
       targets.length === found.peers.length &&
       targets.every(
@@ -381,15 +444,18 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     }
     const inside = git('git', ['-C', project.root, 'rev-parse', '--git-dir'], { env: quietEnv() })
     if (inside.code) continue
-    const dirty = dirtyState(git, project.root)
-    if ('error' in dirty) {
+    const failCopy = (reason: string) => {
       report.problems.push({
         key: project.id,
         what: `Repo copy: ${project.id}`,
         project: project.id,
         state: 'failed',
-        reason: `${project.id}: ${dirty.error}`,
+        reason: `${project.id}: ${reason}`,
       })
+    }
+    const dirty = dirtyState(git, project.root)
+    if ('error' in dirty) {
+      failCopy(dirty.error)
       continue
     }
     if (!cfg.pinned.includes(project.id) && !dirty.paths) {
@@ -407,6 +473,10 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
         { env: quietEnv() },
       )
       const newest = Number(last.out.trim())
+      if (last.code || last.err.trim() || (last.out && !/^\d+\n$/.test(last.out))) {
+        failCopy('could not read the latest branch commit')
+        continue
+      }
       if (!newest || deps.now().getTime() / 1000 - newest > cfg.activeDays * 86400) {
         report.idle++
         continue
@@ -439,14 +509,34 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       ['-C', project.root, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads'],
       { env: quietEnv() },
     )
+    // Git can report a broken ref on stderr and still exit successfully with a partial list.
+    const lines = heads.out.split('\n')
+    if (
+      heads.code ||
+      heads.err.trim() ||
+      lines.pop() !== '' ||
+      lines.some((line) => !/^[0-9a-f]+ refs\/heads\/\S+$/.test(line))
+    ) {
+      failCopy('could not read all local branches')
+      continue
+    }
     const fingerprint = createHash('sha1')
       .update(`${head}\n${heads.out}\n${dirty.fingerprint}`)
       .digest('hex')
+    // A peer may have lost its copy since our last receipt. Invalidate that receipt
+    // before attempting to repopulate the mirror, even if the next push fails.
+    for (const peer of targets) {
+      if (disks.get(peer.name)?.have.has(project.id)) continue
+      delete entry.pushed[peer.name]
+      delete entry.standby?.[peer.name]
+    }
     const todo = targets.filter((peer) => entry.pushed[peer.name] !== fingerprint)
     if (!todo.length) {
-      if (entry.problem) report.problems.push(entry.problem)
-      if (found.peers.length === targets.length) report.unchanged++
-      await finishProject(project, entry, fingerprint, heads)
+      if (found.peers.length === targets.length) {
+        if (entry.problem) report.problems.push(entry.problem)
+        report.unchanged++
+      }
+      await finishProject(project, entry, fingerprint, heads.out)
       continue
     }
     const branchRead = git('git', ['-C', project.root, 'symbolic-ref', '-q', '--short', 'HEAD'], {
@@ -473,7 +563,7 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     if (skippedWip) note('warn', skippedWip)
     const prefix = `refs/aico/wip/${machine}`
     const wanted = new Map<string, string>()
-    for (const line of heads.out.trim().split('\n').filter(Boolean)) {
+    for (const line of lines) {
       const [sha, ref] = line.split(' ') as [string, string]
       wanted.set(`${prefix}/heads/${ref.slice('refs/heads/'.length)}`, sha)
     }
@@ -526,9 +616,32 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
           .split('\n')
           .filter(Boolean)
           .map((line) => line.split('\t')[1] as string)
+        const removed = there.filter((ref) => !wanted.has(ref))
+        // A missing line alone cannot authorize pruning a branch. Only exit 2 from
+        // show-ref --exists confirms absence, including when the branch list was truncated.
+        if (
+          removed.some(
+            (ref) =>
+              ref.startsWith(`${prefix}/heads/`) &&
+              git(
+                'git',
+                [
+                  '-C',
+                  project.root,
+                  'show-ref',
+                  '--exists',
+                  `refs/${ref.slice(prefix.length + 1)}`,
+                ],
+                { env: quietEnv() },
+              ).code !== 2,
+          )
+        ) {
+          note('failed', 'could not confirm which local branches were removed')
+          continue
+        }
         const specs = [
           ...[...wanted].map(([ref, sha]) => `+${sha}:${ref}`),
-          ...there.filter((ref) => !wanted.has(ref)).map((ref) => `:${ref}`),
+          ...removed.map((ref) => `:${ref}`),
         ]
         const pushed = git(
           'git',
@@ -565,22 +678,26 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       if (!failed) entry.problem = worst
       else delete entry.problem
     } else delete entry.problem
-    await finishProject(project, entry, fingerprint, heads)
+    await finishProject(project, entry, fingerprint, heads.out)
   }
   const posted = state.rows
   if (!deps.only) {
     const kept = new Set(projects.map((p) => p.id))
     for (const id of Object.keys(state.repos)) if (!kept.has(id)) delete state.repos[id]
-    report.rows = report.problems.map((p) => p.key)
-  } else
-    report.rows = [
-      ...state.rows.filter(
-        (key) =>
-          !deps.only?.some((id) => key === id || key === `${id}-standby`) &&
-          !key.startsWith('peer-'),
-      ),
-      ...report.problems.map((p) => p.key),
-    ]
+  }
+  const allOnline = targets.length > 0 && targets.length === found.peers.length
+  report.reconcileAll = !deps.only && allOnline
+  const current = new Set(report.problems.map((p) => p.key))
+  const peerKeys = new Set(found.peers.map((peer) => `peer-${peer.name}`))
+  // An unavailable peer cannot confirm recovery. Retain the previous row without
+  // reporting an old failure as a new one, even on a targeted post-commit run.
+  for (const key of posted) {
+    if (peerKeys.has(key)) continue
+    const unrelated = deps.only && !deps.only.some((id) => key === id || key === `${id}-standby`)
+    if (unrelated || (!allOnline && !report.verified.has(key))) current.add(key)
+  }
+  report.rows = [...current]
+  report.cleared = [...new Set(posted)].filter((key) => !current.has(key))
   // A row leaves the state only once it is off Status (settleRows); a run that dies first retries it.
   state.rows = [...new Set([...posted, ...report.rows])]
   writeState(deps.state, state)
@@ -632,6 +749,7 @@ async function keepStandby(
   heads: string,
   peers: Peer[],
   report: WipReport,
+  wentOff: (peer: Peer) => void,
 ): Promise<boolean> {
   const { cfg, git, machine } = deps
   if (!cfg.standby.from.includes(machine)) return false
@@ -646,11 +764,14 @@ async function keepStandby(
   const problems: string[] = []
   let failed = false
   let ran = false
-  for (const peer of peers) {
+  for (const peer of [...peers]) {
     if (entry.pushed[peer.name] !== fingerprint || entry.standby?.[peer.name] === print) continue
     const done = await peer.exec(standbyScript(cfg, project, root, rel, machine, branch))
     // Went off between the copy and this: nothing is wrong and the next run asks again.
-    if (done.code === 255) continue
+    if (done.code === 255) {
+      wentOff(peer)
+      continue
+    }
     ran = true
     const last = done.out.trim().split('\n').at(-1) ?? ''
     if (done.code || !last.startsWith('standby: ')) {
@@ -677,7 +798,7 @@ async function keepStandby(
       }
     else delete entry.standbyProblem
   }
-  if (entry.standbyProblem) report.problems.push(entry.standbyProblem)
+  if (ran && entry.standbyProblem) report.problems.push(entry.standbyProblem)
   return peers.length > 0 && peers.every((peer) => entry.standby?.[peer.name] === print)
 }
 
@@ -839,9 +960,9 @@ async function postRows(url: string, rows: StatusRow[], env: NodeJS.ProcessEnv):
 async function findRecoveredRows(
   url: string,
   machine: string,
-  verified: ReadonlySet<string>,
+  verified: ReadonlySet<string> | undefined,
 ): Promise<string[]> {
-  if (!verified.size) return []
+  if (verified?.size === 0) return []
   try {
     const query = new URLSearchParams({ kind: 'repo', machine })
     const answer = await fetch(new URL(`/api/status?${query}`, url), {
@@ -853,7 +974,7 @@ async function findRecoveredRows(
     return rows
       .filter(({ id }) => id.startsWith(prefix))
       .map(({ id }) => id.slice(prefix.length))
-      .filter((key) => verified.has(key))
+      .filter((key) => !verified || verified.has(key))
   } catch (error) {
     console.error(`Could not check for old repo copy Status rows: ${(error as Error).message}`)
     return []
@@ -882,8 +1003,17 @@ export async function runMirror(deps: WipDeps, env = process.env): Promise<WipRe
     const report = await mirror(deps)
     const url = env.AICO_WEB_URL || wipConfig.webUrl
     const rows = report.problems.map((p) => problemRow(p, deps.machine, deps.now()))
+    // Posting even one new problem also sends other pending rows. Retire old failures first.
+    discardQueuedRows(
+      outboxDir(aicoDataDir(env)),
+      report.cleared.map((key) => `${deps.machine}/wip-mirror/${key}`),
+    )
     await postRows(url, rows, env)
-    const recovered = await findRecoveredRows(url, deps.machine, report.verified)
+    const recovered = await findRecoveredRows(
+      url,
+      deps.machine,
+      report.reconcileAll ? undefined : report.verified,
+    )
     await settleRows(
       deps.state,
       report.rows,
