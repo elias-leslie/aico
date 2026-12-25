@@ -787,6 +787,85 @@ describe('live agent message links', () => {
     expect(grant.mock.calls[0][0].reason).toContain(name)
   })
 
+  it('keeps an approved guest link and unread note through exact recovery with the default audience', async () => {
+    const local = state()
+    const first = await fixture(undefined, local)
+    await first.incoming({ action: 'request', target: otherAgent })
+    first.access.state = 'confirmed'
+    await first.links.tick()
+    await first.other({ action: 'send', text: message })
+    await first.links.shutdown()
+    const hub = await fixture(undefined, local)
+    const peer = hub.sessions[agent]
+    peer.visibility = 'owner'
+    peer.generation = 'recovered'
+    peer.continuityPending = true
+    await hub.links.tick()
+    expect(hub.links.active()).toHaveLength(1)
+    await expect(hub.incoming({ action: 'read' }, host, 'recovered')).rejects.toMatchObject({
+      status: 403,
+    })
+    peer.continuityPending = false
+    peer.continuityGeneration = 'g1'
+    await hub.links.tick()
+    expect(hub.links.active()).toHaveLength(1)
+    await expect(hub.incoming({ action: 'read' }, host, 'g1')).rejects.toMatchObject({
+      status: 403,
+    })
+    expect(await hub.other(ask)).toEqual({ id, state: 'active' })
+    expect(
+      await hub.incoming({ action: 'request', target: otherAgent }, host, 'recovered'),
+    ).toEqual({ id, state: 'active' })
+    expect(await hub.incoming({ action: 'list' }, host, 'recovered')).toMatchObject({
+      links: [{ id, unread: 1 }],
+    })
+    expect(await hub.incoming({ action: 'read' }, host, 'recovered')).toMatchObject({
+      messages: [{ text: message, readAt: expect.any(Number) }],
+    })
+    expect(
+      await hub.incoming({ action: 'send', text: 'Follow up' }, host, 'recovered'),
+    ).toMatchObject({ notice: 'queued' })
+    expect(hub.grant).not.toHaveBeenCalled()
+    peer.continuityGeneration = 'different'
+    await hub.links.tick()
+    expect(hub.links.active()).toEqual([])
+  })
+
+  it.each(['owner', 'machine grant', 'tool', 'work role', 'project', 'missing owner'])(
+    'refuses recovery of an approved guest link with changed %s',
+    async (change) => {
+      const hub = await fixture()
+      await hub.incoming({ action: 'request', target: otherAgent })
+      hub.access.state = 'confirmed'
+      await hub.links.tick()
+      expect(hub.links.active()).toHaveLength(1)
+      const run = hub.sessions[otherAgent]
+      run.visibility = 'owner'
+      run.generation = 'new'
+      run.continuityGeneration = 'g1'
+      if (change === 'owner') hub.otherOwner.email = 'other@example.test'
+      if (change === 'machine grant') hub.otherOwner.machineScoped = true
+      if (change === 'tool') run.tool = 'claude'
+      if (change === 'work role') run.workRole = 'review'
+      if (change === 'project') run.projectId = 'second'
+      if (change === 'missing owner') hub.access.stored = false
+      await hub.links.tick()
+      expect(hub.links.active()).toEqual([])
+    },
+  )
+
+  it('does not let a default audience open a new guest link even after recovery', async () => {
+    const hub = await fixture()
+    const peer = hub.sessions[agent]
+    peer.visibility = 'owner'
+    peer.generation = 'recovered'
+    peer.continuityGeneration = 'g1'
+    await expect(
+      hub.incoming({ action: 'request', target: otherAgent }, host, 'recovered'),
+    ).rejects.toMatchObject({ status: 403 })
+    expect(hub.grant).not.toHaveBeenCalled()
+  })
+
   it('uses one owner decision for a same-person guest handoff in either direction', async () => {
     const { access, grant, incoming, other, requests, links, sessions } = await fixture()
     const toOther = { action: 'request', target: otherAgent, targetHost: otherHost }

@@ -70,7 +70,11 @@ export function agentEndpoint(opts: AgentOptions) {
     live(session, id)
     return session
   }
-  function endpoint(s: SessionDescriptor, mode: 'master' | 'guest' | 'peer' = 'peer'): Endpoint {
+  function endpoint(
+    s: SessionDescriptor,
+    mode: 'master' | 'guest' | 'peer' = 'peer',
+    approved?: Endpoint,
+  ): Endpoint {
     const project = live(s, s.id)
     const users = opts.users()
     const saved = opts.store.sessionOwner(s.id, true)
@@ -94,14 +98,10 @@ export function agentEndpoint(opts: AgentOptions) {
       (mode === 'master' &&
         (!s.coordinator || s.host || u.role !== 'owner' || scope === 'collaborator')) ||
       (mode === 'guest' &&
-        (!s.host ||
-          !collabGuest.test(s.host) ||
-          !saved?.email ||
-          scope !== 'collaborator' ||
-          u.role !== 'collaborator'))
+        (!s.host || !collabGuest.test(s.host) || !saved?.email || u.role !== 'collaborator'))
     )
       throw denied()
-    return {
+    const actor = {
       id: s.id,
       generation: s.generation,
       project,
@@ -115,6 +115,21 @@ export function agentEndpoint(opts: AgentOptions) {
         [agentName(s.id, s.tool), s.name || s.taskName || s.tool].filter(Boolean).join(' · '),
       ),
     }
+    // Tether can default to the owner audience after a verified restore.
+    // Only an already-approved link can supply the original guest identity.
+    if (mode === 'guest' && scope !== 'collaborator') {
+      if (
+        !approved ||
+        scope !== 'owner' ||
+        s.continuityPending ||
+        !s.continuityGeneration ||
+        s.continuityGeneration === s.generation ||
+        (users.dedicatedHosts[host] && users.dedicatedHosts[host] !== saved?.email) ||
+        !same(approved, { ...actor, generation: s.continuityGeneration })
+      )
+        throw denied()
+    }
+    return actor
   }
   return { lookup, endpoint }
 }

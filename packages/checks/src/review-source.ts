@@ -300,9 +300,22 @@ function projectionRules(
 export function sharedReviewPath(source: string, path: string) {
   const policy = config.reviewProjections.find((p) => p.source === source)
   if (!policy) return false
-  // A reservation may cover a whole shared directory. Its configured name
-  // is safe to announce even though the file filter requires an extension.
+  // Parent directories of declared project paths are known folders. Don't
+  // assume every extensionless name is a directory and disclose private files.
   if (policy.directories.includes(path)) return true
+  if (
+    policy.directories.some((dir) => path.startsWith(dir + '/')) &&
+    path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment))
+  ) {
+    const below = (file: string) => file.startsWith(path + '/')
+    if (
+      policy.files.some(below) ||
+      policy.guestOnly.some(below) ||
+      policy.retained.some(below) ||
+      config.builds.some((build) => build.source === source && build.paths.some(below))
+    )
+      return true
+  }
   const rules = projectionRules(policy, new Map(), new Map())
   return !rules.retained.has(path) && !rules.local.has(path) && rules.canEdit(path)
 }

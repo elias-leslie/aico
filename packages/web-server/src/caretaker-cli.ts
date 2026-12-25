@@ -538,8 +538,12 @@ function deps(
 
 /** The Caretaker row: its last step, so what it did shows on Status. */
 async function report(io: CaretakerIo, state: CaretakerState, failure?: string): Promise<void> {
-  const log = readLog(io, !state.said.includes('no-model'))
-  const last = log.at(-1)
+  const limited = state.said.some((key) => key.startsWith('limit:'))
+  const log = readLog(io, !limited && !state.said.includes('no-model'))
+  // An unrelated recovery doesn't lift today's budget limit.
+  const last = limited
+    ? log.findLast((event) => event.what === 'limit' && event.at.startsWith(state.day))
+    : log.at(-1)
   const priorLimit = last?.what === 'limit' && last.at.slice(0, 10) !== state.day
   // Older state kept the daily notice marker even after a successful diagnosis.
   const noModel =
@@ -552,7 +556,9 @@ async function report(io: CaretakerIo, state: CaretakerState, failure?: string):
       ? 'The daily budget has reset.'
       : last
         ? `${last.row ? `${last.row}: ` : ''}${last.text} (${last.at})`
-        : 'Nothing has needed it yet.'
+        : limited
+          ? 'A daily Caretaker limit is in effect until 00:00 UTC.'
+          : 'Nothing has needed it yet.'
   await postStatusRows(
     `${io.baseUrl}`,
     [
@@ -562,8 +568,7 @@ async function report(io: CaretakerIo, state: CaretakerState, failure?: string):
         kind: 'job',
         machine: machineId(),
         project: 'aico',
-        state:
-          failure || noModel || state.said.some((said) => said.startsWith('limit')) ? 'warn' : 'ok',
+        state: failure || noModel || limited ? 'warn' : 'ok',
         meaning: meaning.slice(0, 800),
         last_run: new Date().toISOString(),
         ...jobSchedule('caretaker', io.env),

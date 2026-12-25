@@ -244,6 +244,30 @@ it('does not display yesterday’s limit as today’s status after the normal re
   })
   expect(await runCaretakerCli(['run'], { ...io, dataDir })).toBe(0)
   expect(sent).toMatchObject([{ state: 'ok', meaning: 'The daily budget has reset.' }])
+  const at = new Date().toISOString()
+  writeFileSync(
+    join(directory, 'state.json'),
+    JSON.stringify({
+      routesAt: Date.now(),
+      day: at.slice(0, 10),
+      said: ['limit:calls'],
+      calls: POLICY.max_model_calls_per_day,
+    }),
+  )
+  writeFileSync(
+    join(directory, 'log.jsonl'),
+    [
+      { at, what: 'limit', text: 'Daily limit on model calls reached.' },
+      { at, what: 'cleared', text: 'Backup recovered.' },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n'),
+  )
+  expect(await runCaretakerCli(['run'], { ...io, dataDir })).toBe(0)
+  expect(sent.at(-1)).toMatchObject({
+    state: 'warn',
+    meaning: expect.stringContaining('Daily limit on model calls reached.'),
+  })
   expect(ask).not.toHaveBeenCalled()
 })
 

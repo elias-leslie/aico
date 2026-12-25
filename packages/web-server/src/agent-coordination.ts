@@ -105,16 +105,17 @@ export function registerAgentCoordination(
       ),
     )
   }
-  function endpoint(s: SessionDescriptor, mode?: Parameters<typeof identify>[1]) {
+  function endpoint(s: SessionDescriptor, mode?: Parameters<typeof identify>[1], link?: Pair) {
     if (s.continuityPending) throw denied()
-    const actor = identify(s, mode)
+    const approved = link?.active ? (s.id === link.a.id ? link.a : link.b) : undefined
+    const actor = identify(s, mode, approved)
     return { ...actor, generation: s.continuityGeneration ?? actor.generation }
   }
-  function participants(source: SessionDescriptor, target: SessionDescriptor) {
+  function participants(source: SessionDescriptor, target: SessionDescriptor, link?: Pair) {
     if (!source.host) return { a: endpoint(source, 'master'), b: endpoint(target) }
     // A dedicated machine alone cannot identify the creator of a guest run.
-    const a = endpoint(source, 'guest')
-    const b = endpoint(target, 'guest')
+    const a = endpoint(source, 'guest', link)
+    const b = endpoint(target, 'guest', link)
     if (a.host === b.host || a.owner !== b.owner || a.project !== b.project) throw denied()
     return { a, b }
   }
@@ -180,7 +181,7 @@ export function registerAgentCoordination(
       throw denied()
     try {
       if (!a || !b || pairs.get(p.id) !== p) throw denied()
-      const current = participants(a, b)
+      const current = participants(a, b, p)
       if (!same(p.a, current.a) || !same(p.b, current.b)) throw denied()
       return { a, b }
     } catch {
@@ -221,7 +222,26 @@ export function registerAgentCoordination(
     return { stopped: true }
   }
   const proposing = new Map<string, ReturnType<typeof open>>()
+  function matches(p: Pair, a: Endpoint, b: Endpoint) {
+    return (same(a, p.a) && same(b, p.b)) || (same(a, p.b) && same(b, p.a))
+  }
   async function propose(s: SessionDescriptor, body: Record<string, unknown>) {
+    // A repeated request may find the approved handoff in either direction.
+    // Never use its recovery proof to propose a different link.
+    const candidatesFor = (target: SessionDescriptor) => {
+      const linked =
+        s.host && target.host && (s.visibility === 'owner' || target.visibility === 'owner')
+          ? [...pairs.values()].find(
+              (p) =>
+                p.active &&
+                ((p.a.id === s.id && p.b.id === target.id) ||
+                  (p.b.id === s.id && p.a.id === target.id)),
+            )
+          : undefined
+      const { a, b } = participants(s, target, linked)
+      if (linked && !matches(linked, a, b)) throw denied()
+      return { a, b, linked }
+    }
     // A guest cannot enumerate its sibling's sessions. Resolve names here,
     // then use the same live identity and permission checks as exact IDs.
     let targetId = body.target
@@ -236,7 +256,7 @@ export function registerAgentCoordination(
       const eligible = candidates.filter((row) => {
         if (row.id === s.id) return false
         try {
-          participants(s, row)
+          candidatesFor(row)
           return true
         } catch {
           return false
@@ -246,9 +266,10 @@ export function registerAgentCoordination(
       targetId = eligible[0].id
     }
     const target = await lookup(targetId)
-    const { a, b } = participants(s, target)
+    const { a, b, linked } = candidatesFor(target)
     if (body.targetHost !== undefined && body.targetHost !== b.host) throw denied()
     if (a.id === b.id) throw malformed()
+    if (linked) return { id: linked.id, state: 'active' }
     const key = JSON.stringify(a.id < b.id ? [a, b] : [b, a], [
       'id',
       'generation',
@@ -265,9 +286,7 @@ export function registerAgentCoordination(
     return request
   }
   async function open(a: Endpoint, b: Endpoint) {
-    const previous = [...pairs.values()].find(
-      (p) => (same(a, p.a) && same(b, p.b)) || (same(a, p.b) && same(b, p.a)),
-    )
+    const previous = [...pairs.values()].find((p) => matches(p, a, b))
     if (previous) {
       await activate(previous)
       if (pairs.get(previous.id) === previous)
@@ -344,7 +363,7 @@ export function registerAgentCoordination(
     }
     const p = typeof body.id === 'string' && pairs.get(body.id)
     if (!p) throw denied()
-    const caller = endpoint(s, p.a.role === 'collaborator' ? 'guest' : 'peer')
+    const caller = endpoint(s, p.a.role === 'collaborator' ? 'guest' : 'peer', p)
     const peer = relative(p, caller)
     if (op === 'stop') return stop(p)
     await activate(p)

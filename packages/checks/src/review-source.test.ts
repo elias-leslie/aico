@@ -21,8 +21,30 @@ import {
   prepareReviewTask,
   publishReviewSource,
   type ReviewSourceRepo,
+  sharedReviewPath,
 } from './review-source'
 import { fullCheckout } from './review-source-guest'
+
+it('keeps nested Review reservations while hiding protected files and private paths', () => {
+  const visible = (path: string) => sharedReviewPath('SeeYouSundayOrg/seeyousunday', path)
+  expect(visible('web/preview/service')).toBe(true)
+  expect(visible('web/preview/app')).toBe(true)
+  expect(visible('web/preview/service/personalPreview.ts')).toBe(true)
+  for (const path of [
+    'web/preview/service/wrangler.jsonc',
+    'web/preview/service/.env',
+    'web/preview/.private',
+    'web/preview/../internal',
+    'web/preview/secret.key',
+    'web/preview/unknown-private-name',
+    'web/tests/preview.test.mjs',
+    'web/preview/tsconfig.json',
+    'web/preview/private.config',
+    'ops/internal',
+    'web',
+  ])
+    expect(visible(path)).toBe(false)
+})
 
 const fleet = vi.hoisted(() => ({
   checkout: '',
