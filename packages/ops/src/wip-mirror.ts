@@ -7,7 +7,15 @@
 // Limits and exclusions are data/wip-mirror.json; the interval is the job in packages/jobs.
 
 import { createHash } from 'node:crypto'
-import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  copyFileSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { requestExec, runExec } from '@aico/fleet/exec'
@@ -166,6 +174,15 @@ function skipReason(cfg: WipConfig, project: WipProject): string | null {
     (rule) => project.id === rule.segment || segments.includes(rule.segment),
   )
   return hit ? hit.reason : null
+}
+
+/** A plain project folder is a normal skip. Missing or unreadable paths cannot establish that. */
+function plainDirectory(root: string): boolean {
+  try {
+    return statSync(root).isDirectory() && !lstatSync(join(root, '.git'), { throwIfNoEntry: false })
+  } catch {
+    return false
+  }
 }
 
 /** What changed in the working tree, as a fingerprint of paths with their size and mtime. */
@@ -424,6 +441,7 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     }
   }
   const projects = deps.projects()
+  let inspectedAll = true
   for (const project of projects) {
     if (deps.only && !deps.only.includes(project.id)) continue
     const problems: string[] = []
@@ -442,9 +460,8 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       })
       continue
     }
-    const inside = git('git', ['-C', project.root, 'rev-parse', '--git-dir'], { env: quietEnv() })
-    if (inside.code) continue
     const failCopy = (reason: string) => {
+      inspectedAll = false
       report.problems.push({
         key: project.id,
         what: `Repo copy: ${project.id}`,
@@ -452,6 +469,12 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
         state: 'failed',
         reason: `${project.id}: ${reason}`,
       })
+    }
+    const inside = git('git', ['-C', project.root, 'rev-parse', '--git-dir'], { env: quietEnv() })
+    if (inside.code) {
+      if (inside.code !== 128 || state.repos[project.id] || !plainDirectory(project.root))
+        failCopy('could not read the local Git repository')
+      continue
     }
     const dirty = dirtyState(git, project.root)
     if ('error' in dirty) {
@@ -685,16 +708,16 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     const kept = new Set(projects.map((p) => p.id))
     for (const id of Object.keys(state.repos)) if (!kept.has(id)) delete state.repos[id]
   }
-  const allOnline = targets.length > 0 && targets.length === found.peers.length
-  report.reconcileAll = !deps.only && allOnline
+  const complete = inspectedAll && targets.length > 0 && targets.length === found.peers.length
+  report.reconcileAll = !deps.only && complete
   const current = new Set(report.problems.map((p) => p.key))
   const peerKeys = new Set(found.peers.map((peer) => `peer-${peer.name}`))
-  // An unavailable peer cannot confirm recovery. Retain the previous row without
+  // An unreadable repo or unavailable peer cannot confirm recovery. Retain the previous row without
   // reporting an old failure as a new one, even on a targeted post-commit run.
   for (const key of posted) {
     if (peerKeys.has(key)) continue
     const unrelated = deps.only && !deps.only.some((id) => key === id || key === `${id}-standby`)
-    if (unrelated || (!allOnline && !report.verified.has(key))) current.add(key)
+    if (unrelated || (!complete && !report.verified.has(key))) current.add(key)
   }
   report.rows = [...current]
   report.cleared = [...new Set(posted)].filter((key) => !current.has(key))

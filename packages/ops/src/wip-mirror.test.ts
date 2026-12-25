@@ -278,6 +278,32 @@ describe('wip run Status reconciliation', () => {
     expect(rows.has(app)).toBe(false)
   })
 
+  it.each(['--git-dir', 'status'])(
+    'retains unresolved rows when the local Git %s probe fails on an online run',
+    async (probe) => {
+      const root = repo('app')
+      const d = deps([
+        { id: 'app', root },
+        { id: 'other', root: repo('other') },
+      ])
+      const app = mirrorRow('app')
+      const standby = mirrorRow('app-standby')
+      const { rows } = fakeStatus([app, standby, mirrorRow('other')])
+      writeFileSync(d.state, JSON.stringify({ repos: {}, rows: ['app'] }))
+      const unreadable: WipDeps['git'] = (cmd, args, opts) =>
+        args.includes(root) && args.includes(probe)
+          ? { code: 128, out: '', err: 'cannot read repository' }
+          : run(cmd, args, opts)
+      const failed = await runMirror({ ...d, git: unreadable }, statusEnv())
+      expect(rows.get(app)).toBe('failed')
+      expect(rows.get(standby)).toBe('failed')
+      expect(rows.has(mirrorRow('other'))).toBe(false)
+      expect(failed.problems).toEqual([expect.objectContaining({ key: 'app', state: 'failed' })])
+      await runMirror(d, statusEnv())
+      expect(rows.size).toBe(0)
+    },
+  )
+
   it('removes stale rows for inactive projects only on a full online run', async () => {
     const old = repo('old', { 'a.txt': 'x\n' }, '2020-01-01T00:00:00Z')
     const projects = [{ id: 'old', root: old }]
