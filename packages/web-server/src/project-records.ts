@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { fingerprint, type Identity } from '@aico/fleet/identity'
 import { planItems } from '@aico/shared/project-plan'
-import type { TeamDelivery, WorkCommand } from '@aico/shared/team-work'
+import {
+  type TeamDelivery,
+  teamWorkNote,
+  type WorkCommand,
+  workCommand,
+} from '@aico/shared/team-work'
 import type { SessionDescriptor } from '@aico/tether-client'
 import { DEFAULT_SYNC_INTERVAL_SECONDS, defaultSecretsProvider } from './collab-state-sync'
 import { changeReviewVersion, type ProjectRecordRow, type WebStore } from './db'
@@ -37,7 +42,7 @@ import {
 } from './project-record-format'
 import { type RecordGitOptions, RecordsBlocked, syncProjectRecords } from './project-record-git'
 import { pairingInfo, pairRecords } from './project-record-pairing'
-import { agentWorkId, agentWorkUpdate, type WorkSession } from './project-team-work'
+import { agentWorkId, agentWorkUpdate, type WorkSession, workOverlaps } from './project-team-work'
 import { selectedWorkflow } from './project-workflows'
 import { isThreadRecord } from './team-threads'
 import { HttpError } from './tether'
@@ -696,28 +701,78 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       if (update.change) save(who, update.change)
       return { id: update.id, confirmed: true, needsSync: !!update.change || snapshot.pending > 0 }
     },
+    // Manual reservations have a caller-generated ID and an explicit finish.
+    // They use the same signed notes and overlap rules as session claims.
+    saveNamedWork(
+      id: string,
+      user: RequestUser,
+      workId: string,
+      change: Record<string, unknown>,
+      announce: (command: WorkCommand) => WorkCommand,
+    ) {
+      const who = requestActor(id, user)
+      const data = objectBody(change.data)
+      if (!who.canEdit || data.source !== 'team-work') throw denied()
+      const snapshot = status(id, user)
+      const heads = snapshot.records.find((r) => r.kind === 'work' && r.id === workId)?.heads ?? []
+      const head = heads[0]
+      if (data.status === 'done') {
+        if (
+          heads.length !== 1 ||
+          head.author !== who.author ||
+          head.data?.source !== 'team-work' ||
+          head.data.status !== 'active' ||
+          !isDeepStrictEqual(change.parents, [head.version]) ||
+          !isDeepStrictEqual(data, { ...head.data, status: 'done' })
+        )
+          throw denied()
+        save(who, { action: 'save', kind: 'work', id: workId, parents: [head.version], data })
+        return
+      }
+      const input = workCommand({ action: 'claim', branch: data.branch, paths: data.files })
+      if (
+        !input ||
+        typeof data.title !== 'string' ||
+        typeof data.body !== 'string' ||
+        !isDeepStrictEqual(data, teamWorkNote(data.title, data.body, input.branch!, input.paths))
+      )
+        throw denied()
+      const { paths } = announce(input)
+      if (
+        heads.length ||
+        change.parents !== undefined ||
+        snapshot.state === 'blocked' ||
+        workOverlaps(snapshot.records, workId, paths)
+      )
+        throw changed()
+      save(who, { action: 'save', kind: 'work', id: workId, data: { ...data, files: paths } })
+    },
     // The dedicated guest checks for overlaps. Keep full records, history,
     // optional metadata, signatures and every other kind on this hub.
-    workSnapshot(id: string, user?: RequestUser) {
+    workSnapshot(id: string, user?: RequestUser, mode?: 'named') {
       const snapshot = status(id, user)
+      const editor =
+        mode === 'named' && snapshot.canEdit && 'author' in snapshot ? snapshot.author : undefined
       const { enabled, pending, lastSyncAt } = snapshot
       const records = snapshot.records.flatMap(({ kind, id, heads }) => {
         if (kind !== 'work') return []
-        const active = heads.flatMap(({ author, at, state, data }) => {
-          if (data?.source !== 'team-work' || (data.status !== 'active' && !data.commit)) return []
+        const active = heads.flatMap(({ author, at, state, data, version }) => {
+          if (data?.source !== 'team-work') return []
           const { source, status, title, body, branch, files, commit } = data
+          const own = editor === author
+          // Finish checks just the signed author's resulting status after sync.
+          const confirmation = status !== 'active' && !commit
+          if (confirmation && !(own && status === 'done')) return []
           return [
             {
               author,
               at,
               state,
+              ...(own && status === 'active' && { version }),
               data: {
                 source,
                 status,
-                title,
-                body,
-                branch,
-                files,
+                ...(!confirmation && { title, body, branch, files }),
                 ...(typeof commit === 'string' && { commit }),
               },
             },
@@ -731,7 +786,8 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         state: snapshot.syncState ?? snapshot.state,
         pending,
         lastSyncAt,
-        canEdit: false,
+        canEdit: !!editor,
+        ...(editor && { author: editor }),
         records,
         ...(activity && { deliveries: activity }),
       }

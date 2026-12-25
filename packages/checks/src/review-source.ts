@@ -300,6 +300,9 @@ function projectionRules(
 export function sharedReviewPath(source: string, path: string) {
   const policy = config.reviewProjections.find((p) => p.source === source)
   if (!policy) return false
+  // A reservation may cover a whole shared directory. Its configured name
+  // is safe to announce even though the file filter requires an extension.
+  if (policy.directories.includes(path)) return true
   const rules = projectionRules(policy, new Map(), new Map())
   return !rules.retained.has(path) && !rules.local.has(path) && rules.canEdit(path)
 }

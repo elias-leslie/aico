@@ -2270,6 +2270,132 @@ async function teamAgentHub(ownerAccess?: typeof ownerReviewWork, secondProject 
   }
 }
 
+async function guestReservations() {
+  const { alpha, member, peer, remote, endpoint, other } = await teamAgentHub()
+  alpha.configure({
+    members: { [member.email]: { role: 'editor', author: 'ali', guests: [peer.name] } },
+  })
+  alpha.users.replace({
+    users: [{ ...owner, email: owner.email! }, member],
+    dedicatedHosts: { [peer.name]: member.email },
+  })
+  const send = (call: unknown) => alpha.team.guestTeam(peer.name, 'collaborator', call)
+  const guest = await fixture(peer.name).hub('alpha', {
+    guestClient: { hosted: true, send },
+    agentCaller: async () => true,
+    agentTether: {
+      getSession: async () => ({ ...remote, host: undefined }),
+    } as unknown as TeamAgentTether,
+  })
+  const branch = 'preview/review'
+  const paths = ['web/preview/SiteNav.tsx']
+  const work = (body: object, status = 200) =>
+    guest.request(
+      { session: remote.id, ...body },
+      localOwner,
+      status,
+      endpoint + '/work/agent',
+      'POST',
+    )
+  const records = (body: object, status = 200) =>
+    guest.request(body, localOwner, status, '/projects/app/records?session=' + remote.id, 'POST')
+  const check = () => guest.request(undefined, localOwner, 200, endpoint + '/work/check', 'POST')
+  const claim = { action: 'claim', branch, paths }
+  const held = await alpha.request(
+    { session: other.id, action: 'claim', branch, paths: ['web/src/components'] },
+    localOwner,
+    200,
+    endpoint + '/work/agent',
+    'POST',
+  )
+  expect(held.confirmed).toBe(true)
+  expect((await check()).records).toMatchObject([
+    { id: held.id, heads: [{ data: { files: ['web/src/components'] } }] },
+  ])
+  const restore = () => {
+    remote.visibility = 'owner'
+    remote.continuityGeneration = remote.generation
+    remote.generation = 'restored'
+  }
+  return { alpha, member, remote, work, records, check, claim, held, restore }
+}
+
+it('reserves Team work from a verified recovered guest with the original explicit editor', async () => {
+  const { restore, work, claim, held, check } = await guestReservations()
+  const original = await work(claim)
+  restore()
+  const overlap = await work({ ...claim, paths: ['web/src/components/Nav.tsx'] })
+  expect(overlap).toMatchObject({ confirmed: false, id: original.id })
+  const result = await work(claim)
+  expect(result.id).toBe(original.id)
+  expect(result).toMatchObject({ confirmed: true, sharedPaths: claim.paths })
+  expect(result.records).toHaveLength(2)
+  expect(result.records).toContainEqual(expect.objectContaining({ id: held.id }))
+  expect(await work({ action: 'release' })).toMatchObject({ confirmed: true, id: original.id })
+  expect((await check()).records).toMatchObject([{ id: held.id }])
+})
+
+it('requires verified recovery and explicit ownership for guest work without changing Plan access', async () => {
+  const { alpha, member, remote, records, restore, work, claim } = await guestReservations()
+  remote.visibility = 'owner'
+  await work(claim, 403)
+  await records({ action: 'sync' }, 403)
+  restore()
+  await records(
+    {
+      action: 'save',
+      kind: 'milestone',
+      id: randomUUID(),
+      data: { title: 'Plan', confirmed: false, done: false, target: null },
+    },
+    403,
+  )
+  remote.continuityPending = true
+  await work(claim, 403)
+  remote.continuityPending = false
+  alpha.store.setSessionOwner(remote.id, member.email, member.name, true)
+  await work(claim, 403)
+  alpha.store.setSessionOwner(remote.id, owner.email!, owner.name)
+  await records({ action: 'sync' }, 403)
+  await work(claim, 403)
+})
+
+it('allows a named Team work reservation over the installed guest records route', async () => {
+  const { records, claim, held, check, restore } = await guestReservations()
+  restore()
+  const before = await records({ action: 'sync' })
+  expect(before.records[0].heads[0]).not.toHaveProperty('version')
+  expect(before).toMatchObject({ canEdit: true, author: 'ali', records: [{ id: held.id }] })
+  const id = randomUUID()
+  const data = {
+    source: 'team-work',
+    status: 'active',
+    title: 'Navigation',
+    body: 'General',
+    branch: claim.branch,
+    files: claim.paths,
+  }
+  const start = { action: 'save', kind: 'work', id, data }
+  await records({ ...start, id: held.id }, 403)
+  await records({ ...start, data: { ...data, commit: 'a'.repeat(40) } }, 403)
+  await records({ ...start, data: { ...data, files: ['web/src/components/Nav.tsx'] } }, 409)
+  await records(start)
+  const after = await records({ action: 'sync' })
+  expect(after.records).toHaveLength(2)
+  const own = after.records.find((r: { id: string }) => r.id === id)
+  expect(own).toMatchObject({ heads: [{ author: 'ali', data }] })
+  expect(own).not.toHaveProperty('history')
+  const finish = { ...start, parents: [own.heads[0].version], data: { ...data, status: 'done' } }
+  await records({ ...finish, parents: [] }, 403)
+  await records({ ...finish, data: { ...finish.data, title: 'Edited' } }, 403)
+  await records(finish)
+  const done = await records({ action: 'sync' })
+  const receipt = done.records.find((r: { id: string }) => r.id === id)
+  expect(receipt.heads[0]).toMatchObject({ author: 'ali' })
+  expect(receipt.heads[0].data).toEqual({ source: 'team-work', status: 'done' })
+  expect((await check()).records).toMatchObject([{ id: held.id }])
+})
+
 it('denies missing or replaced guest agent sessions without disclosing Tether details or changing records', async () => {
   const local = {
     id: 'aabb1111',

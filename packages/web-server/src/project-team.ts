@@ -1881,6 +1881,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const body = objectBody(call.body)
       const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
       const generation = requiredString(call, 'generation', { max: 128 })
+      // Installed guests send named work through the session records endpoint,
+      // which shares the Plan transport. Never forward generic record edits.
+      const change = call.op === 'agent-plan' && !ownerGuest ? objectBody(body.change) : undefined
+      const named =
+        change?.action === 'sync' || (change?.action === 'save' && change.kind === 'work')
+          ? change
+          : undefined
       const ownerWork = ownerGuest && call.op === 'agent-work'
       const member = ownerWork ? ownerReader : dedicatedMember
       const before = member()
@@ -1911,19 +1918,39 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           command: announcedWork(id, command),
         })
       }
+      if (named?.action === 'sync') await records.syncWork(id, before.user)
       const session = await agents.session(before.team, sessionId, generation, before.user, peer)
       const { user, team } = member()
-      const owner = ownerWork && store.sessionOwner(session.id, true)
+      // Some restored guests report Tether's default owner audience. Only
+      // verified continuity plus the dedicated editor's explicit ownership
+      // can recover their work notes. Plan and messages keep their own audience.
+      const recoveredWork =
+        !ownerGuest &&
+        (call.op === 'agent-work' || !!named) &&
+        session.visibility === 'owner' &&
+        !!session.continuityGeneration &&
+        !session.continuityPending &&
+        session.continuityGeneration !== session.generation
+      const ownerAudience = ownerWork || recoveredWork
+      const owner = ownerAudience && store.sessionOwner(session.id, true)
       if (
         user.email !== before.user.email ||
         team.roomId !== before.team.roomId ||
         agents.authorize(team, session, user) ||
-        !('visibility' in session) ||
-        session.visibility !== (ownerWork ? 'owner' : 'collaborator') ||
-        (ownerWork &&
-          (!canAnnounce() || !owner || owner.machineScoped || owner.email !== user.email))
+        session.visibility !== (ownerAudience ? 'owner' : 'collaborator') ||
+        (ownerWork && !canAnnounce()) ||
+        (ownerAudience && (!owner || owner.machineScoped || owner.email !== user.email))
       )
         throw denied()
+      if (named) {
+        if (!team.canSend || session.continuityPending) throw denied()
+        if (named.action === 'save') {
+          const workId = requiredString(named, 'id', { pattern: recordId })
+          if (workSessions.has(workId)) throw denied()
+          records.saveNamedWork(id, user, workId, named, (command) => announcedWork(id, command))
+        }
+        return { ...records.workSnapshot(id, user, 'named'), hubSnapshot: true }
+      }
       return guestAction(call.op, body, team, user, session)
     }
     if (call.op !== 'agent-read' && call.op !== 'agent-reply') throw denied()

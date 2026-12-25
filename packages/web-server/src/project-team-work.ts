@@ -59,6 +59,21 @@ export function agentWorkId(scope: string, author: string, session: WorkSession)
   return `${key.slice(0, 8)}-${key.slice(8, 12)}-4${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`
 }
 
+export function workOverlaps(work: RecordItem[], id: string, paths: string[]) {
+  return work.some(
+    (item) =>
+      item.kind === 'work' &&
+      item.id !== id &&
+      item.heads.some(
+        ({ data }) =>
+          data?.source === 'team-work' &&
+          data.status === 'active' &&
+          Array.isArray(data.files) &&
+          data.files.some((file) => paths.some((path) => overlaps(file, path))),
+      ),
+  )
+}
+
 export function agentWorkUpdate(
   records: RecordItem[],
   scope: string,
@@ -67,8 +82,7 @@ export function agentWorkUpdate(
   command: WorkCommand,
 ) {
   const id = agentWorkId(scope, author, session)
-  const work = records.filter((row) => row.kind === 'work')
-  const record = work.find((item) => item.id === id)
+  const record = records.find((item) => item.kind === 'work' && item.id === id)
   const heads = record?.heads ?? []
   const head = heads[0]
   const prior = head?.data
@@ -80,21 +94,7 @@ export function agentWorkUpdate(
   if (action === 'release' && !active) return { id }
   if (active && command.branch && command.branch !== prior?.branch)
     return { id, branchChanged: true }
-  if (
-    action === 'claim' &&
-    work.some(
-      (item) =>
-        item.id !== id &&
-        item.heads.some(
-          ({ data }) =>
-            data?.source === 'team-work' &&
-            data.status === 'active' &&
-            Array.isArray(data.files) &&
-            data.files.some((file) => paths.some((path) => overlaps(file, path))),
-        ),
-    )
-  )
-    return { id, overlap: true }
+  if (action === 'claim' && workOverlaps(records, id, paths)) return { id, overlap: true }
   const branch = command.branch ?? prior?.branch
   if (!branch || typeof branch !== 'string')
     throw new HttpError(409, 'Check the working branch and release prior claims before switching.')
