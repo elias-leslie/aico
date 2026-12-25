@@ -562,11 +562,9 @@ function buildRouter(context: ServerContext): Router {
     },
     now: context.now,
   })
-  registerLifecycleRoutes(router, context, onAskWait)
-  registerCoordinationRoutes(
-    router,
-    context.coordDocs ?? new CoordinationDocs(context.store.db, context.now),
-  )
+  const coordDocs = context.coordDocs ?? new CoordinationDocs(context.store.db, context.now)
+  registerLifecycleRoutes(router, context, onAskWait, () => coordDocs.get('_coord').version)
+  registerCoordinationRoutes(router, coordDocs)
   if (context.sessionMail) registerSessionMail(router, context.sessionMail)
   if (context.waiting) registerSeenRoute(router, context.waiting, context.now)
   registerFileRoutes(router, (id) => {

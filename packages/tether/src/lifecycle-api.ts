@@ -1771,10 +1771,11 @@ export function registerLifecycleRoutes(
   router: Router,
   context: LifecycleApiContext,
   onAskWait: (id: string, session: string) => void,
+  coordVersion: () => number,
 ): void {
   if (context.continuity) registerRebootRoutes(router, context.continuity)
   if (context.recovery) registerRecoveryRoutes(router, context.recovery)
-  if (context.wakes) registerWakeRoutes(router, context.wakes)
+  if (context.wakes) registerWakeRoutes(router, context.wakes, coordVersion)
   registerLaneRoutes(
     router,
     () => context.lanes ?? null,

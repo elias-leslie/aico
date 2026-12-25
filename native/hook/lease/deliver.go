@@ -1,10 +1,12 @@
 package lease
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Only a fixed inbox check can start a local turn via Tether's idle, quiet
@@ -57,10 +59,13 @@ func nested(anchor string) bool {
 // TargetFor finds the Aico window a local recipient is the live agent of, or nil: only the window's own agent
 // (its newest main-thread identity, or a main-thread predecessor on the same process) is woken there.
 func (h *Hook) TargetFor(to string) *Target {
+	return targetFor(rows(h.coordDoc(), "identities"), to)
+}
+
+func targetFor(ids map[string]map[string]any, to string) *Target {
 	if to == "" || strings.Contains(to, "@") {
 		return nil
 	}
-	ids := rows(h.coordDoc(), "identities")
 	agent, row := to, ids[to]
 	if row == nil && len(to) >= 13 {
 		for aid, r := range ids {
@@ -151,9 +156,8 @@ func (t *Target) addressed(to string) bool {
 
 // waiting: open requests to the recipient and acks of its requests it has not been shown; rides: FYI notes to
 // it and bare acks that closed its requests it has not been shown (ride-along only).
-func (h *Hook) waiting(t *Target, replyWaited map[string]bool) (requests, acks, fyis, closed []map[string]any) {
-	seen, _ := h.seenFor(t.Family)
-	for _, r := range h.Rows() {
+func waiting(t *Target, seen seenSet, ledger []map[string]any, replyWaited map[string]bool) (requests, acks, fyis, closed []map[string]any) {
+	for _, r := range ledger {
 		id, to, from, state := str(r["id"]), str(r["to"]), str(r["from"]), str(r["state"])
 		switch {
 		case state == "open" && t.addressed(to) && !t.Family[from] && !seen.has(id+":req"):
@@ -173,6 +177,11 @@ func (h *Hook) waiting(t *Target, replyWaited map[string]bool) (requests, acks, 
 		}
 	}
 	return
+}
+
+func (h *Hook) waiting(t *Target, replyWaited map[string]bool) (requests, acks, fyis, closed []map[string]any) {
+	seen, _ := h.seenFor(t.Family)
+	return waiting(t, seen, h.Rows(), replyWaited)
 }
 
 func counted(n int, word string) string {
@@ -412,7 +421,11 @@ func (h *Hook) notify(to, sender string, reply bool, request string) (string, er
 		return "", err
 	}
 	if t.AgentID != t.Widget { // a window's own line is taken back when its agent adopts the messages
-		_ = markQueued(t.AgentID, true)
+		_ = markQueued(t.AgentID)
+		if source == checkSource {
+			// The recipient could have read the last request before seeing the queued marker.
+			h.withdrawStale(t.AgentID, true)
+		}
 	}
 	return line, nil
 }
@@ -447,49 +460,82 @@ func (h *Hook) AdoptWindowMessages() {
 	}
 }
 
-// markQueued remembers that a line is queued for agent (or taken back), so the turn hook asks Tether to drop a
-// stale one only when there is one. Kept in its own document, {agent id: true}.
-func markQueued(agent string, queued bool) error {
+// markQueued remembers that a line is queued, so the turn hook only checks for stale lines when it has one.
+func markQueued(agent string) error {
 	return updateDoc(queuedDoc, func() error {
 		out := map[string]any{}
 		for k, v := range readDoc(queuedDoc) {
 			out[k] = v
 		}
-		if queued {
-			out[agent] = true
-		} else {
-			delete(out, agent)
-		}
+		out[agent] = true
 		return writeDoc(queuedDoc, out)
 	})
 }
 
 func wasQueued(agent string) bool { _, ok := readDoc(queuedDoc)[agent]; return ok }
 
-// A leftover FYI, remote message or ack must not keep a local check alive.
 func (h *Hook) WithdrawStale(agent string) bool {
-	t := h.deliveryTarget(agent)
-	if t == nil || (t.AgentID != t.Widget && !wasQueued(t.AgentID)) {
+	return h.withdrawStale(agent, false)
+}
+
+// A leftover FYI, remote message or ack must not keep a local check alive.
+func (h *Hook) withdrawStale(agent string, checkOnly bool) bool {
+	raw, version, err := fetchDoc(coordDoc)
+	if err != nil {
 		return false
 	}
-	requests, acks, fyis, closed := h.waiting(t, replyWaited(t.Widget))
+	doc := decodeDoc(raw)
+	var t *Target
+	if widgetID.MatchString(agent) {
+		t = h.deliveryTarget(agent)
+	} else {
+		t = targetFor(rows(doc, "identities"), agent)
+	}
+	if t == nil {
+		return false
+	}
+	var queued map[string]json.RawMessage
+	var queuedVersion int
+	if t.AgentID != t.Widget {
+		queued, queuedVersion, err = fetchDoc(queuedDoc)
+		if err != nil || queued[t.AgentID] == nil {
+			return false
+		}
+	}
+	seen, err := h.seenFor(t.Family)
+	if err != nil {
+		return false
+	}
+	var waited map[string]bool
+	if !checkOnly {
+		waited = replyWaited(t.Widget)
+	}
+	requests, acks, fyis, closed := waiting(t, seen, h.ledger(doc, time.Now().UTC()), waited)
 	for _, r := range requests {
 		if !truthy(r["host"]) {
 			return false
 		}
 	}
-	path := "/v1/sessions/" + url.PathEscape(t.Widget) + "/deliveries?source="
+	path := "/v1/sessions/" + url.PathEscape(t.Widget)
 	if t.AgentID != t.Widget {
-		if _, err := tetherCall("DELETE", path+url.QueryEscape(checkSource+t.AgentID), nil, nil); err != nil {
+		// A newer request may have joined the same coalesced check. Only Tether can check the ledger version
+		// and withdraw the check in one step.
+		check := fmt.Sprintf("%s/inbox/deliveries?source=%s&version=%d", path, url.QueryEscape(checkSource+t.AgentID), version)
+		if _, err := tetherCall("DELETE", check, nil, nil); err != nil {
 			return false
+		}
+		if checkOnly {
+			return true
 		}
 	}
 	if len(requests)+len(acks)+len(fyis)+len(closed) != 0 {
 		return false
 	}
-	_, err := tetherCall("DELETE", path+url.QueryEscape(sourcePre+t.AgentID), nil, nil)
+	_, err = tetherCall("DELETE", path+"/deliveries?source="+url.QueryEscape(sourcePre+t.AgentID), nil, nil)
 	if err == nil && t.AgentID != t.Widget {
-		_ = markQueued(t.AgentID, false)
+		// Clear only the marker we checked. A newer send may have recorded its own marker in the meantime.
+		delete(queued, t.AgentID)
+		_, _ = tetherCall("PUT", docPath(queuedDoc), map[string]any{"doc": queued, "version": queuedVersion}, nil)
 	}
 	return err == nil
 }

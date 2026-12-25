@@ -4,6 +4,7 @@ import { bindCatalog, insertWidget } from '@aico/session-engine/catalog'
 import { Store } from '@aico/session-engine/store'
 import { HttpError, Router, sendError } from '@aico/shared/http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { CoordinationDocs } from './coordination/docs'
 import { DeliveryLog, deliveryLine, deliverySource, registerDeliveryRoutes } from './deliveries'
 import {
   DEFAULT_WAKE_POLICY,
@@ -355,8 +356,10 @@ describe('delivery classes', () => {
 describe('delivery routes', () => {
   let server: Server
   let base: string
+  let coordDocs: CoordinationDocs
 
   beforeEach(async () => {
+    coordDocs = new CoordinationDocs(store.db, () => clock.now)
     const router = new Router()
     registerDeliveryRoutes(router, {
       log: () => log,
@@ -374,6 +377,7 @@ describe('delivery routes', () => {
         const { withdrawn, sending } = scheduler.withdraw(id, source)
         return { withdrawn: withdrawn.length, sending }
       },
+      coordVersion: () => coordDocs.get('_coord').version,
       pending: (id) => wakes.get(id) !== undefined,
       heldReason: (id) => scheduler.heldReason(id),
       pull: (id, ms, aborted) => scheduler.pull(id, ms, aborted),
@@ -503,6 +507,31 @@ describe('delivery routes', () => {
     expect((await call('DELETE', '/v1/sessions/ffffffff/deliveries?source=coord:x')).status).toBe(
       404,
     )
+  })
+
+  it('keeps a newer request that coalesced after the recipient checked the inbox', async () => {
+    const source = 'inbox-check:cc:1c7a9f'
+    const deliveryPath = `/v1/sessions/${SESSION}/deliveries`
+    const checkPath = `/v1/sessions/${SESSION}/inbox/deliveries?source=${encodeURIComponent(source)}`
+    const first = coordDocs.put('_coord', { messages: [{ id: 'first' }] }, 0)
+    const queued = await call('POST', deliveryPath, { source, line: 'Check your inbox' })
+
+    const newer = coordDocs.put('_coord', { messages: [{ id: 'first' }, { id: 'newer' }] }, first)
+    expect(await call('POST', deliveryPath, { source, line: 'Check your inbox' })).toMatchObject({
+      status: 200,
+      body: { id: queued.body.id, coalesced: true },
+    })
+
+    expect(await call('DELETE', `${checkPath}&version=${first}`)).toMatchObject({
+      status: 409,
+      body: { error: 'version_conflict', version: newer },
+    })
+    expect(wakes.get(queued.body.id as string)).toBeDefined()
+    expect(await call('DELETE', `${checkPath}&version=${newer}`)).toMatchObject({
+      status: 200,
+      body: { withdrawn: 1, sending: false },
+    })
+    expect(wakes.get(queued.body.id as string)).toBeUndefined()
   })
 
   it('refuses bad bodies, shells and unknown sessions', async () => {

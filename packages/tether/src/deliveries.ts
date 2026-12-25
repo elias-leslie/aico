@@ -186,6 +186,8 @@ export interface DeliveryRouteDeps {
   confirmRide(sessionId: string, token: string): number
   /** Take back the source's undelivered line(s) on the session. */
   withdraw(sessionId: string, source: string): { withdrawn: number; sending: boolean }
+  /** Version of the local request ledger used by an inbox withdrawal. */
+  coordVersion(): number
   /** Whether the queue still holds this row. */
   pending(id: string): boolean
   /** The native puller's long poll (WakeScheduler.pull). */
@@ -314,6 +316,21 @@ export function registerDeliveryRoutes(router: Router, deps: DeliveryRouteDeps):
           detail: '<owner>:<what>, not one of Tether’s own',
         })
       current()
+      const { withdrawn, sending } = deps.withdraw(id, source)
+      sendJson(res, 200, { sessionId: id, source, withdrawn, sending })
+    })
+    .add('DELETE', '/v1/sessions/:id/inbox/deliveries', (_req, res, params, query) => {
+      const id = session(params.id)
+      const source = deliverySource(query.get('source'))
+      if (!source?.startsWith('inbox-check:'))
+        throw new HttpError(400, 'invalid_query', { field: 'source' })
+      const expected = query.get('version')
+      if (expected === null || !/^\d+$/.test(expected) || !Number.isSafeInteger(Number(expected)))
+        throw new HttpError(400, 'invalid_query', { field: 'version' })
+      current()
+      // A later send can coalesce into this same line. Compare and withdraw without yielding to it.
+      const version = deps.coordVersion()
+      if (version !== Number(expected)) throw new HttpError(409, 'version_conflict', { version })
       const { withdrawn, sending } = deps.withdraw(id, source)
       sendJson(res, 200, { sessionId: id, source, withdrawn, sending })
     })

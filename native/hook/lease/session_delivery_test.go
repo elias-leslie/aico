@@ -45,6 +45,56 @@ func TestLocalRequestQueuesOnlyAFixedIdleCheck(t *testing.T) {
 	}
 }
 
+func TestLocalRequestReadBeforeQueuedMarker(t *testing.T) {
+	for _, scenario := range []struct {
+		name  string
+		newer bool
+	}{{"withdraw after the last request is read", false}, {"keep while a newer request is unread", true}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			sandbox(t)
+			a, b := agent(sidA, ""), agent(sidB, "")
+			startWindow(t, a, "aaaa1111")
+			startWindow(t, b, "bbbb2222")
+			row, _, err := a.Send(SendOpts{To: b.ID.AgentID, Text: "first request"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var read []map[string]any
+			var newer map[string]any
+			var sendErr error
+			nextSender := agent(sidA, "")
+			fake.BeforePut = func(name string) {
+				if name == queuedDoc && read == nil {
+					// Finish the explicit read before the sender's queued marker becomes visible.
+					read = b.ReadInbox()
+					if scenario.newer {
+						newer, _, sendErr = nextSender.Send(SendOpts{To: b.ID.AgentID, Text: "newer request"})
+					}
+				}
+			}
+			if _, err := a.QueueRequest(row, false); err != nil {
+				t.Fatal(err)
+			}
+			if len(read) != 1 || read[0]["id"] != row["id"] || !a.Surfaced(row) {
+				t.Fatalf("recipient did not read the request: %v", read)
+			}
+			if scenario.newer {
+				if sendErr != nil || newer == nil || a.Surfaced(newer) {
+					t.Fatalf("newer request should be unread: %v %v", newer, sendErr)
+				}
+				if len(fake.Withdrawals) != 0 {
+					t.Fatalf("withdrew a check while the newer request was unread: %v", fake.Withdrawals)
+				}
+				if line, err := nextSender.QueueRequest(newer, false); err != nil || line != InboxCheck {
+					t.Fatalf("newer request did not queue its inbox check: %q %v", line, err)
+				}
+			} else if len(fake.Deliveries) != 1 || len(fake.Withdrawals) != 1 || fake.Withdrawals[0] != "bbbb2222/"+checkSource+b.ID.AgentID {
+				t.Fatalf("queued inbox check survived the read: deliveries=%v withdrawals=%v", fake.Deliveries, fake.Withdrawals)
+			}
+		})
+	}
+}
+
 func TestFYIAndReplyStayQuietAndWithdrawalPreservesOtherRequests(t *testing.T) {
 	sandbox(t)
 	a, b := agent(sidA, ""), agent(sidB, "")

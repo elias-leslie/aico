@@ -519,6 +519,7 @@ function requireWake(service: WakeService, id: string | undefined): Wake {
 export function registerWakeRoutes(
   router: Router,
   service: WakeService,
+  coordVersion: () => number,
   now: () => number = Date.now,
 ): void {
   const policyJson = () => ({ policy: service.policy() })
@@ -534,6 +535,7 @@ export function registerWakeRoutes(
     peekRide: (id) => service.scheduler.peekRide(id),
     confirmRide: (id, token) => service.scheduler.confirmRide(id, token),
     withdraw: (id, source) => service.withdrawEvents(id, source),
+    coordVersion,
     pending: (id) => service.store.get(id) !== undefined || service.scheduler.inFlight(id),
     heldReason: (id) => service.scheduler.heldReason(id),
     pull: (id, ms, aborted, alive) => service.scheduler.pull(id, ms, aborted, alive),
