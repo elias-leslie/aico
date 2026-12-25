@@ -325,6 +325,20 @@ it('disk pressure keeps only the newest few points plus held ones, and takes no 
   expect(run).not.toHaveBeenCalled()
   vi.unstubAllEnvs()
 })
+it('follows the hub inbox through alternate data, database and state roots', () => {
+  expect(config({ XDG_STATE_HOME: '/state' }).privateCoordinationDir).toBe(
+    '/state/aico-coordination',
+  )
+  const path = join(temp(), 'backups.json')
+  const { privateCoordinationDir, ...legacy } = cfg()
+  expect(privateCoordinationDir).toBeTruthy()
+  writeFileSync(path, JSON.stringify(legacy))
+  const env = { AICO_BACKUPS_CONFIG: path, AICO_WEB_DB: '/hub/web.db' }
+  expect(config(env).privateCoordinationDir).toBe('/hub-coordination')
+  expect(config({ ...env, AICO_DATA_DIR: '/data' }).privateCoordinationDir).toBe(
+    '/data-coordination',
+  )
+})
 it('recognizes only the private coordination volume with its own protected marker', () => {
   const c = cfg()
   const dir = temp()

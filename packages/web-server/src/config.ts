@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { DEFAULT_NOTE_REVISION_MINUTES } from '@aico/notes/data'
 import type { ExportConfig } from '@aico/notes/export'
 import type { RouteName, VisionConfig } from '@aico/notes/vision-extract'
+import { dataDirPath, defaultHubDir } from '@aico/shared/data-dir'
 import type { MajorWindows } from '@aico/status'
 import { defaultTetherSocketPath, hostsFile, tetherSocketPath } from '@aico/tether-client'
 import { DEFAULT_REMOTE_UPLOAD_DIR } from '@aico/tether-client/term'
@@ -409,17 +410,10 @@ function urlOrOff(value: string | undefined, fallback: string | null): string | 
 
 /** `~/.local/state/aico/web.db` unless `AICO_WEB_DB` says otherwise. */
 export function webDbPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env.AICO_WEB_DB || join(stateDir(env), 'aico', 'web.db')
+  return env.AICO_WEB_DB || join(defaultHubDir(env), 'web.db')
 }
 
-/** `AICO_DATA_DIR`, else the folder `web.db` is in. */
-export function dataDirPath(env: NodeJS.ProcessEnv = process.env): string {
-  return resolve(env.AICO_DATA_DIR?.trim() || dirname(webDbPath(env)))
-}
-
-function stateDir(env: NodeJS.ProcessEnv): string {
-  return env.XDG_STATE_HOME || join(env.HOME || homedir(), '.local', 'state')
-}
+export { dataDirPath } from '@aico/shared/data-dir'
 
 // src/ and dist/ both sit in packages/web-server, so the export is two levels up either way.
 const HERE = dirname(fileURLToPath(import.meta.url))

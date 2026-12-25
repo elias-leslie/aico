@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { backupTargetName } from '@aico/shared/backup-targets'
+import { coordinationDir, dataDirPath } from '@aico/shared/data-dir'
 import { spanText } from '@aico/shared/time'
 import { machineId, type StatusRow } from '@aico/status'
 import defaults from '../data/backups.json' with { type: 'json' }
@@ -10,7 +11,7 @@ import imported from '../data/backups-import.json' with { type: 'json' }
 
 /** A machine's own Google Drive repository, when it backs itself up there (`driveClients`). */
 export type DriveClient = (typeof defaults.driveClients)[keyof typeof defaults.driveClients]
-export type BackupConfig = typeof defaults & { drive?: DriveClient }
+export type BackupConfig = typeof defaults & { drive?: DriveClient; privateCoordinationDir: string }
 export type Source = (typeof imported.sources)[number]
 export type BackupTarget = 'native' | 'drive' | 'append'
 export interface BackupPoint {
@@ -71,7 +72,12 @@ export function config(env = process.env): BackupConfig {
     cfg.pve.appendKey = client.key
   }
   const drive = cfg.driveClients[machine as keyof typeof cfg.driveClients]
-  return drive ? { ...cfg, drive } : cfg
+  // Match the WebStore even with a custom DB, state root or older backup configuration.
+  return {
+    ...cfg,
+    ...(drive && { drive }),
+    privateCoordinationDir: coordinationDir(dataDirPath(env)),
+  }
 }
 export const migrated = imported
 export function driveTarget() {

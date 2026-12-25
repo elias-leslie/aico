@@ -46,6 +46,20 @@ export function localWebUrl(env: NodeJS.ProcessEnv) {
   return port ? `http://127.0.0.1:${port}` : null
 }
 
+/** Hub data follows the web database's parent unless explicitly set. */
+export function dataDirPath(env: NodeJS.ProcessEnv = process.env): string {
+  return resolve(
+    env.AICO_DATA_DIR?.trim() || (env.AICO_WEB_DB ? dirname(env.AICO_WEB_DB) : defaultHubDir(env)),
+  )
+}
+
+export function defaultHubDir(env: NodeJS.ProcessEnv): string {
+  return join(env.XDG_STATE_HOME || join(env.HOME || homedir(), '.local', 'state'), 'aico')
+}
+
+/** Host-bound inbox, deliberately outside snapshots of the hub data folder. */
+export const coordinationDir = (dataDir: string) => dataDir + '-coordination'
+
 export function recordConfigPath(env = process.env) {
   return (
     env.AICO_PROJECT_RECORDS_CONFIG ||

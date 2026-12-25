@@ -21,6 +21,7 @@ import { NotesStore, notesDbPath } from '@aico/notes/db'
 import { execRunner, PreviewJobs } from '@aico/notes/heic'
 import { extract } from '@aico/notes/vision-extract'
 import { realRunners } from '@aico/notes/vision-extract/runners'
+import { coordinationDir } from '@aico/shared/data-dir'
 import { machineId, StatusStore, statusDbPath } from '@aico/status'
 import { openTasksDb, Registry, tasksDbPathFromEnv } from '@aico/tasks'
 import { TetherClient } from '@aico/tether-client'
@@ -418,7 +419,7 @@ function serve(): void {
   const coordination = registerAgentCoordination(api, {
     ...agentOptions,
     // Keep separate from both the SQLite snapshot and the Aico backup tree.
-    storageDir: config.dataDir + '-coordination',
+    storageDir: coordinationDir(config.dataDir),
     maxResponseBytes: config.uploads.maxBytes,
     mailboxDir: join(
       process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid?.() ?? 0}`,
