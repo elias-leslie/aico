@@ -579,6 +579,20 @@ describe('asks from a chat another session started', () => {
     const { sink, received } = recorder()
     return { runs: received, notices: sink }
   }
+  function pendingStarterDelivery() {
+    let failDelivery!: () => void
+    const delivery = new Promise<never>((_, reject) => {
+      failDelivery = () => reject(new Error('gone'))
+    })
+    const requests: string[] = []
+    const tether = {
+      request: (_method: string, path: string) => {
+        requests.push(path)
+        return delivery
+      },
+    }
+    return { tether, requests, failDelivery }
+  }
 
   it('tells the starting session, keeps it from the owner and sends no push', async () => {
     const tether = fakeTether({
@@ -620,6 +634,76 @@ describe('asks from a chat another session started', () => {
     await asks.receive({ ask: ASK, created: true })
     expect(runs).toHaveLength(1)
     expect(asks.snapshot().asks.map((ask) => ask.id)).toEqual([ASK.id])
+  })
+
+  it('pushes once when a quiet ask starts blocking during failed starter delivery', async () => {
+    const { tether, requests, failDelivery } = pendingStarterDelivery()
+    const { runs, notices } = pushes()
+    const asks = new Asks({ tether, publicHost: 'aico.example', notices, starterOf })
+    const visible: Ask[][] = []
+    asks.onChange = () => visible.push(asks.snapshot().asks)
+    const creation = { ask: { ...ASK, blocking: false }, created: true }
+    const created = asks.receive(creation)
+    const promotion = { ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true }
+    await asks.receive(promotion)
+    const replayed = asks.receive(creation)
+    expect(runs).toEqual([])
+    expect(asks.snapshot().asks).toEqual([])
+
+    failDelivery()
+    await Promise.all([created, replayed])
+    expect(runs).toEqual([askNotice(promotion.ask, null, 'aico.example')])
+    expect(asks.snapshot().asks).toEqual([promotion.ask])
+    expect(visible.at(-1)).toEqual([promotion.ask])
+    expect(requests).toEqual([`/v1/sessions/${STARTER}/deliveries`])
+    await asks.receive(promotion)
+    await asks.receive(creation)
+    expect(runs).toHaveLength(1)
+    expect(asks.snapshot().asks).toEqual([promotion.ask])
+  })
+
+  it.each(['answered', 'withdrawn'] as const)(
+    'skips fallback push when the promoted ask is %s during starter delivery',
+    async (state) => {
+      const { tether, failDelivery } = pendingStarterDelivery()
+      const { sink, received, resolved } = recorder()
+      const asks = new Asks({ tether, publicHost: 'aico.example', notices: sink, starterOf })
+      const created = asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+      const promotion = { ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true }
+      await asks.receive(promotion)
+      await asks.receive({ ask: { ...promotion.ask, state, updatedAt: 3_000 }, created: false })
+
+      failDelivery()
+      await created
+      await asks.receive(promotion)
+      expect(received).toEqual([])
+      expect(resolved).toEqual([['aico', `ask:${ASK.id}`, `The ask was ${state}.`]])
+      expect(asks.snapshot().asks[0].state).toBe(state)
+    },
+  )
+
+  it('keeps snoozed asks quiet when the starter cannot be told', async () => {
+    const { tether, failDelivery } = pendingStarterDelivery()
+    const { runs, notices } = pushes()
+    const asks = new Asks({
+      tether,
+      publicHost: 'aico.example',
+      notices,
+      starterOf,
+      snoozes: {
+        listActiveSnoozes: () => [
+          { ask_id: ASK.id, until: 3_000, created_at: 1_000, reminded_at: null },
+        ],
+        deleteSnooze: () => false,
+      },
+    })
+    const created = asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+    await asks.receive({ ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true })
+
+    failDelivery()
+    await created
+    expect(runs).toEqual([])
+    expect(asks.snapshot().asks[0]).toMatchObject({ blocking: true, snoozedUntil: 3_000 })
   })
 })
 

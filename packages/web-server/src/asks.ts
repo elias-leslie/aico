@@ -484,34 +484,46 @@ export class Asks {
     return !ask.host && !this.undelivered.has(ask.id) && Boolean(this.options.starterOf?.(ask))
   }
   private readonly undelivered = new Set<string>()
+  private readonly tellingStarter = new Set<string>()
 
   /** Push once when a question starts blocking, at creation or on a later wait. */
   async receive(data: unknown): Promise<void> {
     const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
-    const ask = validateAsk(record.ask)
+    const incoming = validateAsk(record.ask)
+    const created = record.created === true
+    const promoted = record.becameBlocking === true
+    if (!incoming) {
+      if (created || promoted) console.log('[aico-web] ask rejected')
+      return
+    }
     // An answered or closed ID never reopens. Ignore a replay of the
     // original create or promotion even if it arrives after the answer.
-    const key = ask && `${ask.host ?? ''}:${ask.id}`
-    const prior = key && this.known.get(key)
-    if (ask?.state === 'open' && prior && prior.state !== 'open') return
-    if (ask) this.remember(ask)
-    if (ask && record.created === true && ask.state === 'open' && this.routed(ask)) {
-      if (await this.tellStarter(ask)) return
-    }
-    if (record.created !== true && record.becameBlocking !== true) {
+    const key = `${incoming.host ?? ''}:${incoming.id}`
+    const prior = this.known.get(key)
+    if (incoming.state === 'open' && prior && prior.state !== 'open') return
+    // Tether only promotes an open ask. A replay of the quiet creation must
+    // keep the promotion that arrived while its starter delivery was pending.
+    if (incoming.state !== 'open' || incoming.blocking || !prior?.blocking) this.remember(incoming)
+    if (!created && !promoted) {
       // Once an ask leaves 'open', any local snooze on it is moot and removed.
-      if (ask && ask.state !== 'open') this.options.snoozes?.deleteSnooze(ask.id)
+      if (incoming.state !== 'open') this.options.snoozes?.deleteSnooze(incoming.id)
       // A blocking ask that is no longer open stops being a waiting notice.
-      if (ask?.blocking && ask.state !== 'open')
-        await resolveNotice(this.options.notices, askKey(ask.id), `The ask was ${ask.state}.`)
+      if (incoming.blocking && incoming.state !== 'open')
+        await resolveNotice(
+          this.options.notices,
+          askKey(incoming.id),
+          `The ask was ${incoming.state}.`,
+        )
       return
     }
-    if (!ask) {
-      console.log('[aico-web] ask rejected')
-      return
+    if (created && incoming.state === 'open' && this.routed(incoming)) {
+      if (this.tellingStarter.has(incoming.id) || (await this.tellStarter(incoming))) return
+      this.onChange?.()
     }
+    // A promotion, answer, or dismissal can arrive during starter delivery.
+    const ask = this.known.get(key)
     if (
-      !ask.blocking ||
+      !ask?.blocking ||
       ask.state !== 'open' ||
       this.pushed.has(ask.id) ||
       !this.isPersonal(ask) ||
@@ -531,7 +543,7 @@ export class Asks {
       }
     } else who = ask.requester
     // A remote session lookup can finish after the owner has answered.
-    if (key && this.known.get(key)?.state === 'open' && !this.activeSnoozes().has(ask.id))
+    if (this.known.get(key)?.state === 'open' && !this.activeSnoozes().has(ask.id))
       await sendNotice(this.options.notices, askNotice(ask, who, this.options.publicHost))
   }
 
@@ -544,6 +556,7 @@ export class Asks {
       ? ` Answer: curl -s -X POST ${this.options.answerUrl}/api/asks/${ask.id}/answer -H 'content-type: application/json' -d '{"option":N}' or '{"text":"..."}'.`
       : ''
     const line = `[Chat question ${ask.id} from your test chat ${ask.session}] ${ask.question.replace(/\s+/g, ' ')}${choices ? ` (${choices})` : ''}.${how}`
+    this.tellingStarter.add(ask.id)
     try {
       await tetherCall(() =>
         this.options.tether.request('POST', `/v1/sessions/${starter}/deliveries`, {
@@ -557,6 +570,8 @@ export class Asks {
       console.log(`[aico-web] chat ask ${ask.id} not delivered to ${starter}:`, String(error))
       this.undelivered.add(ask.id)
       return false
+    } finally {
+      this.tellingStarter.delete(ask.id)
     }
   }
 
