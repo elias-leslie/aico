@@ -9,7 +9,7 @@ import {
   type Copy,
   copyKey,
   driveSources,
-  driveTarget,
+  driveSpec,
   homePath,
 } from './backup-plan'
 import {
@@ -357,7 +357,7 @@ export async function prepareFolder(
     project: spec.project,
     source_id: job.id,
     backup_id: `bkp-${randomBytes(8).toString('hex')}`,
-    qualified_previous: previousQualification(job, state),
+    qualified_previous: previousQualification(rt.cfg, job, state),
   }
   const context = {
     contract_version: 1,
@@ -660,6 +660,7 @@ export async function driveBackup(
 }
 
 function previousQualification(
+  cfg: BackupConfig,
   job: BackupJob,
   state: BackupState | undefined,
 ): { backup_id: string; sha256: string; snapshot_id: string; repository_id: string } | null {
@@ -683,7 +684,7 @@ function previousQualification(
       backup_id: prior.backup_id,
       sha256: prior.sha256,
       snapshot_id: copy.snapshot,
-      repository_id: createHash('sha256').update(driveTarget().repository).digest('hex'),
+      repository_id: createHash('sha256').update(driveSpec(cfg).repository).digest('hex'),
     }
   } catch {
     return null

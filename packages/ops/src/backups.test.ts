@@ -496,7 +496,7 @@ it('Proxmox snapshots keep the restorable archive path instead of the source URI
   ])
 })
 it('source refresh qualifies its previous generation only against a confirmed Drive copy', async () => {
-  const c = cfg(),
+  const owner = config({ AICO_BACKUP_MACHINE: 'aico' }),
     folder = temp(),
     source = 'ominull-production-state',
     completed = new Date(now - 3600000).toISOString()
@@ -531,13 +531,14 @@ it('source refresh qualifies its previous generation only against a confirmed Dr
       err: '',
     }
   })
-  const rt: Runtime = { cfg: c, run, now: () => new Date(now) }
+  const rt: Runtime = { cfg: owner, run, now: () => new Date(now) }
   await prepareFolder(rt, { id: source, paths: [folder], binds: [], dataAt: completed }, state)
   const req = JSON.parse(run.mock.calls[0]?.[0].at(-1) as string)
   expect(req.qualified_previous).toMatchObject({
     backup_id: 'bkp-previous',
     sha256: 'b'.repeat(64),
     snapshot_id: 'a'.repeat(64),
+    repository_id: createHash('sha256').update(owner.driveClients.aico.repository).digest('hex'),
   })
 })
 
