@@ -374,6 +374,63 @@ it.each(['inactive', 'failed'])(
   },
 )
 
+it('shows warnings on a live service without overriding stopped or disabled units', async () => {
+  const h = await setup()
+  h.install('site', identity(target.unit))
+  h.samples.push(here(target.unit))
+  h.reports.push({ project: 'site', machine: 'here', what: 'Worker', shown: 'warn' } as ShownRow)
+  expect((await h.api()).data.projects[0]).toMatchObject({
+    state: 'partial',
+    note: expect.stringContaining('Worker'),
+  })
+  h.samples[0].active = 'inactive'
+  h.samples[0].file = 'disabled'
+  expect((await h.api('/services?fresh=1')).data.projects[0].state).toBe('stopped')
+})
+
+it('keeps a warning visible alongside an OK report for a service without mapped units', async () => {
+  const h = await setup()
+  h.install('site')
+  h.reports.push(
+    { project: 'site', machine: 'here', what: 'Web', shown: 'ok' } as ShownRow,
+    { project: 'site', machine: 'here', what: 'Worker', shown: 'warn' } as ShownRow,
+  )
+  expect((await h.api()).data.projects[0].state).toBe('partial')
+})
+
+it.each(['cloudflared-site.service', 'site-worker.service'])(
+  'shows a failed %s alongside a running backend but allows it to be idle',
+  async (unit) => {
+    const h = await setup()
+    h.install('site', {
+      services: { backend: target.unit, optional_workers: ['site-worker.service'] },
+    })
+    h.samples.push(here(target.unit), here(unit, 'inactive', 'disabled'))
+    expect((await h.api()).data.projects[0].state).toBe('running')
+    h.samples[1].active = 'failed'
+    expect((await h.api('/services?fresh=1')).data.projects[0].state).toBe('partial')
+  },
+)
+
+it('marks lost peer readings stale while preserving local, background and off states', async () => {
+  const h = await setup()
+  h.install('site', identity(target.unit))
+  h.samples.push(here(target.unit), remote('guest', 'guest-web.service'))
+  for (const name of ['peer', 'guest', 'offline']) {
+    h.install(name)
+    const place = guest(200 + h.inventory.items.length, name)
+    h.addGuest(place, name === 'offline' ? 'stopped' : 'running')
+    h.reports.push({ project: name, machine: name, shown: 'ok' } as ShownRow)
+  }
+  h.peers.add('peer')
+  await h.poll()
+  h.power.mockRejectedValueOnce(new Error('unavailable'))
+  const { data } = await h.api('/services?fresh=1')
+  expect(data.projects.map((p) => p.state)).toEqual(['running', 'stale', 'running', 'machine-off'])
+  expect(data.stale).toBe(true)
+  expect((await h.api('/services?fresh=1')).data.stale).toBe(false)
+})
+
 it('uses only background guest snapshots for an unmapped VM, optional CT units and a host timer', async () => {
   const h = await setup()
   h.install('dadbot')

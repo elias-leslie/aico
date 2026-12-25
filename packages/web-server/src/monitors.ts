@@ -239,31 +239,33 @@ export class Monitors {
     const builtins: Monitor[] = []
     const now = Math.floor(this.now() / 1000)
     for (const { config, latest, last, unedited } of this.store.monitorHeads()) {
+      const source = this.builtins?.source(config.id)
+      const interval = (source?.builtin.intervalMin ?? config.homeMin) * 60
       const m = {
         ...config,
         alerts: choices.get(config.id)?.phone === true,
         latest: visible(latest),
-        next: config.enabled && last ? last.at + config.homeMin * 60 : null,
+        next:
+          config.enabled && !source?.builtin.paused && last
+            ? source?.next && source.next > last.at
+              ? source.next
+              : last.at + interval
+            : null,
       }
-      const source = this.builtins?.source(m.id)
-      if (source) {
-        const { builtin, next } = source
-        m.next =
-          config.enabled && !builtin.paused && last
-            ? next && next > last.at
-              ? next
-              : last.at + builtin.intervalMin * 60
-            : null
-        if (m.latest && m.next && now >= m.next + builtin.intervalMin * 60) {
-          m.latest = {
-            at: m.latest.at,
-            state: 'unknown',
-            detail: 'No recent result from the source check.',
-            days: null,
-            ms: null,
-          }
-          m.next = null
+      // A manual result refreshes the displayed reading without moving the scheduled check.
+      const expected = source ? m.next : latest && latest.at + interval
+      if (m.enabled && m.latest && expected && now >= expected + interval) {
+        m.latest = {
+          at: m.latest.at,
+          state: 'unknown',
+          detail: 'No recent result from the source check.',
+          days: null,
+          ms: null,
         }
+        m.next = null
+      }
+      if (source) {
+        const { builtin } = source
         builtins.push({ ...effectiveBuiltin(m, unedited, builtin), builtin })
       } else if (m.id.startsWith('site:custom-')) monitors.push(m)
     }

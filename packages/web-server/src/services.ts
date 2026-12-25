@@ -276,8 +276,12 @@ function componentsOf(ctx: Context, p: Project, identity: Identity, target: Targ
       controls: controls(row, state, refusal()),
     }
     components.push(component)
-    if ((def && !def.optional) || (paired && state === 'failed')) primary.push(component)
     if (
+      (def && !def.optional) ||
+      (state === 'failed' && (paired || def?.optional || kind === 'tunnel'))
+    )
+      primary.push(component)
+    else if (
       !def &&
       !identity.declarations.length &&
       source.id === machine?.id &&
@@ -349,13 +353,14 @@ function aggregate(
   if (states.includes('starting')) return 'starting'
   if (states.includes('stopping')) return 'stopping'
   if (reports.some((r) => r.shown === 'late')) return 'stale'
-  if (live && stopped) return 'partial'
+  const warning = reports.some((r) => r.shown === 'warn')
+  if (live && (stopped || warning)) return 'partial'
   if (states.includes('unknown') || states.includes('unconfirmed'))
     return live ? 'partial' : 'unknown'
   if (states.includes('listening') && !states.includes('running')) return 'on-demand'
   if (live) return 'running'
   if (stopped) return 'stopped'
-  if (reports.some((r) => r.shown === 'ok')) return 'running'
+  if (reports.some((r) => r.shown === 'ok')) return warning ? 'partial' : 'running'
   if (reports.length && reports.every((r) => r.shown === 'off')) return 'stopped'
   if (reports.length) return 'unknown'
   return setup ? 'setup-needed' : 'none'

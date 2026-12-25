@@ -184,6 +184,14 @@ export class ServiceUnits {
     const rows = local.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
     const stale = new Set<string>()
     if (local.some((r) => r.status === 'rejected')) stale.add(this.here)
+    if (!peers) {
+      // A failed fleet read leaves running peers unverified unless a fresh snapshot covers them.
+      for (const peer of [...inventory.hosts, ...inventory.items]) {
+        if (peer.machine === this.here || peer.state !== 'running' || ('busy' in peer && peer.busy))
+          continue
+        stale.add(peer.machine)
+      }
+    }
     for (const peer of peers ?? []) {
       if (!peer.units) {
         stale.add(peer.machine)
@@ -224,6 +232,7 @@ export class ServiceUnits {
         stale.add(machine)
         continue
       }
+      if (!peers && machine !== this.here) stale.delete(machine)
       rows.push(...entry.rows)
     }
     return { rows, stale, at }

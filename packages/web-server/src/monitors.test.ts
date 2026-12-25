@@ -145,6 +145,32 @@ describe('owner monitors', () => {
     await service.due()
     expect(probe).toHaveBeenCalledTimes(4)
   })
+  it('expires old readings in the list without changing history or delaying scheduled checks', async () => {
+    await save({ homeMin: 15 })
+    await service.due()
+    const { id, latest } = first()
+    now += 30 * 60_000 - 1000
+    expect(first().latest?.state).toBe('ok')
+    now += 1000
+    expect(first().latest).toMatchObject({ at: latest?.at, state: 'unknown', ms: null, days: null })
+    expect(web.latestMonitorSample(id)?.state).toBe('ok')
+    await service.due()
+    expect(first().latest).toMatchObject({ state: 'ok', at: now / 1000 })
+    await save({ id, enabled: false })
+    now += 60 * 60_000
+    expect(first()).toMatchObject({ latest: { state: 'ok' }, next: null })
+  })
+  it('shows a fresh manual check even when the scheduled check is overdue', async () => {
+    await save()
+    await service.due()
+    const { id } = first()
+    now += 60 * 60_000
+    state = 'failed'
+    await service.action({ op: 'check', id })
+    expect(first().latest?.state).toBe('failed')
+    await service.due()
+    expect(probe).toHaveBeenCalledTimes(3)
+  })
   it('uses the notification switch and consecutive evidence, clears once and honors disabled recovery', async () => {
     await save({ alerts: true })
     const { id } = first()
