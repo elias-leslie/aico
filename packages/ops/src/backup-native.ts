@@ -40,6 +40,19 @@ export function preserveNative(existing: string[], deleting: string[]): boolean 
     [...groups.values()].some((g) => g.removed > Math.max(2, g.total * 0.34))
   )
 }
+// The agent inbox is a host-bound private subvolume, deliberately outside
+// parent snapshots. A .nobackup file anywhere else cannot waive coverage.
+export function privateCoordinationVolume(cfg: BackupConfig, path: string): boolean {
+  if (!cfg.privateCoordinationDir || path !== homePath(cfg.privateCoordinationDir)) return false
+  const dir = lstatSync(path, { throwIfNoEntry: false })
+  const uid = process.getuid?.()
+  if (!dir?.isDirectory() || dir.uid !== uid || (dir.mode & 0o777) !== 0o700) return false
+  const marker = lstatSync(join(path, '.nobackup'), { throwIfNoEntry: false })
+  return (
+    !!marker?.isFile() && marker.uid === uid && (marker.mode & 0o777) === 0o600 && marker.size === 0
+  )
+}
+
 export async function nativeBackup(
   rt: Runtime,
   state: BackupState,
@@ -124,10 +137,11 @@ export async function nativeBackup(
           (row) =>
             nested === row.source_url ||
             nested === row.snapshot_path ||
-            nested.startsWith((row.snapshot_path ?? '') + '/'),
+            (row.snapshot_path && nested.startsWith(row.snapshot_path + '/')),
         ) ||
         nested.startsWith('/srv/workspaces/.snapshots/') ||
-        nested === '/srv/workspaces/.snapshots'
+        nested === '/srv/workspaces/.snapshots' ||
+        privateCoordinationVolume(cfg, nested)
       if (!excluded) throw new Error(`Nested subvolume needs explicit backup coverage: ${nested}`)
     }
   }

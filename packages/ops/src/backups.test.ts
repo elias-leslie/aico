@@ -25,7 +25,13 @@ import {
 } from './backup-drive'
 import { observeExternal } from './backup-external'
 import * as backupNative from './backup-native'
-import { beginBootCapture, expiredCapture, nativeOperation, preserveNative } from './backup-native'
+import {
+  beginBootCapture,
+  expiredCapture,
+  nativeOperation,
+  preserveNative,
+  privateCoordinationVolume,
+} from './backup-native'
 import {
   backupRows,
   config,
@@ -318,6 +324,27 @@ it('disk pressure keeps only the newest few points plus held ones, and takes no 
   expect(await snapshotSweep({ cfg: cfg(), run, now: () => new Date(now) }, true, true)).toBe(0)
   expect(run).not.toHaveBeenCalled()
   vi.unstubAllEnvs()
+})
+it('recognizes only the private coordination volume with its own protected marker', () => {
+  const c = cfg()
+  const dir = temp()
+  c.privateCoordinationDir = dir
+  const marker = join(dir, '.nobackup')
+  expect(privateCoordinationVolume(c, dir)).toBe(false)
+  writeFileSync(marker, '', { mode: 0o600 })
+  expect(privateCoordinationVolume(c, dir)).toBe(true)
+  const other = temp()
+  writeFileSync(join(other, '.nobackup'), '', { mode: 0o600 })
+  expect(privateCoordinationVolume(c, other)).toBe(false)
+  chmodSync(marker, 0o644)
+  expect(privateCoordinationVolume(c, dir)).toBe(false)
+  chmodSync(marker, 0o600)
+  chmodSync(dir, 0o755)
+  expect(privateCoordinationVolume(c, dir)).toBe(false)
+  chmodSync(dir, 0o700)
+  rmSync(marker)
+  symlinkSync(join(other, '.nobackup'), marker)
+  expect(privateCoordinationVolume(c, dir)).toBe(false)
 })
 it('retention safeguards keep unexpected large native expiry plans untouched', () => {
   const existing = Array.from({ length: 14 }, (_, i) => `home.${i}`)
