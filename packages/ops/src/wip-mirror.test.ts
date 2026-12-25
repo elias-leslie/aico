@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import wipConfig from '../data/wip-mirror.json' with { type: 'json' }
 import { run } from './sh'
 import {
@@ -10,6 +10,7 @@ import {
   mirror,
   type Peer,
   restoreWip,
+  runMirror,
   settleRows,
   summary,
   type WipConfig,
@@ -24,7 +25,10 @@ beforeEach(() => {
   peerHome = join(dir, 'peer-home')
   mkdirSync(peerHome)
 })
-afterEach(() => rmSync(dir, { recursive: true, force: true }))
+afterEach(() => {
+  vi.unstubAllGlobals()
+  rmSync(dir, { recursive: true, force: true })
+})
 
 const env = {
   ...process.env,
@@ -97,6 +101,133 @@ function deps(
 const mirrorRepo = (id: string) => join(peerHome, wipConfig.mirrorDir, 'home', `${id}.git`)
 const refs = (id: string) =>
   git(mirrorRepo(id), 'for-each-ref', '--format=%(refname)').split('\n').filter(Boolean)
+
+const statusEnv = () => ({ AICO_WEB_URL: 'http://status.test', AICO_DATA_DIR: dir })
+const mirrorRow = (key: string) => `home/wip-mirror/${key}`
+const brokenPush: WipDeps['git'] = (cmd, args, opts) =>
+  args.includes('push')
+    ? { code: 128, out: '', err: 'remote rejected the push' }
+    : run(cmd, args, opts)
+
+function fakeStatus(ids: string[], onPost?: () => Promise<void>) {
+  const rows = new Map(ids.map((id) => [id, 'failed']))
+  const request = vi.fn(async (url: URL, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      await onPost?.()
+      const posted = JSON.parse(String(init.body)) as { id: string; state: string }[]
+      for (const { id, state } of posted) rows.set(id, state)
+    } else if (init?.method === 'DELETE') {
+      rows.delete(url.searchParams.get('id') ?? '')
+    } else {
+      return Response.json({ rows: [...rows.keys()].map((id) => ({ id })) })
+    }
+    return Response.json({})
+  })
+  vi.stubGlobal('fetch', request)
+  return { request, rows }
+}
+
+describe('wip run Status reconciliation', () => {
+  it('clears an untracked failure after copying and again if it arrives after recovery', async () => {
+    const d = deps([{ id: 'app', root: repo('app') }])
+    const app = mirrorRow('app')
+    const { rows } = fakeStatus([app])
+
+    expect((await runMirror(d, statusEnv())).mirrored).toEqual(['app'])
+    expect(rows.has(app)).toBe(false)
+    expect(JSON.parse(readFileSync(d.state, 'utf8')).rows).toEqual([])
+
+    rows.set(app, 'failed')
+    expect((await runMirror(d, statusEnv())).unchanged).toBe(1)
+    expect(rows.has(app)).toBe(false)
+  })
+
+  it('uses one Status read and limits a targeted run to the related rows on this machine', async () => {
+    const d = deps(
+      [
+        { id: 'app', root: repo('app') },
+        { id: 'other', root: repo('other') },
+      ],
+      { only: ['app'] },
+    )
+    writeFileSync(d.state, JSON.stringify({ repos: {}, rows: ['other-standby'] }))
+    const unrelated = [
+      mirrorRow('other'),
+      mirrorRow('other-standby'),
+      'peer/wip-mirror/app',
+      'home/worktree/app',
+    ]
+    const { request, rows } = fakeStatus([mirrorRow('app'), ...unrelated])
+
+    await runMirror(d, statusEnv())
+
+    expect([...rows.keys()]).toEqual(unrelated)
+    const reads = request.mock.calls.filter(([url]) => url.pathname === '/api/status')
+    expect(reads).toHaveLength(1)
+    expect(Object.fromEntries(reads[0]?.[0].searchParams ?? [])).toEqual({
+      kind: 'repo',
+      machine: 'home',
+    })
+  })
+
+  it('keeps a prior project row during a peer outage and a current push failure', async () => {
+    const projects = [{ id: 'app', root: repo('app') }]
+    const app = mirrorRow('app')
+    const { rows, request } = fakeStatus([app])
+    const off: Peer = { ...fakePeer(), exec: async () => ({ code: 255, out: '' }) }
+
+    await runMirror(deps(projects, {}, {}, [off]), statusEnv())
+    expect(rows.get(app)).toBe('failed')
+    expect(rows.get(mirrorRow('peer-gem'))).toBe('off')
+
+    const failed = await runMirror(deps(projects, { git: brokenPush }), statusEnv())
+    expect(failed.problems).toEqual([expect.objectContaining({ key: 'app', state: 'failed' })])
+    expect(rows.get(app)).toBe('failed')
+    expect(rows.has(mirrorRow('peer-gem'))).toBe(false)
+    const removed = request.mock.calls
+      .filter(([, init]) => init?.method === 'DELETE')
+      .map(([url]) => url.searchParams.get('id'))
+    expect(removed).not.toContain(app)
+  })
+
+  it('serializes the scheduled run through Status publication before a targeted run starts', async () => {
+    const projects = [{ id: 'app', root: repo('app') }]
+    const d = deps(projects)
+    let posting!: () => void
+    let release!: () => void
+    const started = new Promise<void>((resolve) => {
+      posting = resolve
+    })
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const { rows } = fakeStatus([], async () => {
+      posting()
+      await blocked
+    })
+    const first = runMirror({ ...d, git: brokenPush }, statusEnv())
+    await started
+    const seen: (string | undefined)[] = []
+    const second = runMirror(
+      {
+        ...d,
+        only: ['app'],
+        peers: () => {
+          seen.push(rows.get(mirrorRow('app')))
+          return d.peers()
+        },
+      },
+      statusEnv(),
+    )
+    release()
+
+    await Promise.all([first, second])
+
+    expect(seen).toEqual(['failed'])
+    expect(rows.has(mirrorRow('app'))).toBe(false)
+    expect(JSON.parse(readFileSync(d.state, 'utf8')).rows).toEqual([])
+  })
+})
 
 describe('wip mirror', () => {
   it('copies branches and uncommitted work without touching the repo', async () => {
@@ -408,6 +539,18 @@ describe('wip mirror', () => {
       d.state = state
       await mirror(d)
       expect(existsSync(join(checkout('app'), 'a.txt'))).toBe(true)
+    })
+
+    it('clears a late failure for a standby checkout that is already current', async () => {
+      const root = repo('app')
+      const d = standbyDeps([{ id: 'app', root }])
+      await mirror(d)
+      const id = mirrorRow('app-standby')
+      const { rows } = fakeStatus([id])
+
+      expect((await runMirror(d, statusEnv())).unchanged).toBe(1)
+
+      expect(rows.has(id)).toBe(false)
     })
 
     it('never overwrites work done on the peer', async () => {

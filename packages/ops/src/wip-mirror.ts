@@ -7,16 +7,7 @@
 // Limits and exclusions are data/wip-mirror.json; the interval is the job in packages/jobs.
 
 import { createHash } from 'node:crypto'
-import {
-  copyFileSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { requestExec, runExec } from '@aico/fleet/exec'
@@ -24,6 +15,7 @@ import { fullPeers } from '@aico/fleet/peers'
 import { readSettings } from '@aico/fleet/settings'
 import { readPins } from '@aico/fleet/trust'
 import { aicoDataDir } from '@aico/shared/data-dir'
+import { withFileLock, writeFileDurable } from '@aico/shared/durable-file'
 import {
   deleteStatusRow,
   machineId,
@@ -39,6 +31,7 @@ import { expandHome, type Runner, type RunResult, run as shell, tail } from './s
 export type WipConfig = typeof wipConfig
 
 const MB = 1024
+const STATUS_TIMEOUT_MS = 10_000
 const bootIdPath = '/proc/sys/kernel/random/boot_id'
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,99}$/
 const sq = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
@@ -88,11 +81,14 @@ export interface Problem {
 export interface WipReport {
   /** Why nothing was copied because nothing should be, else null. */
   off: string | null
+  peers: number
   mirrored: string[]
   unchanged: number
   problems: Problem[]
   /** The Status row keys that now stand, for the caller to clear the others. */
   rows: string[]
+  /** Repos and standbys verified current on every peer, even if their old row was untracked. */
+  verified: Set<string>
   /** Repos outside the pinned list with no commits or uncommitted work in the active window. */
   idle: number
 }
@@ -121,8 +117,7 @@ function readState(path: string): WipState {
 }
 function writeState(path: string, state: WipState): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  writeFileSync(`${path}.tmp`, JSON.stringify(state), { mode: 0o600 })
-  renameSync(`${path}.tmp`, path)
+  writeFileDurable(path, JSON.stringify(state), { mode: 0o600 })
 }
 
 const quietEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
@@ -296,19 +291,23 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
   if (found.off)
     return {
       off: found.off,
+      peers: 0,
       mirrored: [],
       unchanged: 0,
       problems: [],
       rows: readState(deps.state).rows,
+      verified: new Set(),
       idle: 0,
     }
   const state = readState(deps.state)
   const report: WipReport = {
     off: null,
+    peers: found.peers.length,
     mirrored: [],
     unchanged: 0,
     problems: [],
     rows: [],
+    verified: new Set(),
     idle: 0,
   }
   const disks = new Map<string, Disk>()
@@ -340,6 +339,26 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       state: 'off',
       reason: `${peer.name} stopped answering during the copy`,
     })
+  }
+  const finishProject = async (
+    project: WipProject,
+    entry: RepoState,
+    fingerprint: string,
+    heads: RunResult,
+  ) => {
+    const standby = await keepStandby(deps, project, entry, fingerprint, heads.out, targets, report)
+    if (
+      !heads.code &&
+      targets.length > 0 &&
+      targets.length === found.peers.length &&
+      targets.every(
+        (peer) =>
+          entry.pushed[peer.name] === fingerprint && disks.get(peer.name)?.have.has(project.id),
+      )
+    ) {
+      report.verified.add(project.id)
+      if (standby) report.verified.add(`${project.id}-standby`)
+    }
   }
   const projects = deps.projects()
   for (const project of projects) {
@@ -427,7 +446,7 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
     if (!todo.length) {
       if (entry.problem) report.problems.push(entry.problem)
       if (found.peers.length === targets.length) report.unchanged++
-      await keepStandby(deps, project, entry, fingerprint, heads.out, targets, report)
+      await finishProject(project, entry, fingerprint, heads)
       continue
     }
     const branchRead = git('git', ['-C', project.root, 'symbolic-ref', '-q', '--short', 'HEAD'], {
@@ -546,7 +565,7 @@ export async function mirror(deps: WipDeps): Promise<WipReport> {
       if (!failed) entry.problem = worst
       else delete entry.problem
     } else delete entry.problem
-    await keepStandby(deps, project, entry, fingerprint, heads.out, targets, report)
+    await finishProject(project, entry, fingerprint, heads)
   }
   const posted = state.rows
   if (!deps.only) {
@@ -613,13 +632,13 @@ async function keepStandby(
   heads: string,
   peers: Peer[],
   report: WipReport,
-): Promise<void> {
+): Promise<boolean> {
   const { cfg, git, machine } = deps
-  if (!cfg.standby.from.includes(machine)) return
+  if (!cfg.standby.from.includes(machine)) return false
   const branchRead = git('git', ['-C', project.root, 'symbolic-ref', '-q', '--short', 'HEAD'], {
     env: quietEnv(),
   })
-  if (branchRead.code) return
+  if (branchRead.code) return false
   const branch = branchRead.out.trim()
   const print = createHash('sha1').update(`${branch}\n${heads}`).digest('hex')
   const root = deps.standbyRoot ? deps.standbyRoot(project.root) : project.root
@@ -659,6 +678,7 @@ async function keepStandby(
     else delete entry.standbyProblem
   }
   if (entry.standbyProblem) report.problems.push(entry.standbyProblem)
+  return peers.length > 0 && peers.every((peer) => entry.standby?.[peer.name] === print)
 }
 
 /**
@@ -806,13 +826,38 @@ function realDeps(env = process.env): WipDeps {
   }
 }
 
-async function postRows(rows: StatusRow[], env: NodeJS.ProcessEnv): Promise<void> {
+async function postRows(url: string, rows: StatusRow[], env: NodeJS.ProcessEnv): Promise<void> {
   if (!rows.length) return
-  const waiting = await postOrKeep(statusRowsUrl(env.AICO_WEB_URL || wipConfig.webUrl), rows, {
+  const waiting = await postOrKeep(statusRowsUrl(url), rows, {
     dir: outboxDir(aicoDataDir(env)),
-    timeoutMs: 10_000,
+    timeoutMs: STATUS_TIMEOUT_MS,
   })
   if (waiting !== null) console.error(`Repo copy Status will go out later: ${waiting}`)
+}
+
+/** An old outbox entry may arrive after its failure was cleared locally. */
+async function findRecoveredRows(
+  url: string,
+  machine: string,
+  verified: ReadonlySet<string>,
+): Promise<string[]> {
+  if (!verified.size) return []
+  try {
+    const query = new URLSearchParams({ kind: 'repo', machine })
+    const answer = await fetch(new URL(`/api/status?${query}`, url), {
+      signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+    })
+    if (!answer.ok) return []
+    const { rows } = (await answer.json()) as { rows: { id: string }[] }
+    const prefix = `${machine}/wip-mirror/`
+    return rows
+      .filter(({ id }) => id.startsWith(prefix))
+      .map(({ id }) => id.slice(prefix.length))
+      .filter((key) => verified.has(key))
+  } catch (error) {
+    console.error(`Could not check for old repo copy Status rows: ${(error as Error).message}`)
+    return []
+  }
 }
 
 /** Take cleared rows off Status; one that couldn't be taken off stays in the state for the next run. */
@@ -820,14 +865,37 @@ export async function settleRows(
   path: string,
   current: string[],
   remove: (key: string) => Promise<boolean>,
+  recovered: string[] = [],
 ): Promise<void> {
   const state = readState(path)
   const kept = [...current]
-  for (const key of state.rows) {
+  for (const key of new Set([...state.rows, ...recovered])) {
     if (kept.includes(key)) continue
     if (!(await remove(key).catch(() => false))) kept.push(key)
   }
   writeState(path, { ...state, rows: kept })
+}
+
+export async function runMirror(deps: WipDeps, env = process.env): Promise<WipReport> {
+  // The scheduled and post-commit runs share the refs, the progress file and the Status rows.
+  return withFileLock(deps.state, async () => {
+    const report = await mirror(deps)
+    const url = env.AICO_WEB_URL || wipConfig.webUrl
+    const rows = report.problems.map((p) => problemRow(p, deps.machine, deps.now()))
+    await postRows(url, rows, env)
+    const recovered = await findRecoveredRows(url, deps.machine, report.verified)
+    await settleRows(
+      deps.state,
+      report.rows,
+      async (key) => {
+        const id = `${deps.machine}/wip-mirror/${key}`
+        const response = await deleteStatusRow(url, id, { timeoutMs: STATUS_TIMEOUT_MS })
+        return response.ok || response.status === 404
+      },
+      recovered,
+    )
+    return report
+  })
 }
 
 const USAGE = `Usage:
@@ -852,18 +920,8 @@ export async function wip(argv: string[], env = process.env): Promise<number> {
   const deps = realDeps(env)
   const only = rest
   if (only.length) deps.only = only
-  const report = await mirror(deps)
-  const found = report.off ? null : await deps.peers()
-  const rows = report.problems.map((p) => problemRow(p, deps.machine, deps.now()))
-  await postRows(rows, env)
-  await settleRows(deps.state, report.rows, async (key) => {
-    const id = `${deps.machine}/wip-mirror/${key}`
-    const response = await deleteStatusRow(env.AICO_WEB_URL || wipConfig.webUrl, id, {
-      timeoutMs: 10_000,
-    })
-    return response.ok || response.status === 404
-  })
-  const line = summary(report, deps.machine, found?.peers.length ?? 0)
+  const report = await runMirror(deps, env)
+  const line = summary(report, deps.machine, report.peers)
   console.log(line)
   return report.problems.some((p) => p.state === 'failed') ? 1 : 0
 }
