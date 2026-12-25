@@ -345,6 +345,10 @@ function askProgress(ask: Ask): number {
   return ask.state === 'answered' ? 2 : 3
 }
 
+function compareAskVersions(left: Ask, right: Ask): number {
+  return askProgress(left) - askProgress(right) || left.updatedAt - right.updatedAt
+}
+
 /** A host grant waiting for the owner, as a link. */
 export interface Approval {
   finishBackup?: boolean
@@ -637,9 +641,7 @@ export class Asks {
           latest.set(key, current)
           continue
         }
-        const progress = askProgress(current) - askProgress(listed)
-        if (progress > 0 || (progress === 0 && current.updatedAt >= listed.updatedAt))
-          latest.set(key, current)
+        if (compareAskVersions(current, listed) >= 0) latest.set(key, current)
       }
       this.known = latest
       this.loaded = true
@@ -698,6 +700,9 @@ export class Asks {
     )
     const ask = validateAsk(body)
     if (!ask) throw new HttpError(502, 'Tether answered with an ask that does not check out')
+    // An event or another read may have observed newer state while this GET was in flight.
+    const current = this.known.get(knownAskKey(ask))
+    if (current && compareAskVersions(current, ask) > 0) return current
     this.remember(ask)
     return ask
   }

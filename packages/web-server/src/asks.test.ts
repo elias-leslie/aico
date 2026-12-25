@@ -688,6 +688,44 @@ describe('asks from a chat another session started', () => {
     expect(asks.snapshot().asks).toEqual([promotion.ask])
   })
 
+  it.each(['promoted', 'answered', 'withdrawn'] as const)(
+    'keeps an ask that was %s during a delayed individual read',
+    async (change) => {
+      const promotion = change === 'promoted'
+      const stale = { ...ASK, blocking: !promotion }
+      const current: Ask = { ...ASK, state: promotion ? 'open' : change }
+      const { tether, failDelivery } = pendingStarterDelivery()
+      let finishRead!: () => void
+      const reading = new Promise<void>((resolve) => {
+        finishRead = resolve
+      })
+      const { runs, notices } = pushes()
+      const asks = new Asks({
+        tether: {
+          request: async <T>(method: string, path: string) => {
+            if (path !== `/v1/asks/${ASK.id}`) return tether.request<T>(method, path)
+            await reading
+            return { status: 200, body: stale as T }
+          },
+        },
+        publicHost: 'aico.example',
+        notices,
+        starterOf,
+      })
+      const created = asks.receive({ ask: stale, created: true })
+      const read = asks.get(ASK.id)
+      await asks.receive({ ask: current, created: false, becameBlocking: promotion })
+      finishRead()
+      const result = await read
+
+      failDelivery()
+      await created
+      expect(runs).toEqual(promotion ? [askNotice(current, null, 'aico.example')] : [])
+      expect(result).toEqual(current)
+      expect(asks.snapshot().asks).toEqual([current])
+    },
+  )
+
   it.each(['answered', 'withdrawn'] as const)(
     'skips fallback push when the promoted ask is %s before a stale listing',
     async (state) => {
