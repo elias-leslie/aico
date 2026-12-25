@@ -88,6 +88,37 @@ describe('view', () => {
     })
   })
 
+  it.each(['own first', 'watcher first'])(
+    'combines machine reports in either order (%s)',
+    (order) => {
+      const own = machine('a')
+      const watcher = stored({ ...own.row, id: 'fleet/hub/a' })
+      const due = '2026-11-03T11:30:00Z'
+      const child = stored({ id: 'a/web', kind: 'service', what: 'Web', state: 'failed' })
+      const read = (a: StoredRow, b: StoredRow, job = child) =>
+        view([...(order === 'own first' ? [a, b] : [b, a]), job], NOW, { kind: [job.row.kind] })
+          .rows[0]
+      expect(read(own, stored({ ...watcher.row, state: 'off' }))?.shown).toBe('failed')
+      expect(read(own, stored({ ...watcher.row, next_run: due }))?.shown).toBe('failed')
+      const late = stored({ ...own.row, next_run: due })
+      expect(read(late, stored({ ...watcher.row, state: 'warn' }))).toMatchObject({
+        shown: 'unknown',
+        unknown_why: 'late',
+      })
+      const off = stored({ ...own.row, state: 'off' })
+      expect(read(off, { ...watcher, updatedAt: NOW })?.shown).toBe('failed')
+      expect(read({ ...off, updatedAt: NOW }, watcher)?.shown).toBe('off')
+      const backAt = NOW - 60_000
+      const job = stored({ id: 'a/job', what: 'Job', next_run: due })
+      const returned = { ...own, updatedAt: backAt, backAt }
+      expect(read(returned, { ...watcher, backAt: watcher.updatedAt }, job)).toMatchObject({
+        shown: 'unknown',
+        unknown_why: 'back',
+        shown_since: new Date(backAt).toISOString(),
+      })
+    },
+  )
+
   it('sorts by what, newest update or soonest next run', () => {
     expect(ids({ sort: 'what' })).toEqual(['b/four', 'a/one', 'b/three', 'a/two'])
     expect(ids({ sort: 'updated' })).toEqual(['b/three', 'b/four', 'a/one', 'a/two'])

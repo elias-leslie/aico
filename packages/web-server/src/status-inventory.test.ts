@@ -12,6 +12,22 @@ import { discoverInventory } from './status-inventory'
 const capture = '2026-11-03T08:00:00.000Z'
 const reported = '2026-11-03T09:00:00.000Z'
 const expected = '2026-11-04T09:00:00.000Z'
+const guest: MachineGuest = {
+  machine: 'sample',
+  vmid: 180,
+  node: 'platform',
+  kind: 'ct',
+  state: 'running',
+  since: capture,
+  busy: null,
+  failed: null,
+  autostart: true,
+  intent: 'always',
+  powerable: false,
+  cpus: null,
+  memoryMb: null,
+  projects: [],
+}
 const project: Project = {
   id: 'sample',
   name: 'Sample',
@@ -125,24 +141,7 @@ note = "Private inventory text"
       row({ id: LAUNCH_SITE.row, kind: 'job' }),
       row({ id: 'jobs/seeyousunday-workspaces', kind: 'job', project: 'seeyousunday' }),
     ],
-    [
-      {
-        machine: 'sample',
-        vmid: 180,
-        node: 'platform',
-        kind: 'ct',
-        state: 'running',
-        since: capture,
-        busy: null,
-        failed: null,
-        autostart: true,
-        intent: 'always',
-        powerable: false,
-        cpus: null,
-        memoryMb: null,
-        projects: [],
-      },
-    ],
+    [guest],
   )
   expect(assets.get('machine:sample-box')).toMatchObject({
     state: 'ok',
@@ -164,6 +163,72 @@ note = "Private inventory text"
   expect(assets.has(`status:${LAUNCH_SITE.row}`)).toBe(false)
   expect(assets.has('status:jobs/seeyousunday-workspaces')).toBe(false)
   expect(JSON.stringify([...assets.values()])).not.toMatch(/private|secret/)
+})
+
+const heartbeat = row({ id: 'sample/machine', kind: 'machine', machine: 'sample' })
+const machineAsset = async (item: MachineGuest, ...reports: ShownRow[]) =>
+  (await inventory(reports, [item])).get('machine:pve-180')
+
+it.each(['late', 'failed', 'warn'] as const)(
+  'a newer running observation cannot clear a %s heartbeat',
+  async (shown) => {
+    const report: ShownRow = { ...heartbeat, shown, state: shown === 'late' ? 'ok' : shown }
+    expect(await machineAsset(guest, report)).toMatchObject({ state: shown, source: 'Status' })
+  },
+)
+
+it('keeps a machine failure visible alongside a fresh fleet link', async () => {
+  const failed: ShownRow = { ...heartbeat, state: 'failed', shown: 'failed', updated_at: capture }
+  const link = { ...heartbeat, id: 'fleet/hub/sample', last_run: reported }
+  for (const reports of [
+    [link, failed],
+    [failed, link],
+  ])
+    expect(await machineAsset(guest, ...reports)).toMatchObject({
+      state: 'failed',
+      lastFailure: capture,
+    })
+})
+
+it('only a boot after the off mark can supersede it', async () => {
+  const stopped = '2026-11-03T08:30:00.000Z'
+  const off: ShownRow = { ...heartbeat, shown: 'off', shown_since: stopped }
+  expect(await machineAsset(guest, off)).toMatchObject({
+    state: 'off',
+    source: 'Status',
+    reportedAt: stopped,
+  })
+  expect(await machineAsset({ ...guest, since: reported }, off)).toMatchObject({
+    state: 'ok',
+    source: 'Proxmox',
+  })
+})
+
+it('shows actions in progress and power failures even with a recent healthy heartbeat', async () => {
+  const recent = { ...heartbeat, last_run: reported }
+  const failed = { action: 'shutdown' as const, reason: 'Failed.', at: reported }
+  expect((await machineAsset({ ...guest, busy: 'restart' }, recent))?.state).toBe('pending')
+  expect(await machineAsset({ ...guest, failed }, recent)).toMatchObject({
+    state: 'failed',
+    lastFailure: reported,
+  })
+  expect((await machineAsset({ ...guest, state: 'unknown' }, heartbeat))?.state).toBe('ok')
+})
+
+it('keeps the startup grace period visible until the guest reports', async () => {
+  const waiting: ShownRow = { ...heartbeat, shown: 'unknown', unknown_why: 'back' }
+  expect((await machineAsset(guest, waiting))?.state).toBe('unknown')
+})
+
+it('uses the stop decision from Places, including owner stops and undeclared guests', async () => {
+  const stopped = { ...guest, state: 'stopped' as const }
+  expect((await machineAsset(stopped))?.state).toBe('off')
+  expect((await machineAsset({ ...stopped, state: 'down' }))?.state).toBe('warn')
+  await writeFile(
+    join(directory, 'assets.toml'),
+    '[[assets]]\nid = "pve-180"\nkind = "ct"\nvmid = 180',
+  )
+  expect((await machineAsset({ ...stopped, intent: null }))?.state).toBe('off')
 })
 
 it('preserves off and capture evidence independently from repository verification and restore', async () => {

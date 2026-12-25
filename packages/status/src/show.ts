@@ -178,6 +178,23 @@ function interval(stored: StoredRow, due: number): number {
   return Math.max(0, due - last)
 }
 
+/** Prefer the machine's own heartbeat, even when overdue. A connected link can supersede an
+ * older stop, but a disconnected watcher cannot establish that the machine came back. */
+export function compareMachineReports(a: ShownRow, b: ShownRow): number {
+  const rank = (row: ShownRow) => {
+    if (!row.id.startsWith('fleet/') && row.shown !== 'off') return 0
+    return row.shown === 'ok' || row.shown === 'off' ? 1 : 2
+  }
+  const at = (row: ShownRow) =>
+    row.shown === 'off' ? (row.shown_since ?? row.updated_at) : row.updated_at
+  return (
+    rank(a) - rank(b) ||
+    at(b).localeCompare(at(a)) ||
+    Number(b.shown === 'off') - Number(a.shown === 'off') ||
+    a.id.localeCompare(b.id)
+  )
+}
+
 /**
  * Applies the late, unknown and back rules at `now`. `expectedOff` (machine to epoch ms, from
  * StatusStore.expectedOff) names machines meant to be off (parked, on demand and not in use, or
@@ -190,54 +207,38 @@ export function show(
   expectedOff: ReadonlyMap<string, number> = new Map(),
   settling?: Settling,
 ): ShownRow[] {
-  // Per machine with a machine row: since when it says the machine is not reporting (late or
-  // off), else null; and when it last came back.
-  const silent = new Map<string, { since: number; why: UnknownWhy | 'off' } | null>()
+  const reports = new Map<string, ShownRow>()
   const back = new Map<string, number>()
-  for (const stored of rows) {
-    if (stored.row.kind !== 'machine') continue
-    const off = stored.row.state === 'off'
-    const since = off ? (stored.offAt ?? stored.updatedAt) : lateSince(stored, now)
-    const settlingNow =
-      !off && since !== null && now < settledAt(stored.row.machine, since, settling)
-    silent.set(
-      stored.row.machine,
-      since === null ? null : { since, why: off ? 'off' : settlingNow ? 'back' : 'late' },
-    )
-    if (stored.backAt !== undefined) back.set(stored.row.machine, stored.backAt)
-  }
   const stopped = new Map<string, number>()
   for (const [machine, at] of expectedOff) {
     if (rows.some((r) => r.row.machine === machine && showsBack(r.row) && r.updatedAt > at))
       continue
     // A planned outage can be dated slightly ahead (see StatusStore.planOutage): never "since" the future.
-    const since = Math.min(at, now)
-    stopped.set(machine, since)
-    silent.set(machine, { since, why: 'off' })
+    stopped.set(machine, Math.min(at, now))
   }
   const byId = new Map(rows.map((stored) => [stored.row.id, stored]))
-  return rows.map((stored) => {
+  function showRow(stored: StoredRow): ShownRow {
     const base = { ...stored.row, updated_at: iso(stored.updatedAt) }
     const stoppedAt = stopped.get(stored.row.machine)
-    if (stoppedAt !== undefined && stored.row.kind === 'machine')
-      return { ...base, shown: 'off', shown_since: iso(stoppedAt) }
+    if (stoppedAt !== undefined)
+      return {
+        ...base,
+        shown: 'off',
+        shown_since: iso(stoppedAt),
+        ...(stored.row.kind === 'machine' ? {} : { machine_off: true }),
+      }
     if (stored.row.kind !== 'machine') {
-      const machine = silent.get(stored.row.machine)
+      const machine = reports.get(stored.row.machine)
       if (machine === undefined)
         return { ...base, shown: 'unknown', shown_since: null, unknown_why: 'missing' }
-      if (machine !== null && machine.why === 'off')
-        return {
-          ...base,
-          shown: 'off',
-          shown_since: iso(machine.since),
-          machine_off: true as const,
-        }
-      if (machine !== null)
+      if (machine.shown === 'off')
+        return { ...base, shown: 'off', shown_since: machine.shown_since, machine_off: true }
+      if (machine.shown === 'late' || machine.shown === 'unknown')
         return {
           ...base,
           shown: 'unknown',
-          shown_since: iso(machine.since),
-          unknown_why: machine.why as UnknownWhy,
+          shown_since: machine.shown_since,
+          unknown_why: machine.shown === 'late' ? 'late' : machine.unknown_why,
         }
     }
     if (stored.row.state === 'off')
@@ -261,7 +262,21 @@ export function show(
       return { ...base, shown: 'unknown', shown_since: iso(backAt), unknown_why: 'back' }
     }
     return { ...base, shown: 'late', shown_since: iso(Math.max(due, settled)) }
-  })
+  }
+
+  // Keep every machine row for display, but resolve its children's state independently of scan order.
+  const machineRows = new Map<string, ShownRow>()
+  for (const stored of rows) {
+    if (stored.row.kind !== 'machine') continue
+    const report = showRow(stored)
+    machineRows.set(report.id, report)
+    const previous = reports.get(report.machine)
+    if (!previous || compareMachineReports(report, previous) < 0)
+      reports.set(report.machine, report)
+    if (stored.backAt !== undefined)
+      back.set(report.machine, Math.max(back.get(report.machine) ?? stored.backAt, stored.backAt))
+  }
+  return rows.map((stored) => machineRows.get(stored.row.id) ?? showRow(stored))
 }
 
 /** The rows that pass `filter`, in its sort order (problems first by default). */

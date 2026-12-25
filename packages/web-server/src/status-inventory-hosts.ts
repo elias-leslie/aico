@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseToml } from '@aico/checks'
 import type { AssetState, StatusAsset } from '@aico/shared/status-assets'
-import type { ShownRow } from '@aico/status'
+import { compareMachineReports, type ShownRow } from '@aico/status'
 import type { Project } from '@aico/tasks'
 import type { MachineGuest, MachinesService } from './machines'
 
@@ -18,7 +18,6 @@ export interface DeclaredAsset {
   isBackup: boolean
   backupSources: string[]
   role?: string
-  presence?: string
 }
 
 interface HostSteward {
@@ -72,7 +71,6 @@ export async function readHostSteward(env: NodeJS.ProcessEnv): Promise<HostStewa
         isBackup: raw.backup_copy === true,
         backupSources: names(raw.backup_targets),
         role: typeof raw.role === 'string' ? raw.role : undefined,
-        presence: typeof raw.presence === 'string' ? raw.presence : undefined,
       },
     ]
   })
@@ -86,24 +84,32 @@ export async function readHostSteward(env: NodeJS.ProcessEnv): Promise<HostStewa
   }
 }
 
-function power(
-  guest: MachineGuest,
-  declaration: DeclaredAsset | undefined,
-): { state: AssetState; detail: string } {
+function power(guest: MachineGuest): { state: AssetState; detail: string } {
   if (guest.busy || guest.state === 'starting')
     return { state: 'pending', detail: 'Proxmox is changing the guest’s power state.' }
   if (guest.failed) return { state: 'failed', detail: 'The last Proxmox power action failed.' }
   if (guest.state === 'running')
     return { state: 'ok', detail: 'Proxmox reports the guest running.' }
-  if (guest.state === 'down' || guest.state === 'stopped') {
-    const expected = guest.intent
-      ? guest.intent !== 'always'
-      : !declaration || ['parked', 'intermittent'].includes(declaration.presence ?? '')
-    return expected
-      ? { state: 'off', detail: 'Proxmox reports the guest stopped.' }
-      : { state: 'warn', detail: 'Proxmox reports the guest stopped. It is expected to be on.' }
-  }
+  // Places already accounted for owner stops, planned outages and declared intent.
+  if (guest.state === 'stopped')
+    return { state: 'off', detail: 'Proxmox reports the guest stopped.' }
+  if (guest.state === 'down')
+    return { state: 'warn', detail: 'Proxmox reports the guest stopped. It is expected to be on.' }
   return { state: 'unknown', detail: 'The guest’s power state is unavailable.' }
+}
+
+const reportTime = (row: ShownRow) =>
+  row.shown === 'off' ? (row.shown_since ?? row.updated_at) : (row.last_run ?? row.updated_at)
+
+function usePower(guest: MachineGuest, asOf: string | null, heartbeat?: ShownRow): boolean {
+  if (guest.busy || guest.state === 'starting' || guest.failed || !heartbeat) return true
+  if (guest.state === 'unknown') return false
+  if (guest.state === 'running') {
+    // A later poll cannot prove a reboot or repair an unhealthy heartbeat.
+    if (heartbeat.shown === 'off') return (guest.since ?? '') > reportTime(heartbeat)
+    if (heartbeat.shown !== 'ok') return false
+  }
+  return (asOf ?? '') > reportTime(heartbeat)
 }
 
 export function machineInventory(
@@ -126,7 +132,7 @@ export function machineInventory(
   for (const row of rows) {
     if (row.kind !== 'machine') continue
     const prior = heartbeats.get(row.machine)
-    if (!prior || row.updated_at > prior.updated_at) heartbeats.set(row.machine, row)
+    if (!prior || compareMachineReports(row, prior) < 0) heartbeats.set(row.machine, row)
   }
   const pve = steward.declared.find((asset) => asset.role === 'pve')?.id
   const put = (
@@ -150,20 +156,14 @@ export function machineInventory(
         ...(vmid ? (projectNames.get(vmid) ?? []) : []),
       ]),
     ]
-    const report = allNames
+    const heartbeat = allNames
       .map((name) => heartbeats.get(name))
       .filter((row): row is ShownRow => !!row)
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0]
+      .sort(compareMachineReports)[0]
     const host = inventory?.hosts.find((host) => allNames.includes(host.machine))
-    const heartbeat =
-      report && (report.shown !== 'unknown' || (!guest && !host)) ? report : undefined
     const observedHost = host?.state === 'running' || host?.state === 'stopped'
-    const newestGuest =
-      guest &&
-      !inventory?.failure &&
-      (!heartbeat ||
-        (heartbeat.shown !== 'off' &&
-          (inventory?.asOf ?? '') > (heartbeat.last_run ?? heartbeat.updated_at)))
+    const fromGuest =
+      guest && inventory && !inventory.failure && usePower(guest, inventory.asOf, heartbeat)
     let state: AssetState = 'unknown'
     let detail = seen
       ? 'Discovered by host-steward. No current power report.'
@@ -177,22 +177,24 @@ export function machineInventory(
     if (template || declaration?.kind === 'template') {
       state = 'off'
       detail = 'Proxmox template.'
-    } else if (newestGuest) {
-      const observation = power(guest, declaration)
+    } else if (fromGuest) {
+      const observation = power(guest)
       state = observation.state
       detail = observation.detail
       source = 'Proxmox'
-      reportedAt = inventory?.asOf ?? undefined
+      reportedAt = inventory.asOf ?? undefined
     } else if (heartbeat) {
       state = heartbeat.shown
       detail =
         state === 'off'
           ? 'The machine is off.'
-          : state === 'ok'
-            ? 'The machine is reporting.'
-            : 'The machine’s latest Status report needs attention.'
+          : heartbeat.unknown_why === 'back'
+            ? 'Waiting for the machine to report after startup.'
+            : state === 'ok'
+              ? 'The machine is reporting.'
+              : 'The machine’s latest Status report needs attention.'
       source = 'Status'
-      reportedAt = heartbeat.last_run ?? heartbeat.updated_at
+      reportedAt = reportTime(heartbeat)
     } else if (observedHost) {
       state = host.state === 'running' ? 'ok' : 'off'
       source = 'Machine roster'
@@ -211,10 +213,10 @@ export function machineInventory(
       detail,
       reportedAt,
       expected: state !== 'off' ? heartbeat?.next_run : undefined,
-      lastFailure: newestGuest
+      lastFailure: fromGuest
         ? guest.failed?.at
-        : report?.state === 'failed'
-          ? report.last_run
+        : heartbeat?.state === 'failed'
+          ? heartbeat.last_run
           : undefined,
     })
     for (const alias of allNames) aliases.set(alias, assetId)

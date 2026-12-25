@@ -41,6 +41,7 @@ export { deleteStatusRow, postStatusRows, type RowsRequest, statusRowsUrl } from
 export {
   type Concentration,
   CROWD_MIN,
+  compareMachineReports,
   concentration,
   counted,
   type Filter,
