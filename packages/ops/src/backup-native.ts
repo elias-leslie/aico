@@ -81,6 +81,7 @@ export async function nativeBackup(
     await checked(rt.run, [...base, '--dry-run', '--format', 'raw', 'list', 'config']),
   )
   if (
+    rows.length !== cfg.nativeSources.length ||
     cfg.nativeSources.some((source) => !rows.some((row) => row.source_url === source)) ||
     rows.some((row) => row.target_path !== cfg.nativeTarget || row.source_host || row.target_host)
   )

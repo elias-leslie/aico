@@ -439,7 +439,7 @@ export async function backupJob(
   try {
     if (job.offline || (job.prepare && !(await prepareFolder(rt, job, state)))) return off()
     if (job.prepare) job.dataAt = payloadTime(job.paths[0] as string) ?? ''
-    if (!job.dataAt)
+    if (!Number.isFinite(Date.parse(job.dataAt)))
       throw new Error('The source has no readable payload date; no fresh backup was claimed.')
     // Jobs are built when the run starts and a copy can wait half an hour behind the others. A
     // machine switched on since then was on when this copy started, so going off is what stopped it.
@@ -504,12 +504,22 @@ export async function backupJob(
       throw new Error(
         `The ${target === 'drive' ? 'Drive' : 'CT 160'} copy failed (restic exit ${result.code}); the last good copy is preserved.${failureReason(result, ' Restic said: ')}`,
       )
+    // A successful upload of a frozen volume is still useful, but it cannot
+    // refresh the data in it. Keep the receipt and signal the shared cause.
+    const completed = rt.now()
+    const staleVolume =
+      target === 'drive' &&
+      job.binds.length > 0 &&
+      completed.getTime() - Date.parse(job.dataAt) > rt.cfg.schedule.freshDriveHours * 3600000
     return {
       source: job.id,
       target,
       dataAt: job.dataAt,
       snapshot: saved.snapshot_id,
-      copiedAt: rt.now().toISOString(),
+      copiedAt: completed.toISOString(),
+      ...(staleVolume && {
+        error: 'Drive copied an outdated disk snapshot. Check the latest disk backup.',
+      }),
       observed: 'ok',
       path: job.paths[0] ?? `/${job.filename}`,
       attemptedAt,
