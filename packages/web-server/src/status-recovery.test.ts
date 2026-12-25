@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -133,9 +134,86 @@ describe('SeeYouSunday recovery projection', () => {
       state: 'late',
       earlier: true,
     })
+    expect(asset(result, 'forms')).toMatchObject({
+      label: 'Legacy Vercel signup copies',
+      recovery: { description: expect.stringContaining('production D1 export') },
+    })
     expect(asset(result, 'forms').lastRestore).toBeUndefined()
     expect(asset(result, 'national-search').lastRestore).toBe(at)
-    expect(asset(result, 'recovery-access').state).toBe('uncovered')
+    expect(asset(result, 'recovery-access')).toMatchObject({
+      state: 'uncovered',
+      detail: 'Independent restore unverified',
+    })
+  })
+
+  it.each([
+    ['drive-generation-not-verified', 'Latest Drive generation needs verification'],
+    ['drive-generation-evidence-unavailable', 'Latest Drive generation evidence unavailable'],
+  ])('keeps the earlier Drive rehearsal when coverage reports %s', async (code, label) => {
+    const audit = job('coverage', {
+      state: 'failed',
+      shown: 'failed',
+      last_run: failure,
+      meaning: `Exited 1: SeeYouSunday coverage attention ${code} ${hidden}`,
+    })
+    const result = await projectRecovery('seeyousunday', [job('drive-proof'), audit], 'project')
+    const gap = { label, state: 'uncovered', at: failure }
+    expect(asset(result, 'coverage').recovery?.evidence).toContainEqual(gap)
+    expect(asset(result, 'drive')).toMatchObject({ state: 'warn', detail: label, lastRestore: at })
+    expect(asset(result, 'drive').recovery?.evidence).toContainEqual(gap)
+    expect(asset(result, 'workspaces').recovery?.steps).toContainEqual({
+      label: 'Drive',
+      state: 'warn',
+      at,
+      earlier: true,
+    })
+    expect(JSON.stringify(result)).not.toContain(hidden)
+
+    const laterProof = '2026-11-02T14:00:00.000Z'
+    const later = await projectRecovery(
+      'seeyousunday',
+      [job('drive-proof', { last_run: laterProof }), audit],
+      'project',
+    )
+    expect(asset(later, 'drive')).toMatchObject({ state: 'ok', lastRestore: laterProof })
+    expect(asset(later, 'coverage').recovery?.evidence).toContainEqual(gap)
+  })
+
+  it('requires the latest Elias D1 archive to have a matching receipt', async () => {
+    const database = 'seeyousunday-elias-directory'
+    const folder = join(root, 'directory')
+    const stem = `${database}-20261102T120005.123456Z.sqlite`
+    const archived = 'encrypted fixture'
+    const capture = '2026-11-02T12:00:05.123Z'
+    const read = (last_run: string) =>
+      projectRecovery('seeyousunday', [job('d1', { last_run })], 'owner')
+    await mkdir(folder)
+    await writeFile(join(folder, `${stem}.age`), archived)
+    expect(asset(await read(at), 'directory-d1').state).toBe('unknown')
+
+    const receipt = {
+      version: 1,
+      database,
+      captured: '2026-11-02T12:00:05.123456+00:00',
+      edition: 'seeyousunday-elias-search-20261216-points',
+      schemaSha256: '1'.repeat(64),
+      sha256: createHash('sha256').update(archived).digest('hex'),
+      tables: { [hidden]: 5 },
+    }
+    const record = join(folder, `${stem}.receipt.json`)
+    await writeFile(record, JSON.stringify({ ...receipt, sha256: '0'.repeat(64) }))
+    expect(asset(await read(at), 'directory-d1').state).toBe('unknown')
+
+    await writeFile(record, JSON.stringify(receipt))
+    const verified = await read(at)
+    expect(asset(verified, 'directory-d1')).toMatchObject({ state: 'ok', lastCapture: capture })
+    expect(asset(verified, 'directory-d1').recovery?.evidence).toContainEqual({
+      label: '1 table in verified encrypted copy',
+      state: 'ok',
+      at: capture,
+    })
+    expect(JSON.stringify(verified)).not.toContain(hidden)
+    expect(asset(await read(failure), 'directory-d1').state).toBe('unknown')
   })
 
   it('keeps a missing or late report visible after an earlier offline skip', async () => {

@@ -100,7 +100,7 @@ function readCheck(row: ShownRow | undefined, running: Set<string>): Reading {
 
 // Match the archive installed last by directory.py. Its receipt is produced after decrypting,
 // rebuilding and checking the snapshot. Check ciphertext integrity without opening the database.
-async function capture(root: string, target: 'review' | 'production') {
+async function capture(root: string, target: 'elias' | 'review' | 'production') {
   const database = `${recoveryProject}-${target}-directory`
   try {
     const folder = join(root, 'directory')
@@ -239,7 +239,8 @@ export async function recoveryEvidence(rows: readonly ShownRow[], active: readon
   }
   if (!jobs.size) return
   const root = process.env.AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT?.trim() || defaultRecoveryRoot
-  const [db, production, git, sites, coverage] = await Promise.all([
+  const [elias, db, production, git, sites, coverage] = await Promise.all([
+    jobs.has('d1') ? capture(root, 'elias') : undefined,
     capture(root, 'review'),
     capture(root, 'production'),
     journal(root),
@@ -248,6 +249,7 @@ export async function recoveryEvidence(rows: readonly ShownRow[], active: readon
   ])
 
   const copies = new Map<RecoveryCheck, string | undefined>([
+    ['d1', elias?.capturedAt],
     ['review-d1', db?.capturedAt],
     ['production-d1', production?.capturedAt],
     ['sites', sites],
@@ -266,6 +268,7 @@ export async function recoveryEvidence(rows: readonly ShownRow[], active: readon
     root,
     jobs,
     reading,
+    elias,
     db,
     production,
     coverage,

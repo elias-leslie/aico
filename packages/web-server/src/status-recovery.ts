@@ -68,7 +68,13 @@ function evidence(label: string, reading: Reading, passed: string): Evidence[] {
     : [current]
 }
 
+const driveGenerationGaps: Readonly<Record<string, string>> = {
+  'drive-generation-not-verified': 'Latest Drive generation needs verification',
+  'drive-generation-evidence-unavailable': 'Latest Drive generation evidence unavailable',
+}
+
 const coverageGaps: Readonly<Record<string, string>> = {
+  ...driveGenerationGaps,
   'uncovered-ignored-inputs': 'Ignored project inputs need coverage',
   'uncovered-guest-inputs': 'Ignored workspace inputs need coverage',
   'database-needs-checkpoint': 'An additional database needs a checkpoint',
@@ -86,12 +92,12 @@ const coverageGaps: Readonly<Record<string, string>> = {
   'missing-online-workspace': 'A connected workspace needs a verified receipt',
 }
 
-function uncovered(row: ShownRow | undefined): Evidence[] {
+function uncovered(row: ShownRow | undefined, labels = coverageGaps): Evidence[] {
   const line = /(?:^|: )SeeYouSunday coverage attention ([a-z0-9-]+(?: [a-z0-9-]+)*)$/.exec(
     row?.meaning ?? '',
   )?.[1]
   const codes = new Set(line?.split(' '))
-  return Object.entries(coverageGaps)
+  return Object.entries(labels)
     .filter(([code]) => codes.has(code))
     .map(([, label]) => ({ label, state: 'uncovered', at: iso(row?.last_run) }))
 }
@@ -196,7 +202,7 @@ export async function projectRecovery(
   if (project !== recoveryProject) return []
   const source = await recoveryEvidence(rows, active)
   if (!source) return []
-  const { root, jobs, reading, db, production, coverage, git, sites } = source
+  const { root, jobs, reading, elias, db, production, coverage, git, sites } = source
   const workspace = await workspaceEvidence(
     root,
     audience,
@@ -206,8 +212,16 @@ export async function projectRecovery(
   // An audit only replaces this receipt when healthy. Its time stays attached to those results.
   const auditAt = coverage?.verifiedAt
   const disk = reading('disk-checkpoint')
-  const drive = reading('drive-proof')
+  const driveCheck = reading('drive-proof')
+  const coverageRow = jobs.get('coverage')
   const auditCheck = reading('coverage')
+  // A newer successful rehearsal can supersede an audit finding about the earlier pair.
+  const driveGaps =
+    !driveCheck.at || !auditCheck.at || auditCheck.at >= driveCheck.at
+      ? uncovered(coverageRow, driveGenerationGaps)
+      : []
+  const drive: Reading =
+    driveCheck.state === 'ok' && driveGaps.length ? { ...driveCheck, state: 'warn' } : driveCheck
   const receiptMissing =
     auditCheck.state === 'ok' && (!auditAt || (auditCheck.at && auditAt < auditCheck.at))
   const productionPending = jobs.has('production-d1') && !coverage?.includesProduction
@@ -224,6 +238,7 @@ export async function projectRecovery(
 
   const captures: Record<string, string | undefined> = {
     workspaces: workspace?.captured,
+    'directory-d1': elias?.capturedAt,
     'review-d1': db?.capturedAt,
     'production-d1': production?.capturedAt,
     source: git?.capturedAt,
@@ -242,6 +257,7 @@ export async function projectRecovery(
   }
   const receipts: Record<string, Evidence[]> = {
     workspaces: workspace?.evidence ?? [],
+    'directory-d1': databaseEvidence(elias),
     'review-d1': databaseEvidence(db),
     'production-d1': databaseEvidence(production),
     source: git
@@ -278,7 +294,9 @@ export async function projectRecovery(
             ? report.passedAt
             : undefined,
         retention:
-          route.id === 'forms' ? 'Backblaze form copies have separate retention' : undefined,
+          route.id === 'forms'
+            ? 'Legacy signup copies have separate Backblaze retention'
+            : undefined,
         recovery: {
           description: route.description,
           path: { label: route.route[0], description: route.route[1] },
@@ -308,7 +326,11 @@ export async function projectRecovery(
     {
       ...asset('drive', 'Offsite workspace copy', 'backup', drive, 'drive-proof'),
       detail:
-        drive.state === 'ok' ? 'Restore matched an earlier disk copy' : stateDetail[drive.state],
+        drive.state === 'ok'
+          ? 'Restore matched an earlier disk copy'
+          : drive.state === 'warn' && driveGaps.length
+            ? driveGaps[0].label
+            : stateDetail[drive.state],
       lastRestore: drive.passedAt,
       dependsOn: [diskId],
       retention: retention(coverage?.retention?.driveRetained),
@@ -317,16 +339,22 @@ export async function projectRecovery(
         description:
           'The Drive restore test compares Drive with the disk copy it used. Later changes await a separate comparison.',
         steps: [diskStep, driveStep],
-        evidence: evidence('Drive restore', drive, 'Drive restore matched an earlier disk copy'),
+        evidence: [
+          ...evidence('Drive restore', drive, 'Drive restore matched an earlier disk copy'),
+          ...driveGaps,
+        ],
       },
     },
     {
-      ...asset('recovery-access', 'Independent recovery access', 'backup', { state: 'uncovered' }),
-      detail: 'Access unconfirmed',
+      ...asset('recovery-access', 'Independent restore rehearsal', 'backup', {
+        state: 'uncovered',
+      }),
+      detail: 'Independent restore unverified',
       recovery: {
         summary: true,
-        description: 'Independent access to the project recovery account still needs confirmation.',
-        steps: [{ label: 'Project leads' }, { label: 'Recovery account', state: 'uncovered' }],
+        description:
+          'A project lead still needs to verify a restore using the project recovery account.',
+        steps: [{ label: 'Project leads' }, { label: 'Independent restore', state: 'uncovered' }],
       },
     },
     {
@@ -339,7 +367,7 @@ export async function projectRecovery(
           ...(receiptMissing
             ? [{ label: 'Verified audit receipt unavailable', state: 'unknown' as const }]
             : evidence('Coverage audit', audit, 'Coverage audit passed')),
-          ...uncovered(jobs.get('coverage')),
+          ...uncovered(coverageRow),
           ...(productionPending
             ? [{ label: 'Production coverage audit pending', state: 'pending' as const }]
             : []),
