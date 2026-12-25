@@ -20,7 +20,8 @@ export interface CheckSummary {
 /** The registry project that holds root, else the inherited id, else the directory name. */
 export function projectId(root: string, env: NodeJS.ProcessEnv = process.env): string {
   try {
-    const hit = registryProjects(env)
+    // A delayed check on a retired root still belongs to its history.
+    const hit = registryProjects(env, { all: true })
       .filter((project) => root === project.root || root.startsWith(`${project.root}/`))
       .sort((a, b) => b.root.length - a.root.length)[0]
     if (hit) return hit.id

@@ -96,6 +96,8 @@ export interface AskRequest {
 
 /** What tests swap out. */
 export interface AskDeps {
+  /** Runs after local checks, at the same point as model activity accounting. */
+  onDispatch?: () => void
   /** The launch policy and projects (default: the context database). */
   context?: ContextRules | Refused
   /** The pi-ai providers (default: the harness's allowed ones with Pi's credentials). */
@@ -962,6 +964,7 @@ export async function ask(
         transport: run,
       })
     }
+    deps.onDispatch?.()
   }
   try {
     if (run === 'codex') {

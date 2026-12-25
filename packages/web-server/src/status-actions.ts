@@ -253,6 +253,11 @@ export function statusKey(batch: AlertBatch): string {
     : `status:${createHash('sha256').update(what).digest('hex').slice(0, 32)}`
 }
 
+// Paths and command errors are literal text. The notice contract rejects
+// unfilled template fields even when the braces came from a tool.
+const statusText = (text: string, limit: number) =>
+  text.replaceAll('{', '(').replaceAll('}', ')').slice(0, limit)
+
 /**
  * The Status alert notice (contracts/notice.schema.json) for rows that turned failed or late. It
  * goes to the tray and the morning digest, never the phone: a first late or failed run is usually
@@ -272,8 +277,8 @@ export function statusNotice(
     source: 'aico',
     kind: 'alert',
     severity: failed ? 'critical' : 'warning',
-    title: title.slice(0, 200),
-    body: body.slice(0, 1000),
+    title: statusText(title, 200),
+    body: statusText(body, 1000),
     key: statusKey(batch),
     cooldown: cooldownS,
     push: 'tray',
@@ -301,7 +306,13 @@ export function sustainedNotice(
 ): Record<string, unknown> {
   const { row, major, group } = item
   // A late row's meaning is its last good report ("up and pushing its checks"), not what's wrong now.
-  const now = row.shown === 'late' ? `${row.what} didn’t report when due.` : row.meaning || row.what
+  const multiple = group && group.count > 1
+  const now =
+    row.shown === 'late'
+      ? multiple
+        ? 'These backups did not report when due.'
+        : `${row.what} didn’t report when due.`
+      : row.meaning || row.what
   const since = new Date(item.since).toLocaleString('en-US', {
     month: 'short',
     day: 'numeric',
@@ -313,15 +324,17 @@ export function sustainedNotice(
     source: 'aico',
     kind: 'alert',
     severity: 'critical',
-    title: (group && group.count > 1
-      ? `${group.count} ${group.target} backup sources on ${row.machine} still need attention`
-      : `${row.what} ${SUSTAINED_REASON[major]}`
-    ).slice(0, 200),
-    body: `${now} Since ${since}.`.slice(0, 1000),
+    title: statusText(
+      multiple
+        ? `${group.count} ${group.target} backup sources on ${row.machine} ${row.shown === 'late' ? 'are overdue' : 'still need attention'}`
+        : `${row.what} ${SUSTAINED_REASON[major]}`,
+      200,
+    ),
+    body: statusText(`${now} Since ${since}.`, 1000),
     key: sustainedKey(group?.id ?? row.id),
     cooldown: 7 * 24 * 3600,
     push: 'phone',
-    ...aboutRows(group && group.count > 1 ? [{ machine: row.machine }] : [row]),
+    ...aboutRows(multiple ? [{ machine: row.machine }] : [row]),
     interrupt: major,
     ...(publicHost ? { open: `https://${publicHost}/status` } : {}),
   }

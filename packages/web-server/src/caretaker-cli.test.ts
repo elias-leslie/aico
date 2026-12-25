@@ -174,46 +174,97 @@ const io = {
   projects: [],
   env: {},
 }
-it('a blocked diagnosis preflight spends no calls and does not block another project', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'aico-preflight-'))
+it.each(['success', 'before', 'after'])(
+  'tracks diagnosis dispatch across local preflight and errors (%s)',
+  async (when) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aico-preflight-'))
+    dirs.push(dataDir)
+    const directory = join(dataDir, 'caretaker')
+    mkdirSync(directory)
+    const rows = ['missing', 'restricted', 'aico'].map((project) => ({
+      id: project === 'aico' ? 'jobs/usage-collect' : 'deploy:' + project,
+      project,
+      what: 'Test',
+      kind: 'job',
+      machine: 'ws',
+      shown: 'failed',
+    }))
+    const file = join(directory, 'state.json')
+    writeFileSync(
+      file,
+      JSON.stringify({
+        routesAt: Date.now(),
+        seen: Object.fromEntries(
+          rows.map((r) => [r.id, Date.now() - POLICY.settle_minutes * 60000]),
+        ),
+      }),
+    )
+    vi.stubGlobal('fetch', async (url: string) =>
+      String(url).includes('/api/agent-tools')
+        ? Response.json([
+            { slug: 'codex', enabled: true, launchable: true, accepts_first_message: true },
+          ])
+        : Response.json({ rows }),
+    )
+    const run = vi.fn(async (argv: string[]) => ({
+      code: 0,
+      output: JSON.stringify({
+        rows: [{ ...choice('codex', 'gpt-6.3-astra'), allowed: !argv.includes('restricted') }],
+      }),
+    }))
+    ask.mockImplementationOnce(async (_, deps) => {
+      if (when === 'before') throw new Error('Local input error')
+      deps.onDispatch?.()
+      if (when === 'after') throw new Error('Transport error')
+      return { outcome: { kind: 'done', data: { diagnosis: 'Observed', action: 'none' } } }
+    })
+    saveAutomaticAi(dataDir, { repairs: false })
+    const projects = [{ id: 'restricted', root: '/tmp/restricted' }]
+    expect(await runCaretakerCli(['run'], { ...io, dataDir, run, projects })).toBe(0)
+    expect(run.mock.calls.map(([argv]) => argv[argv.indexOf('--project') + 1])).toEqual([
+      'restricted',
+      'aico',
+    ])
+    expect(ask).toHaveBeenCalledTimes(1)
+    const state = JSON.parse(readFileSync(file, 'utf8'))
+    expect(state.calls).toBe(when === 'before' ? 0 : 1)
+    if (when === 'success') expect(state.askAfter).toBeUndefined()
+  },
+)
+it('reports a failed route lookup without collecting logs or charging a diagnosis', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-no-routes-'))
   dirs.push(dataDir)
   const directory = join(dataDir, 'caretaker')
   mkdirSync(directory)
-  const rows = ['missing', 'aico'].map((project, i) => ({
-    id: i ? 'jobs/usage-collect' : 'deploy:missing',
-    project,
-    what: 'Test',
+  const job = {
+    id: 'jobs/usage-collect',
     kind: 'job',
+    what: 'Usage',
     machine: 'ws',
     shown: 'failed',
-  }))
+    project: 'aico',
+    actions: [{ kind: 'log', ref: 'aico logs aico-usage' }],
+  }
   const file = join(directory, 'state.json')
   writeFileSync(
     file,
     JSON.stringify({
       routesAt: Date.now(),
-      seen: Object.fromEntries(rows.map((r) => [r.id, Date.now() - POLICY.settle_minutes * 60000])),
+      seen: { [job.id]: Date.now() - POLICY.settle_minutes * 60000 },
     }),
   )
-  vi.stubGlobal('fetch', async (url: string) =>
-    String(url).includes('/api/agent-tools')
-      ? Response.json([
-          { slug: 'codex', enabled: true, launchable: true, accepts_first_message: true },
-        ])
-      : Response.json({ rows }),
-  )
-  const run = vi.fn(async () => ({
-    code: 0,
-    output: JSON.stringify({ rows: [choice('codex', 'gpt-6.3-astra')] }),
-  }))
-  ask.mockResolvedValueOnce({
-    outcome: { kind: 'done', data: { diagnosis: 'Observed', action: 'none' } },
+  const sent: StatusRow[] = []
+  vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.body) sent.push(...JSON.parse(String(init.body)))
+    return Response.json({ rows: [job] })
   })
-  expect(await runCaretakerCli(['run'], { ...io, dataDir, run })).toBe(0)
-  expect(ask).toHaveBeenCalledTimes(1)
-  const state = JSON.parse(readFileSync(file, 'utf8'))
-  expect(state.calls).toBe(1)
-  expect(state.askAfter).toBeUndefined()
+  const run = vi.fn(async (_argv: string[]) => ({ code: 1, output: '' }))
+  for (let i = 0; i < 2; i++)
+    expect(await runCaretakerCli(['run'], { ...io, run, dataDir })).toBe(0)
+  expect(sent.at(-1)?.state).toBe('warn')
+  expect(JSON.parse(readFileSync(file, 'utf8')).calls).toBe(0)
+  expect(run.mock.calls.map(([args]) => args[0])).toEqual(['st'])
+  expect(ask).not.toHaveBeenCalled()
 })
 it('does not display yesterday’s limit as today’s status after the normal reset', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'aico-rollover-'))
@@ -424,6 +475,9 @@ it.each(['model_unknown', 'no_model', 'used_up', 'model_denied', 'egress_denied'
     expect(generate).not.toHaveBeenCalled()
     expect(JSON.stringify(out.mock.calls)).not.toContain('private provider text')
     if (stop) {
+      const state = JSON.parse(readFileSync(join(directory, 'state.json'), 'utf8'))
+      expect(state.calls).toBe(0)
+      expect(state.askAfter).toBeUndefined()
       expect(run).toHaveBeenCalledTimes(1)
       expect(recordModelHealth).not.toHaveBeenCalled()
     } else {

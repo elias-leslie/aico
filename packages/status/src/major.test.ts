@@ -2,7 +2,7 @@
 // window, once, and its recovery. A first late or failed run, a guest or a drive catching up, and
 // a project's own checks never do.
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { majorOf } from './major'
 import { parseRow, type StatusRow } from './row'
 import type { Sustained } from './show'
@@ -42,7 +42,121 @@ function world() {
   return { store, clock, told, step, stayed }
 }
 
+function managed(name: string, meaning = 'Fault A') {
+  return row({
+    kind: 'backup',
+    id: 'host/backup/native/' + name,
+    state: 'failed',
+    meaning,
+    actions: [{ kind: 'run', ref: 'aico backups request native' }],
+  })
+}
+
 describe('major rows that stay bad', () => {
+  it('holds the last membership across a failed async close and never resolves it twice in flight', async () => {
+    const w = world()
+    const a = managed('a')
+    w.store.upsert([host(), a])
+    w.step(27 * HOUR)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const close = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(undefined)
+    w.store.onSustained(WINDOWS, close)
+    try {
+      w.store.upsert([{ ...a, state: 'ok' }])
+      w.store.checkAlerts()
+      expect(close).toHaveBeenCalledTimes(1)
+      await new Promise((resolve) => setImmediate(resolve))
+      w.store.checkAlerts()
+      expect(close).toHaveBeenCalledTimes(2)
+      await new Promise((resolve) => setImmediate(resolve))
+      w.store.checkAlerts()
+      expect(close).toHaveBeenCalledTimes(2)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
+  it('rearms a source added back while its old notice is closing', async () => {
+    const w = world()
+    const a = managed('a')
+    w.store.upsert([host(), a])
+    w.step(27 * HOUR)
+    w.store.onSustained(WINDOWS, (item) => {
+      w.told.push(item)
+      if (item.ended.length) return Promise.resolve()
+    })
+    w.store.remove(a.id)
+    w.store.upsert([a])
+    await new Promise((resolve) => setImmediate(resolve))
+    w.step(1)
+    expect(w.stayed()).toHaveLength(1)
+    w.step(27 * HOUR)
+    expect(w.stayed()).toHaveLength(2)
+  })
+
+  it('groups overdue backups independently of their old success text', () => {
+    const w = world()
+    w.store.upsert([
+      host(),
+      ...['one', 'two'].map((name) => ({
+        ...managed(name, name + ' copied'),
+        state: 'ok' as const,
+        next_run: new Date(T0 + HOUR).toISOString(),
+      })),
+    ])
+    w.step(27 * HOUR)
+    expect(w.stayed()).toHaveLength(1)
+    expect(w.told[0].stayed[0].group?.count).toBe(2)
+  })
+  it('ends the old failure after its last member changes cause or is removed and gives the new cause its own window', () => {
+    const w = world()
+    const first = managed('one')
+    const last = managed('two')
+    w.store.upsert([host(), first, last])
+    w.step(27 * HOUR)
+    const a = w.told[0].stayed[0].group!.id
+    w.store.upsert([{ ...first, meaning: 'Fault B' }])
+    expect(w.told).toHaveLength(1)
+    expect(w.store.remove(last.id)).toBe(true)
+    expect(w.told.flatMap((t) => t.ended)).toEqual([a])
+    w.step(25 * HOUR)
+    expect(w.stayed()).toHaveLength(1)
+    w.step(2 * HOUR)
+    const b = w.told.at(-1)!.stayed[0].group!.id
+    expect(b).not.toBe(a)
+    expect(w.store.remove(first.id)).toBe(true)
+    expect(w.told.flatMap((t) => t.ended)).toEqual([a, b])
+    expect(w.told.flatMap((t) => t.recovered)).toEqual([])
+  })
+  it('retries only a failed sustained delivery or recovery without losing sibling notices', () => {
+    const w = world()
+    const seen: string[] = []
+    const one = managed('one')
+    const two = managed('two', 'Fault B')
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let fail = true
+    w.store.onSustained(WINDOWS, ({ stayed, recovered }) => {
+      if (fail && (stayed.some((x) => x.row.id === one.id) || recovered.length))
+        throw new Error('unavailable')
+      seen.push(...stayed.map((x) => x.row.id), ...recovered)
+    })
+    try {
+      w.store.upsert([host(), one, two])
+      w.step(27 * HOUR)
+      expect(seen).toEqual([two.id])
+      fail = false
+      w.step(MIN)
+      expect(seen).toEqual([two.id, one.id])
+      fail = true
+      w.store.upsert([{ ...one, state: 'ok' }])
+      fail = false
+      w.step(MIN)
+      expect(seen).toHaveLength(3)
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it('keeps one shared backup notice until the last affected source recovers', () => {
     const w = world()
     const source = (id: string, meaning = 'Nested subvolume', target = 'native') =>

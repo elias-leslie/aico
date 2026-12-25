@@ -489,18 +489,22 @@ export class Registry {
 }
 
 /**
- * The open projects of the registry (tasks.db), in the shape Tether's project list wants. Empty
+ * Registry projects (open by default) in the shape Tether's project list wants. Empty
  * when the file does not exist yet; this read never creates it.
  */
 export function registryProjects(
   env: NodeJS.ProcessEnv = process.env,
+  options: { all?: boolean } = {},
 ): { id: string; name: string; root: string }[] {
   const path = tasksDbPathFromEnv(env)
   if (!existsSync(path)) return []
   const db = openTasksDb(path)
   try {
-    return new Registry(db)
-      .list()
+    const projects = new Registry(db).list(options)
+    // A retired root can have a new owner. Match the active registration first.
+    if (options.all)
+      projects.sort((a, b) => Number(a.retired_at !== null) - Number(b.retired_at !== null))
+    return projects
       .filter((project) => project.root_path)
       .map((project) => ({ id: project.id, name: project.name, root: project.root_path as string }))
   } finally {

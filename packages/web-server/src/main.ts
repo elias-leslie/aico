@@ -72,7 +72,6 @@ import { Monitors, registerMonitorRoutes } from './monitors'
 import { NeedsYouRouting } from './needs-you-routing'
 import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
-import { resolveNotice } from './notice'
 import { phoneLocalOff, registerNotificationRoutes } from './notifications'
 import {
   holdingFor,
@@ -141,9 +140,9 @@ function serve(): void {
     hostName: config.hostName,
     revisionWindowMs: config.notes.revisionWindowMs,
   })
-  let registryRef: Registry | undefined
+  const registry = new Registry(openTasksDb(tasksDbPathFromEnv(process.env)))
   const status = new StatusStore(statusDbPath(config.dataDir), Date.now, {
-    retiredProjects: () => registryRef?.retiredIds(),
+    retiredProjects: () => registry.retiredIds(),
     server: true,
     settleMs: config.status.settleMs,
   })
@@ -179,10 +178,7 @@ function serve(): void {
   const users = new UserDirectory(directory, missingDirectory)
   const timeRecorder = new TimeActivityRecorder({
     store,
-    registry: {
-      list: () => registryRef?.list() ?? [],
-      get: (id) => registryRef?.get(id) ?? null,
-    },
+    registry,
     users: () => users,
   })
   const sessionControl = new SessionControl({ localHostName: config.hostName })
@@ -233,7 +229,7 @@ function serve(): void {
             projectId = session?.projectId ?? null
           }
         }
-        if (!projectId && ask.requester && registryRef?.get(ask.requester)) {
+        if (!projectId && ask.requester && registry.get(ask.requester)) {
           projectId = ask.requester
         }
         if (projectId) {
@@ -349,11 +345,11 @@ function serve(): void {
         await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
           console.warn('[aico-web] Could not prepare project milestone reminders'),
         )
-      if (config.ownerTether && registryRef) {
+      if (config.ownerTether) {
         const owner = users.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
         for (const [project, settings] of store.allProjectSettings()) {
           if (settings.billing_enabled) {
-            await collectWorkNotes(store, tether, registryRef, project, owner).catch(() =>
+            await collectWorkNotes(store, tether, registry, project, owner).catch(() =>
               console.warn('[aico-web] Incomplete billing work journal for', project),
             )
             await monthly?.(project, owner).catch(() =>
@@ -512,8 +508,6 @@ function serve(): void {
   const proxmox = proxmoxFrom(process.env)
     ? pveRequest(process.env, { timeoutMs: config.projects.pveTimeoutMs })
     : null
-  const registry = new Registry(openTasksDb(tasksDbPathFromEnv(process.env)))
-  registryRef = registry
   registerProjectSetupRoutes(api, registry, tether, config.projects.root)
   const places = new Places({
     declared: () => registry.list().flatMap((project) => project.runtime),
@@ -734,10 +728,16 @@ function serve(): void {
   status.onSustained(config.status.major, ({ stayed, recovered, ended }) => {
     for (const item of stayed)
       notify.notifier.receive(sustainedNotice(item, config.publicHost), 'local')
-    for (const id of recovered)
-      void resolveNotice(notify.notifier, sustainedKey(id), 'Back to normal.')
-    for (const id of ended)
-      void resolveNotice(notify.notifier, sustainedKey(id), "It's off now, so this has ended.")
+    // The store retires the key only after the notifier accepts the change.
+    if (recovered.length || ended.length)
+      return Promise.all([
+        ...recovered.map((id) =>
+          notify.notifier.resolve('aico', sustainedKey(id), 'Back to normal.'),
+        ),
+        ...ended.map((id) =>
+          notify.notifier.resolve('aico', sustainedKey(id), 'This alert is no longer current.'),
+        ),
+      ])
   })
   registerTrayRoutes(api, {
     status,

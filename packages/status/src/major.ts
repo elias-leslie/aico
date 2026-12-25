@@ -29,7 +29,12 @@ export interface MajorRow {
 // A managed target runs once for all its sources. Match only the same explicit
 // retry, machine and failure. A late row's meaning can still be its last success.
 export function backupFailure(row: MajorRow & { meaning?: string }) {
-  if (row.kind !== 'backup' || row.shown !== 'failed' || !row.meaning || row.machine_off) return
+  if (
+    row.kind !== 'backup' ||
+    row.machine_off ||
+    !(row.shown === 'late' || (row.shown === 'failed' && row.meaning))
+  )
+    return
   const target = row.id?.split('/')[2]
   if (
     !target ||
@@ -40,7 +45,7 @@ export function backupFailure(row: MajorRow & { meaning?: string }) {
   )
     return
   const digest = createHash('sha256')
-    .update(JSON.stringify([row.machine, target, row.meaning]))
+    .update(JSON.stringify([row.machine, target, row.shown === 'late' ? null : row.meaning]))
     .digest('hex')
   return { id: 'backup-failure/' + digest, target }
 }

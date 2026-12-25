@@ -1055,9 +1055,18 @@ it('meters the dispatched model once and blocks a fallback before launching its 
   await withAutomaticBilling(
     'example',
     async () => {
-      const dispatch = (claude: string) => ask(request('haiku'), { context, bins: { claude } })
+      let attempts = 0
+      const dispatch = (claude: string) =>
+        ask(request('haiku'), {
+          context,
+          bins: { claude },
+          onDispatch: () => {
+            attempts++
+          },
+        })
       expect((await dispatch(first)).outcome.kind).toBe('done')
       await expect(dispatch(second)).rejects.toThrow(AutomaticBillingPaused)
+      expect(attempts).toBe(1)
       expect(existsSync(second + '.args')).toBe(false)
     },
     store,

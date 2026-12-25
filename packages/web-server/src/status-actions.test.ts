@@ -285,6 +285,18 @@ describe('statusNotice', () => {
     expect(parseNotice(statusNotice(batchOf(owner), null, 60)).push).toBe('tray')
   })
 
+  it('keeps brace-delimited tool output from blocking a whole alert pass', () => {
+    const row = shown({ what: 'Build {branch}', meaning: 'Cannot read {directory}/data' })
+    for (const raw of [
+      statusNotice(batchOf(row), null, 60),
+      sustainedNotice({ row, major: 'outage', since: Date.now() }, null),
+    ]) {
+      const notice = parseNotice(raw)
+      expect(notice.title).toContain('branch')
+      expect(notice.body).toContain('directory')
+    }
+  })
+
   it('sends the phone notice for a major row that stayed bad, with its reason', () => {
     const row = shown({ id: 'here/backup/x', kind: 'backup', what: 'Aico databases · Drive' })
     const since = Date.parse('2026-11-06T04:00:00Z')

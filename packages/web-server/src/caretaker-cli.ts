@@ -29,12 +29,12 @@ import {
   type CaretakerDeps,
   type CaretakerEvent,
   type CaretakerState,
+  type Diagnosis,
   emptyState,
   type FixAgentRequest,
   type FixAgentResult,
   fixAgentPrompt,
   isModelRepair,
-  type ModelAnswer,
   POLICY,
   type Policy,
   type ProblemRow,
@@ -156,7 +156,11 @@ function routes(
   manual = false,
 ) {
   const enabled = () => manual || automaticAi(io.dataDir)[health ? 'diagnosis' : 'providerChecks']
+  let dispatched = false
   return {
+    get dispatched() {
+      return dispatched
+    },
     sub: async (model: string, question: string, schema?: unknown, effort?: string) => {
       if (!enabled()) return { failed: 'Automatic checks are off.', stop: true }
       const { outcome } = await ask(
@@ -172,7 +176,11 @@ function routes(
           effort,
           codexSubscription: true,
         },
-        {},
+        {
+          onDispatch: () => {
+            dispatched = true
+          },
+        },
         io.env,
       )
       return outcome.kind === 'done'
@@ -201,6 +209,7 @@ function routes(
         transport: 'free-tier',
       })
       try {
+        dispatched = true
         const answer = await generate(model, [{ text: question }], {
           env: io.env,
           post: silenceBound(policy.wire_silence_seconds),
@@ -218,11 +227,11 @@ function routes(
 async function askModels(
   policy: Policy,
   io: CaretakerIo,
-  text: string,
+  text: () => Promise<string>,
   skipSub: boolean,
   project: string,
   manual = false,
-): Promise<ModelAnswer | { failed: string } | { blocked: string }> {
+): Promise<Diagnosis> {
   const health: ModelHealth[] = []
   const cwd = projectRoot(io, project)
   if (!cwd && !skipSub) return { blocked: 'Cannot verify the local project for diagnosis' }
@@ -230,23 +239,40 @@ async function askModels(
   let choices: Choice[] = []
   if (!skipSub) {
     try {
-      choices = diagnosisModels(policy, await availableRoutes(io, policy.role, project))
+      const available = await availableRoutes(io, policy.role, project)
+      if (available.denied) return { blocked: 'Diagnosis is not allowed for this project' }
+      choices = diagnosisModels(policy, available.choices)
     } catch {
-      return { blocked: 'Cannot verify the available diagnosis routes' }
+      return { failed: 'Cannot verify the available diagnosis routes', unattempted: true }
     }
-    if (!choices.length) return { blocked: 'No eligible subscription for diagnosis' }
+    if (!choices.length)
+      return { failed: 'No eligible subscription for diagnosis', unattempted: true }
   }
   try {
-    return await askChain(
+    let denied = false
+    const answer = await askChain(
       { ...policy, models: choices.map((choice) => choice.model) },
-      text,
+      await text(),
       {
-        sub: (model, question) =>
-          via.sub(model, question, ANSWER_SCHEMA, choices.find((c) => c.model === model)?.effort),
+        sub: async (model, question) => {
+          const out = await via.sub(
+            model,
+            question,
+            ANSWER_SCHEMA,
+            choices.find((c) => c.model === model)?.effort,
+          )
+          if (out.stop) denied = true
+          return out
+        },
         free: via.free,
       },
       skipSub,
     )
+    if (!('failed' in answer) || via.dispatched) return answer
+    return denied ? { blocked: answer.failed } : { ...answer, unattempted: true }
+  } catch (error) {
+    if (via.dispatched) throw error
+    return { failed: maskSecrets((error as Error).message), unattempted: true }
   } finally {
     if (health.length) recordModelHealth(io.dataDir, health)
   }
@@ -273,7 +299,7 @@ async function availableRoutes(
   project: string,
   run: Runner = io.run ?? ((argv) => runCommand(io, argv)),
   route?: { tool: string; model: string },
-): Promise<Map<string, Choice>> {
+) {
   const routed = await run([
     'st',
     'models',
@@ -287,10 +313,13 @@ async function availableRoutes(
   ])
   if (routed.code !== 0) throw new Error('Could not read the model policy')
   const rows = records(JSON.parse(routed.output)?.rows)
+  const choices = new Map<string, Choice>()
+  // A permission decision applies only to this project. Missing tools or
+  // exhausted subscriptions still surface as a diagnosis outage.
+  if (rows.length && rows.every((row) => row.allowed === false)) return { choices, denied: true }
   const response = await fetch(`${io.baseUrl}/api/agent-tools?availability=1`)
   if (!response.ok) throw new Error('Could not check installed agent tools')
   const tools = records(await response.json())
-  const choices = new Map<string, Choice>()
   for (const row of rows) {
     if (
       row.use !== true ||
@@ -325,7 +354,7 @@ async function availableRoutes(
       ...(typeof row.effort === 'string' && { effort: row.effort }),
     })
   }
-  return choices
+  return { choices, denied: false }
 }
 
 function repairChoices(choices: Map<string, Choice>, failed: string[] = []): Choice[] {
@@ -362,12 +391,12 @@ function diagnosisModels(policy: Policy, choices: Map<string, Choice>): Choice[]
 
 async function previewRoutes(io: CaretakerIo, project: string): Promise<number> {
   try {
-    const choices = await availableRoutes(io, POLICY.role, project)
+    const { choices } = await availableRoutes(io, POLICY.role, project)
     const models = diagnosisModels(POLICY, choices)
     const repairs = repairChoices(
       POLICY.role === POLICY.fix_agent.work_role
         ? choices
-        : await availableRoutes(io, POLICY.fix_agent.work_role, project),
+        : (await availableRoutes(io, POLICY.fix_agent.work_role, project)).choices,
     )
     const names = repairs.map(({ tool, model, effort }) =>
       [tool, model, effort].filter(Boolean).join(' '),
@@ -436,7 +465,7 @@ export async function wakeCaretakerFixAgent(
   let picked: Choice | undefined
   for (const route of policy?.routes ?? [undefined]) {
     try {
-      const choices = await availableRoutes(io, request.workRole, request.project, run, route)
+      const { choices } = await availableRoutes(io, request.workRole, request.project, run, route)
       picked = repairChoices(choices, failed)[0]
       if (picked) break
     } catch {

@@ -134,7 +134,7 @@ export type SustainedHook = (told: {
   stayed: Sustained[]
   recovered: string[]
   ended: string[]
-}) => void
+}) => unknown
 
 export class StatusStore {
   private readonly db: Database
@@ -142,6 +142,7 @@ export class StatusStore {
   private sustained: { windows: MajorWindows; hook: SustainedHook } | null = null
   private readonly settleMs: number
   private readonly startedUntil: number | undefined
+  private readonly delivering = new Set<string>()
 
   /**
    * Opens `path` (`':memory:'` for tests); `now` stamps updated_at. The server passes `server`: for
@@ -396,8 +397,15 @@ export class StatusStore {
 
   /** Drops a row (a thing that no longer exists); false when there was none. */
   remove(id: string): boolean {
-    this.db.prepare('DELETE FROM status_seen WHERE id = ?').run(id)
-    return this.db.prepare('DELETE FROM status_rows WHERE id = ?').run(id).changes > 0
+    const removed = this.db.prepare('DELETE FROM status_rows WHERE id = ?').run(id).changes > 0
+    if (removed) {
+      // Keep the membership until its end has been accepted, even across a restart.
+      const dropped = this.db
+        .prepare('DELETE FROM status_seen WHERE id = ? AND escalated != 1')
+        .run(id)
+      if (!dropped.changes && this.sustained) this.checkAlerts()
+    }
+    return removed
   }
 
   /**
@@ -424,7 +432,8 @@ export class StatusStore {
   checkAlerts(): AlertBatch | null {
     const now = this.now()
     const intents = this.intents()
-    const rows = show(this.activeRows(), now, this.expectedOffFrom(intents), this.settling(intents))
+    const all = show(readRows(this.db), now, this.expectedOffFrom(intents), this.settling(intents))
+    const rows = all.filter(this.activeProjectRow())
     const seenRows = this.seenRows()
     const seen = new Map(seenRows.map(({ id, shown }) => [id, shown]))
     const escalated = new Map(
@@ -444,7 +453,8 @@ export class StatusStore {
       }
     }
     const updates: [string, Shown, number][] = []
-    for (const row of rows) {
+    // Baseline retired results too so reactivation doesn't replay stale alerts.
+    for (const row of all) {
       const state = seenState(row)
       if (state !== null && seen.get(row.id) !== state && !unsent.has(row.id))
         updates.push([row.id, state, row.shown_since ? Date.parse(row.shown_since) : now])
@@ -453,8 +463,8 @@ export class StatusStore {
       const put = this.db.prepare(
         `INSERT INTO status_seen (id, shown, since, escalated) VALUES (?, ?, ?, 0)
          ON CONFLICT (id) DO UPDATE SET shown = excluded.shown, since = excluded.since,
-           escalated = CASE WHEN excluded.shown IN ('failed', 'late') THEN status_seen.escalated
-             WHEN excluded.shown = 'off' THEN status_seen.escalated ELSE 0 END`,
+           escalated = CASE WHEN status_seen.escalated = 1 OR excluded.shown IN ('failed','late','off')
+             THEN status_seen.escalated ELSE 0 END`,
       )
       transaction(this.db, () => {
         for (const [id, state, since] of updates) put.run(id, state, since)
@@ -491,8 +501,11 @@ export class StatusStore {
     const stayed: Sustained[] = []
     const recovered: string[] = []
     const ended: string[] = []
+    const replaced = new Set<string>()
+    const missing = new Set(wasTold.keys())
     const sinceUpdates: [number | null, string][] = []
     for (const row of rows) {
+      missing.delete(row.id)
       const record = kept.get(row.id)
       if (!record) continue
       if (row.machine_off || row.unknown_why === 'late') {
@@ -504,6 +517,16 @@ export class StatusStore {
       if (major && record.shown === row.shown) {
         if (record.since === null) {
           sinceUpdates.push([now, row.id])
+          continue
+        }
+        if (
+          row.shown === 'failed' &&
+          record.escalated === 1 &&
+          record.notice_id?.startsWith('backup-failure/') &&
+          record.notice_id !== backupFailure(row)?.id
+        ) {
+          replaced.add(row.id)
+          ended.push(row.id)
           continue
         }
         const since = record.since
@@ -518,16 +541,29 @@ export class StatusStore {
         for (const [since, id] of sinceUpdates) setSince.run(since, id)
       })
     }
+    ended.push(...missing)
     if (!stayed.length && !recovered.length && !ended.length) return
-    // Count membership across passes and restarts, including sources that
-    // reach their own retry window after a sibling was already reported.
-    const active = new Map(wasTold)
+    // A hook accepts one notice at a time. Keep each member pending until
+    // the sender accepts that key, without replaying successful siblings.
+    const members = new Map<string, string[]>()
+    const change = (key: string, id: string) => {
+      const ids = members.get(key) ?? []
+      ids.push(id)
+      members.set(key, ids)
+    }
+    const remaining = new Map(wasTold)
     const open = new Set(wasTold.values())
     const fresh = new Map<string, Sustained>()
+    const off = new Set(ended)
+    for (const id of [...recovered, ...ended]) {
+      change(wasTold.get(id)!, id)
+      remaining.delete(id)
+    }
     for (const item of stayed) {
       const group = backupFailure(item.row)
       const key = group?.id ?? item.row.id
-      active.set(item.row.id, key)
+      change(key, item.row.id)
+      remaining.set(item.row.id, key)
       if (open.has(key)) continue
       const prior = fresh.get(key)
       if (prior?.group) {
@@ -535,53 +571,77 @@ export class StatusStore {
         prior.since = Math.min(prior.since, item.since)
       } else fresh.set(key, group ? { ...item, group: { ...group, count: 1 } } : item)
     }
-    for (const id of [...recovered, ...ended]) active.delete(id)
-    const stillOpen = new Set(active.values())
-    const closed = (ids: string[]) =>
-      new Set(ids.map((id) => wasTold.get(id)!).filter((key) => !stillOpen.has(key)))
-    const off = closed(ended)
-    const well = [...closed(recovered)].filter((key) => !off.has(key))
-    try {
-      if (fresh.size || well.length || off.size)
-        hook({ stayed: [...fresh.values()], recovered: well, ended: [...off] })
-    } catch (error) {
+    const active = new Set(remaining.values())
+    const mark = this.db.prepare(
+      'UPDATE status_seen SET escalated=?,notice_id=?,since=coalesce(?,since) WHERE id=?',
+    )
+    const drop = this.db.prepare(
+      'DELETE FROM status_seen WHERE id=? AND NOT EXISTS (SELECT 1 FROM status_rows WHERE id=?)',
+    )
+    const failed = (error: unknown) =>
       console.error('[status] sustained hook failed; the next pass tries again:', error)
-      return
+    for (const [key, ids] of members) {
+      if (this.delivering.has(key)) continue
+      const acknowledge = () => {
+        if (!this.db.isOpen) return
+        transaction(this.db, () => {
+          for (const id of ids) {
+            if (missing.has(id) && drop.run(id, id).changes) continue
+            // A source added back during an async close starts a new window.
+            if (missing.has(id) || replaced.has(id)) mark.run(0, null, now, id)
+            else if (remaining.has(id)) mark.run(1, key, null, id)
+            else mark.run(off.has(id) ? 2 : 0, null, null, id)
+          }
+        })
+      }
+      const notice = fresh.get(key)
+      const close = !active.has(key)
+      const end = close && ids.some((id) => off.has(id))
+      try {
+        const result =
+          notice || close
+            ? hook({
+                stayed: notice ? [notice] : [],
+                recovered: close && !end ? [key] : [],
+                ended: end ? [key] : [],
+              })
+            : undefined
+        if (result instanceof Promise) {
+          this.delivering.add(key)
+          void result
+            .then(acknowledge)
+            .catch(failed)
+            .finally(() => this.delivering.delete(key))
+        } else acknowledge()
+      } catch (error) {
+        failed(error)
+      }
     }
-    const mark = this.db.prepare('UPDATE status_seen SET escalated = ?, notice_id = ? WHERE id = ?')
-    transaction(this.db, () => {
-      for (const { row } of stayed) mark.run(1, active.get(row.id)!, row.id)
-      for (const id of recovered) mark.run(0, null, id)
-      for (const id of ended) mark.run(2, null, id)
-    })
+  }
+
+  // Keep repository checks and publication history. Backup and mirror
+  // coverage remain active even when a project has been retired.
+  private activeProjectRow() {
+    const retired = this.options.retiredProjects?.()
+    return (row: StatusRow) =>
+      !(
+        row.project &&
+        retired?.has(row.project) &&
+        ((row.kind === 'check' && row.id === 'check:' + row.project) ||
+          (row.kind === 'job' && row.id === 'publish:' + row.project))
+      )
   }
 
   rows(): StoredRow[] {
-    return readRows(this.db)
-  }
-
-  // Keep the last repository check on disk for history and reactivation.
-  // Backup coverage and other operational checks outlive project retirement.
-  private activeRows() {
-    const rows = this.rows()
-    const retired = this.options.retiredProjects?.()
-    if (!retired?.size) return rows
-    return rows.filter(
-      ({ row }) =>
-        !(
-          row.kind === 'check' &&
-          row.project &&
-          row.id === 'check:' + row.project &&
-          retired.has(row.project)
-        ),
-    )
+    const active = this.activeProjectRow()
+    return readRows(this.db).filter(({ row }) => active(row))
   }
 
   /** The rows as a reader sees them now. */
   read(filter: Filter = {}): StatusView {
     const intents = this.intents()
     return view(
-      this.activeRows(),
+      this.rows(),
       this.now(),
       filter,
       this.expectedOffFrom(intents),

@@ -79,6 +79,8 @@ export interface FixAgentResult {
 }
 
 interface Episode {
+  /** Source rows behind one managed backup incident. */
+  sources?: string[]
   at: number
   action: string
   verifyAt: number
@@ -138,16 +140,15 @@ export interface Answer {
 
 export type ModelAnswer = Answer & { model: string }
 
+export type Diagnosis = ModelAnswer | { failed: string; unattempted?: true } | { blocked: string }
+
 export interface CaretakerDeps {
   diagnosisEnabled?(): boolean
   now(): number
   /** The rows as a reader sees them. */
   rows(): Promise<ProblemRow[]>
-  /** One question through the chain, or why nothing answered. */
-  ask(
-    question: string,
-    project: string,
-  ): Promise<ModelAnswer | { failed: string } | { blocked: string }>
+  /** Collect evidence once, after verifying the project and diagnosis routes. */
+  ask(question: () => Promise<string>, project: string): Promise<Diagnosis>
   /** Runs a command from the policy, or a read-only evidence command; exit code and output. */
   run(argv: string[]): Promise<{ code: number; output: string }>
   notify(notice: Record<string, unknown>): Promise<void>
@@ -443,10 +444,16 @@ export async function pass(
   // A managed backup runs in Aico. Its source may be an unregistered
   // directory or a retired project. Keep the actual row for action matching.
   const bad = new Map<string, ProblemRow>()
+  const sources = new Map<string, string[]>()
   for (const row of rows) {
     if (!isProblem(policy, row)) continue
     const group = backupFailure(row)
     const key = group?.id ?? row.id
+    if (group) {
+      const ids = sources.get(key) ?? []
+      ids.push(row.id)
+      sources.set(key, ids)
+    }
     if (!bad.has(key)) bad.set(key, group ? { ...row, project: 'aico' } : row)
   }
   const byId = new Map(rows.map((row) => [row.id, row]))
@@ -497,9 +504,11 @@ export async function pass(
   }
   /** A serious row where nothing can be tried: no model or no budget is no reason for silence. */
   const tellUntried = async (row: ProblemRow, why: string) => {
-    if (state.episodes[row.id]?.untried) return
+    const id = backupFailure(row)?.id ?? row.id
+    if (state.episodes[id]?.untried) return
     const quiet: Episode = { at: now, action: 'none', verifyAt: now, stage: 'done', untried: true }
-    state.episodes[row.id] = quiet
+    quiet.sources = sources.get(id)
+    state.episodes[id] = quiet
     await tell(row, quiet, `${row.meaning ?? row.what} ${why}`)
   }
 
@@ -597,9 +606,13 @@ export async function pass(
   // Earlier actions: cleared, or still bad once their look is due.
   for (const [id, episode] of Object.entries(state.episodes)) {
     const row = bad.get(id)
+    const affected = sources.get(id)
+    if (affected) episode.sources = [...new Set([...(episode.sources ?? []), ...affected])]
     if (!row) {
       const gone = byId.get(id)
-      const off = gone?.shown === 'off' || gone?.machine_off === true
+      const off = episode.sources
+        ? !episode.sources.every((source) => byId.get(source)?.shown === 'ok')
+        : id.startsWith('backup-failure/') || gone?.shown === 'off' || gone?.machine_off === true
       if (episode.stage === 'waiting' && !off)
         say({ row: id, what: 'cleared', text: `${episode.action} cleared it.` })
       episode.stage = 'done'
@@ -607,7 +620,10 @@ export async function pass(
       delete episode.owed
       if (episode.noticeKey) {
         try {
-          await deps.resolve(episode.noticeKey, 'Back to normal.')
+          await deps.resolve(
+            episode.noticeKey,
+            off ? 'This alert is no longer current.' : 'Back to normal.',
+          )
           delete episode.noticeKey
         } catch (error) {
           // Kept for the next pass: an open notice would swallow the next real one as a repeat.
@@ -695,22 +711,26 @@ export async function pass(
       if (serious) await tellUntried(row, 'No model answered, so nothing was tried.')
       return
     }
-    const logs = await evidence(policy, row, deps)
-    const answer = await deps
-      .ask(question(policy, row, candidates, logs), projectOf(row))
-      .catch((error: Error) => ({ failed: error.message }))
+    let logs = ''
+    const answer: Diagnosis = await deps
+      .ask(async () => {
+        logs = await evidence(policy, row, deps)
+        return question(policy, row, candidates, logs)
+      }, projectOf(row))
+      .catch((error: Error) => ({ failed: maskSecrets(error.message) }))
     if ('blocked' in answer) {
       // A local routing failure used no model and says nothing about other projects.
       sayOnce('preflight:' + id, { row: row.id, what: 'skipped', text: answer.blocked })
       if (serious) await tellUntried(row, answer.blocked)
       return
     }
-    state.calls += 1
+    if (!('failed' in answer && answer.unattempted)) state.calls += 1
     if ('failed' in answer) {
       if (deps.diagnosisEnabled?.() === false) return
       state.askAfter = now + policy.no_model_wait_minutes * 60_000
       state.unanswered ??= []
-      if (!state.unanswered.includes(row.id)) state.unanswered.push(row.id)
+      for (const source of sources.get(id) ?? [row.id])
+        if (!state.unanswered.includes(source)) state.unanswered.push(source)
       sayOnce('no-model', {
         row: id,
         what: 'no-model',
@@ -728,6 +748,7 @@ export async function pass(
     say({ row: id, what: 'diagnosed', text: diagnosis, model })
     const episode: Episode = {
       at: now,
+      sources: sources.get(id),
       action: answer.action,
       verifyAt: now,
       stage: 'done',

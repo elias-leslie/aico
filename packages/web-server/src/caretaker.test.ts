@@ -59,7 +59,7 @@ function harness(
     now: () => clock,
     rows: async () => box.rows,
     ask: async (text) => {
-      questions.push(text)
+      questions.push(await text())
       const out = answer()
       return 'failed' in out ? out : { ...out, model: 'm' }
     },
@@ -94,6 +94,38 @@ function harness(
 const whats = (events: CaretakerEvent[]) => events.map((event) => event.what)
 
 describe('caretaker pass', () => {
+  it('does not call a grouped backup recovered when its drive is unplugged', async () => {
+    const row = {
+      ...job,
+      kind: 'backup',
+      id: 'here/backup/native/one',
+      actions: [{ kind: 'run' as const, ref: 'aico backups request native' }],
+    }
+    const h = harness([row], () => ({ diagnosis: 'Retry', action: 'backup-native' }))
+    await pass(POLICY, h.state, h.deps)
+    h.advance(11)
+    await pass(POLICY, h.state, h.deps)
+    h.box.rows = [{ ...row, shown: 'off', actions: undefined }]
+    await pass(POLICY, h.state, h.deps)
+    expect(whats(h.events)).not.toContain('cleared')
+  })
+  it('keeps every affected backup in a failed diagnosis until all report healthy', async () => {
+    const rows = ['a', 'b'].map((name) => ({
+      ...job,
+      kind: 'backup',
+      id: 'here/backup/native/' + name,
+      actions: [{ kind: 'run' as const, ref: 'aico backups request native' }],
+    }))
+    const h = harness(rows, () => ({ failed: 'model unavailable' }))
+    await pass(POLICY, h.state, h.deps)
+    h.advance(11)
+    await pass(POLICY, h.state, h.deps)
+    expect(h.state.unanswered).toEqual(rows.map((row) => row.id))
+    h.box.rows[0] = { ...rows[0], shown: 'ok' }
+    await pass(POLICY, h.state, h.deps)
+    expect(h.state.said).toContain('no-model')
+  })
+
   it('diagnoses one managed backup cause once in the backup service project across source churn', async () => {
     const sources = Array.from({ length: 49 }, (_, i) => ({
       ...job,
@@ -109,7 +141,7 @@ describe('caretaker pass', () => {
     h.advance(11)
     await go()
     expect(h.state.calls).toBe(1)
-    expect(ask).toHaveBeenCalledWith(expect.any(String), 'aico')
+    expect(ask).toHaveBeenCalledWith(expect.any(Function), 'aico')
     expect(h.ran).toEqual([['aico', 'backups', 'request', 'native']])
     h.box.rows = sources.slice(1).reverse()
     h.advance(241)
@@ -315,7 +347,7 @@ describe('caretaker reaches the owner whatever else fails', () => {
   it('no model: one ask, none until the wait is over, and a bad row stops nothing', async () => {
     const h = harness([job, { ...job, id: 'jobs/y' }], () => ({ failed: 'both down' }))
     h.deps.ask = async (text) => {
-      h.questions.push(text)
+      h.questions.push(await text())
       throw new Error('both down')
     }
     await h.go()

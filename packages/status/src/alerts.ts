@@ -72,7 +72,7 @@ export function alertText(batch: AlertBatch): { title: string; body: string } {
   const group = first && lead.length > 1 && backupFailure(first)
   const title =
     group && lead.every(({ row }) => backupFailure(row)?.id === group.id)
-      ? `${lead.length} ${group.target} backup sources failed on ${first.machine}`
+      ? `${lead.length} ${group.target} backup sources ${state === 'late' ? 'are overdue' : 'failed'} on ${first.machine}`
       : `${count(lead.length, state)}: ${lead.map((change) => change.row.what).join(', ')}`
   const detail = !first
     ? ''

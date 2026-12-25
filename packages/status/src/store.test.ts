@@ -27,6 +27,7 @@ describe('StatusStore', () => {
         next_run: new Date(Date.now() + 3600000).toISOString(),
       }),
       check,
+      { ...check, kind: 'job', id: 'publish:old' },
     ])
     expect(notify).not.toHaveBeenCalled()
     expect(store.read().rows.map((r) => r.id)).toEqual(['a/machine'])
@@ -41,9 +42,15 @@ describe('StatusStore', () => {
         .rows.map((r) => r.id)
         .sort(),
     ).toEqual(['a/backup/native/old', 'a/machine', 'check:unregistered'])
-    expect(store.rows()).toHaveLength(4)
+    expect(store.rows()).toHaveLength(3)
     retired.clear()
+    expect(store.rows()).toHaveLength(5)
     expect(store.read().rows.find((r) => r.id === check.id)?.meaning).toBe('Late check report')
+    expect(store.checkAlerts()).toBeNull()
+    store.upsert([{ ...check, state: 'ok' }])
+    notify.mockClear()
+    store.upsert([check])
+    expect(notify).toHaveBeenCalledOnce()
     store.close()
   })
 
