@@ -5,8 +5,9 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { aicoDataDir } from '@aico/shared/data-dir'
 import { maskKnownSecrets } from '@aico/shared/secrets'
-import { machineId, postStatusRows, type StatusRow } from '@aico/status'
+import { machineId, outboxDir, postOrKeep, type StatusRow } from '@aico/status'
 import ops from '../data/ops.json' with { type: 'json' }
 import { Refusal } from './deploy-model'
 import { type Runner, run as realRun } from './sh'
@@ -271,7 +272,7 @@ export async function runDeployWatch(
       check === cfg.checks
         ? `Deployed · ${passed} of ${check} rounds passed`
         : `Checking release · round ${check} of ${cfg.checks} · ${passed} passed`
-    await report('ok', summary, responses)
+    await report(healthy ? 'ok' : 'warn', summary, responses)
     if (check < cfg.checks) {
       await deps.sleep(cfg.intervalSeconds * 1000, options.signal)
       if (options.signal?.aborted || (await deps.stopping())) return cut()
@@ -388,8 +389,13 @@ export function defaultWatchDeps(env: NodeJS.ProcessEnv = process.env): WatchDep
     sleep: abortableSleep,
     report: async (row) => {
       try {
-        await postStatusRows(webUrl, [row], { timeoutMs: 3_000 })
-      } catch {}
+        await postOrKeep(webUrl, [row], {
+          dir: outboxDir(aicoDataDir(busEnv)),
+          timeoutMs: 3_000,
+        })
+      } catch {
+        console.warn(`[deploy-watch] Could not record Status for ${row.id}.`)
+      }
     },
     self: process.argv[1] ?? '',
   }

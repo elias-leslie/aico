@@ -1,6 +1,10 @@
-import type { StatusRow } from '@aico/status'
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { outboxDir, type StatusRow } from '@aico/status'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  defaultWatchDeps,
   deployWatchCommand,
   isHostStopping,
   queueDeployWatch,
@@ -214,6 +218,7 @@ describe('runDeployWatch', () => {
       { sha: 'abcdef1234567890', config: { checks: 4, failThreshold: 2 } },
       h.deps,
     )
+    expect(h.rows.map((row) => row.state)).toEqual(['warn', 'ok', 'ok', 'ok'])
     expect(h.rows[0]?.meaning).toContain('round 1 of 4 · 0 passed')
     expect(h.rows[2]?.meaning).toContain('Checking release · round 3 of 4 · 2 passed')
     expect(result).toMatchObject({
@@ -224,6 +229,34 @@ describe('runDeployWatch', () => {
     })
     expect(h.logs[0]).toContain(h.rows[0]?.last_run)
     expect(h.logs[0]).toContain('abcdef1234567890 · http://127.0.0.1:4100/api/health answered 502')
+  })
+
+  it('keeps a failed deploy report while the hub is unavailable and replaces it on recovery', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aico-watch-'))
+    const report = defaultWatchDeps({ AICO_DATA_DIR: root }).report
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', post)
+    try {
+      const h = harness({ probes: [503, 200] })
+      h.deps.report = report
+      await runDeployWatch('myapp', { config: { checks: 1 } }, h.deps)
+      const dir = outboxDir(root)
+      const [name] = readdirSync(dir)
+      if (!name) throw new Error('Missing queued release Status')
+      expect(JSON.parse(readFileSync(join(dir, name), 'utf8'))).toMatchObject({
+        id: 'deploy:myapp',
+        state: 'failed',
+      })
+      await runDeployWatch('myapp', { config: { checks: 1 } }, h.deps)
+      expect(readdirSync(dir)).toEqual([])
+      expect(post).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.unstubAllGlobals()
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('fails on a failed final round below threshold', async () => {
