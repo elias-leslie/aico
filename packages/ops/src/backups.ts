@@ -14,15 +14,7 @@ import { backupTargetName } from '@aico/shared/backup-targets'
 import { aicoDataDir } from '@aico/shared/data-dir'
 import { nearest } from '@aico/shared/suggest'
 import { ago, localTime } from '@aico/shared/time'
-import {
-  deleteStatusRow,
-  machineId,
-  outboxDir,
-  postOrKeep,
-  postStatusRows,
-  type StatusRow,
-  statusRowsUrl,
-} from '@aico/status'
+import { deleteStatusRow, machineId, outboxDir, postOrKeep, type StatusRow } from '@aico/status'
 import { fleetBackupCoverage, localBackupCoverage } from './backup-coverage'
 import {
   appendMachine,
@@ -299,29 +291,28 @@ async function prune(cfg: BackupConfig, url: string, machine: string, kept: Set<
   }
 }
 
-async function post(cfg: BackupConfig, url: string, rows: unknown[]): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const result = await postStatusRows(url, rows, { timeoutMs: cfg.statusPublish.timeoutMs })
-      if (!result.ok) throw new Error(`Could not publish backup Status rows (${result.status}).`)
-      return
-    } catch (error) {
-      // Like jobs/postJob: boot can start the runner before the local web listener is ready.
-      const code =
-        (error as { code?: string; cause?: { code?: string } }).cause?.code ??
-        (error as { code?: string }).code
-      if (code !== 'ECONNREFUSED' || attempt >= cfg.statusPublish.attempts) {
-        // Out of tries (aico-web restarting): keep the rows to send later instead of losing them.
-        const waiting = await postOrKeep(statusRowsUrl(url), rows as StatusRow[], {
-          dir: outboxDir(aicoDataDir()),
-          timeoutMs: cfg.statusPublish.timeoutMs,
-        })
-        if (waiting !== null) console.error(`Backup Status rows will go out later: ${waiting}`)
-        return
+async function post(cfg: BackupConfig, url: string, rows: StatusRow[]): Promise<void> {
+  // A successful live report must retire its older queued rows before the
+  // scheduler can replay them. Use the shared outbox even on the first try.
+  const { attempts, timeoutMs, waitMs } = cfg.statusPublish
+  const waiting = await postOrKeep(url, rows, {
+    dir: outboxDir(aicoDataDir()),
+    timeoutMs,
+    fetch: async (input, init) => {
+      // Boot can start the runner before the local web listener is ready.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await fetch(input, { ...init, signal: AbortSignal.timeout(timeoutMs) })
+        } catch (error) {
+          const failure = error as { code?: string; cause?: { code?: string } }
+          if ((failure.cause?.code ?? failure.code) !== 'ECONNREFUSED' || attempt >= attempts)
+            throw error
+          await new Promise((resolve) => setTimeout(resolve, waitMs))
+        }
       }
-      await new Promise((resolve) => setTimeout(resolve, cfg.statusPublish.waitMs))
-    }
-  }
+    },
+  })
+  if (waiting !== null) console.error(`Backup Status rows will go out later: ${waiting}`)
 }
 export async function runBackup(
   rt: Runtime,

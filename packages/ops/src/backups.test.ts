@@ -3,6 +3,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -11,7 +12,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { parseRow } from '@aico/status'
+import { drainOutbox, outboxDir, parseRow } from '@aico/status'
 import { openDatabase, snapshotDatabase } from '@aico/store'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
@@ -998,8 +999,38 @@ it('legacy retirement keeps the already qualified successful-run count across mi
   )
   expect(readState(c)).toMatchObject({ goodDriveRuns: 3 })
 })
+it('a fresh backup report supersedes copies queued while Status was unavailable', async () => {
+  const c = cfg()
+  const m = c.workstation
+  const state = emptyState()
+  const dir = outboxDir(c.stateDir)
+  c.statusPublish.attempts = 1
+  vi.stubEnv('AICO_DATA_DIR', c.stateDir)
+  const send = vi.fn().mockResolvedValue({ ok: false, status: 503 })
+  vi.stubGlobal('fetch', send)
+  try {
+    await report(c, state, m, ok)
+    expect(readdirSync(dir).length).toBeGreaterThan(0)
+    state.copies['drive/workspaces'] = {
+      source: 'workspaces',
+      target: 'drive',
+      error: 'Fresh failure',
+    }
+    send.mockResolvedValue({ ok: true, json: async () => ({ rows: [] }) })
+    send.mockClear()
+    await report(c, state, m, ok)
+    expect(await drainOutbox(c.webUrl, { dir })).toBe(0)
+    const posts = send.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(posts).toHaveLength(1)
+    expect(posts[0]?.[1]?.body).toContain('Fresh failure')
+  } finally {
+    vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
+  }
+})
 it('publishes receipts when the local web service is still starting', async () => {
   const c = cfg()
+  vi.stubEnv('AICO_DATA_DIR', c.stateDir)
   c.statusPublish.waitMs = 0
   const send = vi
     .fn()
@@ -1013,10 +1044,12 @@ it('publishes receipts when the local web service is still starting', async () =
     expect(send.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(2)
   } finally {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   }
 })
 it('drops backup rows no plan entry writes any more, but not the restore drill or other machines', async () => {
   const c = cfg()
+  vi.stubEnv('AICO_DATA_DIR', c.stateDir)
   const m = c.workstation
   const calls: { url: string; method: string; body?: { id: string }[] }[] = []
   vi.stubGlobal('fetch', async (url: URL, init?: RequestInit) => {
@@ -1039,6 +1072,7 @@ it('drops backup rows no plan entry writes any more, but not the restore drill o
     expect(deleted).toEqual([`${m}/backup/drive/a-term`])
   } finally {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   }
 })
 it('browses and restores a root-owned T7 tree without requiring caller traversal permission', async () => {
