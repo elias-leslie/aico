@@ -579,19 +579,27 @@ describe('asks from a chat another session started', () => {
     const { sink, received } = recorder()
     return { runs: received, notices: sink }
   }
-  function pendingStarterDelivery() {
+  function pendingStarterDelivery(listed: Ask[] = []) {
     let failDelivery!: () => void
     const delivery = new Promise<never>((_, reject) => {
       failDelivery = () => reject(new Error('gone'))
     })
+    let finishListing!: () => void
+    const listing = new Promise<void>((resolve) => {
+      finishListing = resolve
+    })
     const requests: string[] = []
     const tether = {
-      request: (_method: string, path: string) => {
+      request: async <T>(_method: string, path: string) => {
         requests.push(path)
+        if (path === '/v1/asks?hosts=all') {
+          await listing
+          return { status: 200, body: { items: listed } as T }
+        }
         return delivery
       },
     }
-    return { tether, requests, failDelivery }
+    return { tether, requests, failDelivery, finishListing }
   }
 
   it('tells the starting session, keeps it from the owner and sends no push', async () => {
@@ -662,16 +670,38 @@ describe('asks from a chat another session started', () => {
     expect(asks.snapshot().asks).toEqual([promotion.ask])
   })
 
+  it('keeps a promotion when an earlier listing returns before starter delivery fails', async () => {
+    const quiet = { ...ASK, blocking: false }
+    const { tether, failDelivery, finishListing } = pendingStarterDelivery([quiet])
+    const { runs, notices } = pushes()
+    const asks = new Asks({ tether, publicHost: 'aico.example', notices, starterOf })
+    const created = asks.receive({ ask: quiet, created: true })
+    const listing = asks.list()
+    const promotion = { ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true }
+    await asks.receive(promotion)
+    finishListing()
+    expect(await listing).toEqual([])
+
+    failDelivery()
+    await created
+    expect(runs).toEqual([askNotice(promotion.ask, null, 'aico.example')])
+    expect(asks.snapshot().asks).toEqual([promotion.ask])
+  })
+
   it.each(['answered', 'withdrawn'] as const)(
-    'skips fallback push when the promoted ask is %s during starter delivery',
+    'skips fallback push when the promoted ask is %s before a stale listing',
     async (state) => {
-      const { tether, failDelivery } = pendingStarterDelivery()
+      const quiet = { ...ASK, blocking: false }
+      const { tether, failDelivery, finishListing } = pendingStarterDelivery([quiet])
       const { sink, received, resolved } = recorder()
       const asks = new Asks({ tether, publicHost: 'aico.example', notices: sink, starterOf })
-      const created = asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+      const created = asks.receive({ ask: quiet, created: true })
+      const listing = asks.list()
       const promotion = { ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true }
       await asks.receive(promotion)
       await asks.receive({ ask: { ...promotion.ask, state, updatedAt: 3_000 }, created: false })
+      finishListing()
+      await listing
 
       failDelivery()
       await created
@@ -682,8 +712,27 @@ describe('asks from a chat another session started', () => {
     },
   )
 
+  it('uses the answer reported by a listing in the same tick as a promotion', async () => {
+    const promoted = { ...ASK, updatedAt: 2_000 }
+    const answered = { ...promoted, state: 'answered' as const, answer: ASK.options[0] }
+    const { tether, failDelivery, finishListing } = pendingStarterDelivery([answered])
+    const { runs, notices } = pushes()
+    const asks = new Asks({ tether, publicHost: 'aico.example', notices, starterOf })
+    const created = asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+    const listing = asks.list()
+    await asks.receive({ ask: promoted, created: false, becameBlocking: true })
+    finishListing()
+    await listing
+
+    failDelivery()
+    await created
+    expect(runs).toEqual([])
+    expect(asks.snapshot().asks).toEqual([answered])
+  })
+
   it('keeps snoozed asks quiet when the starter cannot be told', async () => {
-    const { tether, failDelivery } = pendingStarterDelivery()
+    const quiet = { ...ASK, blocking: false }
+    const { tether, failDelivery, finishListing } = pendingStarterDelivery([quiet])
     const { runs, notices } = pushes()
     const asks = new Asks({
       tether,
@@ -697,8 +746,11 @@ describe('asks from a chat another session started', () => {
         deleteSnooze: () => false,
       },
     })
-    const created = asks.receive({ ask: { ...ASK, blocking: false }, created: true })
+    const created = asks.receive({ ask: quiet, created: true })
+    const listing = asks.list()
     await asks.receive({ ask: { ...ASK, updatedAt: 2_000 }, created: false, becameBlocking: true })
+    finishListing()
+    await listing
 
     failDelivery()
     await created

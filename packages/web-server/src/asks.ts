@@ -338,6 +338,12 @@ function attachedText(ask: Ask): string {
 }
 
 const askKey = (id: string) => `ask:${id}`
+const knownAskKey = (ask: Ask) => `${ask.host ?? ''}:${ask.id}`
+
+function askProgress(ask: Ask): number {
+  if (ask.state === 'open') return Number(ask.blocking)
+  return ask.state === 'answered' ? 2 : 3
+}
 
 /** A host grant waiting for the owner, as a link. */
 export interface Approval {
@@ -383,7 +389,7 @@ export interface AskSnoozeStore {
 }
 
 export class Asks {
-  private readonly known = new Map<string, Ask>()
+  private known = new Map<string, Ask>()
   private loaded = false
   private listFailed = false
   private listing: Promise<Ask[]> | null = null
@@ -420,7 +426,7 @@ export class Asks {
     } as const
   }
   private remember(ask: Ask) {
-    this.known.set(`${ask.host ?? ''}:${ask.id}`, ask)
+    this.known.set(knownAskKey(ask), ask)
     this.onChange?.()
   }
   private readonly pushed = new Set<string>()
@@ -498,7 +504,7 @@ export class Asks {
     }
     // An answered or closed ID never reopens. Ignore a replay of the
     // original create or promotion even if it arrives after the answer.
-    const key = `${incoming.host ?? ''}:${incoming.id}`
+    const key = knownAskKey(incoming)
     const prior = this.known.get(key)
     if (incoming.state === 'open' && prior && prior.state !== 'open') return
     // Tether only promotes an open ask. A replay of the quiet creation must
@@ -613,6 +619,7 @@ export class Asks {
       : annotated
   }
   private async readList(): Promise<Ask[]> {
+    const before = new Map(this.known)
     try {
       const { body } = await tetherCall(() =>
         this.options.tether.request<{ items?: unknown }>('GET', '/v1/asks?hosts=all'),
@@ -620,12 +627,25 @@ export class Asks {
       const items = Array.isArray(body?.items)
         ? body.items.map(validateAsk).filter((ask): ask is Ask => ask !== null)
         : []
-      this.known.clear()
-      for (const ask of items) this.known.set(`${ask.host ?? ''}:${ask.id}`, ask)
+      const latest = new Map(items.map((ask) => [knownAskKey(ask), ask]))
+      // Events and individual reads may finish while the listing is in flight.
+      // Keep their progress when the list is older, including same-tick transitions.
+      for (const [key, current] of this.known) {
+        if (before.get(key) === current) continue
+        const listed = latest.get(key)
+        if (!listed) {
+          latest.set(key, current)
+          continue
+        }
+        const progress = askProgress(current) - askProgress(listed)
+        if (progress > 0 || (progress === 0 && current.updatedAt >= listed.updatedAt))
+          latest.set(key, current)
+      }
+      this.known = latest
       this.loaded = true
       this.listFailed = false
       this.onChange?.()
-      return items.filter((ask) => !this.routed(ask))
+      return [...latest.values()].filter((ask) => !this.routed(ask))
     } catch (error) {
       this.listFailed = true
       this.onChange?.()
