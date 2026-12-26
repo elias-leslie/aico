@@ -651,6 +651,7 @@ async function readD1(profile, database, readInput, reader) {
 const metadataLists = {
   workers: { suffix: '/workers/workers', scope: 'workers-scripts.metadata_read', fields: ['id', 'name', 'created_on', 'updated_on'] },
   'worker-scripts': { suffix: '/workers/scripts', scope: 'workers-scripts.metadata_read', fields: ['id', 'created_on', 'modified_on', 'compatibility_date'] },
+  'worker-domains': { suffix: '/workers/domains', scope: 'workers-scripts.metadata_read', fields: ['id', 'service', 'hostname', 'zone_id', 'enabled', 'previews_enabled', 'environment'] },
   'worker-routes': { suffix: '/workers/routes', scope: 'workers-routes.read', fields: ['id', 'pattern', 'script'], zone: true },
   'r2-buckets': { suffix: '/r2/buckets', scope: 'workers-r2.metadata_read', fields: ['name', 'creation_date', 'location', 'jurisdiction', 'storage_class'], buckets: true },
 }
@@ -784,6 +785,7 @@ const HELP = `Usage: st cloudflare <command> [--profile ${profiles.named.map((p)
   zones                                  list zones
   workers | worker-scripts | r2-buckets  project metadata page (requires --profile)
   d1-read --profile NAME --database UUID one SELECT from stdin, private JSON results on stdout
+  worker-domains                         project Worker custom domains (requires --profile)
   worker-routes --zone DOMAIN            project routes (requires --profile)
   dns [--zone summitflow.dev] [--type A] [--name host]   list DNS records (read-only)
   dns-change --profile NAME --account ID --zone DOMAIN --name FQDN --from OLD --to NEW

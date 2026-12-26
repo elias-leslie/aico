@@ -663,8 +663,17 @@ exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdou
       'CLOUDFLARE_MCP_OAUTH',
       JSON.stringify({ ...saved, scope: scopes.join(' '), expires_at: Date.now() + 3600000 }),
     )
-    const row = {
+    const domain = {
       id: 'abc',
+      service: 'demo',
+      hostname: 'demo.unit.example',
+      zone_id: zone,
+      enabled: true,
+      previews_enabled: false,
+      environment: 'production',
+    }
+    const row = {
+      ...domain,
       name: 'demo',
       script: 'demo',
       pattern: 'unit.example/*',
@@ -675,6 +684,7 @@ exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdou
     for (const [cmd, path] of [
       ['workers', `/accounts/${account}/workers/workers`],
       ['worker-scripts', `/accounts/${account}/workers/scripts`],
+      ['worker-domains', `/accounts/${account}/workers/domains`],
       ['worker-routes', `/zones/${zone}/workers/routes`],
       ['r2-buckets', `/accounts/${account}/r2/buckets`],
     ] as const) {
@@ -694,6 +704,7 @@ exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdou
         const output = String(vi.mocked(process.stdout.write).mock.lastCall?.[0])
         expect(output).not.toContain('hidden')
         expect(JSON.parse(output).result_info.cursor).toBe('next')
+        if (cmd === 'worker-domains') expect(JSON.parse(output).result).toEqual([domain])
         expect(output).toContain(buckets ? 'demo' : 'abc')
       }
     }
@@ -704,6 +715,8 @@ exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdou
     await expect(cf.main([...profile, 'worker-routes'])).rejects.toThrow(/zone/)
     mocked.mockClear()
     for (const suffix of [
+      'workers/domains/abc',
+      'workers/domains?service=demo',
       'workers/scripts/demo',
       'workers/scripts/demo/content',
       'workers/workers/id/versions',
@@ -726,9 +739,11 @@ exec "$AICO_NODE" -e "const s=require('fs').readFileSync(0,'utf8');process.stdou
       JSON.stringify({ ...saved, expires_at: Date.now() + 3600000 }),
     )
     await cf.main([...profile, 'zones'])
-    await expect(cf.main([...profile, 'workers'])).rejects.toThrow(
-      /consent for workers-scripts.metadata_read/,
-    )
+    for (const command of ['workers', 'worker-domains']) {
+      await expect(cf.main([...profile, command])).rejects.toThrow(
+        /consent for workers-scripts.metadata_read/,
+      )
+    }
     expect(executions).toHaveLength(1)
     expect(existsSync(calls)).toBe(false)
   })
