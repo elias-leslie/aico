@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { type DispatchExecutor, deployCli } from './deploy'
 import {
   ReviewCheckFailed,
   ReviewDenied,
@@ -15,12 +16,25 @@ import { recordLocalCheck } from './local-check'
 import { checkedTaskPreview, previewTaskBranch, publishPreviewSource } from './preview-source'
 import { onGuest } from './review-source-guest'
 
+const scan = vi.hoisted(() => vi.fn())
+vi.mock('node:child_process', async (load) => {
+  const real = await load<typeof import('node:child_process')>()
+  return {
+    ...real,
+    spawnSync: (command: string, args: string[], options: object) =>
+      command.endsWith('/publication-pre-push')
+        ? scan(options)
+        : real.spawnSync(command, args, options),
+  }
+})
 vi.mock('./review-source-guest', async (load) => ({
   ...(await load<typeof import('./review-source-guest')>()),
   onGuest: vi.fn(),
 }))
 afterEach(() => {
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  scan.mockReset()
   vi.unstubAllEnvs()
 })
 
@@ -387,4 +401,152 @@ it('only a personal destination can be created without a prior tip', async () =>
     ).rejects.toBeInstanceOf(ReviewTipChanged)
   }
   expect(use).not.toHaveBeenCalled()
+})
+
+function sourceFixture() {
+  const { options, work, root } = fixture()
+  const { revision, reviewRevision } = options
+  recordLocalCheck(work, revision, { lane: 'acceptance', passed: true, results: [], ms: 1 })
+  vi.stubEnv('HOME', root)
+  const file = join(dirname(root), 'fixture')
+  writeFileSync(file, 'fixture', { mode: 0o600 })
+  const executor: DispatchExecutor = {
+    source,
+    repository: 'example/private',
+    login: 'owner',
+    ref: 'main',
+    workflow: 'deploy.yml',
+    development: { workflow: 'development.yml' },
+    githubTokenFile: file,
+    sourceTokenFile: file,
+    reviewPeers: { 'collab-demo': actor },
+    targets: Object.fromEntries(
+      ['owner', actor, 'review'].map((key) => [
+        key,
+        { branch: 'preview/' + key, hostname: key + '.example.org', worker: key },
+      ]),
+    ),
+  }
+  const state = { shared: reviewRevision, personal: '', login: executor.login, default: 'main' }
+  const network = vi.fn(async (path: string, init: RequestInit) => {
+    expect(init.method).toBe('GET')
+    const url = new URL(path).pathname
+    if (url === '/user') return Response.json({ login: state.login })
+    if (url === '/repos/' + source || url === '/repos/' + executor.repository)
+      return Response.json({
+        full_name: url.slice(7),
+        private: true,
+        archived: false,
+        default_branch: url.endsWith(source) ? state.default : 'main',
+      })
+    if (url === '/repos/' + source + '/git/ref/heads/preview/review')
+      return Response.json({ ref: review, object: { type: 'commit', sha: state.shared } })
+    throw new Error('Unexpected request')
+  })
+  vi.stubGlobal('fetch', network)
+  const original = vcs.git
+  const pushes: string[][] = []
+  scan.mockReturnValue({ status: 0 })
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, environment) => {
+    if (args[0] === 'ls-remote')
+      return [
+        args.includes(review) && state.shared + '\t' + review,
+        args.includes(ref) && state.personal && state.personal + '\t' + ref,
+      ]
+        .filter(Boolean)
+        .join('\n')
+    if (args[0] === 'fetch') return ''
+    if (args.includes('FETCH_HEAD')) return state.shared
+    if (args[0] === 'config' && args[1] === '--get') return 'Fixture'
+    if (args[0] === 'push') {
+      pushes.push(args)
+      if (args.at(-1) === revision + ':' + review) state.shared = revision
+      else if (args.at(-1) === revision + ':' + ref) state.personal = revision
+      else throw new Error('Unexpected push')
+      return ''
+    }
+    return original(cwd, args, input, environment)
+  })
+  const ctx = {
+    executor,
+    root: work,
+    actor: 'owner',
+    project: options.project,
+    registeredRoot: root,
+    recheck: vi.fn(),
+    out: vi.fn(),
+    err: vi.fn(),
+  }
+  const run = (target: string, ...args: string[]) =>
+    deployCli(['source', '--target', target, ...args], ctx)
+  return { run, ctx, executor, work, state, pushes, network, revision, reviewRevision }
+}
+
+it('prepares only checked source for shared Review and an absent personal ref without a deployment', async () => {
+  const { run, ctx, state, pushes, network, revision, reviewRevision } = sourceFixture()
+  expect(await run(actor)).toBe(1)
+  expect(await run('review', '--dry-run')).toBe(0)
+  expect(pushes).toEqual([])
+  expect(state.shared).toBe(reviewRevision)
+  expect(await run('review')).toBe(0)
+  expect(state.shared).toBe(revision)
+  expect(await run(actor, '--dry-run')).toBe(0)
+  expect(state.personal).toBe('')
+  expect(scan).toHaveBeenCalledTimes(2)
+  expect(await run(actor)).toBe(0)
+  expect(state.personal).toBe(revision)
+  expect(JSON.parse(ctx.out.mock.calls.at(-1)?.[0])).toMatchObject({
+    state: 'source_verified',
+    actor: 'owner',
+    target: actor,
+    revision,
+    deployment: 'unchanged',
+  })
+  expect(await run(actor)).toBe(1)
+  expect(pushes).toHaveLength(2)
+  expect(pushes[0]).toContain('--force-with-lease=' + review + ':' + reviewRevision)
+  expect(pushes[1]).toContain('--force-with-lease=' + ref + ':')
+  expect(
+    network.mock.calls.every(([url, init]) => init.method === 'GET' && !url.includes('/actions/')),
+  ).toBe(true)
+})
+
+it('refuses an invalid route, identity, existing trigger, changed task or failed outgoing check', async () => {
+  const { run, ctx, state, pushes, executor, revision, work } = sourceFixture()
+  for (const name of ['production', 'mine', 'other', 'preview/review', ''])
+    expect(await run(name)).toBe(1)
+  expect(await run('review', '--target', actor)).toBe(1)
+  expect(await run('review', '--revision', revision)).toBe(1)
+  executor.ownerLogin = 'other'
+  expect(await run('review')).toBe(1)
+  executor.ownerLogin = executor.login
+  state.login = 'other'
+  expect(await run('review')).toBe(1)
+  state.login = executor.login
+  executor.targets[actor].workflowSha256 = 'a'.repeat(64)
+  expect(await run(actor)).toBe(1)
+  delete executor.targets[actor].workflowSha256
+  state.default = personal
+  expect(await run(actor)).toBe(1)
+  state.default = 'main'
+  scan.mockReturnValueOnce({ status: 1 })
+  expect(await run('review', '--dry-run')).toBe(1)
+  expect(ctx.err).toHaveBeenLastCalledWith(expect.stringContaining('scan failed'))
+  ctx.recheck.mockImplementationOnce(() => put(work, page, 'uncommitted'))
+  expect(await run('review')).toBe(1)
+  expect(ctx.err).toHaveBeenLastCalledWith(expect.stringContaining('changes'))
+  expect(pushes).toEqual([])
+})
+
+it('refuses a different parent and a push workflow even with an accepted local commit', async () => {
+  const { run, ctx, work, pushes } = sourceFixture()
+  for (const path of [page, '.github/workflows/side-effect.yml']) {
+    const sha = commit(work, path, 'change')
+    recordLocalCheck(work, sha, { lane: 'acceptance', passed: true, results: [], ms: 1 })
+    expect(await run('review')).toBe(1)
+    expect(ctx.err).toHaveBeenLastCalledWith(
+      expect.stringContaining(path === page ? 'directly' : 'workflow'),
+    )
+  }
+  expect(pushes).toEqual([])
 })

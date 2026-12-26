@@ -274,6 +274,7 @@ function projectionRules(
   policy: (typeof config.reviewProjections)[number] | typeof production,
   original: Manifest,
   baseline: Manifest,
+  current: Manifest = original,
 ) {
   for (const [path, entry] of baseline) {
     if (!regular(entry) || !same(entry, original.get(path))) throw invalid()
@@ -292,7 +293,15 @@ function projectionRules(
     path.split('/').every((segment) => pathSegment.test(segment) && !fixedConfig.test(segment)) &&
     assetExtension.test(path) &&
     (!original.has(path) || baseline.has(path))
-  return { retained, local, canEdit, readOnly: (_path: string) => false }
+  // Only the reviewed build:personal-preview and verify:personal-preview
+  // addition to an already-shared manifest. No new dependency or script
+  // and no guest change can ride this one-way sync.
+  const manifest = policy.personalManifest
+  const pinnedBuild = (path: string) =>
+    path === 'web/package.json' &&
+    same(baseline.get(path), { mode: '100644', hash: manifest.before }) &&
+    same(current.get(path), { mode: '100644', hash: manifest.after })
+  return { retained, local, canEdit, readOnly: pinnedBuild }
 }
 
 // Work announcements have no checkout or Git authority. Apply the route's
@@ -394,7 +403,7 @@ export async function planReviewSync(
   const before = from === sourceBase ? original : list(from)
   const current = from === upstream ? before : list(upstream)
   const checked = pending ? await listGuest(checkpoint) : actual
-  const rules = projectionRules(policy, original, baseline)
+  const rules = projectionRules(policy, original, baseline, current)
   const plan = filteredPlan(
     repo,
     revision,
@@ -612,7 +621,7 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
     repo.git(['merge-base', '--is-ancestor', sourceBase, upstream])
     const original = listSource(sourceBase)
     const current = listSource(upstream)
-    const rules = projectionRules(policy, original, baseline)
+    const rules = projectionRules(policy, original, baseline, current)
     const { retained, local, canEdit, readOnly } = rules
     // A personal task can fork before another task is imported. Find the
     // latest verified import on this task's own ancestry. Shared Review and

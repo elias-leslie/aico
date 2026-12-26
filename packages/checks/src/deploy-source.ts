@@ -525,13 +525,16 @@ export async function withReviewRepo<T>(
         return pack.stdout
       },
       push(candidate, parent, rehearsal, fullGuest) {
+        // The first personal ref can point directly to the verified shared
+        // commit. It must still be absent when the push acquires its lease.
+        const initial = personal && !parent && candidate === base
         if (
           rehearsal !== dryRun ||
           submitted ||
           !/^[a-f0-9]{40}$/.test(candidate) ||
           parent !== upstream ||
           (fullGuest === undefined
-            ? run('show', '-s', '--format=%P', candidate).trim() !== (parent || base)
+            ? !initial && run('show', '-s', '--format=%P', candidate).trim() !== (parent || base)
             : branch !== 'preview/review' ||
               !/^[a-f0-9]{40}$/.test(fullGuest) ||
               (candidate !== fullGuest &&

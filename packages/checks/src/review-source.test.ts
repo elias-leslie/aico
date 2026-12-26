@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import config from '../data/deploy.json' with { type: 'json' }
 import {
   ReviewBusy,
   ReviewCheckFailed,
@@ -259,6 +260,45 @@ it('plans a literal, filtered guest refresh with binary additions and removals, 
   expect(guest(['ls-tree', 'HEAD', '--', publicFile])).toBe('')
   expect(guest(['show', `HEAD:${localFile}`])).toBe('guest-only config')
   expect((await plan(upstream)).state).toBe('current')
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('syncs only the exact personal build manifest from its matching baseline, never guest changes', async () => {
+  const { opts, source, guest, plan, sourcePath, put, commit, candidate, checkout, push } =
+    fixture()
+  const file = 'web/package.json'
+  const scripts = JSON.parse(source(['show', 'HEAD:' + file]))
+  scripts.scripts['build:personal-preview'] = 'personal'
+  scripts.scripts['verify:personal-preview'] = 'check'
+  const before = source(['rev-parse', 'HEAD:' + file]).trim()
+  put(sourcePath, file, JSON.stringify(scripts))
+  const upstream = commit(source)
+  const after = source(['rev-parse', 'HEAD:' + file]).trim()
+  const policy = config.reviewProjections[0]
+  const original = policy.personalManifest
+  onTestFinished(() => {
+    policy.personalManifest = original
+  })
+  policy.personalManifest = { before: 'a'.repeat(40), after }
+  expect((await plan(upstream)).state).toBe('protected')
+  policy.personalManifest = { before, after }
+  const result = await plan(upstream)
+  if (result.state !== 'ready') throw new Error(result.state)
+  expect(result.paths).toEqual([file])
+  guest(['apply', '--index', '-'], result.patch)
+  const revision = commit(guest, `Sync shared Review website and tests from ${upstream}`)
+  expect((await plan(upstream)).state).toBe('current')
+  candidate(['fetch', '-q', sourcePath, 'refs/heads/preview/review:refs/heads/preview/review'])
+  await expect(
+    publishReviewSource({ ...opts, upstream, revision, dryRun: true }),
+  ).resolves.toMatchObject({ revision: upstream })
+  scripts.scripts.postinstall = 'other'
+  put(sourcePath, file, JSON.stringify(scripts))
+  expect((await plan(commit(source))).state).toBe('protected')
+  put(checkout, file, JSON.stringify(scripts))
+  await expect(
+    publishReviewSource({ ...opts, upstream, revision: commit(guest), dryRun: true }),
+  ).rejects.toBeInstanceOf(ReviewDenied)
   expect(push).not.toHaveBeenCalled()
 })
 

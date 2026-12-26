@@ -19,7 +19,11 @@
       ],
       "files": ["web/src/app/globals.css"],
       "guestOnly": ["web/preview/service/wrangler.jsonc"],
-      "retained": ["web/tests/preview.test.mjs"]
+      "retained": ["web/tests/preview.test.mjs"],
+      "personalManifest": {
+        "before": "8668c05d7a6d505c8032a240023969a73abb6233",
+        "after": "11a17a609783589f0e79068958d58be5bbf0c2e3"
+      }
     }
   ],
   "builds": [

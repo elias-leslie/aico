@@ -16,6 +16,7 @@ import type {
 } from './delivery-types'
 import {
   checkedPreview,
+  checkPreviewBuild,
   DeploymentError,
   firstLaunchExecutor,
   firstLaunchRef,
@@ -25,6 +26,7 @@ import {
   ReviewTipChanged,
   withReviewRepo,
 } from './deploy-source'
+import { checkedTaskPreview } from './preview-source'
 import { ownerCandidate } from './review-owner'
 import {
   hasReviewRun,
@@ -210,7 +212,7 @@ async function publishedReview(source: string, branch: string, key: string) {
 }
 
 /** Source-only connection. This never requests Actions, a Worker or a database inspection. */
-export async function reviewReader(ctx: DeployContext & { executor: DispatchExecutor }) {
+export async function reviewReader(ctx: PairedContext, destination?: string) {
   const { executor, root } = ctx
   const { branch, workflowSha256 } = targetFor(ctx, 'review')
   if (branch !== 'preview/review' || !executor.sourceTokenFile || workflowSha256)
@@ -221,7 +223,11 @@ export async function reviewReader(ctx: DeployContext & { executor: DispatchExec
     executor.source,
     executor.sourceTokenFile,
   )
-  if (!source.defaultBranch || source.defaultBranch === branch)
+  if (
+    !source.defaultBranch ||
+    source.defaultBranch === branch ||
+    source.defaultBranch === destination
+  )
     throw new DeploymentError('Invalid Review branch.')
   return () => publishedReview(executor.source, branch, source.key)
 }
@@ -1134,6 +1140,85 @@ async function ownerReview(ctx: PairedContext, action: string, version?: string,
   })
 }
 
+// Owner CLI only. Prepare the common build before the first personal Worker
+// exists. No Fleet action, Actions dispatch, or site delivery receipt.
+async function initialPreviewSource(ctx: DeployContext, name: string, dryRun: boolean) {
+  const { root, project, actor, executor, recheck } = ctx
+  if (
+    !recheck ||
+    executor.sourceGithubCli ||
+    (executor.ownerLogin !== undefined && executor.ownerLogin !== executor.login) ||
+    executor.development?.workflow !== 'development.yml' ||
+    executor.development.workflow === executor.workflow ||
+    !executor.sourceTokenFile ||
+    !executor.reviewPeers ||
+    ['production', 'mine'].includes(name) ||
+    (name !== 'review' && name !== actor && !Object.values(executor.reviewPeers).includes(name))
+  )
+    throw new ReviewDenied('Use the owner hub and a configured private preview destination.')
+  const { source, sourceTokenFile } = executor
+  const { branch, workflowSha256 } = targetFor(ctx, name)
+  if (workflowSha256 || executor.targets.review?.workflowSha256)
+    throw new ReviewDenied('The initial source must have no push workflow.')
+  const task = checkedTaskPreview(root, source, actor)
+  const { revision } = task
+  const check = () => {
+    recheck()
+    const current = checkedTaskPreview(root, source, actor)
+    if (current.revision !== revision || current.branch !== task.branch)
+      throw new ReviewTipChanged('The selected source task changed.')
+  }
+  recheck()
+  const owner = await authorized(
+    root,
+    executor.login,
+    executor.repository,
+    executor.githubTokenFile,
+  )
+  if (owner.defaultBranch !== executor.ref)
+    throw new ReviewDenied('Check the trusted delivery repository.')
+  const hub = { ...ctx, executor }
+  const tip = await reviewReader(hub, branch)
+  const shared = name === 'review'
+  return lockedReview(hub, async ({ entries }) => {
+    if (entries[0]?.status === 'deploying' || entries[0]?.awaitingIndex)
+      throw new ReviewBusy('Check the current Review delivery before preparing the source.')
+    const reviewRevision = await tip()
+    const upstream = shared ? reviewRevision : ''
+    if (!shared && revision !== reviewRevision)
+      throw new ReviewTipChanged('Create personal source from the checked current Review revision.')
+    check()
+    return withReviewRepo(
+      root,
+      source,
+      sourceTokenFile,
+      upstream,
+      dryRun,
+      check,
+      async (repo) => {
+        if (shared && repo.git(['show', '-s', '--format=%P', revision]).trim() !== reviewRevision)
+          throw new ReviewTipChanged('Check a single task commit directly on current Review.')
+        if (repo.git(['ls-tree', '-rz', reviewRevision, '--', '.github/workflows']))
+          throw new ReviewDenied('The shared base contains a workflow.')
+        checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', revision, true)
+        await repo.push(revision, upstream, dryRun)
+        return {
+          project,
+          actor,
+          source,
+          target: name,
+          branch,
+          revision,
+          reviewRevision,
+          state: dryRun ? 'dry_run' : 'source_verified',
+          deployment: 'unchanged',
+        }
+      },
+      shared ? 'preview/review' : { actor: name, reviewRevision },
+    )
+  })
+}
+
 async function deploy(argv: string[], ctx: DeployContext) {
   const [action, ...args] = argv
   const { values, tokens } = parseArgs({
@@ -1147,6 +1232,16 @@ async function deploy(argv: string[], ctx: DeployContext) {
       json: { type: 'boolean' },
     },
   })
+  if (action === 'source') {
+    if (
+      !values.target ||
+      Object.keys(values).length !== tokens.length ||
+      values.version !== undefined ||
+      values.revision !== undefined
+    )
+      throw new DeploymentError('Use delivery source --target review|OWNER [--dry-run].')
+    return initialPreviewSource(ctx, values.target, !!values['dry-run'])
+  }
   if (
     Object.keys(values).length !== tokens.filter((token) => token.kind === 'option').length ||
     !['preview', 'production', 'rollback', 'status', 'history'].includes(action) ||

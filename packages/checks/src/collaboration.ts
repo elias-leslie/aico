@@ -41,6 +41,8 @@ Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
 On projects with personal development enabled, select one clean task branch and run st check --acceptance there.
 Use delivery preview --target mine --dry-run first. Check delivery status --target mine after dispatch or reconnect.
+st -P PROJECT delivery source --target review|OWNER [--dry-run] (owner hub, initial setup only)
+Share the checked personal build with Review, then create the owner's private source ref at the same revision. No site is deployed.
 st -P PROJECT delivery preview --target review [--component directory|schema|data] --dry-run
 st -P PROJECT delivery backup --target review [--status]
 On a dedicated Review guest, --status reads backup evidence. Omit --status to request a fresh copy of the writable Review database. Check for a verified copy before a migration.
@@ -391,6 +393,8 @@ export async function collaborationCli(
       return 0
     }
     const policy = deliveryPolicy(selected.id)
+    if (args[0] === 'source' && (policy.reviewHub || policy.productionGate))
+      throw new DeploymentError('Prepare preview source on the owner hub.')
     const paired = await productionCli(
       args,
       selected.id,
@@ -475,7 +479,9 @@ export async function collaborationCli(
       return result.status ?? 1
     }
     const root =
-      args[0] === 'preview' ? selectedCheckout(selected.root, process.cwd()) : selected.root
+      args[0] === 'preview' || args[0] === 'source'
+        ? selectedCheckout(selected.root, process.cwd())
+        : selected.root
     return await deployCli(args, {
       project: selected.id,
       root,
