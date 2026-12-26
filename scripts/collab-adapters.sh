@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Configure the guest user's default profiles. No agent installation, login or profile import.
+# --claude-startup on an owner peer adds only the two context hooks to an installed Claude CLI.
 # Check after the binary-only build. Apply after switching the release links.
 # Status exits 1 for missing/drifted adapters. Optional CLIs are reported separately.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^--(check|apply|status)$ || $2 != --root || $3 != /* || ${HOME:-} != /* ]]; then
-  echo 'Usage: bash scripts/collab-adapters.sh --check|--apply|--status --root ABS_STAGED_AICO_ROOT' >&2
+if [[ $# != 3 || ! $1 =~ ^--(check|apply|status|claude-startup)$ || $2 != --root || $3 != /* || ${HOME:-} != /* ]]; then
+  echo 'Usage: bash scripts/collab-adapters.sh --check|--apply|--status|--claude-startup --root ABS_STAGED_AICO_ROOT' >&2
   exit 2
 fi
 umask 077
@@ -177,7 +178,7 @@ def prepare_git():
 
 # Portable entries from claude-config/settings.json and codex-config/hooks.json.
 # Keep the command spelling understood by session-engine's context probes.
-def hooks(provider):
+def hooks(provider, *, startup_only=False):
     events = {}
     claude = provider == "claude"
     invoke = native + provider
@@ -192,6 +193,8 @@ def hooks(provider):
 
     for event in ("SessionStart", "SubagentStart"):
         add(event, invoke, 30)
+    if startup_only:
+        return {"hooks": events}
     shell = "Bash|mcp__.*(?:github|git).*"
     if claude:
         add("SubagentStop", invoke, 10, "", onFailure="block")
@@ -258,13 +261,20 @@ def prepare():
     for name in ("packages/cli/scripts/aico", "packages/web-server/scripts/aico"):
         require((root / name).is_file() and os.access(root / name, os.X_OK), f"missing executable {name}")
 
+    if mode == "--claude-startup":
+        require(ops.resolve() == root.resolve() and os.access(bin_dir / "aico", os.X_OK),
+                "expected the active Aico release and installed CLI")
+        config = merge(".claude/settings.json", hooks("claude", startup_only=True))
+        require(not config.get("disableAllHooks"), "Claude hooks disabled by local settings")
+        return
+
     # install.sh and the updater own these links. On a standalone guest supply
     # absent links and use their stable paths so versions can switch under us.
     if not staged:
         link(".local/lib/aico/ops", root)
         for name in ("aico", "st"):
             link(".local/bin/" + name, ops / "packages/cli/scripts/aico")
-    link("bin/aico", bin_dir / "aico")  # native/hook/data/hook.json startup_brief
+    link("bin/aico", bin_dir / "aico")  # compatibility with earlier guest hooks
     pi = ".pi/agent/extensions/"
     link(pi + "aico-hook.ts", current / "pi/aico-hook.ts")
     for file in ("aico-due.ts", "model-guard.ts"):
@@ -304,6 +314,10 @@ def codex_trust():
     print("codex trust unverified (review Aico entries in /hooks)")
 
 
+if mode == "--claude-startup" and not command("claude"):
+    print("No Claude CLI installed. Startup settings unchanged.")
+    sys.exit(0)
+
 for cli in ("claude", "codex", "pi", "agy", "tether", "gitleaks"):
     print(cli, "CLI found" if command(cli) else "CLI missing")
 print("aico-agent uses the native guard directly")
@@ -311,6 +325,10 @@ if not (root / "native/host-steward/aico-due.py").is_file():
     print("Claude async wake helper missing (Tether can still deliver messages)")
 try:
     prepare()
+    if mode == "--claude-startup":
+        write_changes()
+        print("Claude startup hooks configured")
+        sys.exit(0)
     activate_git = prepare_git()
     if mode == "--apply":
         write_changes()

@@ -31,7 +31,7 @@
     "timeout_seconds": 1.5
   },
   "startup_brief": {
-    "command": ["~/bin/aico", "pulse", "--start"],
+    "command": ["~/.local/bin/aico", "pulse", "--start"],
     "timeout_seconds": 3
   },
   "publication": {

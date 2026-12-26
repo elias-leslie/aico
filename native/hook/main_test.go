@@ -354,6 +354,25 @@ func TestBombsAreDeniedQuickly(t *testing.T) {
 	}
 }
 
+func TestStartupBriefUsesInstalledAico(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg, err := loadConfig("data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "aico"), []byte("#!/bin/sh\necho \"$*\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := startupBrief(cfg, map[string]any{"cwd": home}); !slices.Equal(got, []string{"pulse --start"}) {
+		t.Fatalf("brief without a ~/bin compatibility link: %q", got)
+	}
+}
+
 func TestClaudeStartupFitsCompleteRenderedContext(t *testing.T) {
 	repo := sandbox(t)
 	cfg, err := loadConfig("data")

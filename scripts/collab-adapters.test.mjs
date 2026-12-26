@@ -99,6 +99,30 @@ esac`,
   return { dir, path, json, local, run, root, profile, native }
 }
 
+it('adds only startup hooks on a full peer that already has Claude', () => {
+  const { run, path, root, json, local } = guest()
+  symlinkSync(root, path('.local/lib/aico/ops'), 'dir')
+  symlinkSync(join(root, 'packages/cli/scripts/aico'), path('.local/bin/aico'))
+  expect(run('--claude-startup').code).toBe(0)
+  expect(existsSync(path(claude))).toBe(false)
+  put(path('.local/bin/claude'), '#!/bin/sh\nexit 99\n', 0o755)
+  local(claude, { theme: 'dark' })
+  const applied = run('--claude-startup')
+  expect(applied.code, applied.text).toBe(0)
+  const entry = [
+    { hooks: [{ type: 'command', command: '"$HOME"/.local/bin/aico-hook claude', timeout: 30 }] },
+  ]
+  expect(json(claude)).toEqual({
+    theme: 'dark',
+    hooks: { SessionStart: entry, SubagentStart: entry },
+  })
+  const before = read(path(claude))
+  expect(run('--claude-startup').code).toBe(0)
+  expect(read(path(claude))).toBe(before)
+  for (const name of [codex, agy, extensions, push, 'bin/aico', 'trust-log', '.gitconfig'])
+    expect(existsSync(path(name))).toBe(false)
+})
+
 it('preflights the staged binary before the release switches, without configuring the guest', () => {
   const { run, path, root, native } = guest(true)
   expect(run('--check').code).toBe(0)
