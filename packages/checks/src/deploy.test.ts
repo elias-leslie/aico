@@ -964,6 +964,61 @@ it('restricts backend and database deployments to a dedicated guest and the veri
   expect(calls).toHaveLength(3)
 })
 
+it('pairs full Review directory access with the active editor and the exact guest', async () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const { project, source } = policy
+  const peer = 'collab-laptop'
+  const directoryWorker = 'example-directory'
+  const installed = {
+    ...executor,
+    reviewPeers: { [peer]: 'editor', 'collab-other': 'editor' },
+    reviewInspections: { editor: directoryWorker },
+    sourceTokenFile: executor.githubTokenFile,
+  }
+  const save = (reviewDirectoryPeers: Record<string, string>) => {
+    const route = { actor: 'elias', executor: { ...installed, reviewDirectoryPeers } }
+    writeFileSync(join(dir, 'delivery.json'), JSON.stringify({ projects: { [project]: route } }), {
+      mode: 0o600,
+    })
+  }
+  const resolve = vi.fn(() => 'editor')
+  const base = { op: 'review-preview', project, source } as const
+  const backup = (host = peer) =>
+    authorizeReviewBackup({ ...base, action: 'backup' }, host, root, resolve, home)
+  const check = { ...base, action: 'check', revision, component: 'schema' } as const
+  const calls = mockHub({ reviewTip: revision, waiting: true })
+  const publish = vi.spyOn(dedicated, 'publishReviewSource')
+  save({ [peer]: 'other' })
+  expect(() => backup()).toThrow()
+  await expect(reviewDelivery(check, peer, root, resolve, home)).rejects.toThrow()
+  save({ [peer]: 'editor' })
+  expect(() => backup('collab-other')).toThrow()
+  const recheck = backup()
+  recheck()
+  expect(resolve).toHaveBeenCalledWith({ dedicated: false, ownerGuest: false })
+  expect(calls).toHaveLength(0)
+  expect(publish).not.toHaveBeenCalled()
+  publish.mockResolvedValue({ revision, guestRevision: revision })
+  for (const component of ['directory', 'schema', 'data'] as const) {
+    await expect(
+      reviewDelivery({ ...check, component }, peer, root, resolve, home),
+    ).resolves.toMatchObject({ component, state: 'dry_run' })
+    expect(publish).toHaveBeenLastCalledWith(
+      expect.objectContaining({ peer, projection: undefined }),
+    )
+  }
+  expect(calls).toHaveLength(0)
+  await reviewDelivery({ ...base, action: 'status' }, peer, root, resolve, home)
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ action: 'directory-inspect', actor: 'editor', revision })
+  save({})
+  expect(recheck).toThrow()
+  expect(() => backup()).toThrow()
+})
+
 it('collects one verified, aggregate-only directory inspection for the opted-in guest', async () => {
   const { root, executor } = fixture()
   const home = dirname(root)

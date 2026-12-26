@@ -47,7 +47,9 @@ export interface DispatchExecutor {
   /** Dedicated Review guests also pin their actor to an active collaborator. */
   reviewMembers?: Record<string, string>
   reviewSources?: Record<string, ReviewProjection>
-  /** Opt in a dedicated actor to live, aggregate-only Review status. */
+  /** Full-checkout Team editors explicitly paired for directory changes and backups. */
+  reviewDirectoryPeers?: Record<string, string>
+  /** Opt in a directory actor to live, aggregate-only Review status. */
   reviewInspections?: Record<string, string>
   targets: Record<string, DeployTarget>
 }

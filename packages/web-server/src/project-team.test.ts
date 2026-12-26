@@ -3198,6 +3198,48 @@ it('reads the current Review recovery receipt locally only for the registered ow
   await alpha.request(call, localOwner, 403, path, 'POST')
 })
 
+it('rechecks full Review editor identity for a paired backup route', async () => {
+  const { hub, devices } = fixture()
+  const peer = 'collab-laptop'
+  const id = 'seeyousunday'
+  const project = { id, name: 'App', root_path: '/project' }
+  const member = account('editor', 'collaborator', [id])
+  const users = new UserDirectory({
+    users: [owner, member].map((u) => ({ ...u, email: u.email! })),
+  })
+  const reviewRecovery = vi.fn(async () => ({ db: { state: 'ok' } }))
+  const alpha = await hub('alpha', {
+    project,
+    users,
+    reviewRecovery,
+    authorizeReviewBackup: (_call, _peer, _root, actor) => {
+      const recheck = () => {
+        expect(actor({ dedicated: false, ownerGuest: false })).toBe('ali')
+      }
+      recheck()
+      return recheck
+    },
+  })
+  alpha.configure({
+    devices: { alpha: devices.alpha, [peer]: { ...devices.beta, authors: ['ali'] } },
+  })
+  const run = () =>
+    alpha.team.guestTeam(peer, 'collaborator', {
+      op: 'review-preview',
+      project: id,
+      source: 'org/project',
+      action: 'backup-status',
+    })
+  await expect(run()).resolves.toMatchObject({ state: 'backup-status' })
+  reviewRecovery.mockImplementationOnce(async () => {
+    alpha.configure()
+    return { db: { state: 'ok' } }
+  })
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+  expect(reviewRecovery).toHaveBeenCalledTimes(2)
+})
+
 it('returns scoped backup receipts without dispatching or treating dry runs as backup requests', async () => {
   const { hub } = fixture()
   const peer = 'collab-review'

@@ -249,13 +249,28 @@ function dedicatedSource(executor: DispatchExecutor, actor: string, peer: string
     throw new ReviewDenied('Dedicated Review source unavailable.')
 }
 
-/** Check the dedicated editor's installed policy without opening a credential or using GitHub. */
+// A full checkout uses the guest's existing Git access. Never turn a normal
+// preview grant or an inspection setting alone into permission to change D1.
+function fullDirectoryEditor(ctx: PairedContext, actor: string, peer: string) {
+  const { executor } = ctx
+  return (
+    actor !== ctx.actor &&
+    !own(executor.reviewSources, peer) &&
+    own(executor.reviewPeers, peer) &&
+    executor.reviewPeers?.[peer] === actor &&
+    own(executor.reviewDirectoryPeers, peer) &&
+    executor.reviewDirectoryPeers?.[peer] === actor
+  )
+}
+
+/** Check the editor's installed policy without opening a credential or using GitHub. */
 export function reviewBackupRoute(
   ctx: DeployContext & { executor: DispatchExecutor },
   actor: string,
   peer: string,
 ) {
   reviewRoute(ctx, actor)
+  if (fullDirectoryEditor(ctx, actor, peer)) return
   dedicatedSource(ctx.executor, actor, peer)
   const projection = ctx.executor.reviewSources?.[peer]
   if (
@@ -366,7 +381,9 @@ export async function hubPreview(
   if (projection) {
     dedicatedSource(executor, actor, peer)
     if (actor === ctx.actor) throw new ReviewDenied('Invalid dedicated Review actor.')
-  } else if (component) throw new ReviewDenied('No dedicated Review component access.')
+  }
+  const directoryAccess = !!projection || fullDirectoryEditor(ctx, actor, peer)
+  if (component && !directoryAccess) throw new ReviewDenied('No Review component access.')
   const source = await authorized(
     root,
     executor.sourceLogin ?? executor.login,
@@ -413,7 +430,7 @@ export async function hubPreview(
     const current = lastSubmission(entries)
     const site = current?.status === 'verified' ? current : undefined
     const inspection =
-      projection && own(executor.reviewInspections, actor) && directory && slug.test(directory)
+      directoryAccess && own(executor.reviewInspections, actor) && directory && slug.test(directory)
         ? await directoryStatus(executor, transport.key, inputs, peer, directory)
         : undefined
     recheck()

@@ -1799,7 +1799,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             },
             peer,
             root,
-            () => resolve({ dedicated: true, ownerGuest: false }),
+            // reviewAccess rechecks the actual full or filtered route against
+            // the current Team identity before and after each backup operation.
+            resolve,
           )
         } catch (error) {
           if (backup) throw error

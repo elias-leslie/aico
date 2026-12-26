@@ -10,7 +10,7 @@ The project hub runs `st -P seeyousunday delivery sync --target review`. Use `--
 
 Offline devices can catch up on their next connected pass. Leave a busy copy alone. If a copy has diverged, preserve the local changes and reconcile them with the current Review branch. Recheck the team work list, authorization and branch tip before sharing.
 
-## Check recovery on a dedicated Review VM
+## Check recovery on a paired Review VM
 
 Use the recovery section already included in `st -P seeyousunday delivery status --target review` or the Review dry run. For a backup-only read, use `st -P seeyousunday delivery backup --target review --status`. These read the same project evidence as `st status --assets --project seeyousunday --json` on the hub. A VM’s local Status describes that VM. A single current receipt is enough for the change it covers.
 
@@ -122,7 +122,9 @@ Run `st -P seeyousunday delivery status --target review` on the guest to read th
 
 #### Live Review directory counts
 
-For a dedicated Review workspace with `reviewSources` and `reviewMembers`, the hub executor can opt in the actor by mapping their slug to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
+For a full checkout, add the approved guest and author to `reviewDirectoryPeers` in the hub executor. They must match `reviewPeers` and the active Team editor for that device. A filtered checkout keeps its existing `reviewSources` and `reviewMembers` checks. Both routes support Review backups and directory, schema and data operations. The private executor must separately allow the author under `directory.reviewHub`. Keep recovery administration with the owner.
+
+To include aggregate counts, map the approved author to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
 
 On an opted-in guest, `st -P seeyousunday delivery status --target review` starts a private Actions inspection. While `inspection.state` is `pending`, repeat that command on the same VM to collect the run. Once collected, a new request starts a fresh inspection. Use the dry run for routine source checks.
 
