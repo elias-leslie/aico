@@ -58,6 +58,36 @@ export function matchesReviewSource(remote: string, source: string) {
   ].includes(remote.replace(/\.git$/, ''))
 }
 
+const planRoot = (source: string) =>
+  config.builds.find((build) => build.source === source && build.personal)?.plans?.root
+
+// Personal and shared deliveries build from Review. Check the selected destination
+// separately from the build, using only filenames from the proposed Git tree.
+export function checkSharedPlans(source: string, paths: Iterable<string>) {
+  const root = planRoot(source)
+  if (!root) return
+  const prefix = root + '/'
+  for (const path of paths) {
+    if (path.startsWith(prefix) && /^[^/]+\/(?:schema|data)\.json$/.test(path.slice(prefix.length)))
+      throw new ReviewCheckFailed(
+        'Personal database plans belong on a task branch. Use delivery preview --target mine or submit only the shared changes.',
+      )
+  }
+}
+
+export function checkSharedTree(
+  read: (...args: string[]) => string,
+  source: string,
+  revision: string,
+) {
+  const root = planRoot(source)
+  if (root)
+    checkSharedPlans(
+      source,
+      read('ls-tree', '-rz', '--name-only', revision, '--', root).split('\0'),
+    )
+}
+
 export function checkPreviewBuild(
   read: (...args: string[]) => string,
   source: string,
@@ -125,6 +155,11 @@ export function checkedPreview(
       'Commit or set aside all checkout changes before deploying a preview.',
     )
   const sha = read('rev-parse', '--verify', 'HEAD^{commit}').trim()
+  if (
+    checkoutBranch === target.branch &&
+    ['preview/review', 'release/public'].includes(target.branch)
+  )
+    checkSharedTree(read, source, sha)
   checkPreviewBuild(read, source, target.branch, sha)
   const check = localCheck(root, sha)
   if (
@@ -541,6 +576,8 @@ export async function withReviewRepo<T>(
                 run('show', '-s', '--format=%P', candidate).trim() !== `${parent} ${fullGuest}`))
         )
           throw new DeploymentError('Expected a checked Review change on the verified tip.')
+        // Source-only setup can also publish a checked task directly to Review.
+        if (!personal) checkSharedTree(run, source, candidate)
         if (fullGuest) run('merge-base', '--is-ancestor', parent, candidate)
         recheck()
         verify(parent)

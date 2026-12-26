@@ -4,6 +4,8 @@ import config from '../data/deploy.json' with { type: 'json' }
 import production from '../data/production-projection.json' with { type: 'json' }
 import {
   checkPreviewBuild,
+  checkSharedPlans,
+  checkSharedTree,
   ReviewBusy,
   ReviewCheckFailed,
   ReviewDenied,
@@ -660,6 +662,7 @@ async function publishFiltered(options: ReviewSource): Promise<ReviewResult> {
       await remote('merge-base', '--is-ancestor', previous, revision)
     }
     const [before, after] = await Promise.all([listGuest(previous), listGuest(revision)])
+    if (!options.taskBranch) checkSharedPlans(options.source, after.keys())
     const recheckGuest = async () => {
       if (!options.branch) await recheckCheckout(remote, revision, options.taskBranch)
       else if (
@@ -960,6 +963,7 @@ async function publishFull(options: Full): Promise<ReviewResult> {
   await recheckGuest()
   return options.withSourceRepo(async (repo) => {
     if (revision === upstream) {
+      if (!options.taskBranch) checkSharedTree((...args) => repo.git(args), source, revision)
       checkPreviewBuild((...args) => repo.git(args), source, 'preview/review', revision)
       await checkGuest(options, checkout, revision)
       await recheckGuest()
@@ -1015,6 +1019,7 @@ async function publishFull(options: Full): Promise<ReviewResult> {
       if (/^Aico-(?:Review|Production)-/m.test(repo.git(['show', '-s', '--format=%B', id])))
         throw invalid()
       const entries = list(id)
+      if (!options.taskBranch) checkSharedPlans(source, entries.keys())
       for (const path of changed(previous, id)) {
         const entry = entries.get(path)
         if (

@@ -72,7 +72,7 @@ function commit(root: string, path: string, text: string) {
   run('commit', '-qm', 'Task')
   return run('rev-parse', 'HEAD')
 }
-function fixture(filtered = false) {
+function fixture(filtered = false, withPlan = false) {
   const dir = mkdtempSync(join(tmpdir(), 'aico-personal-'))
   vi.stubEnv('AICO_DATA_DIR', join(dir, 'data'))
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
@@ -115,6 +115,7 @@ function fixture(filtered = false) {
   const origin = 'https://github.com/' + source + '.git'
   guest('remote', ...(filtered ? ['add'] : ['set-url']), 'origin', origin)
   guest('worktree', 'add', '-q', '-b', branch, work)
+  if (withPlan) put(work, taskPlan, JSON.stringify(plan))
   const revision = commit(work, page, 'design')
   put(registered, 'unfinished', 'local changes to keep')
   hub('switch', '-qc', personal)
@@ -469,8 +470,8 @@ it('only a personal destination can be created without a prior tip', async () =>
   expect(use).not.toHaveBeenCalled()
 })
 
-function sourceFixture() {
-  const { options, work, root } = fixture()
+function sourceFixture(withPlan = false) {
+  const { options, work, root } = fixture(false, withPlan)
   const { revision, reviewRevision } = options
   recordLocalCheck(work, revision, { lane: 'acceptance', passed: true, results: [], ms: 1 })
   vi.stubEnv('HOME', root)
@@ -547,6 +548,19 @@ function sourceFixture() {
     deployCli(['source', '--target', target, ...args], ctx)
   return { run, ctx, executor, work, state, pushes, network, revision, reviewRevision }
 }
+
+it('keeps personal plans on their own task even for the owner source-only setup', async () => {
+  const { run, ctx, pushes } = sourceFixture(true)
+  expect(await run('review', '--dry-run')).toBe(1)
+  expect(ctx.err).toHaveBeenLastCalledWith(expect.stringContaining('Personal database plans'))
+  expect(pushes).toEqual([])
+})
+
+it('allows the same plan on a full personal task', async () => {
+  const { options } = fixture(false, true)
+  const result = await publishPreviewSource({ ...options, dryRun: true })
+  expect(result.pendingChanges).toMatchObject([{ file: taskPlan, change: plan.id }])
+})
 
 it('prepares only checked source for shared Review and an absent personal ref without a deployment', async () => {
   const { run, ctx, state, pushes, network, revision, reviewRevision } = sourceFixture()

@@ -1400,9 +1400,38 @@ it('stops before sending a checked review branch that predates the preview build
   expect(fetch).not.toHaveBeenCalled()
 })
 
+it.each(['preview/review', 'release/public'])(
+  'keeps personal plans out of owner %s checkouts',
+  (branch) => {
+    const { root } = fixture()
+    const { git } = checkout(root, branch, undefined, true)
+    const path = 'web/preview/service/development/hunt/data.json'
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), 'fixture')
+    git('add', '--', path)
+    git('-c', 'user.name=Test', '-c', 'user.email=dev@example.org', 'commit', '-qm', 'plan')
+    const target = { branch, worker: 'fixture', hostname: 'fixture.example' }
+    expect(() => sourceTransport.checkedPreview(root, target, policy.source)).toThrow(
+      /Personal database plans/,
+    )
+  },
+)
+
 it('does not report an unsent change or an access denial if Review advances after the push', async () => {
   const { root, executor } = fixture()
-  const { sha } = checkout(root, 'preview/review')
+  const { sha, git } = checkout(root, 'preview/review')
+  const candidate = git(
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=dev@example.org',
+    'commit-tree',
+    `${sha}^{tree}`,
+    '-p',
+    sha,
+    '-m',
+    'fixture',
+  )
   const local = vcs.git
   let pushed = false
   vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
@@ -1424,7 +1453,7 @@ it('does not report an unsent change or an access denial if Review advances afte
     sha,
     false,
     vi.fn(),
-    async (repo) => repo.push(revision, sha, false),
+    async (repo) => repo.push(candidate, sha, false),
   )
   await expect(result).rejects.not.toBeInstanceOf(DeploymentError)
   expect(pushed).toBe(true)

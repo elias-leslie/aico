@@ -765,6 +765,38 @@ function fullFixture() {
   return { ...data, publish, sourceBase, edit, upstreamEdit }
 }
 
+it('blocks a filtered Review task with personal plans before reading guest blobs', async () => {
+  const { opts, checkout, put, guest, commit, publicFile, push } = fixture()
+  const path = 'web/preview/service/development/hunt/schema.json'
+  put(checkout, publicFile, 'shared changes')
+  put(checkout, path, 'fixture')
+  const upstream = opts.projection.sourceBase
+  const revision = commit(guest)
+  vi.mocked(execFile).mockClear()
+  await expect(publishReviewSource({ ...opts, upstream, revision, dryRun: false })).rejects.toThrow(
+    /Personal database plans/,
+  )
+  expect(vi.mocked(execFile).mock.calls.some((call) => call[1]?.includes('cat-file'))).toBe(false)
+  expect(push).not.toHaveBeenCalled()
+  // Only the resulting snapshot leaves a filtered guest.
+  rmSync(join(checkout, path))
+  put(checkout, 'web/preview/service/review-data.json', 'Review fixture')
+  await publishReviewSource({ ...opts, upstream, revision: commit(guest), dryRun: true })
+  expect(push).toHaveBeenCalledOnce()
+})
+
+it('rejects a personal plan in each outgoing full guest commit', async () => {
+  const { publish, edit, sourceBase, checkout, publicFile, push } = fullFixture()
+  const path = 'web/preview/service/development/hunt/data.json'
+  const revision = edit(path, 'fixture')
+  await expect(publish(revision, sourceBase, true)).rejects.toThrow(/Personal database plans/)
+  rmSync(join(checkout, path))
+  await expect(publish(edit(publicFile, 'shared changes'))).rejects.toThrow(
+    /Personal database plans/,
+  )
+  expect(push).not.toHaveBeenCalled()
+})
+
 it('imports a full guest one checked commit ahead without rewriting its commit, branch or working tree', async () => {
   const { publish, sourceBase, edit, publicFile, guest, push, candidate } = fullFixture()
   const revision = edit(publicFile, 'from full guest')
