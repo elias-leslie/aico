@@ -11,11 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 
 	"aico/hook/lease"
 )
@@ -71,6 +73,7 @@ func sessionStart(cfg *Config, tool, event string, payload map[string]any) Out {
 }
 
 func sessionStartWithHook(cfg *Config, tool, event string, payload map[string]any, existing *lease.Hook) Out {
+	var children []string
 	parts := make([][]string, 4)
 	var wg sync.WaitGroup
 	run := func(i int, fn func() []string) {
@@ -97,7 +100,9 @@ func sessionStartWithHook(cfg *Config, tool, event string, payload map[string]an
 			if h == nil {
 				h = lease.New(cfg.Lease, payload)
 			}
-			return append(h.SessionStart(), h.UnfinishedChildren()...)
+			identity := h.SessionStart()
+			children = h.UnfinishedChildren()
+			return identity
 		})
 		if !isCompact { // same conversation already received the startup brief before compaction
 			run(1, func() []string { return startupBrief(cfg, payload) })
@@ -111,9 +116,67 @@ func sessionStartWithHook(cfg *Config, tool, event string, payload map[string]an
 		run(3, func() []string { return deliverContext(cfg, tool, event, payload) })
 	}
 	wg.Wait()
-	out := Out{Event: event}
-	for _, p := range parts {
-		out.Context = append(out.Context, p...)
+	return Out{Event: event, Context: startupContext(tool, parts[0], children, parts[1], parts[2], parts[3])}
+}
+
+// Claude Code replaces additionalContext over 10,000 characters with a file
+// reference and a short preview. Count decoded JavaScript strings, including
+// the newlines Out.JSON adds. https://code.claude.com/docs/en/hooks#json-output
+const claudeContextLimit = 10_000
+
+func contextChars(lines []string) int {
+	n := max(0, len(lines)-1)
+	for _, line := range lines {
+		for _, r := range line {
+			n += utf16.RuneLen(r)
+		}
+	}
+	return n
+}
+
+func startupContext(tool string, identity, children, brief, publication, delivery []string) []string {
+	all := slices.Concat(identity, children, brief, publication, delivery)
+	if tool != "claude" || contextChars(all) <= claudeContextLimit {
+		return all
+	}
+	// The delivery owns its own section budget and receipt. Never splice it
+	// or suppress an identity or publication warning for a repeatable brief.
+	out := slices.Concat(identity, publication, delivery)
+	room := claudeContextLimit - contextChars(out)
+	add := func(lines ...string) bool {
+		size := contextChars(lines)
+		if len(out) > 0 {
+			size++
+		}
+		if size > room {
+			return false
+		}
+		room -= size
+		out = append(out, lines...)
+		return true
+	}
+	if len(brief) > 0 {
+		add("Run aico pulse --brief for the full project plan and status.")
+	}
+	// Reserve a way back to child status before filling the space with findings.
+	const childNotice = "Child agents may still be running. Check aico pulse before repeating work."
+	if len(children) > 0 {
+		room -= len(childNotice) + 1
+	}
+	// Prefer complete status findings over roadmap text. The brief may have
+	// already marked those findings as shown for this window.
+	for _, prefix := range []string{"- CRIT ", "- WARN "} {
+		for _, line := range brief {
+			if strings.HasPrefix(line, prefix) {
+				add(line)
+			}
+		}
+	}
+	if len(children) > 0 {
+		room += len(childNotice) + 1
+		if !add(children...) {
+			add(childNotice)
+		}
 	}
 	return out
 }

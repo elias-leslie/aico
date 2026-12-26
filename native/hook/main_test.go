@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -350,6 +351,75 @@ func TestBombsAreDeniedQuickly(t *testing.T) {
 		if took := time.Since(start); deny == "" || took > time.Second {
 			t.Errorf("%s: deny %q after %v", name, deny, took)
 		}
+	}
+}
+
+func TestClaudeStartupFitsCompleteRenderedContext(t *testing.T) {
+	repo := sandbox(t)
+	cfg, err := loadConfig("data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AICO_CONTEXT_DELIVERED", "")
+	cfg.Publication.ClaudeSettings = filepath.Join(repo, "missing.json")
+	body := "Safety rules\n" + strings.Repeat("x", 9400) + "\n</tool-usage>"
+	plan := strings.Repeat("project plan ", 100)
+	cfg.Context.Command = []string{"/bin/sh", "-c", "printf '%s' '" + body + "'"}
+	cfg.StartupBrief.Command = []string{"/bin/echo", plan + "\nSystem brief (new)\n- WARN host slow\n- CRIT host down"}
+	for _, source := range []string{"startup", "compact"} {
+		out := sessionStart(cfg, "claude", "SessionStart", map[string]any{
+			"hook_event_name": "SessionStart", "source": source, "cwd": repo,
+		})
+		text := deliveredText([]byte(out.JSON()))
+		if len(text) > 10_000 || !strings.Contains(text, body) {
+			t.Fatalf("%s: %d bytes, intact guidance=%v", source, len(text), strings.Contains(text, body))
+		}
+		if source == "compact" {
+			if text != body {
+				t.Fatal("compaction unexpectedly repeated the brief or publication checks")
+			}
+			continue
+		}
+		for _, line := range []string{"Claude publication adapter", "pulse --brief", "- CRIT host down", "- WARN host slow"} {
+			if !strings.Contains(text, line) {
+				t.Errorf("missing %q in startup context", line)
+			}
+		}
+	}
+}
+
+func TestClaudeStartupRetainsCriticalFindingsBeforeWarnings(t *testing.T) {
+	body := []string{strings.Repeat("x", 9500)}
+	brief := []string{"- WARN " + strings.Repeat("w", 360), "- CRIT host down"}
+	children := []string{strings.Repeat("unfinished child\n", 100)}
+	got := startupContext("claude", nil, children, brief, []string{"Publication unavailable"}, body)
+	if contextChars(got) > 10_000 || !slices.Contains(got, brief[1]) || slices.Contains(got, brief[0]) ||
+		!strings.Contains(strings.Join(got, "\n"), "Child agents") || !slices.Contains(got, body[0]) {
+		t.Fatal("lost critical status, child notice or instructions to a lower priority warning")
+	}
+}
+
+func TestStartupContextBudgetIncludesSeparatorsAndChildren(t *testing.T) {
+	body := []string{strings.Repeat("x", 9500)}
+	// Emoji consume two UTF-16 units. Include the newline joining the blocks.
+	plan := []string{strings.Repeat("🌲", 249) + "!"}
+	want := plan[0] + "\n" + body[0]
+	if got := startupContext("claude", nil, nil, plan, nil, body); strings.Join(got, "\n") != want {
+		t.Fatal("shortened a brief fitting exactly at the limit")
+	}
+	plan[0] += "!"
+	if got := startupContext("claude", nil, nil, plan, nil, body); contextChars(got) > 10_000 {
+		t.Fatal("missed a one-character overflow")
+	}
+	if got := startupContext("codex", nil, nil, plan, nil, body); strings.Join(got, "\n") != plan[0]+"\n"+body[0] {
+		t.Fatal("changed another tool's context")
+	}
+	// Compact skips pulse and diagnostics but can still report many unfinished children.
+	children := []string{strings.Repeat("- running child\n", 100)}
+	got := startupContext("claude", []string{"session reset"}, children, nil, nil, body)
+	if contextChars(got) > 10_000 || !strings.Contains(strings.Join(got, "\n"), "aico pulse") ||
+		!slices.Contains(got, body[0]) || !slices.Contains(got, "session reset") {
+		t.Fatal("lost child recovery, identity or delivery during compaction")
 	}
 }
 
