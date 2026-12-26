@@ -23,7 +23,17 @@
       "personalManifest": {
         "before": "8668c05d7a6d505c8032a240023969a73abb6233",
         "after": "11a17a609783589f0e79068958d58be5bbf0c2e3"
-      }
+      },
+      "publicCopies": [
+        {
+          "path": "web/preview/app/hero-desktop.jpg",
+          "hash": "ac4f9410e07eddbf8039d14f8de820024dade9a7"
+        },
+        {
+          "path": "web/preview/app/hero-mobile.jpg",
+          "hash": "c65ca9ce7e4b07d8143ada3694aa0cb6b6fad23e"
+        }
+      ]
     }
   ],
   "builds": [

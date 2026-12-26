@@ -283,7 +283,13 @@ function projectionRules(
     for (const [path, entry] of original) {
       if (visible(path) ? !same(entry, baseline.get(path)) : baseline.has(path)) throw invalid()
     }
-    return { retained: new Set<string>(), local: new Set<string>(), canEdit: editable, readOnly }
+    return {
+      retained: new Set<string>(),
+      local: new Set<string>(),
+      canEdit: editable,
+      readOnly,
+      publicCopies: [],
+    }
   }
   const retained = new Set(policy.retained)
   const local = new Set(policy.guestOnly)
@@ -301,7 +307,7 @@ function projectionRules(
     path === 'web/package.json' &&
     same(baseline.get(path), { mode: '100644', hash: manifest.before }) &&
     same(current.get(path), { mode: '100644', hash: manifest.after })
-  return { retained, local, canEdit, readOnly: pinnedBuild }
+  return { retained, local, canEdit, readOnly: pinnedBuild, publicCopies: policy.publicCopies }
 }
 
 // Work announcements have no checkout or Git authority. Apply the route's
@@ -438,7 +444,7 @@ function filteredPlan(
   current: Manifest,
   actual: Manifest,
   baseline: Manifest,
-  { retained, local, canEdit, readOnly }: ReturnType<typeof projectionRules>,
+  { retained, local, canEdit, readOnly, publicCopies }: ReturnType<typeof projectionRules>,
   imported: boolean,
 ): ReviewSyncPlan {
   const blocked = { state: 'protected', revision } as const
@@ -485,8 +491,13 @@ function filteredPlan(
   }
   if (!changed.size) return { state: 'current', revision }
   // Detect direct copies as well as renames, including changes made in
-  // the same revision. Previously shared contents are already visible.
-  if (expected.some(({ hash }) => excluded.has(hash) && !alreadyShared.has(hash))) return blocked
+  // the same revision. A verified public image can also exist in a hidden
+  // folder. Match that copy at its precise destination, never by hash alone.
+  for (const { path, hash, mode } of expected) {
+    if (!excluded.has(hash) || alreadyShared.has(hash)) continue
+    if (mode !== '100644' || !publicCopies.some((copy) => copy.path === path && copy.hash === hash))
+      return blocked
+  }
   const files = [...changed].sort()
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color']
   const spec = [

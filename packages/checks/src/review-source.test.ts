@@ -4,7 +4,7 @@ import {
   execFile,
   execFileSync,
 } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -259,6 +259,44 @@ it('plans a literal, filtered guest refresh with binary additions and removals, 
   expect(guest(['rev-parse', `HEAD:${asset}`])).toBe(source(['rev-parse', `${upstream}:${asset}`]))
   expect(guest(['ls-tree', 'HEAD', '--', publicFile])).toBe('')
   expect(guest(['show', `HEAD:${localFile}`])).toBe('guest-only config')
+  expect((await plan(upstream)).state).toBe('current')
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('syncs approved public image copies only at the pinned Review destinations', async () => {
+  const { source, guest, plan, sourcePath, put, commit, push } = fixture()
+  const policy = config.reviewProjections[0]
+  const original = policy.publicCopies
+  onTestFinished(() => {
+    policy.publicCopies = original
+  })
+  const assets = ['hero-desktop.jpg', 'hero-mobile.jpg'].map((file, index) => {
+    const path = 'web/preview/app/' + file
+    const data = Buffer.from([0, 255, index, 254])
+    put(sourcePath, 'private/' + file, data)
+    put(sourcePath, path, data)
+    return { path, data, hash: source(['hash-object', '--stdin'], data).trim() }
+  })
+  const upstream = commit(source)
+  expect((await plan(upstream)).state).toBe('protected')
+  expect(original.map(({ path }) => path).sort()).toEqual(assets.map(({ path }) => path))
+  policy.publicCopies = assets.map(({ path, hash }) => ({ path, hash }))
+  const result = await plan(upstream)
+  if (result.state !== 'ready') throw new Error(result.state)
+  expect(result.paths).toEqual(assets.map(({ path }) => path))
+  expect(result.patch).not.toContain('private/')
+  const [desktop, mobile] = assets
+  put(sourcePath, desktop.path, mobile.data)
+  expect((await plan(commit(source))).state).toBe('protected')
+  put(sourcePath, desktop.path, desktop.data)
+  const other = 'web/preview/app/other.jpg'
+  put(sourcePath, other, desktop.data)
+  expect((await plan(commit(source))).state).toBe('protected')
+  rmSync(join(sourcePath, other))
+  chmodSync(join(sourcePath, desktop.path), 0o755)
+  expect((await plan(commit(source))).state).toBe('protected')
+  guest(['apply', '--index', '-'], result.patch)
+  commit(guest, `Sync shared Review website and tests from ${upstream}`)
   expect((await plan(upstream)).state).toBe('current')
   expect(push).not.toHaveBeenCalled()
 })
