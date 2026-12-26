@@ -142,7 +142,7 @@ function fixture(kind: 'guest' | 'owner' | 'editor' = 'guest') {
       },
     })
   }
-  return { run, grant, remote, actions, production, configure, env }
+  return { run, grant, remote, actions, production, configure, env, executor }
 }
 
 it('leaves offline guests alone without fetching the source', async () => {
@@ -175,6 +175,23 @@ it('refuses a mismatched live grant before inspecting the guest', async () => {
   grant.mockResolvedValueOnce(Response.json({ actor: 'editor', dedicated: false }))
   expect((await run()).results[0].state).toBe('not-authorized')
   expect(f.plan).not.toHaveBeenCalled()
+})
+it('checks the hosted identity but keeps a full editor on its own Git transport', async () => {
+  const { run, grant, remote, executor } = fixture('editor')
+  f.policy.mockReturnValue({
+    actor: 'owner',
+    executor: {
+      ...executor,
+      reviewDirectoryPeers: { [peer]: { actor: 'editor', identity: 'dedicated' } },
+      reviewMembers: { editor: 'editor@example.org' },
+    },
+  })
+  expect((await run()).results[0].state).toBe('not-authorized')
+  grant.mockImplementation(async () => Response.json({ actor: 'editor', dedicated: true }))
+  expect((await run()).results[0].state).toBe('updated')
+  expect(f.pack).not.toHaveBeenCalled()
+  expect(f.plan).not.toHaveBeenCalled()
+  expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(true)
 })
 it('fails closed without a public claim if access changes during transfer', async () => {
   const { run, grant, actions } = fixture()

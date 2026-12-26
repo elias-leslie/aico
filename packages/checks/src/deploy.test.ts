@@ -978,8 +978,13 @@ it('pairs full Review directory access with the active editor and the exact gues
     reviewInspections: { editor: directoryWorker },
     sourceTokenFile: executor.githubTokenFile,
   }
-  const save = (reviewDirectoryPeers: Record<string, string>) => {
-    const route = { actor: 'elias', executor: { ...installed, reviewDirectoryPeers } }
+  const save = (actor?: string, identity = 'team', member = true) => {
+    const reviewDirectoryPeers = actor ? { [peer]: { actor, identity } } : {}
+    const reviewMembers = member ? { editor: 'editor@example.org' } : {}
+    const route = {
+      actor: 'elias',
+      executor: { ...installed, reviewDirectoryPeers, reviewMembers },
+    }
     writeFileSync(join(dir, 'delivery.json'), JSON.stringify({ projects: { [project]: route } }), {
       mode: 0o600,
     })
@@ -991,10 +996,10 @@ it('pairs full Review directory access with the active editor and the exact gues
   const check = { ...base, action: 'check', revision, component: 'schema' } as const
   const calls = mockHub({ reviewTip: revision, waiting: true })
   const publish = vi.spyOn(dedicated, 'publishReviewSource')
-  save({ [peer]: 'other' })
+  save('other')
   expect(() => backup()).toThrow()
   await expect(reviewDelivery(check, peer, root, resolve, home)).rejects.toThrow()
-  save({ [peer]: 'editor' })
+  save('editor')
   expect(() => backup('collab-other')).toThrow()
   const recheck = backup()
   recheck()
@@ -1014,8 +1019,15 @@ it('pairs full Review directory access with the active editor and the exact gues
   await reviewDelivery({ ...base, action: 'status' }, peer, root, resolve, home)
   expect(calls).toHaveLength(1)
   expect(calls[0]).toMatchObject({ action: 'directory-inspect', actor: 'editor', revision })
-  save({})
+  save('editor', 'dedicated', false)
   expect(recheck).toThrow()
+  expect(() => backup()).toThrow()
+  save('editor', 'dedicated')
+  const hosted = backup()
+  hosted()
+  expect(resolve).toHaveBeenCalledWith({ dedicated: true, ownerGuest: false })
+  save()
+  expect(hosted).toThrow()
   expect(() => backup()).toThrow()
 })
 

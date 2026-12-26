@@ -15,6 +15,7 @@ import {
 } from './deploy-source'
 import { git } from './git'
 import { productionDestination, provisionProduction } from './production-sync'
+import { dedicatedReviewPeer } from './review-access'
 import { applyReviewSync, fastForwardReview } from './review-apply'
 import { planReviewSync } from './review-source'
 import { fullCheckout } from './review-source-guest'
@@ -299,7 +300,7 @@ export async function reviewSync(
           if (
             !grant ||
             grant.actor !== expectedActor ||
-            (!production && grant.dedicated !== !!projection) ||
+            (!production && grant.dedicated !== dedicatedReviewPeer(executor, peer)) ||
             (grant.ownerGuest === true) !== (expectedActor === actor) ||
             (!production && grant.ownerGuest && projection) ||
             (production &&

@@ -1,9 +1,18 @@
 // Both shared Review and personal previews use the same authenticated Fleet
 // actor. An absent peer is reserved for the installed owner's local CLI.
 import { deliveryPolicy } from './delivery-policy'
+import type { DispatchExecutor } from './delivery-types'
 import { ReviewDenied } from './deploy-source'
 
 export type ReviewActor = (route?: { dedicated: boolean; ownerGuest: boolean }) => string
+
+// The same editor may use a full checkout on both a signed Team device and
+// a dedicated hosted machine. Source filtering and device identity are distinct.
+export function dedicatedReviewPeer(executor: DispatchExecutor, peer: string) {
+  if (executor.reviewSources?.[peer]) return true
+  const grant = executor.reviewDirectoryPeers?.[peer]
+  return grant?.identity === 'dedicated' && grant.actor === executor.reviewPeers?.[peer]
+}
 
 export function reviewAccess(
   call: { project: string; source: string },
@@ -37,7 +46,7 @@ export function reviewAccess(
   const ctx = policy()
   function recheck() {
     const route = {
-      dedicated: peer !== undefined && !!ctx.executor.reviewSources?.[peer],
+      dedicated: peer !== undefined && dedicatedReviewPeer(ctx.executor, peer),
       ownerGuest: peer !== undefined && ctx.actor === actor,
     }
     try {

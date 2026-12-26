@@ -253,13 +253,18 @@ function dedicatedSource(executor: DispatchExecutor, actor: string, peer: string
 // preview grant or an inspection setting alone into permission to change D1.
 function fullDirectoryEditor(ctx: PairedContext, actor: string, peer: string) {
   const { executor } = ctx
+  const grant = executor.reviewDirectoryPeers?.[peer]
   return (
     actor !== ctx.actor &&
     !own(executor.reviewSources, peer) &&
     own(executor.reviewPeers, peer) &&
     executor.reviewPeers?.[peer] === actor &&
     own(executor.reviewDirectoryPeers, peer) &&
-    executor.reviewDirectoryPeers?.[peer] === actor
+    grant?.actor === actor &&
+    (grant.identity === 'team' ||
+      (grant.identity === 'dedicated' &&
+        own(executor.reviewMembers, actor) &&
+        !!executor.reviewMembers?.[actor]))
   )
 }
 

@@ -122,7 +122,7 @@ Run `st -P seeyousunday delivery status --target review` on the guest to read th
 
 #### Live Review directory counts
 
-For a full checkout, add the approved guest and author to `reviewDirectoryPeers` in the hub executor. They must match `reviewPeers` and the active Team editor for that device. A filtered checkout keeps its existing `reviewSources` and `reviewMembers` checks. Both routes support Review backups and directory, schema and data operations. The private executor must separately allow the author under `directory.reviewHub`. Keep recovery administration with the owner.
+For a full checkout, map the approved guest in the hub executor’s `reviewDirectoryPeers` to its `actor` and `identity`. The actor must match `reviewPeers`. Use `team` for a signed editor device or `dedicated` for an assigned host with the corresponding `reviewMembers` entry. Both use the editor’s existing Git access. A filtered checkout keeps its existing `reviewSources` and `reviewMembers` checks. Both routes support Review backups and directory, schema and data operations. The private executor must separately allow the author under `directory.reviewHub`. Keep recovery administration with the owner.
 
 To include aggregate counts, map the approved author to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
 
