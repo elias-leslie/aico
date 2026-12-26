@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import type { DispatchExecutor } from './delivery-types'
-import { ReviewDenied, ReviewTipChanged } from './deploy-source'
+import { ReviewDenied, ReviewTipChanged, ReviewUnavailable } from './deploy-source'
+import { verifyDevelopmentDomain } from './development-domain'
 import {
   type PersonalPreviewRequest,
   personalPreviewRequest,
@@ -14,6 +15,7 @@ import {
 import { publishPreviewSource } from './preview-source'
 import { type PersonalPlan, teamDelivery } from './review-receipt'
 
+vi.mock('./development-domain', () => ({ verifyDevelopmentDomain: vi.fn(async () => {}) }))
 vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => {}) }))
 vi.mock('./preview-source', async (original) => ({
   ...(await original<typeof import('./preview-source')>()),
@@ -64,6 +66,7 @@ function fixture(actor = 'nate') {
   vi.stubEnv('AICO_DATA_DIR', join(home, '.local/state/aico'))
   onTestFinished(() => {
     vi.mocked(publishPreviewSource).mockReset()
+    vi.mocked(verifyDevelopmentDomain).mockReset()
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
     rmSync(home, { recursive: true, force: true })
@@ -414,7 +417,34 @@ it('rehearses the selected task without dispatching, pushing or publishing a Tea
   })
   expect(push).not.toHaveBeenCalled()
   expect(inputs).toEqual([])
+  expect(verifyDevelopmentDomain).not.toHaveBeenCalled()
 })
+
+it('rechecks the installed destination before pushing a task', async () => {
+  const { call, push, inputs } = fixture('hunt')
+  vi.mocked(verifyDevelopmentDomain)
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new ReviewUnavailable('Domain changed.'))
+  await expect(call()).rejects.toThrow('Domain changed.')
+  expect(push).not.toHaveBeenCalled()
+  expect(inputs).toEqual([])
+})
+
+it.each(['status', 'history', 'rollback'])(
+  'rejects %s when the domain changes during inspection',
+  async (action) => {
+    const { call, inputs } = fixture('hunt')
+    vi.mocked(verifyDevelopmentDomain)
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new ReviewUnavailable('Domain changed.'))
+    const request =
+      action === 'rollback' ? ({ ...inspect, action: 'rollback', version: old } as const) : inspect
+    await expect(call(action === 'status' ? { ...inspect, action } : request)).rejects.toThrow(
+      'Domain changed.',
+    )
+    expect(inputs.map((item) => item.action)).toEqual(['inspect'])
+  },
+)
 
 it('refuses role changes before the source push', async () => {
   const { call, state, push, recheckGuest, inputs } = fixture()

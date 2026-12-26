@@ -6,6 +6,13 @@
     "darwin": ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"],
     "default": ["/usr/local/bin", "/usr/bin", "/bin"]
   },
+  "personalDomains": [
+    {
+      "project": "seeyousunday",
+      "zone": "seeyousunday.com",
+      "workerPrefix": "seeyousunday-development-"
+    }
+  ],
   "reviewProjections": [
     {
       "source": "SeeYouSundayOrg/seeyousunday",

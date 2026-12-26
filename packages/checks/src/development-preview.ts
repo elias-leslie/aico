@@ -10,6 +10,7 @@ import {
   ReviewUnavailable,
   withReviewRepo,
 } from './deploy-source'
+import { verifyDevelopmentDomain } from './development-domain'
 import { previewTaskBranch, publishPreviewSource } from './preview-source'
 import { type ReviewActor, reviewAccess } from './review-access'
 import { lastSubmission, lockedReview, type ReviewLog } from './review-receipt'
@@ -85,7 +86,15 @@ export async function runPersonalPreview(
   recheck()
   const transport = await developmentTransport(ctx, recheck)
   const { route } = transport
-  recheck()
+  const checkDomain = async () => {
+    recheck()
+    await verifyDevelopmentDomain(route)
+    recheck()
+  }
+  // Check the destination before accepting any hosted receipt, including
+  // one recovered from a previous request. Dry runs never need a domain.
+  if (call.action === 'check') recheck()
+  else await checkDomain()
   // The per-worker journal is never projected into Team or shared Review.
   const locked = <T>(use: (log: ReviewLog) => Promise<T>) =>
     lockedReview(
@@ -116,7 +125,7 @@ export async function runPersonalPreview(
       call.action === 'rollback' ? await locked(async (log) => log.entries[0]) : undefined
     recheck()
     const evidence = await transport.inspect()
-    recheck()
+    await checkDomain()
     if (call.action !== 'rollback') {
       const { latest, changes } = await locked(async (log) => ({
         latest: log.entries[0],
@@ -235,6 +244,7 @@ export async function runPersonalPreview(
         entry.reviewRevision = reviewRevision
         if (candidate.pendingChanges) entry.pendingChanges = candidate.pendingChanges
         entry.before = await transport.watermark()
+        await checkDomain()
         await verify(candidate, upstream)
         log.save(entry)
         let pushed = false
