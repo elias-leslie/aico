@@ -184,7 +184,9 @@ running="$(peer 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')"
 # A standalone peer owns its local deployment row. The initial HTTP probe
 # alone leaves an old failed release on its dashboard after a successful swap.
 if [[ -z "$FLEET_SOCKET" && -z "$COLLAB_BUILD" ]]; then
-  peer "'$remote_home/.local/bin/aico' deploy watch aico --sha '$SHA' --detach" ||
+  # Noninteractive SSH may omit the CLI from PATH. The detached watcher
+  # uses it again to look up the registered health endpoint.
+  peer "AICO_BIN='$remote_home/.local/bin/aico' '$remote_home/.local/bin/aico' deploy watch aico --sha '$SHA' --detach" ||
     echo "Could not start the follow-up health check on $HOST" >&2
 fi
 # Keep the peer's disk from filling: the running release plus the newest few (ops.json deploy.keepReleases,

@@ -1105,6 +1105,6 @@ esac
   const success = deploy(sha, 0)
   expect(success.status, success.stderr).toBe(0)
   expect(readFileSync(watches, 'utf8').trim().split('\n')).toEqual([
-    expect.stringContaining(`deploy watch aico --sha '${sha}' --detach`),
+    `AICO_BIN='/home/peer/.local/bin/aico' '/home/peer/.local/bin/aico' deploy watch aico --sha '${sha}' --detach`,
   ])
 })
