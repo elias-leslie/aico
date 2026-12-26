@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { type ContextCliIo, runContextCli } from './cli'
 import { openContext } from './db'
+import { DELIVERY, deliver, recordDelivery } from './deliver'
 import { addMemory, getMemories } from './memory'
 import { getPrompt, putPrompt } from './prompts'
 
@@ -96,6 +97,38 @@ it('offers short lists without changing prompt JSON, filters or memory cursors',
     )
     expect(await list('memory', '--brief', '--cursor', '1')).toContain('A second memory.')
     expect(await list('memory')).toContain('Full details.')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('shows recent local deliveries for the current memory text, excluding old, cut and superseded rows', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aico-delivery-count-'))
+  try {
+    const dbPath = join(dir, 'context.db')
+    const db = openContext(dbPath)
+    const at = new Date('2026-12-19T00:00:00Z')
+    const earlier = new Date(at.getTime() - (DELIVERY.keepDays - 1) * 86_400_000)
+    const now = () => new Date('2026-12-21T00:00:00Z')
+    const first = addMemory(db, { content: 'First.', tier: 'guardrail' }, at.toISOString())
+    const other = addMemory(db, { content: 'Second.', tier: 'mandate' }, at.toISOString())
+    const delivery = deliver(db, { tool: 'codex' })
+    recordDelivery(db, delivery, 'launch', earlier)
+    recordDelivery(db, delivery, 'launch', at)
+    recordDelivery(db, { ...delivery, cut: delivery.sections, sections: [] }, 'launch', at)
+    db.prepare("UPDATE memories SET content = 'Updated.', loaded_count = 8 WHERE id = ?").run(
+      other.id,
+    )
+    db.close()
+    const lines: string[] = []
+    const io = { dbPath, now, out: (s: string) => lines.push(s), err: vi.fn() }
+    expect(await runContextCli('memory', ['get', first.id, other.id], io)).toBe(0)
+    expect(lines[0]).toContain(`[guardrail] local-deliveries-${DELIVERY.keepDays}d=1`)
+    expect(lines[0]).toContain(`[mandate] local-deliveries-${DELIVERY.keepDays}d=0`)
+    expect(lines[0]).toContain('legacy loaded=8')
+    expect(await runContextCli('memory', ['get', first.id], io)).toBe(0)
+    expect(lines[1]).toContain(`local-deliveries-${DELIVERY.keepDays}d=1`)
+    expect(lines[1]).not.toContain('loaded=0')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

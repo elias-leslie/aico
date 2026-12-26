@@ -16,6 +16,7 @@ import {
   DELIVERY,
   deliver,
   deliveryTools,
+  memoryDeliveryCounts,
   recordDelivery,
   type Source,
   setDeliveryTool,
@@ -89,7 +90,7 @@ const USAGE = `Usage: aico <memory|prompt|models|context> ...
 
   aico memory search QUERY [-l N] [--min-score F] [-t TIER] [-s global|project|agent] [--scope-id ID]
   aico memory list [-l N] [--cursor N] [-t TIER] [-s SCOPE] [--scope-id ID] [--tag TAG] [--brief]
-  aico memory get ID [ID...]
+  aico memory get ID [ID...]   (local deliveries match the current text in recorded startups)
   aico memory save CONTENT [-S SUMMARY] [-t TIER] [-s SCOPE] [--scope-id ID] [--tags a,b] [--content-file F]
   aico memory update ID (CONTENT | --content-file F) [-S SUMMARY] [-t TIER] [--reason R]
   aico prompt list [--global|--no-global] [--brief] [--json]
@@ -244,7 +245,8 @@ function memory(db: Database, argv: string[], io: ContextCliIo): number {
       io.err(`Not found: ${missing.join(', ')}\n`)
       return 1
     }
-    io.out(`${formatMemories(found, missing)}\n`)
+    const counts = memoryDeliveryCounts(db, found, io.now())
+    io.out(`${formatMemories(found, missing, counts, DELIVERY.keepDays)}\n`)
     return 0
   }
   if (sub === 'save' || sub === 'add') {

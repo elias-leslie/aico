@@ -19,10 +19,19 @@ function metaLine(memory: Memory): string | null {
   return parts.length ? parts.join(' | ') : null
 }
 
-function detail(memory: Memory, withPin: boolean): string[] {
-  const lines = [
-    `${memory.id.slice(0, 8)} [${memory.tier}] loaded=${memory.loadedCount} helpful=${memory.helpfulCount} harmful=${memory.harmfulCount}`,
-  ]
+function detail(
+  memory: Memory,
+  withPin: boolean,
+  counts: ReadonlyMap<string, number>,
+  days: number,
+): string[] {
+  const count = counts.get(memory.id)
+  const recent = count === undefined ? '' : ` local-deliveries-${days}d=${count}`
+  const lines = [`${memory.id.slice(0, 8)} [${memory.tier}]${recent}`]
+  if (memory.loadedCount || memory.helpfulCount || memory.harmfulCount)
+    lines.push(
+      `legacy loaded=${memory.loadedCount} helpful=${memory.helpfulCount} harmful=${memory.harmfulCount}`,
+    )
   if (memory.summary) lines.push(`Summary: ${memory.summary}`)
   if (memory.triggers.length) lines.push(`Triggers: ${memory.triggers.join(', ')}`)
   if (withPin && memory.pinned) lines.push('Pinned: yes')
@@ -32,13 +41,18 @@ function detail(memory: Memory, withPin: boolean): string[] {
 }
 
 /** One memory in full, or several with a GET header and the ids not found. */
-export function formatMemories(found: Memory[], missing: string[]): string {
+export function formatMemories(
+  found: Memory[],
+  missing: string[],
+  counts: ReadonlyMap<string, number>,
+  days: number,
+): string {
   if (found.length === 1 && missing.length === 0) {
     const memory = found[0] as Memory
-    return [...detail(memory, true), '', memory.content].join('\n')
+    return [...detail(memory, true, counts, days), '', memory.content].join('\n')
   }
   const lines = [`GET[${found.length}/${found.length + missing.length}]:missing=${missing.length}`]
-  for (const memory of found) lines.push('', ...detail(memory, false), memory.content)
+  for (const memory of found) lines.push('', ...detail(memory, false, counts, days), memory.content)
   if (missing.length) lines.push(`\nMISSING: ${missing.map((id) => id.slice(0, 8)).join(', ')}`)
   return lines.join('\n')
 }

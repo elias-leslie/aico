@@ -12,6 +12,7 @@ import { shellQuoteMinimal } from '@aico/shared/shell-quote'
 import config from '../data/delivery.json' with { type: 'json' }
 import { COST, contextSessionId, type ItemType } from './cost'
 import { type Database, getSetting, json, putSetting } from './db'
+import type { Memory } from './memory'
 
 export type DeliveryConfig = typeof config
 export const DELIVERY: DeliveryConfig = config
@@ -456,6 +457,41 @@ interface MemoryRow {
 
 const SCOPE_ORDER: Record<string, number> = { project: 0, agent: 1, global: 2 }
 
+const memoryLine = (row: Pick<Memory, 'id' | 'tier' | 'content'>) =>
+  `- [${row.tier === 'guardrail' ? 'G' : 'M'}:${row.id.slice(0, 8)}] ${row.content.trim()}`
+
+const deliveryCutoff = (at: Date, days: number) =>
+  new Date(at.getTime() - days * 86_400_000).toISOString()
+
+/** Local launch and hook records for this exact text. Stored counters predate
+ * the delivery inventory. Counting at read time keeps launches and sync quiet. */
+export function memoryDeliveryCounts(db: Database, memories: Memory[], at: Date) {
+  const counts = new Map<string, number>()
+  const hashes = new Map<string, string>()
+  for (const memory of memories) {
+    if (memory.tier !== 'guardrail' && memory.tier !== 'mandate') continue
+    counts.set(memory.id, 0)
+    hashes.set(`memory:${memory.id}`, hashOf(memoryLine(memory)))
+  }
+  if (!hashes.size) return counts
+  const rows = db
+    .prepare(
+      `SELECT item, content_hash, count(DISTINCT delivery_id) AS n
+       FROM deliveries d JOIN delivery_items i ON d.id = i.delivery_id
+       WHERE d.at BETWEEN ? AND ? AND i.cut = 0 AND i.item IN (SELECT value FROM json_each(?))
+       GROUP BY item, content_hash`,
+    )
+    .all(
+      deliveryCutoff(at, DELIVERY.keepDays),
+      at.toISOString(),
+      JSON.stringify([...hashes.keys()]),
+    ) as { item: string; content_hash: string | null; n: number }[]
+  for (const row of rows)
+    if (hashes.get(row.item) === row.content_hash)
+      counts.set(row.item.slice('memory:'.length), row.n)
+  return counts
+}
+
 /** Guardrail and mandate memories for the session's scopes: project first, then
  * role, then global, newest first within each (Agent Hub's order). */
 function memorySections(
@@ -498,7 +534,7 @@ function memorySections(
         id: `memory:${row.id}`,
         title:
           row.summary || row.content.trim().split('\n')[0]?.slice(0, 100) || `memory:${row.id}`,
-        line: `- [${tier === 'guardrail' ? 'G' : 'M'}:${row.id.slice(0, 8)}] ${row.content.trim()}`,
+        line: memoryLine(row),
       }))
     if (!lines.length) continue
     const body = `## Runtime Memory\n${lines.map((entry) => entry.line).join('\n')}`
@@ -757,7 +793,7 @@ export function recordDelivery(
   at: Date,
   settings: DeliveryConfig = DELIVERY,
 ): number {
-  const oldest = new Date(at.getTime() - settings.keepDays * 86_400_000).toISOString()
+  const oldest = deliveryCutoff(at, settings.keepDays)
   db.exec('SAVEPOINT record_delivery')
   try {
     db.prepare('DELETE FROM deliveries WHERE at < ?').run(oldest)
