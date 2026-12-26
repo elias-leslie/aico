@@ -210,6 +210,28 @@ describe('auditContext', () => {
     }
   })
 
+  it('reports compact ST guidance separately from dropped tool blocks', () => {
+    const db = openContext(':memory:')
+    try {
+      const settings = {
+        ...DELIVERY,
+        tools: {
+          ...DELIVERY.tools,
+          'claude-code': { budgetBytes: 2000, hookBudgetBytes: 250 },
+        },
+      }
+      const manifests = new Map([['', 'st check — ' + 'Managed checks. '.repeat(40)]])
+      const report = auditContext(db, { settings, manifests })
+      expect(report.findings).toEqual([])
+      const hook = report.budgets[0]
+      expect(hook?.cutSections).toEqual([])
+      expect(hook?.abridgedToolUsageBytes).toBeGreaterThan(0)
+      expect(formatAuditReport(report)).toContain('abridged tool guide')
+    } finally {
+      db.close()
+    }
+  })
+
   it('checks project and role rules together with the startup manifest for each budget', () => {
     const db = openContext(':memory:')
     try {

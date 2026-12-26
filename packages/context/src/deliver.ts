@@ -8,6 +8,7 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { shellQuoteMinimal } from '@aico/shared/shell-quote'
 import config from '../data/delivery.json' with { type: 'json' }
 import { COST, contextSessionId, type ItemType } from './cost'
 import { type Database, getSetting, json, putSetting } from './db'
@@ -555,17 +556,51 @@ function activitySection(
   }
 }
 
-function toolUsageSection(manifest: string): Built | null {
+const toolUsageCommand = (settings: DeliveryConfig, project?: string | null) => [
+  ...settings.toolUsage.command,
+  '--project',
+  project ?? '',
+]
+
+export const ABRIDGED_TOOL_USAGE = 'Tool Usage (abridged)'
+
+function toolUsageSection(manifest: string, title = 'Tool Usage'): Built | null {
   if (!manifest.trim()) return null
   const body = `<tool-usage>\n${manifest.trim()}\n</tool-usage>`
   return {
     id: 'tool-usage',
     kind: 'tool-usage',
-    title: 'Tool Usage',
+    title,
     bytes: bytesOf(body),
     items: [{ id: 'tool-usage', bytes: bytesOf(body) }],
     body,
   }
+}
+
+/** The ST startup manifest groups each command with its indented precautions.
+ * Tight hooks can carry whole entries and point to the same filtered guide.
+ * Never abbreviate arbitrary text supplied in place of an ST manifest. */
+function compactToolUsage(
+  manifest: string,
+  project: string | null,
+  settings: DeliveryConfig,
+  room: number,
+): Built | null {
+  const body = manifest.trim()
+  if (!/^st[ .]/.test(body)) return null
+  const command = toolUsageCommand(settings, project).map(shellQuoteMinimal).join(' ')
+  const lookup = `For the full guide, run \`${command}\``
+  const guide = toolUsageSection(lookup)
+  if (!guide || guide.bytes > room) return null
+  const entries = []
+  let available = room - guide.bytes
+  for (const entry of body.split(/\n(?=st[ .])/)) {
+    const size = bytesOf(entry) + 1
+    if (size > available) continue
+    entries.push(entry)
+    available -= size
+  }
+  return toolUsageSection([...entries, lookup].join('\n'), ABRIDGED_TOOL_USAGE)
 }
 
 const failed = <T>(source: Source<T> | undefined): source is { error: string } =>
@@ -581,10 +616,13 @@ const total = (sections: Built[]) =>
  * put cut sections back, highest priority first (the reverse of `cutOrder`, in
  * render order within a kind), while they fit: one big cut can free more room than
  * the overshoot needed, and a small section that fits is not worth losing. */
-function fit(sections: Built[], budget: number, settings: DeliveryConfig) {
+function fit(
+  sections: Built[],
+  budget: number,
+  settings: DeliveryConfig,
+  compactUsage?: (room: number) => Built | null,
+) {
   const order = settings.cutOrder as Kind[]
-  const orderIndex = new Map(order.map((kind, idx) => [kind, idx]))
-  const renderIndex = new Map(sections.map((section, idx) => [section, idx]))
   const kept = [...sections]
   let keptTotal = total(kept)
   const cut: Built[] = []
@@ -598,23 +636,27 @@ function fit(sections: Built[], budget: number, settings: DeliveryConfig) {
       cut.push(section)
     }
   }
-  const priority = (section: Built) => order.length - (orderIndex.get(section.kind) ?? -1)
-  const back = [...cut].sort(
-    (a, b) => priority(b) - priority(a) || (renderIndex.get(a) ?? 0) - (renderIndex.get(b) ?? 0),
-  )
-  const restored = new Set<Built>()
-  for (const section of back) {
-    const added = kept.length > 0 ? section.bytes + SEPARATOR.length : section.bytes
-    if (keptTotal + added > budget) continue
-    kept.push(section)
-    keptTotal += added
-    restored.add(section)
+  // Last of each kind was removed first. Reversing the cuts restores the
+  // highest priority kinds first, in original order within each kind.
+  const restored = new Map<Built, Built>()
+  for (const section of cut.toReversed()) {
+    const separator = kept.length || restored.size ? SEPARATOR.length : 0
+    const room = budget - keptTotal - separator
+    const candidate =
+      section.bytes <= room
+        ? section
+        : section.kind === 'tool-usage' && room > 0 && compactUsage?.(room)
+    if (!candidate) continue
+    restored.set(section, candidate)
+    keptTotal += separator + candidate.bytes
   }
-  if (restored.size > 0) {
-    kept.sort((a, b) => (renderIndex.get(a) ?? 0) - (renderIndex.get(b) ?? 0))
+  if (!restored.size) return { kept, cut, over: keptTotal > budget }
+  const remainingCut = new Set(cut.filter((entry) => !restored.has(entry)))
+  return {
+    kept: sections.filter((s) => !remainingCut.has(s)).map((s) => restored.get(s) ?? s),
+    cut: [...remainingCut],
+    over: keptTotal > budget,
   }
-  const remainingCut = restored.size > 0 ? cut.filter((entry) => !restored.has(entry)) : cut
-  return { kept, cut: remainingCut, over: keptTotal > budget }
 }
 
 const publicSection = ({ body: _body, ...section }: Built): Section => section
@@ -683,7 +725,12 @@ export function deliver(
   const budget = request.hook
     ? Math.min(limits.budgetBytes, limits.hookBudgetBytes ?? limits.budgetBytes)
     : limits.budgetBytes
-  const { kept, cut, over } = fit(sections, budget, settings)
+  const manifest = request.toolUsage
+  const compactUsage =
+    budget < limits.budgetBytes && typeof manifest === 'string'
+      ? (room: number) => compactToolUsage(manifest, who.project, settings, room)
+      : undefined
+  const { kept, cut, over } = fit(sections, budget, settings, compactUsage)
   const text = kept.map((s) => s.body).join(SEPARATOR)
   return {
     tool,
@@ -794,7 +841,7 @@ export function readToolUsage(
   cwd?: string,
   project?: string | null,
 ): Promise<Source<string>> {
-  const [command, ...args] = [...settings.toolUsage.command, '--project', project ?? '']
+  const [command, ...args] = toolUsageCommand(settings, project)
   return new Promise((resolve) => {
     execFile(
       command as string,

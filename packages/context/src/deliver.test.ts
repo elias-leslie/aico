@@ -453,6 +453,56 @@ describe('delivery edge cases', () => {
     expect(kinds.indexOf('activity')).toBe(kinds.length - 1)
   })
 
+  it('keeps whole commands with precautions and the exact project guide in tight hooks', () => {
+    const db = fixtureDb()
+    const toolUsage = [
+      'st check --quick — Use managed checks. ✓',
+      'st.browser: st browser check <url> <png> — Use the managed browser.',
+      '  ' + 'Precautions. '.repeat(50),
+      'st commit — Review the diff.',
+    ].join('\n')
+    const input = { ...request, tool: 'claude-code', toolUsage }
+    const base = deliver(db, { ...input, toolUsage: undefined, activity: undefined })
+    const hookBudgetBytes = base.bytes + 250
+    const settings = {
+      ...DELIVERY,
+      tools: { ...DELIVERY.tools, 'claude-code': { budgetBytes: 32768, hookBudgetBytes } },
+    }
+    const launch = deliver(db, input, settings)
+    const hook = deliver(db, { ...input, hook: true }, settings)
+    expect(launch.text).toContain(toolUsage)
+    expect(hook.text).toContain('st check --quick — Use managed checks. ✓')
+    expect(hook.text).not.toContain('st browser check')
+    expect(hook.text).not.toContain('Precautions.')
+    expect(hook.text).toContain(DELIVERY.toolUsage.command.join(' ') + ' --project alpha')
+    expect(hook.text).toContain('</tool-usage>')
+    expect(hook.cut.map((s) => s.kind)).toEqual(['activity'])
+    expect(hook.sections.at(-1)?.kind).toBe('tool-usage')
+    expect(memoryIds(hook)).toEqual(memoryIds(launch))
+    expect(hook.bytes).toBe(Buffer.byteLength(hook.text))
+    expect(hook.bytes).toBeLessThanOrEqual(hookBudgetBytes)
+    expect(hook.over).toBe(false)
+    db.close()
+  })
+
+  it('keeps the real cut when even a scoped lookup cannot fit', () => {
+    const db = fixtureDb()
+    const input = { ...request, tool: 'claude-code', hook: true, activity: undefined }
+    const base = deliver(db, { ...input, toolUsage: undefined })
+    const limit = base.bytes + 50
+    const hook = deliver(
+      db,
+      { ...input, toolUsage: 'st check — ' + 'é'.repeat(250) },
+      {
+        ...DELIVERY,
+        tools: { ...DELIVERY.tools, 'claude-code': { budgetBytes: 32768, hookBudgetBytes: limit } },
+      },
+    )
+    expect(hook.text).toBe(base.text)
+    expect(hook.cut.map((s) => s.id)).toEqual(['tool-usage'])
+    db.close()
+  })
+
   it('cuts a hook delivery to the tool hook budget, and not a launch one', () => {
     const db = fixtureDb()
     const big = { ...request, toolUsage: 'x'.repeat(4000) }

@@ -9,7 +9,7 @@
 
 import { createHash } from 'node:crypto'
 import type { Database } from './db'
-import { DELIVERY, type DeliveryConfig, deliver, type Source } from './deliver'
+import { ABRIDGED_TOOL_USAGE, DELIVERY, type DeliveryConfig, deliver, type Source } from './deliver'
 
 export type AuditCheckKind =
   | 'booster'
@@ -51,6 +51,7 @@ export interface NeverCutBudgetReport {
   overBytes: number
   cutBytes: number
   cutSections: string[]
+  abridgedToolUsageBytes?: number
   sections: { id: string; kind: string; bytes: number }[]
 }
 
@@ -346,6 +347,9 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
       const cutSections = result.cut.map((s) => s.id)
       // Always include hook budgets in the report; include launch budgets when they overflow or cut sections.
       if (hook || overBytes > 0 || cutBytes > 0) {
+        const guide = result.sections.find(
+          (s) => s.kind === 'tool-usage' && s.title === ABRIDGED_TOOL_USAGE,
+        )
         budgets.push({
           tool,
           ...(scope.project && { project: scope.project }),
@@ -356,6 +360,7 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
           overBytes,
           cutBytes,
           cutSections,
+          ...(guide && { abridgedToolUsageBytes: guide.bytes }),
           sections: neverCut,
         })
       }
@@ -397,10 +402,14 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
 export function formatAuditReport(report: PromptAuditReport): string {
   const lines: string[] = []
   const budgetNote = report.budgets
-    .map(
-      (b) =>
-        `${[b.tool, b.budgetKind, b.project, b.role].filter(Boolean).join('/')} ${b.neverCutBytes}B/${b.budgetBytes}B${b.overBytes > 0 ? ` (+${b.overBytes}B OVER)` : ''}`,
-    )
+    .map((b) => {
+      const target = [b.tool, b.budgetKind, b.project, b.role].filter(Boolean).join('/')
+      const overflow = b.overBytes > 0 ? ` (+${b.overBytes}B OVER)` : ''
+      const guide = b.abridgedToolUsageBytes
+        ? ` (abridged tool guide ${b.abridgedToolUsageBytes}B)`
+        : ''
+      return `${target} ${b.neverCutBytes}B/${b.budgetBytes}B${overflow}${guide}`
+    })
     .join(', ')
   const header =
     report.findings.length === 0
