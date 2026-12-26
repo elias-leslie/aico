@@ -25,6 +25,21 @@ const metadata: Read = async (project, path) => {
   return stdout
 }
 
+// Opting a project into personal delivery does not migrate all its sites.
+// An actor may still have a legacy preview or no installed target at all.
+export function matchesDevelopmentTarget(
+  project: string,
+  actor: string,
+  target: Pick<Route, 'hostname' | 'worker'> | undefined,
+) {
+  const policy = config.personalDomains.find((item) => item.project === project)
+  return (
+    !policy ||
+    (target?.hostname === `${actor}.${policy.zone}` &&
+      target.worker === policy.workerPrefix + actor)
+  )
+}
+
 export async function verifyDevelopmentDomain(route: Route, read: Read = metadata) {
   const { project, actor, worker, hostname } = route
   const policy = config.personalDomains.find((item) => item.project === project)
@@ -32,7 +47,7 @@ export async function verifyDevelopmentDomain(route: Route, read: Read = metadat
   const failed = new ReviewUnavailable(
     'Cannot verify the private Worker domain. Check Cloudflare project metadata and hostname assignment.',
   )
-  if (hostname !== `${actor}.${policy.zone}` || worker !== policy.workerPrefix + actor) throw failed
+  if (!matchesDevelopmentTarget(project, actor, route)) throw failed
 
   const fetchPage = async (path: string) => {
     try {

@@ -10,7 +10,7 @@ import {
   ReviewUnavailable,
   withReviewRepo,
 } from './deploy-source'
-import { verifyDevelopmentDomain } from './development-domain'
+import { matchesDevelopmentTarget, verifyDevelopmentDomain } from './development-domain'
 import { previewTaskBranch, publishPreviewSource } from './preview-source'
 import { type ReviewActor, reviewAccess } from './review-access'
 import { lastSubmission, lockedReview, type ReviewLog } from './review-receipt'
@@ -77,6 +77,7 @@ export async function runPersonalPreview(
   if (
     installed.development?.workflow !== 'development.yml' ||
     installed.workflow === installed.development.workflow ||
+    !matchesDevelopmentTarget(project, actor, installed.targets?.[actor]) ||
     (projection && (!installed.reviewMembers?.[actor] || actor === owner.actor))
   )
     throw new ReviewDenied('No private preview route is configured for this actor.')

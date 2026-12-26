@@ -1,6 +1,7 @@
 import { parseArgs } from 'node:util'
 import type { deliveryPolicy } from './delivery-policy'
 import { DeploymentError } from './deploy-source'
+import { matchesDevelopmentTarget } from './development-domain'
 import { personalPreviewRequest, runPersonalPreview } from './development-preview'
 import { checkedTaskPreview } from './preview-source'
 
@@ -27,7 +28,8 @@ export async function personalCli(
   if (!['preview', 'history', 'status', 'rollback'].includes(action)) return
   const owner = policy.executor && !policy.executor.sourceGithubCli && policy.executor.development
   const guest = policy.reviewHub?.development === true
-  if (!guest && !owner) return
+  const target = policy.executor?.targets?.[policy.actor]
+  if (!guest && (!owner || !matchesDevelopmentTarget(project, policy.actor, target))) return
   const { values, tokens } = parseArgs({
     args,
     tokens: true,

@@ -106,17 +106,18 @@ it('does not accept an unrelated receipt or retry after a lost response', async 
   expect(request).toHaveBeenCalledTimes(7)
 })
 
+const executor = {
+  repository: 'example/delivery',
+  workflow: 'deploy.yml',
+  development: { workflow: 'development.yml' as const },
+  source: receipt.source,
+  login: 'runner',
+  githubTokenFile: '/fixture',
+  ref: 'main',
+  targets: {},
+}
+
 it('uses the selected local owner worktree and rejects a simultaneous guest route', async () => {
-  const executor = {
-    repository: 'example/delivery',
-    workflow: 'deploy.yml',
-    development: { workflow: 'development.yml' as const },
-    source: receipt.source,
-    login: 'runner',
-    githubTokenFile: '/fixture',
-    ref: 'main',
-    targets: {},
-  }
   const local = { ...guest, reviewHub: undefined, executor }
   mocks.check.mockReturnValue({ branch: 'task/edit', revision })
   const result = { ...receipt, guestRevision: revision, state: 'submitted' }
@@ -130,4 +131,41 @@ it('uses the selected local owner worktree and rejects a simultaneous guest rout
   expect(resolveActor()).toBe('demo')
   await expect(run(['preview'], { ...guest, executor })).rejects.toThrow('Use preview')
   expect(mocks.owner).toHaveBeenCalledTimes(1)
+})
+
+it.each(['elias', 'nate'])('keeps the existing %s route until enrolled', async (actor) => {
+  const target = {
+    hostname: `${actor}.seeyousunday.com`,
+    worker: `seeyousunday-preview-${actor}`,
+    branch: `preview/${actor}`,
+  }
+  const local = {
+    ...guest,
+    actor,
+    reviewHub: undefined,
+    executor: { ...executor, targets: { [actor]: target } },
+  }
+  const request = (args: string[]) =>
+    personalCli(args, 'seeyousunday', '/project', local, null, select)
+  for (const args of [
+    ['status'],
+    ['history', '--target', 'mine'],
+    ['preview', '--target', 'mine'],
+    ['preview', '--target', 'mine', '--dry-run'],
+    ['rollback', '--target', 'mine', '--version', version],
+  ])
+    expect(await request(args)).toBeUndefined()
+  expect(mocks.owner).not.toHaveBeenCalled()
+  expect(select).not.toHaveBeenCalled()
+  target.worker = `seeyousunday-development-${actor}`
+  const result = {
+    ...target,
+    actor,
+    project: 'seeyousunday',
+    source: receipt.source,
+    target: actor,
+    state: 'observed',
+  }
+  mocks.owner.mockResolvedValueOnce(result)
+  expect(await request(['status'])).toEqual(result)
 })

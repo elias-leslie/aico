@@ -15,7 +15,10 @@ import {
 import { publishPreviewSource } from './preview-source'
 import { type PersonalPlan, teamDelivery } from './review-receipt'
 
-vi.mock('./development-domain', () => ({ verifyDevelopmentDomain: vi.fn(async () => {}) }))
+vi.mock('./development-domain', async (original) => ({
+  ...(await original<typeof import('./development-domain')>()),
+  verifyDevelopmentDomain: vi.fn(async () => {}),
+}))
 vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => {}) }))
 vi.mock('./preview-source', async (original) => ({
   ...(await original<typeof import('./preview-source')>()),
@@ -323,6 +326,23 @@ it('requires explicit installed opt-in, the right peer, member and an unpinned t
   save()
   await expect(call()).rejects.toThrow(ReviewDenied)
   expect(network).not.toHaveBeenCalled()
+})
+
+it('declines legacy and mismatched targets before even a dry run contacts a provider', async () => {
+  const { call, executor, network, save } = fixture('nate')
+  const installed = executor.targets.nate
+  for (const mismatch of [
+    { worker: 'seeyousunday-preview-nate' },
+    { hostname: 'other.seeyousunday.com' },
+  ]) {
+    executor.targets.nate = { ...installed, ...mismatch }
+    save()
+    await expect(call({ ...task, action: 'check' })).rejects.toThrow(ReviewDenied)
+    await expect(call(inspect)).rejects.toThrow(ReviewDenied)
+  }
+  expect(network).not.toHaveBeenCalled()
+  expect(verifyDevelopmentDomain).not.toHaveBeenCalled()
+  expect(publishPreviewSource).not.toHaveBeenCalled()
 })
 
 it('preserves independently authorized full devices even when the same actor has a dedicated guest', async () => {
