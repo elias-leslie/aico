@@ -31,6 +31,10 @@ For first installation, the owner hub can share source without deploying. On a c
 
 From a clean task branch based on Review, run `st check --acceptance` then `st -P PROJECT delivery preview --target mine --dry-run`. With approval to update the personal site, omit the dry run. Use `delivery status --target mine` and `delivery history --target mine` to check that person's Worker. A rollback requires a version from the same history. Review and production remain explicit separate destinations.
 
+For Hunt's private Cloudflare database, put an optional `schema.json` or `data.json` in `web/preview/service/development/hunt/` on the task branch. Use a fresh lowercase change ID, `"database": "DB"` and the usual `statements` with `sql` and `params`. Schema operations extend `dev_` staging tables. Data operations insert parameterized rows, for example church details keyed by the original listing ID. NATIONAL remains unchanged. Keep these files out of shared Review. Remove inherited or other people's plans from the task before publishing.
+
+The dry run shows `pendingChanges` with filenames, IDs, digests and intended insert counts. The private workflow checks SQL when publishing, applies schema before data and verifies an existing ID against its digest on retry. Check `changes` in personal status or history for confirmed receipts and row counts. These are saved receipts. A Worker rollback leaves the data in place. If a publish fails after the database update, retry the same plan IDs and contents to reconcile them.
+
 The hub derives the destination from the installed actor. It checks one task against current Review and verifies the same checkout and both tips again before submitting. A prior personal version supplies history only. Each personal destination has its own delivery journal under the existing delivery store. No personal timer or shared Team announcements are needed. A personal preview never promotes a change to Review.
 
 ## Verification boundaries

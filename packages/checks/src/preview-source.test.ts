@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -38,9 +39,9 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-const actor = 'demo'
+const actor = 'hunt'
 const source = 'SeeYouSundayOrg/seeyousunday'
-const personal = 'preview/demo'
+const personal = 'preview/' + actor
 const branch = 'tasks/design'
 const page = 'web/preview/app/page.tsx'
 const other = 'web/preview/app/other.tsx'
@@ -173,6 +174,71 @@ it('rejects the older Review build before publishing even when the task passed a
   await expect(publishPreviewSource({ ...options, reviewRevision })).rejects.toThrow(
     ReviewCheckFailed,
   )
+  expect(push).not.toHaveBeenCalled()
+})
+
+const planRoot = 'web/preview/service/development/'
+const taskPlan = planRoot + actor + '/data.json'
+const statement = { sql: 'INSERT INTO dev_notes (id) VALUES (?)', params: ['omit'] }
+const plan = { id: 'stage-notes', database: 'DB', statements: [statement] }
+it('binds schema and data receipts to the normalized checked private task without disclosing statements', async () => {
+  const { options, work } = fixture(true)
+  const schema = {
+    ...plan,
+    id: 'add-notes',
+    statements: [{ sql: 'CREATE TABLE IF NOT EXISTS dev_notes (id TEXT)', params: [] }],
+  }
+  const schemaFile = planRoot + actor + '/schema.json'
+  put(work, schemaFile, JSON.stringify(schema))
+  const revision = commit(
+    work,
+    taskPlan,
+    JSON.stringify(
+      {
+        statements: [{ params: statement.params, sql: statement.sql }],
+        database: 'DB',
+        id: plan.id,
+      },
+      null,
+      2,
+    ),
+  )
+  const { pendingChanges } = await publishPreviewSource({ ...options, revision, dryRun: true })
+  expect(pendingChanges).toEqual([
+    {
+      file: schemaFile,
+      kind: 'schema',
+      database: 'DB',
+      change: schema.id,
+      rows: 0,
+      digest: createHash('sha256').update(JSON.stringify(schema)).digest('hex'),
+    },
+    {
+      file: taskPlan,
+      kind: 'data',
+      database: 'DB',
+      change: plan.id,
+      rows: 1,
+      digest: createHash('sha256').update(JSON.stringify(plan)).digest('hex'),
+    },
+  ])
+})
+
+it.each([
+  [planRoot + 'other/data.json', JSON.stringify(plan)],
+  [taskPlan, JSON.stringify({ ...plan, database: 'NATIONAL' })],
+  [taskPlan, 'not-a-plan'],
+])('refuses foreign, national or malformed private plans before push %#', async (file, content) => {
+  const { options, work, push } = fixture(true)
+  const revision = commit(work, file, content)
+  await expect(publishPreviewSource({ ...options, revision })).rejects.toThrow(ReviewCheckFailed)
+  expect(push).not.toHaveBeenCalled()
+})
+
+it('does not inherit database instructions from shared Review', async () => {
+  const { options, push, advance } = fixture()
+  const reviewRevision = advance(taskPlan)
+  await expect(publishPreviewSource({ ...options, reviewRevision })).rejects.toThrow(/inherited/)
   expect(push).not.toHaveBeenCalled()
 })
 it('accepts ordinary task names and excludes protected, delivery and malformed refs', () => {

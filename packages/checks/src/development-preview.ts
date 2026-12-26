@@ -118,13 +118,17 @@ export async function runPersonalPreview(
     const evidence = await transport.inspect()
     recheck()
     if (call.action !== 'rollback') {
-      const latest = await locked(async (log) => log.entries[0])
+      const { latest, changes } = await locked(async (log) => ({
+        latest: log.entries[0],
+        changes: log.changes,
+      }))
       return {
         ...route,
         state: 'observed',
         active: evidence.active,
         url: evidence.url,
         ...(latest && { delivery: deliveryResult(latest) }),
+        ...(changes?.length && { changes }),
         ...(call.action === 'history' && { versions: evidence.versions }),
       }
     }
@@ -229,6 +233,7 @@ export async function runPersonalPreview(
         const inputs = { ...route, action: 'preview', revision, version: '' }
         const entry = reviewCandidate(log, inputs, undefined, guestRevision)
         entry.reviewRevision = reviewRevision
+        if (candidate.pendingChanges) entry.pendingChanges = candidate.pendingChanges
         entry.before = await transport.watermark()
         await verify(candidate, upstream)
         log.save(entry)
@@ -259,6 +264,7 @@ export async function runPersonalPreview(
       revision: output.revision,
       state: 'dry_run',
       deployment: 'unverified',
+      ...(output.pendingChanges && { pendingChanges: output.pendingChanges }),
     }
   }
   if (!submitted) throw new ReviewUnavailable('No personal preview was submitted.')

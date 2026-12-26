@@ -41,6 +41,7 @@
       "source": "SeeYouSundayOrg/seeyousunday",
       "branches": ["preview/review"],
       "personal": true,
+      "plans": { "root": "web/preview/service/development", "actors": ["hunt"] },
       "paths": [
         "web/package.json",
         "web/pnpm-lock.yaml",

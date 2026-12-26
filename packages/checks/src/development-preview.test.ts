@@ -12,7 +12,7 @@ import {
   runPersonalPreview,
 } from './development-preview'
 import { publishPreviewSource } from './preview-source'
-import { teamDelivery } from './review-receipt'
+import { type PersonalPlan, teamDelivery } from './review-receipt'
 
 vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => {}) }))
 vi.mock('./preview-source', async (original) => ({
@@ -38,6 +38,22 @@ const task = {
 const inspect = { op, project, source, action: 'history' } as const
 const version = '11111111-aaaa-1111-bbbb-111111111111'
 const old = '22222222-aaaa-1111-bbbb-111111111111'
+const plan: PersonalPlan = {
+  file: 'web/preview/service/development/hunt/data.json',
+  kind: 'data',
+  change: 'stage-links',
+  database: 'DB',
+  rows: 2,
+  digest: 'd'.repeat(64),
+}
+const change = {
+  kind: plan.kind,
+  change: plan.change,
+  database: plan.database,
+  digest: plan.digest,
+  rows: 2,
+  receipts: 1,
+}
 
 function fixture(actor = 'nate') {
   const home = mkdtempSync(join(tmpdir(), 'personal-preview-'))
@@ -96,6 +112,8 @@ function fixture(actor = 'nate') {
     queued: false,
     wrongEvidence: false,
     lost: false,
+    pendingChanges: undefined as PersonalPlan[] | undefined,
+    evidence: undefined as unknown,
   }
   const authorize = vi.fn(() => state.actor)
   const push = vi.fn(async () => {
@@ -106,8 +124,9 @@ function fixture(actor = 'nate') {
     const output = {
       revision: state.candidate,
       baseRevision: opts.upstream,
-      guestRevision: requested,
+      guestRevision: opts.revision,
       checkedRevision: requested,
+      pendingChanges: state.pendingChanges,
       recheckGuest,
     }
     if (!opts.dryRun) await opts.submit?.(output, push)
@@ -180,7 +199,7 @@ function fixture(actor = 'nate') {
       const id = inputs.push(input)
       const item = {
         version,
-        revision: published,
+        revision: input.action === 'preview' ? input.revision : published,
         build: String(id),
         sha256: 'f'.repeat(64),
         created: '2026-02-01T00:00:00Z',
@@ -190,6 +209,8 @@ function fixture(actor = 'nate') {
         run: String(id),
         active: input.action === 'rollback' ? old : version,
         versions: [item, { ...item, version: old, revision: prior }],
+        ...(input.action === 'preview' &&
+          state.evidence !== undefined && { changes: state.evidence }),
         ...(state.wrongEvidence && { actor: 'other' }),
       }
       archives.push(
@@ -403,6 +424,60 @@ it('refuses role changes before the source push', async () => {
   await expect(call()).rejects.toThrow(ReviewDenied)
   expect(push).not.toHaveBeenCalled()
   expect(inputs).toEqual([])
+})
+
+it('shows only the private task plans and preserves confirmed changes across later code-only deliveries', async () => {
+  const { call, state, inputs, root } = fixture('hunt')
+  state.pendingChanges = [plan]
+  expect(await call({ ...task, action: 'check' })).toMatchObject({ pendingChanges: [plan] })
+  expect(inputs).toHaveLength(0)
+  state.evidence = [{ ...change, sql: 'omit', privateRows: ['omit'] }]
+  expect(await call()).toMatchObject({ state: 'submitted' })
+  const status = await call({ ...inspect, action: 'status' })
+  expect(status).toMatchObject({ delivery: { status: 'verified' } })
+  expect(status.changes).toEqual([change])
+  expect(JSON.stringify(status)).not.toContain('omit')
+  expect(teamDelivery(project, root)).toEqual([])
+  expect(inputs.every((input) => input.actor === 'hunt' && input.target === 'hunt')).toBe(true)
+  state.pendingChanges = undefined
+  state.evidence = undefined
+  state.candidate = '7'.repeat(40)
+  await call({ ...task, revision: '6'.repeat(40) })
+  const history = await call(inspect)
+  expect(history).toMatchObject({ delivery: { status: 'verified', revision: state.candidate } })
+  expect(history.changes).toEqual([change])
+  await call({ ...inspect, action: 'rollback', version: old })
+  expect((await call(inspect)).changes).toEqual([change])
+})
+
+it.each(
+  [
+    undefined,
+    [],
+    [change, change],
+    [{ ...change, database: 'NATIONAL' }],
+    [{ ...change, change: 'other' }],
+    [{ ...change, digest: '1'.repeat(64) }],
+    [{ ...change, kind: 'schema', rows: 0 }],
+    [{ ...change, rows: -1 }],
+    [{ ...change, rows: 1 }],
+    [{ ...change, receipts: 0 }],
+  ].map((value) => ({ value })),
+)('refuses missing or misattributed private DB evidence %#', async ({ value }) => {
+  const { call, state } = fixture('hunt')
+  state.pendingChanges = [plan]
+  state.evidence = value
+  await call()
+  const result = await call(inspect)
+  expect(result).toMatchObject({ delivery: { status: 'unverified' } })
+  expect(result).not.toHaveProperty('changes')
+})
+
+it('refuses an unrequested change in a code-only private receipt', async () => {
+  const { call, state } = fixture('hunt')
+  state.evidence = [change]
+  await call()
+  expect(await call(inspect)).toMatchObject({ delivery: { status: 'unverified' } })
 })
 
 it.each(['tip', 'review'] as const)('refuses a changed %s before the source push', async (key) => {

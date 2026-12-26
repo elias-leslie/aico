@@ -21,11 +21,22 @@ export type ReviewInputs = {
   revision: string
   version: string
 }
+export type PersonalPlan = {
+  file: string
+  kind: 'schema' | 'data'
+  database: 'DB'
+  change: string
+  digest: string
+  rows: number
+}
+type PersonalChange = Omit<PersonalPlan, 'file'> & { receipts: number }
 export type ReviewReceipt = TeamDelivery & {
   inputs: ReviewInputs
   before: number
   /** A personal snapshot includes the task and this exact shared base. */
   reviewRevision?: string
+  pendingChanges?: PersonalPlan[]
+  changes?: PersonalChange[]
   awaitingIndex?: boolean
   ambiguous?: boolean
   run?: number
@@ -34,13 +45,31 @@ export type ReviewReceipt = TeamDelivery & {
   digest?: string
 }
 type Context = DeployContext & { executor: DispatchExecutor }
-type Journal = { root: string; route: string; entries: ReviewReceipt[] }
+type Journal = { root: string; route: string; entries: ReviewReceipt[]; changes?: PersonalChange[] }
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const sha = /^[0-9a-f]{40}$/
 const digest = /^[0-9a-f]{64}$/
 const valid = (value: unknown, pattern: RegExp) => typeof value === 'string' && pattern.test(value)
 const actions = ['preview', 'rollback', 'directory-preview', 'directory-data', 'directory-schema']
+
+function personalChange(value: unknown): PersonalChange | undefined {
+  if (!value || typeof value !== 'object') return
+  const { kind, database, change, digest: hash, rows, receipts } = value as PersonalChange
+  if (
+    (kind !== 'schema' && kind !== 'data') ||
+    database !== 'DB' ||
+    !valid(change, /^[a-z][a-z0-9-]+$/) ||
+    !valid(hash, digest) ||
+    !Number.isSafeInteger(rows) ||
+    rows < 0 ||
+    (kind === 'schema' && rows !== 0) ||
+    !Number.isSafeInteger(receipts) ||
+    receipts <= 0
+  )
+    return
+  return { kind, database, change, digest: hash, rows, receipts }
+}
 
 function path(project: string, data = aicoDataDir(), target = 'review') {
   if (
@@ -155,8 +184,21 @@ export function lockedReview<T>(
         'Reconcile the previous Review run before changing the delivery route.',
       )
     const entries = previous?.route === route ? previous.entries : []
+    // A Worker rollback or an ordinary code deploy never rolls back DB changes.
+    // Keep one verified receipt per change in this actor's existing journal.
+    const history = new Map<string, PersonalChange>()
+    if (target !== 'review' && previous?.route === route) {
+      for (const item of previous.changes ?? []) {
+        const change = personalChange(item)
+        if (!change) throw new DeploymentError('Invalid private database receipt.')
+        history.set(change.change, change)
+      }
+    }
     return use({
       entries,
+      get changes() {
+        return [...history.values()]
+      },
       save(entry) {
         // Keep evidence across a pre-dispatch rejection, never resurrect
         // a superseded proof when a subsequent attempt fails its checks.
@@ -169,10 +211,18 @@ export function lockedReview<T>(
               !entry.run &&
               ['pending', 'deploying', 'failed', 'conflict'].includes(entry.status)),
         )
-        const next = [{ ...entry, at: Date.now() }, ...keep]
+        const { changes, ...receipt } = entry
+        if (target !== 'review' && entry.status === 'verified')
+          for (const change of changes ?? []) history.set(change.change, change)
+        const next = [{ ...receipt, at: Date.now() }, ...keep]
         writeFileDurable(
           file,
-          JSON.stringify({ root: ctx.registeredRoot ?? ctx.root, route, entries: next }),
+          JSON.stringify({
+            root: ctx.registeredRoot ?? ctx.root,
+            route,
+            entries: next,
+            ...(history.size && { changes: [...history.values()] }),
+          }),
           { mode: 0o600 },
         )
         entries.splice(0, entries.length, ...next)
@@ -182,6 +232,7 @@ export function lockedReview<T>(
 }
 export interface ReviewLog {
   entries: ReviewReceipt[]
+  readonly changes?: PersonalChange[]
   save(entry: ReviewReceipt): void
 }
 
@@ -289,6 +340,33 @@ export function reviewProof(
       : current.build !== String(run))
   )
     return
+  const changes: PersonalChange[] = []
+  if (entry.reviewRevision && (entry.pendingChanges || data.changes !== undefined)) {
+    const plans = entry.pendingChanges
+    if (
+      inputs.actor !== inputs.target ||
+      inputs.action !== 'preview' ||
+      !plans?.length ||
+      !Array.isArray(data.changes) ||
+      data.changes.length !== plans.length
+    )
+      return
+    for (const [index, plan] of plans.entries()) {
+      const actual = personalChange(data.changes[index])
+      if (
+        !actual ||
+        actual.kind !== plan.kind ||
+        actual.change !== plan.change ||
+        actual.database !== plan.database ||
+        actual.digest !== plan.digest ||
+        actual.rows !== plan.rows ||
+        actual.receipts < plans.length ||
+        (index && actual.receipts !== changes[0].receipts)
+      )
+        return
+      changes.push(actual)
+    }
+  }
   // Only report a deployable, previously verified version. Timestamp order
   // alone cannot tell us which version was serving before this submission.
   const prior = versions.find(
@@ -302,5 +380,6 @@ export function reviewProof(
     active: String(current.version),
     digest: String(current.sha256),
     rollback: prior ? entry.rollback : undefined,
+    ...(changes.length && { changes }),
   }
 }
