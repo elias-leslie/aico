@@ -181,6 +181,12 @@ peer 'for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:3002/heal
   fail "Aico on $HOST did not answer its health check within 30 s"
 running="$(peer 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')"
 [ "$running" = "$SHA" ] || fail "$HOST runs $running, not $SHA"
+# A standalone peer owns its local deployment row. The initial HTTP probe
+# alone leaves an old failed release on its dashboard after a successful swap.
+if [[ -z "$FLEET_SOCKET" && -z "$COLLAB_BUILD" ]]; then
+  peer "'$remote_home/.local/bin/aico' deploy watch aico --sha '$SHA' --detach" ||
+    echo "Could not start the follow-up health check on $HOST" >&2
+fi
 # Keep the peer's disk from filling: the running release plus the newest few (ops.json deploy.keepReleases,
 # as the workstation keeps); unfinished .partial copies go too. Releases its units or processes use stay.
 keep="$(sed -n 's/.*"keepReleases": *\([0-9]*\).*/\1/p' "$release/packages/ops/data/ops.json" | head -n 1)"

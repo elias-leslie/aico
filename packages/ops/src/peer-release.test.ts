@@ -1059,3 +1059,52 @@ it('separates cached guest builds by project and only its configured Team settin
   expect(bad.stderr + bad.stdout).not.toContain('fixture-private')
   expect(readFileSync(log, 'utf8')).toBe(before)
 })
+
+it('starts the standby health watch only after a verified remote activation', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peer-watch-'))
+  dirs.push(dir)
+  const sha = 'a'.repeat(40)
+  mkdirSync(join(dir, sha, 'packages/ops/data'), { recursive: true })
+  writeFileSync(join(dir, sha, 'packages/ops/data/ops.json'), JSON.stringify({ keepReleases: 3 }))
+  writeFileSync(
+    join(dir, sha, '.aico-release.json'),
+    JSON.stringify(['web-server', 'web-frontend', 'jobs', 'ops', 'cli', 'tether']),
+  )
+  writeFileSync(
+    join(dir, 'ssh'),
+    `#!/bin/sh
+case "$4" in
+  printf*) echo /home/peer ;;
+  test*|cd*) exit 0 ;;
+  for*) exit "$HEALTH" ;;
+  basename*) echo "$RUNNING" ;;
+  *"deploy watch"*) echo "$4" >> "$WATCHES" ;;
+  KEEP*) cat >/dev/null; echo 0 ;;
+  *) exit 94 ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  const watches = join(dir, 'watches')
+  const deploy = (running: string, health: number, ...args: string[]) =>
+    spawnSync('bash', [join(script, '..', 'deploy-remote.sh'), 'peer', '--sha', sha, ...args], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        AICO_RELEASES_DIR: dir,
+        RUNNING: running,
+        HEALTH: String(health),
+        WATCHES: watches,
+      },
+    })
+  expect(deploy(sha, 0, '--dry-run').status).toBe(0)
+  expect(deploy(sha, 1).status).toBe(1)
+  expect(deploy('b'.repeat(40), 0).status).toBe(1)
+  expect(existsSync(watches)).toBe(false)
+  const success = deploy(sha, 0)
+  expect(success.status, success.stderr).toBe(0)
+  expect(readFileSync(watches, 'utf8').trim().split('\n')).toEqual([
+    expect.stringContaining(`deploy watch aico --sha '${sha}' --detach`),
+  ])
+})
