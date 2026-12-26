@@ -267,6 +267,41 @@ it('upgrades v4 with Review backup guidance for future Codex and Claude sessions
   }
 })
 
+it('adds scoped private-site guidance to v6 guests across launch and hook deliveries', () => {
+  const db = fresh()
+  const previous = structuredClone(baseline)
+  previous.version = 6
+  const development = previous.memories.find((row) => row.content.includes('--target mine'))
+  if (!development) throw new Error('Missing personal preview guidance.')
+  previous.memories = previous.memories.filter((row) => row.id !== development.id)
+  syncTeam(db, previous, 'apply', at)
+  expect(syncTeam(db, baseline, 'apply', later)).toMatchObject({
+    applied: [`memory:${development.id}`],
+    preserved: [],
+  })
+  for (const tool of baseline.delivery) {
+    for (const hook of [true, false]) {
+      const result = deliver(db, { tool, hook, project, visibility: 'collaborator' })
+      expect(result).toMatchObject({ missing: [], over: false, cut: [] })
+      for (const owner of ['elias', 'hunt', 'nate'])
+        expect(result.text).toContain(`${owner}.seeyousunday.com`)
+      expect(result.text).toContain('where you edit and where you test')
+      expect(result.text).toContain('Recommend local testing')
+      expect(result.text).toContain('task branch from the managed preview/review checkout')
+      expect(result.text).toContain('st check --acceptance')
+      expect(result.text).toContain(`st -P ${project} delivery preview --target mine --dry-run`)
+      expect(result.text).toContain(`st -P ${project} delivery status --target mine`)
+      expect(result.text).toContain('stay local and report the gap')
+      expect(result.text).toContain(
+        'Shared Review and production each require separate authorization',
+      )
+      expect(result.text).toContain('Never replace live data or registrations')
+    }
+  }
+  expect(syncTeam(db, baseline, 'rollback', later).installedVersion).toBe(6)
+  expect(deliver(db, { tool: 'codex', project }).text).not.toContain('hunt.seeyousunday.com')
+})
+
 it('upgrades unchanged rows only, retains usage and rolls back using native revisions', () => {
   const db = fresh()
   syncTeam(db, baseline, 'apply', at)

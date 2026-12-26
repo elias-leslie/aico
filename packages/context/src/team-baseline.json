@@ -1,6 +1,6 @@
 {
   "format": "aico.team-context.v1",
-  "version": 6,
+  "version": 7,
   "source": "aico/packages/context/src/team-baseline.json",
   "projectMemory": {
     "scope": "project",
@@ -148,6 +148,15 @@
       "source": "aico/docs/collab/project-conventions.md",
       "summary": "Offline team handoffs",
       "content": "A teammate may be offline. Use the project roadmap and recorded decisions for context. Include the branch, commit, checks and next action in a handoff. Keep personal sessions and account settings local."
+    },
+    {
+      "id": "15dffca6-9db0-42b3-b0cc-04e9c1d5449a",
+      "project": "seeyousunday",
+      "scope": "project",
+      "tier": "guardrail",
+      "source": "aico/packages/context/src/team-baseline.json",
+      "summary": "SeeYouSunday development and testing",
+      "content": "In your first development update and whenever you switch, say where you edit and where you test. Name the local VM and branch or the exact Cloudflare hostname. Prefer the requester’s enrolled private site for integration and visual review (elias.seeyousunday.com, hunt.seeyousunday.com or nate.seeyousunday.com). Recommend local testing and explain why for fast edits, offline work or risky database experiments on disposable copies. Use a task branch from the managed preview/review checkout. For hosted testing, commit, run st check --acceptance on the clean branch, then st -P seeyousunday delivery preview --target mine --dry-run. Match the enrolled actor, hostname and pending DB changes to the request. If unavailable or mismatched, stay local and report the gap. Only when authorized, publish with st -P seeyousunday delivery preview --target mine and verify the active revision with st -P seeyousunday delivery status --target mine. Use fictional .test addresses and the Test inbox. Shared Review and production each require separate authorization. Promote changes only. Never replace live data or registrations with a test database."
     },
     {
       "id": "e09dec57-00e1-4efc-b6f3-63e19a5b723e",
