@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -219,6 +220,79 @@ it('uses only the matching shared guest primer when the checkout lacks one, incl
   mkdirSync(docs)
   writeFileSync(primer, 'Repo first')
   expect((await run(['overview'])).text).toContain('Repo first')
+})
+
+it('prefers only a matching managed Team copy over a guest checkout and leaves both untouched', async () => {
+  const { home, docs, primer, run, env } = setup()
+  const folder = join(home, '.config/aico/team-primers')
+  const path = join(folder, 'app.md')
+  const marker = join(folder, '.app.sha256')
+  const body =
+    'Current Team guide\r\n<!-- overview-end -->\r\nMore details\r\npassword: fixture-only\r\n'
+  const digest = createHash('sha256').update(body).digest('hex')
+  mkdirSync(folder, { mode: 0o700 })
+  mkdirSync(docs)
+  writeFileSync(primer, 'Local checkout')
+  writeFileSync(path, body, { mode: 0o600 })
+  writeFileSync(marker, digest, { mode: 0o600 })
+
+  expect((await run(['overview'])).text).toContain('Local checkout')
+  env.AICO_HOST_NAME = 'collab-guest'
+  const short = await run(['overview'])
+  expect(short.text).toContain('Managed team primer')
+  expect(short.text).toContain('Current Team guide')
+  expect(short.text).not.toMatch(/More details|Local checkout|fixture-only/)
+  const full = await run(['overview', '--full'])
+  expect(full.text).toContain('More details')
+  expect(full.text).not.toContain('fixture-only')
+  expect(readFileSync(primer, 'utf8')).toBe('Local checkout')
+  expect(readFileSync(path, 'utf8')).toBe(body)
+  writeFileSync(path, 'Edited shared guide')
+  expect((await run(['overview'])).text).toContain('Local checkout')
+  expect(readFileSync(path, 'utf8')).toBe('Edited shared guide')
+  expect(readFileSync(marker, 'utf8')).toBe(digest)
+})
+
+it('keeps a readable checkout if the guest guide or its marker is unsafe', async () => {
+  const { home, docs, primer, dir, run, env } = setup()
+  env.AICO_HOST_NAME = 'collab-guest'
+  const folder = join(home, '.config/aico/team-primers')
+  const path = join(folder, 'app.md')
+  const marker = join(folder, '.app.sha256')
+  const hidden = join(dir, 'untrusted')
+  const body = 'Never display'
+  const digest = createHash('sha256').update(body).digest('hex')
+  mkdirSync(docs)
+  mkdirSync(folder, { mode: 0o700 })
+  writeFileSync(primer, 'Local checkout')
+  writeFileSync(path, body, { mode: 0o600 })
+  writeFileSync(hidden, digest, { mode: 0o600 })
+  const checkout = async () => {
+    const result = await run(['overview'])
+    expect(result.code).toBe(0)
+    expect(result.text).toContain('Local checkout')
+    expect(result.text).not.toMatch(/Never display|Managed team primer/)
+  }
+  symlinkSync(hidden, marker)
+  await checkout()
+  rmSync(marker)
+  linkSync(hidden, marker)
+  await checkout()
+  rmSync(marker)
+  writeFileSync(marker, digest, { mode: 0o600 })
+  chmodSync(marker, 0o644)
+  await checkout()
+  chmodSync(marker, 0o600)
+  if (process.platform === 'linux') {
+    account.mount = marker
+    try {
+      await checkout()
+    } finally {
+      account.mount = ''
+    }
+  }
+  chmodSync(path, 0o644)
+  await checkout()
 })
 
 it('rejects guest redirects, inappropriate permissions and hard links to private copies', async () => {
