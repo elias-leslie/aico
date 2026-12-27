@@ -99,7 +99,8 @@ const USAGE = `Usage: aico <memory|prompt|models|context> ...
   aico prompt update SLUG --content-file F [--reason R]
   aico prompt measure [SLUG...] [--audit] [--json]   (none: the global prompts; --audit checks all prompts, memories & NEVER_CUT budgets)
   aico prompt team export --project ID                     (approved release JSON to stdout)
-  aico prompt team check|apply --project ID [--file F]     (default: bundled baseline, check runs in memory)
+  aico prompt team check --project ID [--file F] [--installed]  (offline, optionally check the installed receipt)
+  aico prompt team apply --project ID [--file F]            (default: bundled baseline)
   aico prompt team status|rollback --project ID            (rollback undoes the last changed apply, preserving local edits)
   aico models route --role R [--tool T] [--model M] [--project P] [--json]
   aico context deliver --tool T [--project P] [--session S] [--role R] [--coordinator]
@@ -312,7 +313,11 @@ function memory(db: Database, argv: string[], io: ContextCliIo): number {
 }
 
 function team(argv: string[], io: ContextCliIo): number {
-  const parsed = parse(argv, { '--project': 'project', '--file': 'file' }, ['--json'])
+  const parsed = parse(argv, { '--project': 'project', '--file': 'file' }, [
+    '--json',
+    '--installed',
+  ])
+  const installed = parsed.flags.has('--installed')
   const [action, ...extra] = parsed.args
   const project = str(parsed, 'project')
   const file = str(parsed, 'file')
@@ -324,14 +329,17 @@ function team(argv: string[], io: ContextCliIo): number {
     throw new UsageError(
       'prompt team needs export, check, apply, status or rollback and --project ID',
     )
+  if (installed && action !== 'check')
+    throw new UsageError('--installed requires prompt team check')
   if (file !== undefined && (!file || (action !== 'check' && action !== 'apply')))
     throw new UsageError('prompt team --file needs a path and check or apply')
   try {
     const baseline = teamBaseline(project, file ? readFileSync(file, 'utf8') : undefined)
     if (action === 'export') io.out(`${JSON.stringify(baseline, null, 2)}\n`)
-    else if (action === 'check')
-      io.out(`${JSON.stringify(checkTeam(baseline, io.now().toISOString()))}\n`)
-    else if (action === 'apply' || action === 'status' || action === 'rollback') {
+    else if (action === 'check') {
+      const path = installed ? io.dbPath : undefined
+      io.out(`${JSON.stringify(checkTeam(baseline, io.now().toISOString(), path))}\n`)
+    } else if (action === 'apply' || action === 'status' || action === 'rollback') {
       const db = openContext(io.dbPath)
       try {
         io.out(`${JSON.stringify(syncTeam(db, baseline, action, io.now().toISOString()))}\n`)

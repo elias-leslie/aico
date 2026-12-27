@@ -1,8 +1,9 @@
 // Release input only. Never enumerate a machine's prompts, memories, launch rows,
 // accounts or discovered models to make a portable file.
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
-import { transaction } from '@aico/store'
+import { openPrivateDb, transaction } from '@aico/store'
 import { type Database, getSetting, openContext, putSetting } from './db'
 import { DELIVERY, deliver, deliveryTools } from './deliver'
 import { loadPolicy } from './launch'
@@ -67,6 +68,15 @@ function describe(baseline: TeamBaseline) {
   return { project, source, version, sha256: hash(baseline) }
 }
 
+function requireUpgrade(before: Receipt | null, info: ReturnType<typeof describe>) {
+  const previous = before?.projects[`project:${info.project}`]
+  if (
+    (previous && previous.sha256 !== info.sha256 && previous.version >= info.version) ||
+    Object.values(before?.projects ?? {}).some((row) => row.version > info.version)
+  )
+    throw new Error('Team updates require a newer release version.')
+}
+
 /** Operates only on a trusted release, after teamBaseline has checked the file. */
 export function syncTeam(
   db: Database,
@@ -80,12 +90,7 @@ export function syncTeam(
     const undo = getSetting<Undo>(db, undoKey)
     const projectKey = `project:${info.project}`
     const previous = before?.projects[projectKey]
-    if (
-      operation === 'apply' &&
-      ((previous && previous.sha256 !== info.sha256 && previous.version >= info.version) ||
-        Object.values(before?.projects ?? {}).some((row) => row.version > info.version))
-    )
-      throw new Error('Team updates require a newer release version.')
+    if (operation === 'apply') requireUpgrade(before, info)
     const rollback = operation === 'rollback'
     if (rollback && undo && undo.sha256 !== info.sha256)
       throw new Error('Roll back the last applied project with the matching release.')
@@ -148,6 +153,7 @@ export function syncTeam(
     return {
       ...info,
       installedVersion: installed?.projects[projectKey]?.version ?? null,
+      installedSha256: installed?.projects[projectKey]?.sha256 ?? null,
       changed: installed !== before,
       applied,
       preserved,
@@ -158,7 +164,17 @@ export function syncTeam(
 }
 
 /** Packaging preflight exercises the real guest schema, routes and delivery offline. */
-export function checkTeam(baseline: TeamBaseline, at: string) {
+export function checkTeam(baseline: TeamBaseline, at: string, installedPath?: string) {
+  // On a guest, check the same receipt as apply before moving any links.
+  // A fresh guest has no database yet. Offline packaging never opens one.
+  if (installedPath && existsSync(installedPath)) {
+    const installed = openPrivateDb(installedPath, { readOnly: true })
+    try {
+      requireUpgrade(getSetting<Receipt>(installed, receiptKey) ?? null, describe(baseline))
+    } finally {
+      installed.close()
+    }
+  }
   const db = openContext(':memory:')
   try {
     syncTeam(db, baseline, 'apply', at)

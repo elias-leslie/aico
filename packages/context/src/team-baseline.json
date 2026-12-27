@@ -1,6 +1,6 @@
 {
   "format": "aico.team-context.v1",
-  "version": 7,
+  "version": 8,
   "source": "aico/packages/context/src/team-baseline.json",
   "projectMemory": {
     "scope": "project",

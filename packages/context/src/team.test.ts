@@ -121,6 +121,40 @@ it('exports and checks an approved file offline, installs through the CLI and au
   expect(getSetting(db, 'unrelated')).toEqual({ account: 'private' })
 })
 
+it('checks installed Team content before switching without taking ownership of the prior undo receipt', async () => {
+  const { team, dbPath } = guest()
+  expect((await team('check', '--installed')).code).toBe(0)
+  expect(existsSync(dbPath)).toBe(false)
+  const db = fresh(dbPath)
+  const prior = structuredClone(baseline)
+  prior.memories[0].content += ' Earlier approved policy.'
+  const previous = syncTeam(db, prior, 'apply', at)
+  const before = replicaHash(db)
+  const undo = getSetting(db, 'team.rollback')
+  expect((await team('check')).code).toBe(0)
+  expect((await team('check', '--installed')).err).toContain('newer release version')
+  const status = JSON.parse((await team('status')).out)
+  expect(status.installedSha256).toBe(previous.sha256)
+  expect(status.sha256).not.toBe(previous.sha256)
+  expect((await team('apply')).err).toContain('newer release version')
+  expect(getSetting(db, 'team.rollback')).toEqual(undo)
+  expect(replicaHash(db)).toBe(before)
+})
+
+it('preflights both the previous Team baseline and a repeat of this release', async () => {
+  const { team, dbPath } = guest()
+  const db = fresh(dbPath)
+  const previous = structuredClone(baseline)
+  previous.version = 7
+  previous.memories[0].content += ' Old project scope.'
+  syncTeam(db, previous, 'apply', at)
+  expect((await team('check', '--installed')).code).toBe(0)
+  expect((await team('apply')).code).toBe(0)
+  expect((await team('check', '--installed')).code).toBe(0)
+  const status = JSON.parse((await team('status')).out)
+  expect(status.installedSha256).toBe(status.sha256)
+})
+
 it('rejects unreviewed input and mismatched scopes before opening a guest database', async () => {
   const { team, file, dbPath } = guest()
   for (const raw of [

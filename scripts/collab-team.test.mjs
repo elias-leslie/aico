@@ -47,10 +47,11 @@ set -eu
 echo "$3" >> "$TRACE"
 case $3 in
   export) echo '{"project":"site"}' ;;
-  check) test -f "$7" ;;
+  check) test -f "$7"
+    if [[ "\${8:-}" == --installed && -n "\${CONFLICT:-}" ]]; then exit 1; fi ;;
   status)
     [ "$#" == 5 ] || exit 1
-    echo "{\\"installedVersion\\":$INSTALLED,\\"version\\":2,\\"pending\\":[]}" ;;
+    echo "{\\"installedVersion\\":$INSTALLED,\\"version\\":2,\\"sha256\\":\\"candidate\\",\\"installedSha256\\":\\"\${HASH:-candidate}\\",\\"pending\\":[]}" ;;
   rollback) [ "$#" == 5 ] || exit 1 ;;
   apply) echo "{\\"changed\\":$CHANGED,\\"applied\\":[],\\"preserved\\":[]}" ;;
 esac
@@ -329,6 +330,22 @@ it('retains both original receipts after reapply, and rollback recovery is idemp
   expect(restored.slice(-3)).toEqual(['tools rollback', 'status', 'rollback'])
   expect(run('--rollback', active).status).toBe(0)
   expect(steps()).toEqual(restored)
+})
+
+it('rejects a changed same-version Team before switching or applying adapters', () => {
+  expect(run('--pack').status).toBe(0)
+  for (const action of ['--preflight', '--apply']) {
+    expect(run(action, { CONFLICT: '1', INSTALLED: '2', HASH: 'prior' }).status).not.toBe(0)
+    expect(steps().at(-1)).toBe('check')
+  }
+})
+
+it('does not roll back a different receipt at the same version after an interrupted apply', () => {
+  expect(run('--pack').status).toBe(0)
+  expect(run('--apply', { TOOLKIT: 'new' }).status).toBe(0)
+  expect(run('--rollback', { INSTALLED: '2', HASH: 'prior' }).status).toBe(0)
+  expect(steps().at(-1)).toBe('status')
+  expect(steps()).not.toContain('rollback')
 })
 
 it('checks guest dependencies before mutating adapters or the team DB', () => {

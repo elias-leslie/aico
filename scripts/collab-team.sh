@@ -54,7 +54,7 @@ project=$(jq -er '.project | select(type == "string" and length > 0)' "$team/con
 team_context() {
   local file=()
   if [[ $1 == check || $1 == apply ]]; then file=(--file "$team/context.json"); fi
-  "$context" prompt team "$1" --project "$project" "${file[@]}"
+  "$context" prompt team "$1" --project "$project" "${file[@]}" "${@:2}"
 }
 toolkit() { python3 "$tools" "$1" --source "$team/toolkit"; }
 
@@ -76,18 +76,21 @@ if [[ $1 == --rollback ]]; then
   fi
   if [[ -f $markers/context ]]; then
     status=$(team_context status)
-    if jq -e '.installedVersion == .version' >/dev/null <<< "$status"; then
+    # An intent marker can predate a failed transaction. Never undo a
+    # different receipt, even if it has the same version number.
+    if jq -e '(.sha256 | type) == "string" and .installedSha256 == .sha256' >/dev/null <<< "$status"; then
       team_context rollback
     fi
     rm -- "$markers/context"
   fi
   exit 0
 fi
-team_context check
 if [[ $1 == --check ]]; then
+  team_context check
   team_primer --check
   toolkit check
 else
+  team_context check --installed
   team_primer --preflight
   preview=$(toolkit preflight) || { echo "$preview" >&2; exit 1; }
 fi
