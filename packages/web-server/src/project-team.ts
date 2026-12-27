@@ -31,6 +31,7 @@ import {
   TetherError,
   TetherUnavailable,
 } from '@aico/tether-client'
+import { teamReaderText } from './cloudflare-readers'
 import type { LinkedPeersResponse } from './collab-release'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
@@ -713,7 +714,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     if (!team.canSend) throw denied()
     confirmAudience(team, body.roomId)
     const id = requiredString(body, 'id', { pattern: recordId })
-    const text = requiredString(body, 'text', { max: 4000 }).trim()
+    const text = teamReaderText(
+      requiredString(body, 'text', { max: 4000 }).trim(),
+      deps.publicHost,
+      team.id,
+    )
     plainText(text)
     if (!agent && agentReplyText(text).agent)
       throw new HttpError(422, 'Agent attribution is added by Aico.')
@@ -1084,7 +1089,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const saved = storedMessage(team, row.data as string, prior, team.me)
       if (
         saved.agent === identity.agent &&
-        saved.text === topic + text &&
+        saved.text === topic + teamReaderText(text, deps.publicHost, team.id) &&
         JSON.stringify(saved.files) === JSON.stringify(attachments) &&
         (!team.config || saved.origin === team.config.devices.get(hostName)?.id)
       )

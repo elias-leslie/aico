@@ -831,7 +831,8 @@ async function requestReader(run: LoginRun): Promise<number> {
   }
   const prefix = `https://${host.toLowerCase()}/grants?request=`
   const url = result?.url
-  if (url === `https://${host.toLowerCase()}/recovery-keys#reader-${reader}`) {
+  const recovery = `https://${host.toLowerCase()}/recovery-keys`
+  if (url === recovery + '/reader/' + reader || url === recovery + '#reader-' + reader) {
     io.out(
       `A signed-in project approver can ${off ? 'stop' : 'allow'} ${reader} in Aico.\n${url}\n`,
     )

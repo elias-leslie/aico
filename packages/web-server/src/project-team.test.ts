@@ -952,7 +952,7 @@ it('signs standalone agent updates as their authorized session owner and syncs t
     session: session.id,
     id: randomUUID(),
     topic: 'Release plan',
-    text: 'The synthetic preview passed review.',
+    text: 'The synthetic preview passed review. https://example.test/recovery-keys/reader/seeyousunday-development-hunt-master',
   }
   const endpoint = '/projects/app/team/agent-post'
   const request = (

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { join, sep } from 'node:path'
 import { LoginStore, loginMachine, type ProjectReader } from '@aico/fleet/logins'
 import { loginPeers } from '@aico/fleet/logins-client'
@@ -60,8 +61,30 @@ type Options = {
   grant?: GrantCall
   teamReaders?: (user?: RequestUser) => boolean
 }
-const adapter = (): Promise<Flow> =>
-  import(new URL('../../../native/cloudflare/cloudflare.mjs', import.meta.url).href)
+const load = createRequire(import.meta.url)
+const adapter = (): Flow => load('../../../native/cloudflare/cloudflare.mjs')
+const sharePath = '/recovery-keys/reader/'
+const pageFragment = '/recovery-keys#reader-'
+
+function registeredReader(name: string) {
+  if (name === 'both' || name === 'metadata' || name === 'd1') return true
+  return adapter()
+    .readerProfiles()
+    .some((r) => r.project === recoveryProject && r.backupOnly && (r.selector ?? r.job) === name)
+}
+
+// Older peers verify signed text with the same fragment restriction. Convert
+// only a pasted reader URL from this hub before validation and signing.
+export function teamReaderText(text: string, host: string | null, project: string) {
+  if (!host || project !== recoveryProject || !text.includes(pageFragment)) return text
+  const prefix = 'https://' + host + pageFragment
+  return text.replace(/https?:\/\/[^\s<>"']+/gi, (link) => {
+    if (!link.startsWith(prefix)) return link
+    const tail = link.slice(prefix.length)
+    const name = tail.replace(/[.,;:!)\]]+$/, '')
+    return registeredReader(name) ? 'https://' + host + sharePath + tail : link
+  })
+}
 
 // Use the registered project and the exact production binding used by the backup.
 // The owner sees both IDs before approving. Request data never selects a path or login.
@@ -173,6 +196,21 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       ? user.email
       : null
   }
+  // A share link only selects an item. Access and the decision remain on
+  // the signed-in page, where the reader and current database are rechecked.
+  router.on(
+    'GET',
+    sharePath + ':reader',
+    (ctx) => {
+      const { reader } = ctx.params
+      if (!onHub(ctx) || ctx.req.url !== sharePath + reader || !registeredReader(reader))
+        throw new HttpError(404, 'Unknown backup reader.')
+      ctx.res.writeHead(303, { 'Cache-Control': 'no-store', Location: pageFragment + reader })
+      ctx.res.end()
+      return RAW
+    },
+    { collaborator: true },
+  )
   function posting(ctx: RequestContext) {
     const email = onHub(ctx)
     if (!email || ctx.req.headers.origin !== origin)
@@ -236,7 +274,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     async (ctx) => {
       if (!origin || !ctx.user?.multiUser) return { readers: [] }
       const limited = ctx.user.role !== 'owner'
-      const flow = await adapter()
+      const flow = adapter()
       if (limited && !team(ctx)) throw new HttpError(403, 'Project backup access is required.')
       if (!onHub(ctx))
         return configuredTargets(opts, flow).length
@@ -351,7 +389,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       ? ['project', 'reader', 'enabled']
       : ['project', 'account', 'database', 'reader', 'enabled']
     const both = body.reader === 'both'
-    const flow = await adapter()
+    const flow = adapter()
     if (caller?.role !== 'owner' && (body.project !== recoveryProject || !team(ctx)))
       throw new HttpError(403, 'Project backup access is required.')
     const backup =
@@ -402,7 +440,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     // A link only locates the reader. The browser loads fresh server targets.
     // No bearer approval or owner-device challenge is sent to the requester.
     if (fromAgent && target.project === recoveryProject && opts.teamReaders?.())
-      return { url: origin + '/recovery-keys#reader-' + body.reader }
+      return { url: origin + sharePath + body.reader }
     const last = approvals.get(email)
     if (
       fromAgent &&
@@ -517,7 +555,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         await hostGrant({ op: 'revoke', id })
         return { canceled: true }
       }
-      const flow = await adapter()
+      const flow = adapter()
       const result = (await hostGrant({ op: 'backup-confirm', id })) as { state: string }
       if (approvals.get(email) !== request) throw stale()
       if (result.state === 'pending') return { pending: true }
@@ -568,7 +606,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
           return finish(ctx.query.get('error') === 'access_denied' ? 'denied' : 'failed-exchange')
         const code = ctx.query.get('code')
         if (!code || ctx.query.getAll('code').length !== 1) return finish('failed-exchange')
-        const flow = await adapter()
+        const flow = adapter()
         const serialized = await flow.finishD1Consent(state, code)
         const grant = JSON.parse(serialized)
         if (!flow.isD1OAuthGrant(grant, reader.project)) return finish('failed-permissions')

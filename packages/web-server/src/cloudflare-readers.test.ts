@@ -3,10 +3,12 @@ import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { LoginStore, loginMachine } from '@aico/fleet/logins'
+import { parseReferenceUrl } from '@aico/shared/team-threads'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { registerCloudflareReaders } from './cloudflare-readers'
+import { registerCloudflareReaders, teamReaderText } from './cloudflare-readers'
 import { Router } from './http'
 import { registerLoginRoutes } from './logins'
+import { plainText } from './project-record-format'
 import { type RequestUser, resolvePermissions } from './users'
 
 const path = '/api/logins/cloudflare/readers'
@@ -99,7 +101,9 @@ beforeEach(async () => {
   registerLoginRoutes(router, env)
   server = createServer((req, res) => {
     req.headers.host = hostname
-    void router.handle(req, res, new URL(req.url || '/', origin), user)
+    void router.handle(req, res, new URL(req.url || '/', origin), user).then((handled) => {
+      if (!handled) res.writeHead(404).end()
+    })
   })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
@@ -718,7 +722,7 @@ it('links an ST request to the verified project page and keeps the master tied t
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ project, reader: selector, enabled: true }),
   })
-  expect(await proposal.json()).toEqual({ url: origin + '/recovery-keys#reader-' + selector })
+  expect(await proposal.json()).toEqual({ url: origin + '/recovery-keys/reader/' + selector })
   expect(hostCall).not.toHaveBeenCalled()
   expect(provider).not.toHaveBeenCalled()
   hostname = host
@@ -740,4 +744,70 @@ it('links an ST request to the verified project page and keeps the master tied t
   expect((await post({ ...body, enabled: false })).status).toBe(200)
   expect(() => store.selectD1(project, reader.job, master, agent)).toThrow()
   expect(store.projectReadState(reader, owner, destination).enabled).toBe(true)
+})
+
+it('keeps canonical reader links compatible with signed Team messages and references', async () => {
+  const selector = 'seeyousunday-development-hunt-master'
+  const original = origin + '/recovery-keys#reader-' + selector
+  const share = origin + '/recovery-keys/reader/' + selector
+  const wire = teamReaderText('Open ' + original + ' to check.', host, project)
+  expect(wire).toBe('Open ' + share + ' to check.')
+  expect(teamReaderText('(' + original + ').', host, project)).toBe('(' + share + ').')
+  expect(teamReaderText(wire, host, project)).toBe(wire)
+  expect(() => plainText(wire)).not.toThrow()
+  expect(parseReferenceUrl(share, project)).toEqual({ kind: 'link', url: share })
+  expect(teamReaderText(original, host, 'other')).toBe(original)
+  for (const wrong of [
+    original.replace(host, 'other.example.test'),
+    original.replace(host, host + '.example.org'),
+    original.replace(host, 'alice@' + host),
+    original.replace(host, host + ':443'),
+    original.replace('/recovery-keys', '/other'),
+    original.replace('https:', 'http:'),
+    original.replace('#', '?next=x#'),
+    original + '?next=x',
+    original + '#extra',
+    original.replace('hunt', 'nate'),
+    original.replace('master', 'unknown'),
+    original.replace('master', '%6daster'),
+  ]) {
+    expect(teamReaderText(wrong, host, project)).toBe(wrong)
+    expect(() => plainText(wrong)).toThrow()
+  }
+  expect(() => plainText('https://example.test/code#L10-L14')).not.toThrow()
+  expect(hostCall).not.toHaveBeenCalled()
+  expect(provider).not.toHaveBeenCalled()
+})
+
+it('only redirects a registered reader on the configured hub and never changes access on GET', async () => {
+  const route = '/recovery-keys/reader/'
+  const get = (name: string) => local(base + route + name, { redirect: 'manual' })
+  user = { ...identity, role: 'collaborator' }
+  expect((await get('d1')).status).toBe(404)
+  teamEnabled = true
+  for (const name of [
+    'both',
+    'metadata',
+    'd1',
+    'seeyousunday-review-d1',
+    'seeyousunday-development-hunt-master',
+  ]) {
+    const res = await get(name)
+    expect(res.status).toBe(303)
+    expect(res.headers.get('location')).toBe('/recovery-keys#reader-' + name)
+  }
+  for (const bad of [
+    'seeyousunday-development-nate-master',
+    'other',
+    'd1?to=other',
+    '%64%31',
+    'a%2Fb',
+  ]) {
+    expect((await get(bad)).status).toBe(404)
+  }
+  hostname = 'wrong.example.test'
+  expect((await get('d1')).status).toBe(404)
+  expect(hostCall).not.toHaveBeenCalled()
+  expect(provider).not.toHaveBeenCalled()
+  expect(store.audit(owner)).toEqual([])
 })

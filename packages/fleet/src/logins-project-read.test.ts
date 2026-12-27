@@ -630,9 +630,12 @@ it('accepts only the requested project reader on the configured Aico host', asyn
   configureHub()
   const reader = 'seeyousunday-development-hunt-master'
   const args = [...ask, '--reader', reader]
-  const url = 'https://hub.example/recovery-keys#reader-' + reader
+  const url = 'https://hub.example/recovery-keys/reader/' + reader
   request.mockResolvedValueOnce(Response.json({ url }))
   expect((await run(args, localAgent)).out).toContain(url)
+  const legacy = 'https://hub.example/recovery-keys#reader-' + reader
+  request.mockResolvedValueOnce(Response.json({ url: legacy }))
+  expect((await run(args, localAgent)).out).toContain(legacy)
   for (const wrong of [
     url.replace('hunt', 'nate'),
     url.replace('hub.example', 'other.example'),
