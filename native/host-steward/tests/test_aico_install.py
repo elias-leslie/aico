@@ -140,6 +140,60 @@ def test_prebuilt_install_does_not_run_dependency_or_build_commands(env, home):
     assert 'Using prebuilt Aico artifacts' in result.stdout
 
 
+def test_hosted_install_moves_signed_web_and_timer_links_with_ops(env, home):
+    base = home / ".local/lib/aico"
+    signed = base / "collab/current"
+    signed.parent.mkdir(parents=True)
+    signed.symlink_to(base / "collab/releases/old")
+    (base / "web").mkdir()
+    (base / "web/current").symlink_to(signed / "packages/web-frontend/out")
+    (base / "collab/updater.py").symlink_to(signed / "scripts/collab-release.py")
+    (base / "ops").symlink_to(signed)
+    state = home / ".local/state/aico/collab-release"
+    tether = home / ".local/lib/tether/bin/tether"
+    tether.parent.mkdir(parents=True)
+    tether.write_text("#!/bin/sh\nexit 99\n")
+    tether.chmod(0o755)
+    sha = "a" * 40
+    release = base / "releases" / sha
+    (release / "scripts").mkdir(parents=True)
+    (release / "node_modules").mkdir()
+    script = release / "scripts/install.sh"
+    script.write_text(INSTALL.read_text())
+    for artifact in ("packages/cli/dist/aico-cli.mjs", "packages/ops/dist/aico-ops.mjs",
+                     "packages/jobs/dist/aico-jobs.mjs", "packages/web-server/dist/aico-web.mjs",
+                     "packages/web-server/dist/aico-web-cli.mjs", "packages/web-server/dist/aico-caretaker.mjs",
+                     "scripts/collab-release.py", "packages/web-frontend/out/index.html"):
+        file = release / artifact
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    command = ["bash", str(script), "--prebuilt", "--keep-tether", "--skip-systemd"]
+    env["AICO_INSTALL_SOURCE_SHA"] = sha
+    subprocess.run(command, env=env, check=True)
+    assert (state / "disabled").is_file()
+    assert (base / "ops").resolve() == release
+    assert (base / "web/current").resolve() == release / "packages/web-frontend/out"
+    assert (base / "collab/updater.py").resolve() == release / "scripts/collab-release.py"
+    assert signed.readlink() == base / "collab/releases/old"
+    (base / "web/current").unlink()
+    (base / "web/current").symlink_to(home / "custom")
+    subprocess.run(command, env=env, check=True)
+    assert (base / "web/current").readlink() == home / "custom"
+    # Even before the first activation has created current, share its lock.
+    signed.unlink()
+    (state / "disabled").unlink()
+    (state / "lock").unlink()
+    subprocess.run(command, env=env, check=True)
+    assert (state / "lock").is_file()
+    assert not (state / "disabled").exists()
+    (state / "pending.json").write_text("{}")
+    (base / "ops").unlink()
+    result = subprocess.run(command, env=env, check=False)
+    assert result.returncode != 0
+    assert not (base / "ops").is_symlink()
+    assert not (state / "disabled").exists()
+
+
 def test_prebuilt_install_refuses_incomplete_artifacts_before_writing(env, home, tmp_path):
     release = tmp_path / 'release'
     scripts = release / 'scripts'

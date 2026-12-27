@@ -155,7 +155,28 @@ def parse_sequence(release_id):
     return int(match[1]) if match else None
 
 
-def installed_meta(active):
+def hosted_commit(active):
+    # A first enrollment can migrate a standalone installation. After enrollment
+    # ops normally resolves through collab/current. A direct managed release in
+    # its place belongs to the workstation, regardless of signed sequence.
+    # On first activation CURRENT moves before ops. A pending migration
+    # must still be recoverable if power failed between those two links.
+    signed = isinstance(active, dict) and active.get("current")
+    if not signed and (not CURRENT.is_symlink() or (STATE / "pending.json").exists()):
+        return None
+    ops = BASE.parent / "ops"
+    if not ops.is_symlink():
+        return None
+    ops = ops.resolve()
+    if (ops.parent == (BASE.parent / "releases").resolve()
+            and re.fullmatch(r"[0-9a-f]{40}", ops.name) and ops.is_dir()):
+        return ops.name
+    return None
+
+
+def installed_meta(active, hosted):
+    if hosted:
+        return None, hosted, None, False
     current = active.get("current") if isinstance(active, dict) else None
     if not isinstance(current, dict):
         current = None
@@ -1019,11 +1040,12 @@ def status():
         active = read(STATE / "active.json")
     except (OSError, ValueError):
         active = {}
-    installed, installed_commit, installed_sequence, can_rollback = installed_meta(active)
+    hosted = hosted_commit(active)
+    installed, installed_commit, installed_sequence, can_rollback = installed_meta(active, hosted)
     pin = read_pin_state()
-    is_enabled = enabled()
+    is_enabled = enabled() and not hosted
     source, fingerprint = source_info()
-    if not fingerprint or result.get("sourceDigest") != fingerprint:
+    if hosted or not fingerprint or result.get("sourceDigest") != fingerprint:
         result = {}
     available = result.get("available") if isinstance(result.get("available"), str) else None
     raw_avail_commit = result.get("availableCommit")
@@ -1057,6 +1079,9 @@ def status():
         if not detail or detail == "Automatic updates are off.":
             detail = (f"Pinned: {pin['pinReason']}"
                       if pin["pinReason"] else "Updates are pinned.")
+    elif hosted:
+        state = "Disabled"
+        detail = "The workstation manages Aico updates on this VM."
     elif not is_enabled:
         state = "Disabled"
         detail = ("No signed Aico update source is configured on this machine."
@@ -1078,7 +1103,8 @@ def status():
         "platform": HOST,
         "source": source,
         "enabled": is_enabled,
-        "mode": pin["mode"],
+        "mode": "disabled" if hosted and not pin["pinned"] else pin["mode"],
+        **({"managedByWorkstation": True} if hosted else {}),
         "state": state,
         "installed": installed,
         "installedCommit": installed_commit,
@@ -1100,7 +1126,8 @@ def apply_mode(mode_value, reason_raw, active):
     require(mode_value in VALID_MODES, "Mode must be auto, manual, or pinned.")
     reason = validate_reason(reason_raw) if mode_value == "pinned" else None
     now = utc_now()
-    installed, installed_commit, _, _ = installed_meta(active)
+    hosted = hosted_commit(active)
+    installed, installed_commit, _, _ = installed_meta(active, hosted)
     if mode_value == "pinned":
         pinned_version = installed or installed_commit
         write(PIN_FILE, {
@@ -1129,6 +1156,12 @@ def apply_mode(mode_value, reason_raw, active):
             save_status(result)
         return result
 
+    if hosted:
+        require(mode_value == "manual" and read_pin_state()["pinned"],
+                "The workstation manages Aico updates on this VM.")
+        PIN_FILE.unlink(missing_ok=True)
+        MODE_FILE.unlink(missing_ok=True)
+        return status()
     require(enabled(), "No signed release channel is enabled on this host.")
     PIN_FILE.unlink(missing_ok=True)
     write(MODE_FILE, {
@@ -1210,6 +1243,13 @@ def execute_locked(args):
         active = read(STATE / "active.json")
         checked_source = None
         try:
+            # Check under the updater lock, before queued work, rollback or
+            # interrupted activation can replace a hosted installation.
+            if hosted_commit(active) and args.action not in ("cancel-install", "disable", "mode"):
+                if args.action in ("check", "timer"):
+                    result = status()
+                    return result
+                raise Fault("The workstation manages Aico updates on this VM.")
             if args.action == "disable":
                 if enabled():
                     systemctl("disable", "--now", *TRIGGERS)
@@ -1401,6 +1441,8 @@ def cli_action(args, cgroup):
             or (args.action == "enable" and args.mode == "auto")):
         groups = cgroup.read_text().splitlines()
         if any(unit in line.split("/") for line in groups for unit in SERVICES):
+            require(not hosted_commit(read(STATE / "active.json")),
+                    "The workstation manages Aico updates on this VM.")
             command = ["/usr/bin/python3", Path(__file__).resolve(), args.action]
             if args.action == "enable":
                 command.extend(["--mode", args.mode, "--config", args.config.resolve(strict=True)])

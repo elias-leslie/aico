@@ -130,6 +130,29 @@ it('offers recovery on the same VM when the link is offline', async () => {
   expect(await screen.findByTestId('aico-release-update')).toBeEnabled()
 })
 
+it('identifies a hosted VM without offering stale signed updates', async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ hosts: ['mine'] }))
+    .mockResolvedValueOnce(
+      Response.json({
+        state: 'Disabled',
+        mode: 'disabled',
+        enabled: false,
+        source: 'directory',
+        managedByWorkstation: true,
+        installedCommit: 'b'.repeat(40),
+      }),
+    )
+  vi.stubGlobal('fetch', request)
+  openUpdates()
+  expect(await screen.findByText('Updated by the workstation')).toBeVisible()
+  expect(screen.queryByText('Updates disabled')).toBeNull()
+  expect(screen.queryByTestId('aico-release-check')).toBeNull()
+  expect(screen.queryByTestId('aico-release-update')).toBeNull()
+  expect(request).toHaveBeenCalledTimes(2)
+})
+
 it('distinguishes a missing release source and never installs from an unavailable one', async () => {
   vi.stubGlobal(
     'fetch',

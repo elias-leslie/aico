@@ -57,6 +57,7 @@ export interface AicoReleaseStatus {
   source?: 'directory' | 'github' | 'unconfigured' | 'unknown'
   enabled: boolean
   installKind: AicoInstallKind
+  managedByWorkstation?: true
   mode: AicoUpdateMode
   state: AicoReleaseState
   /** Signed release id (e.g. "3-abcd1234ef56") if enrolled & activated, else null. */
@@ -193,6 +194,7 @@ export function normalizeAicoReleaseStatus(
     source: raw?.source,
     enabled,
     installKind: raw?.installKind ?? (enabled ? 'collab-guest' : 'workstation'),
+    ...(raw?.managedByWorkstation === true && { managedByWorkstation: true }),
     mode: raw?.mode ?? defaultMode,
     state,
     installed: typeof raw?.installed === 'string' ? raw.installed : null,

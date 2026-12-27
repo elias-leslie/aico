@@ -37,6 +37,7 @@ export interface AicoReleasePanelProps {
 
 function installKindNote(status: AicoReleaseStatus): string {
   if (status.mode === 'pinned') return 'Pinned'
+  if (status.managedByWorkstation) return 'Updated by the workstation'
   if (status.installKind === 'standby') return 'Synced from workstation'
   if (status.installKind === 'workstation') return 'Primary workstation'
   return status.enabled ? 'Manual updates' : 'Release channel not configured'
@@ -280,10 +281,12 @@ export function AicoReleaseView({
           data-state={badge.dataState}
           data-testid="aico-release-state"
         >
-          {badge.dataState === 'Disabled' &&
-          release.installKind === 'workstation'
-            ? 'Manual deployment'
-            : badge.label}
+          {badge.dataState === 'Disabled' && release.managedByWorkstation
+            ? 'Hosted'
+            : badge.dataState === 'Disabled' &&
+                release.installKind === 'workstation'
+              ? 'Manual deployment'
+              : badge.label}
         </span>
       </div>
 
@@ -485,7 +488,9 @@ export function AicoReleaseView({
         )}
         {host ? (
           <span className={styles.modeBadge}>
-            {updateModeLabel[release.mode]}
+            {release.managedByWorkstation
+              ? installKindNote(release)
+              : updateModeLabel[release.mode]}
           </span>
         ) : showSegmentedModes ? (
           <div

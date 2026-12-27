@@ -444,6 +444,59 @@ it('includes only valid selected-project preview presets in the signed guest rel
   expect(json(join(current, 'team/review-sites.json'))).toEqual(presets)
 })
 
+it('keeps a hosted takeover separate from the old signed receipt and queued install', () => {
+  const { run, pack, enable, home, state, log, current } = fixture()
+  const root = join(home, '.local/lib/aico')
+  const ops = join(root, 'ops')
+  const hosted = 'b'.repeat(40)
+  const release = join(root, 'releases', hosted)
+  mkdirSync(release, { recursive: true })
+  // A pre-enrollment standalone install is a valid first migration.
+  symlinkSync(release, ops)
+  pack(1)
+  expect(enable().state).toBe('Current')
+  const original = realpathSync(current)
+  pack(2)
+  const { availableDigest } = run('check')
+  put(join(home, 'busy'), '')
+  expect(run('install-when-idle', '--digest', availableDigest).state).toBe('Deferred')
+  rmSync(join(home, 'busy'))
+  const receipt = read(join(state, 'active.json'))
+  const calls = read(log)
+  rmSync(ops)
+  symlinkSync(release, ops)
+  for (const action of ['status', 'check', 'timer']) {
+    expect(run(action)).toMatchObject({
+      managedByWorkstation: true,
+      state: 'Disabled',
+      enabled: false,
+      installed: null,
+      installedSequence: null,
+      installedCommit: hosted,
+      available: null,
+      availableDigest: null,
+      queuedInstall: null,
+      canRollback: false,
+    })
+  }
+  for (const action of ['update', 'install-when-idle', 'rollback']) {
+    expect(run(action)).toMatchObject({
+      state: 'Fault',
+      detail: expect.stringMatching(/workstation/i),
+    })
+  }
+  expect(enable().state).toBe('Fault')
+  expect(read(log)).toBe(calls)
+  expect(realpathSync(ops)).toBe(release)
+  expect(realpathSync(current)).toBe(original)
+  expect(read(join(state, 'active.json'))).toBe(receipt)
+  expect(run('mode', 'auto').state).toBe('Fault')
+  expect(run('mode', 'pinned')).toMatchObject({ state: 'Pinned', pinnedVersion: hosted })
+  expect(run('timer')).toMatchObject({ state: 'Pinned', installedCommit: hosted })
+  expect(run('mode', 'manual')).toMatchObject({ state: 'Disabled', installedCommit: hosted })
+  expect(json(join(state, 'queued-install.json')).digest).toBe(availableDigest)
+})
+
 it('signs a portable commit, switches the guest once, rolls back and disables the triggers', () => {
   const { run, pack, enable, home, channel, current, state, log, original, commit } = fixture()
   expect(run('status')).toMatchObject({ state: 'Disabled', enabled: false, mode: 'disabled' })

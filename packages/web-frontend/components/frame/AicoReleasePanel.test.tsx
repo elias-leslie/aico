@@ -171,6 +171,41 @@ describe('AicoReleasePanel', () => {
     resetAicoReleaseForTest()
   })
 
+  it('shows the managed build without a signed version or install action', async () => {
+    const current = makeGuestRelease({
+      managedByWorkstation: true,
+      enabled: false,
+      mode: 'disabled',
+      state: 'Disabled',
+      installed: null,
+      installedSequence: null,
+      installedCommit: 'b'.repeat(40),
+      available: null,
+      availableCommit: null,
+      availableDigest: null,
+      canRollback: false,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        Response.json(String(input) === '/api/collab/release' ? current : {}),
+      ),
+    )
+    render(<AicoReleasePanel open />)
+    expect(await screen.findByTestId('aico-release-state')).toHaveTextContent(
+      'Hosted',
+    )
+    expect(screen.getByTestId('aico-mode-badge')).toHaveTextContent(
+      'Updated by the workstation',
+    )
+    fireEvent.click(screen.getByText('Version details'))
+    expect(screen.getByText('Installed build bbbbbbbb')).toBeVisible()
+    expect(screen.queryByTestId('aico-release-version')).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: /Update now|Roll back|Check now/i }),
+    ).toBeNull()
+  })
+
   it('checks the actual signed source from Check now and identifies a local folder and rollback-only block', async () => {
     let checks = 0
     vi.stubGlobal(

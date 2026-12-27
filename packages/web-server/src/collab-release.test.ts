@@ -42,6 +42,86 @@ function tempHome(): string {
   return home
 }
 
+it('reports the hosted build instead of a stale signed Current and rejects signed installs', async () => {
+  const home = tempHome()
+  const opts = { home, hostName: 'collab-fixture', runSystemd: vi.fn() }
+  const root = join(home, '.local/lib/aico')
+  const state = join(home, '.local/state/aico/collab-release')
+  const signed = 'a'.repeat(40)
+  const hosted = 'b'.repeat(40)
+  const id = '1-' + signed.slice(0, 12)
+  const dir = join(root, 'releases', hosted)
+  for (const folder of [state, dir, join(home, '.config/aico')])
+    mkdirSync(folder, { recursive: true })
+  writeFileSync(join(home, '.config/aico/collab-release.json'), directory)
+  writeFileSync(
+    join(state, 'active.json'),
+    JSON.stringify({ current: { id, commit: signed, sequence: 1 }, previous: null }),
+  )
+  writeFileSync(
+    join(state, 'status.json'),
+    JSON.stringify({ installed: id, state: 'Current', available: id, sourceDigest }),
+  )
+  expect(collabReleaseStatus(home, opts).state).toBe('Current')
+  symlinkSync(dir, join(root, 'ops'))
+  const status = collabReleaseStatus(home, opts)
+  expect(status).toMatchObject({
+    managedByWorkstation: true,
+    state: 'Disabled',
+    enabled: false,
+    installed: null,
+    installedCommit: hosted,
+    installedSequence: null,
+    available: null,
+    availableDigest: null,
+    canRollback: false,
+    supportsLiveUpdate: false,
+  })
+  expect(toPeerReleaseSnapshot(status)).toMatchObject({ commit: hosted, sequence: null })
+  expect(toPeerReleaseSnapshot(status)).not.toHaveProperty('localChannel')
+  writeFileSync(join(state, 'queued-install.json'), JSON.stringify({ id, digest: 'c'.repeat(64) }))
+  await wakeQueuedCollabInstall(home, opts.runSystemd)
+  const old = join(root, 'collab/releases', id)
+  const out = join(old, 'packages/web-frontend/out')
+  for (const path of [out, join(root, 'web')]) mkdirSync(path, { recursive: true })
+  writeFileSync(join(old, 'release-meta.json'), JSON.stringify({ sourceCommit: signed }))
+  symlinkSync(old, join(root, 'collab/current'))
+  symlinkSync(join(root, 'collab/current/packages/web-frontend/out'), join(root, 'web/current'))
+  const mixed = collabReleaseStatus(home, opts)
+  expect(mixed).toMatchObject({ installedCommit: signed, toolsCommit: hosted, installed: null })
+  expect(toPeerReleaseSnapshot(mixed).commit).toBe(signed)
+  for (const action of ['update', 'install-when-idle', 'rollback'] as const)
+    await expect(dispatchCollabReleaseOp(action, opts)).rejects.toThrow(/workstation/i)
+  expect(opts.runSystemd).not.toHaveBeenCalled()
+})
+
+it('keeps signed recovery available when first activation stopped between current and ops', async () => {
+  const home = tempHome()
+  const root = join(home, '.local/lib/aico')
+  const state = join(home, '.local/state/aico/collab-release')
+  const hosted = join(root, 'releases', 'b'.repeat(40))
+  const signed = join(root, 'collab/releases/1-aaaaaaaaaaaa')
+  for (const path of [state, hosted, signed, join(home, '.config/aico')])
+    mkdirSync(path, { recursive: true })
+  symlinkSync(hosted, join(root, 'ops'))
+  symlinkSync(signed, join(root, 'collab/current'))
+  writeFileSync(join(home, '.config/aico/collab-release.json'), directory)
+  writeFileSync(
+    join(state, 'queued-install.json'),
+    JSON.stringify({ id: '1-aaaaaaaaaaaa', digest: 'c'.repeat(64) }),
+  )
+  writeFileSync(join(state, 'pending.json'), '{}')
+  const opts = { hostName: 'collab-fixture' }
+  const runSystemd = vi.fn()
+  expect(collabReleaseStatus(home, opts).enabled).toBe(true)
+  await wakeQueuedCollabInstall(home, runSystemd)
+  expect(runSystemd).toHaveBeenCalledOnce()
+  rmSync(join(state, 'pending.json'))
+  expect(collabReleaseStatus(home, opts).managedByWorkstation).toBe(true)
+  await wakeQueuedCollabInstall(home, runSystemd)
+  expect(runSystemd).toHaveBeenCalledOnce()
+})
+
 it('reports the local verified installation, excluding config and obsolete check results', () => {
   const home = tempHome()
   expect(collabReleaseStatus(home)).toMatchObject({

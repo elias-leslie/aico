@@ -117,6 +117,7 @@ function summary(data: AicoReleaseStatus) {
   } = data
   return {
     platform,
+    ...(data.managedByWorkstation === true && { managedByWorkstation: true }),
     source,
     enabled,
     mode,
@@ -161,7 +162,8 @@ if d.get("installKind")!="collab-guest":
     sys.exit(1)
 print(json.dumps(dict(commit=d.get("installedCommit"),sequence=d.get("installedSequence"),
     teamVersion=(d.get("team") or {}).get("version"),mode=d["mode"],state=d["state"],
-    localChannel=d.get("source")=="directory",available=d.get("available"),checkedAt=d.get("checkedAt"))))
+    localChannel=d.get("source")=="directory" and not d.get("managedByWorkstation"),
+    available=d.get("available"),checkedAt=d.get("checkedAt"))))
 `,
       host,
       String(guestTimeoutMs),

@@ -75,6 +75,7 @@ export interface AicoReleaseStatus {
   source?: 'directory' | 'github' | 'unconfigured' | 'unknown'
   enabled: boolean
   installKind: AicoInstallKind
+  managedByWorkstation?: true
   mode: AicoUpdateMode
   state: AicoReleaseState
   /** Signed release id (e.g. "3-abcd1234ef56") if enrolled & activated, else null. */
@@ -379,7 +380,7 @@ export function toPeerReleaseSnapshot(status: AicoReleaseStatus): PeerReleaseSna
     mode: status.mode,
     state: status.state,
     ...(checkedAt && { checkedAt }),
-    ...(status.source === 'directory' && { localChannel: true }),
+    ...(!status.managedByWorkstation && status.source === 'directory' && { localChannel: true }),
     ...(status.available && AVAILABLE_RE.test(status.available)
       ? { available: status.available }
       : {}),
@@ -525,9 +526,47 @@ function installedWebCommit(home: string): string | null {
     const web = realpathSync(join(root, 'web/current'))
     const release = dirname(dirname(dirname(web)))
     const commit = basename(release)
+    if (web !== join(release, 'packages/web-frontend/out')) return null
+    if (dirname(release) === join(root, 'collab/releases')) return readReleaseMetaCommit(release)
+    return COMMIT_RE.test(commit) && dirname(release) === realpathSync(join(root, 'releases'))
+      ? commit
+      : null
+  } catch {
+    return null
+  }
+}
+
+function signedActivation(home: string) {
+  const doc = readJsonSafe<Record<string, unknown> | null>(
+    join(stateDirOf(home), 'active.json'),
+    null,
+  )
+  const current = doc?.current
+  return {
+    signed:
+      current && typeof current === 'object' && !Array.isArray(current)
+        ? (current as Record<string, unknown>)
+        : null,
+    previous: Boolean(doc && Object.hasOwn(doc, 'previous')),
+  }
+}
+
+// Match scripts/collab-release.py. A signed install links ops through
+// collab/current. Only the managed installer points it at releases/<commit>.
+function hostedCommit(home: string, signed: boolean): string | null {
+  const root = join(home, '.local/lib/aico')
+  try {
+    if (
+      !signed &&
+      (existsSync(join(stateDirOf(home), 'pending.json')) ||
+        !lstatSync(join(root, 'collab/current')).isSymbolicLink())
+    )
+      return null
+    const ops = realpathSync(join(root, 'ops'))
+    const commit = basename(ops)
     return COMMIT_RE.test(commit) &&
-      dirname(release) === realpathSync(join(root, 'releases')) &&
-      web === join(release, 'packages/web-frontend/out')
+      dirname(ops) === realpathSync(join(root, 'releases')) &&
+      lstatSync(ops).isDirectory()
       ? commit
       : null
   } catch {
@@ -601,8 +640,8 @@ function detectInstallKind(home: string, options: CollabReleaseStatusOptions): A
 function readBundledTeamBaselineVersion(home: string, explicitPath?: string): number | null {
   const candidates = [
     ...(explicitPath ? [explicitPath] : []),
-    join(home, '.local/lib/aico/collab/current/packages/context/src/team-baseline.json'),
     join(home, '.local/lib/aico/ops/packages/context/src/team-baseline.json'),
+    join(home, '.local/lib/aico/collab/current/packages/context/src/team-baseline.json'),
     fileURLToPath(new URL('../../context/src/team-baseline.json', import.meta.url)),
   ]
   for (const path of candidates) {
@@ -877,30 +916,16 @@ export function collabReleaseStatus(
   const channel = installKind === 'collab-guest' ? releaseSource(configPath) : undefined
   const source = channel?.kind
   const configExists = source ? source !== 'unconfigured' : existsSync(configPath)
-  const enabled = configExists && !existsSync(join(dir, 'disabled'))
   const busySessions = Math.max(0, Math.trunc(options.busySessions ?? 0))
   const team = readTeamBaselineStatus(home, options.dataDir, options.teamBaselineFile)
   const activeOp = readActiveOp(home)
 
-  let activeDoc: Record<string, unknown> = {}
-  try {
-    const activePath = join(dir, 'active.json')
-    if (existsSync(activePath)) {
-      const parsed = JSON.parse(readFileSync(activePath, 'utf8'))
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        activeDoc = parsed as Record<string, unknown>
-      }
-    }
-  } catch {
-    activeDoc = {}
-  }
-
-  const currentObj =
-    activeDoc.current && typeof activeDoc.current === 'object' && !Array.isArray(activeDoc.current)
-      ? (activeDoc.current as Record<string, unknown>)
-      : null
+  const { signed, previous } = signedActivation(home)
+  const hosted = hostedCommit(home, Boolean(signed))
+  const enabled = !hosted && configExists && !existsSync(join(dir, 'disabled'))
+  const currentObj = hosted ? null : signed
   const installed = text(currentObj?.id)
-  const opsCommit = resolveInstalledCommit(home, currentObj, options.installedCommit)
+  const opsCommit = hosted ?? resolveInstalledCommit(home, currentObj, options.installedCommit)
   const installedCommit =
     !currentObj && !options.installedCommit ? (installedWebCommit(home) ?? opsCommit) : opsCommit
   const syncCommit =
@@ -912,7 +937,7 @@ export function collabReleaseStatus(
     typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0
       ? rawSeq
       : parseSequence(installed)
-  const canRollback = Boolean(currentObj && Object.hasOwn(activeDoc, 'previous'))
+  const canRollback = Boolean(currentObj && previous)
   const pin = readLocalPinState(home, enabled)
   const queuedInstall = enabled ? readQueuedInstall(home) : null
 
@@ -922,6 +947,7 @@ export function collabReleaseStatus(
   > = {
     platform,
     ...(source ? { source } : {}),
+    ...(hosted && { managedByWorkstation: true as const }),
     enabled,
     installKind,
     mode: pin.mode,
@@ -965,7 +991,8 @@ export function collabReleaseStatus(
     cachedRow = null
   }
 
-  if (channel && (!channel.digest || cachedRow?.sourceDigest !== channel.digest)) cachedRow = null
+  if (hosted || (channel && (!channel.digest || cachedRow?.sourceDigest !== channel.digest)))
+    cachedRow = null
   if (enabled && source === 'unknown') {
     return {
       ...base,
@@ -1008,8 +1035,9 @@ export function collabReleaseStatus(
       availableCommit: null,
       availableDigest: null,
       checkedAt: null,
-      detail:
-        installKind === 'collab-guest' && !configExists
+      detail: hosted
+        ? 'The workstation manages Aico updates on this VM.'
+        : installKind === 'collab-guest' && !configExists
           ? 'No signed Aico update source is configured on this machine.'
           : 'Automatic updates are off.',
     }
@@ -1273,7 +1301,12 @@ export async function wakeQueuedCollabInstall(
   const enabled =
     existsSync(join(configDirOf(home), 'collab-release.json')) &&
     !existsSync(join(stateDirOf(home), 'disabled'))
-  if (!enabled || readLocalPinState(home, enabled).pinned) return
+  if (
+    !enabled ||
+    readLocalPinState(home, enabled).pinned ||
+    hostedCommit(home, Boolean(signedActivation(home).signed))
+  )
+    return
   await runSystemd('systemctl', [
     '--user',
     '--no-ask-password',
@@ -1341,6 +1374,9 @@ export async function dispatchCollabReleaseOp(
   const pin = readLocalPinState(home, status.enabled)
   const digest = options.digest
 
+  if (status.managedByWorkstation) {
+    throw new HttpError(409, 'The workstation manages Aico updates on this VM.')
+  }
   if (action !== 'rollback' && !status.enabled) {
     throw new HttpError(400, 'No signed release channel is configured on this host')
   }

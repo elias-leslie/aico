@@ -21,6 +21,7 @@ const guestPoll = { active: 5_000, queued: 15_000 }
 
 // The bridge omits local diagnostics and private pin notes.
 function guestDetail(release: Partial<AicoReleaseStatus>): string {
+  if (release.managedByWorkstation) return ''
   if (release.source === 'unconfigured')
     return 'No signed Aico update source is configured on this VM.'
   if (!release.enabled) return 'The signed update channel is off on this VM.'

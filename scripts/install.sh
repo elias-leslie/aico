@@ -228,13 +228,38 @@ else
 fi
 
 step "Aico command"
+base="$HOME/.local/lib/aico"
+if [ -n "${AICO_INSTALL_SOURCE_SHA:-}" ] && [ "$REPO" = "$base/releases/$AICO_INSTALL_SOURCE_SHA" ] &&
+   [ "$DRY_RUN" = 0 ]; then
+  # Take the updater lock even on first activation, before current exists.
+  release_state="$HOME/.local/state/aico/collab-release"
+  mkdir -p "$release_state"
+  exec 8>>"$release_state/lock"
+  flock -x 8
+  [ ! -e "$release_state/pending.json" ] || fail "Finish the interrupted signed Aico update before switching builds."
+fi
 install_link "$REPO/packages/cli/scripts/aico" "$BIN_DIR/aico"
 install_link "$REPO/packages/cli/scripts/aico" "$BIN_DIR/st"
 if [ -n "${AICO_INSTALL_SOURCE_SHA:-}" ]; then
   [[ "$AICO_INSTALL_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || fail "AICO_INSTALL_SOURCE_SHA must name the exported commit"
   [ "$(basename "$REPO")" = "$AICO_INSTALL_SOURCE_SHA" ] || fail "a committed standalone install belongs in its commit-named release folder"
   [ "$DRY_RUN" = 1 ] || [ -r "$REPO/packages/ops/dist/aico-ops.mjs" ] || fail "the committed ops bundle is missing"
-  install_link "$REPO" "$HOME/.local/lib/aico/ops"
+  install_link "$REPO" "$base/ops"
+  # The signed install leaves two consumers following collab/current even
+  # after ops moves. Only retarget links installed by that updater.
+  if [ "$REPO" = "$base/releases/$AICO_INSTALL_SOURCE_SHA" ]; then
+    # An older updater may already be waiting for this lock. It reads
+    # disabled before installing, even if it loaded the old script.
+    if [ "$DRY_RUN" = 0 ] && { [ -L "$base/collab/current" ] || [ -f "$release_state/active.json" ]; }; then
+      : >>"$release_state/disabled"
+    fi
+    if [ "$(readlink "$base/collab/updater.py" || true)" = "$base/collab/current/scripts/collab-release.py" ]; then
+      install_link "$base/ops/scripts/collab-release.py" "$base/collab/updater.py"
+    fi
+    if [ "$(readlink "$base/web/current" || true)" = "$base/collab/current/packages/web-frontend/out" ]; then
+      install_link "$base/ops/packages/web-frontend/out" "$base/web/current"
+    fi
+  fi
 fi
 
 step "Tether"
