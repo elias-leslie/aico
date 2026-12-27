@@ -1930,15 +1930,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const { user, team } = member()
       // Some restored guests report Tether's default owner audience. Only
       // verified continuity plus the dedicated editor's explicit ownership
-      // can recover their work notes. Plan and messages keep their own audience.
-      const recoveredWork =
+      // can restore access to Team work and the shared Plan. Messages still
+      // require the collaborator audience.
+      const recoveredEditor =
         !ownerGuest &&
-        (call.op === 'agent-work' || !!named) &&
+        (call.op === 'agent-work' || (call.op === 'agent-plan' && team.canSend)) &&
         session.visibility === 'owner' &&
         !!session.continuityGeneration &&
         !session.continuityPending &&
         session.continuityGeneration !== session.generation
-      const ownerAudience = ownerWork || recoveredWork
+      const ownerAudience = ownerWork || recoveredEditor
       const owner = ownerAudience && store.sessionOwner(session.id, true)
       if (
         user.email !== before.user.email ||

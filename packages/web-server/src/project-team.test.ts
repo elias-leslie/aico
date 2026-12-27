@@ -2297,8 +2297,16 @@ async function guestReservations() {
       endpoint + '/work/agent',
       'POST',
     )
+  const plan = `/projects/app/records?session=${remote.id}`
+  const item = {
+    action: 'save',
+    kind: 'milestone',
+    id: randomUUID(),
+    data: { title: 'Plan', confirmed: false, done: false, target: null },
+  }
   const records = (body: object, status = 200) =>
-    guest.request(body, localOwner, status, '/projects/app/records?session=' + remote.id, 'POST')
+    guest.request(body, localOwner, status, plan, 'POST')
+  const show = (status = 200) => guest.request(undefined, localOwner, status, plan)
   const check = () => guest.request(undefined, localOwner, 200, endpoint + '/work/check', 'POST')
   const claim = { action: 'claim', branch, paths }
   const held = await alpha.request(
@@ -2317,7 +2325,22 @@ async function guestReservations() {
     remote.continuityGeneration = remote.generation
     remote.generation = 'restored'
   }
-  return { alpha, member, remote, work, records, check, claim, held, restore }
+  return {
+    alpha,
+    member,
+    remote,
+    peer,
+    guest,
+    endpoint,
+    work,
+    records,
+    show,
+    item,
+    check,
+    claim,
+    held,
+    restore,
+  }
 }
 
 it('reserves Team work from a verified recovered guest with the original explicit editor', async () => {
@@ -2335,29 +2358,57 @@ it('reserves Team work from a verified recovered guest with the original explici
   expect((await check()).records).toMatchObject([{ id: held.id }])
 })
 
-it('requires verified recovery and explicit ownership for guest work without changing Plan access', async () => {
-  const { alpha, member, remote, records, restore, work, claim } = await guestReservations()
+it('requires verified recovery and explicit ownership for guest work and Plan access', async () => {
+  const { alpha, member, remote, records, show, item, restore, work, claim } =
+    await guestReservations()
   remote.visibility = 'owner'
   await work(claim, 403)
   await records({ action: 'sync' }, 403)
+  await show(403)
+  await records(item, 403)
   restore()
-  await records(
-    {
-      action: 'save',
-      kind: 'milestone',
-      id: randomUUID(),
-      data: { title: 'Plan', confirmed: false, done: false, target: null },
-    },
-    403,
-  )
+  expect(await show()).toMatchObject({ canEdit: true, records: [] })
+  await records(item)
+  expect((await show()).records).toMatchObject([{ id: item.id, kind: item.kind }])
+  const next = { ...item, id: randomUUID() }
   remote.continuityPending = true
   await work(claim, 403)
+  await show(403)
+  await records(next, 403)
   remote.continuityPending = false
   alpha.store.setSessionOwner(remote.id, member.email, member.name, true)
   await work(claim, 403)
+  await show(403)
+  await records(next, 403)
   alpha.store.setSessionOwner(remote.id, owner.email!, owner.name)
   await records({ action: 'sync' }, 403)
   await work(claim, 403)
+  await show(403)
+  await records(next, 403)
+})
+
+it('keeps restored Plan access limited to signed editor actions in a project agent', async () => {
+  const { alpha, member, peer, remote, guest, endpoint, records, show, item, restore } =
+    await guestReservations()
+  restore()
+  await records({ ...item, kind: 'review' }, 403)
+  await guest.request(
+    { session: remote.id, id: randomUUID(), text: 'No unintended post' },
+    localOwner,
+    403,
+    endpoint + '/agent-post',
+    'POST',
+  )
+  remote.tool = 'shell'
+  expect(await show()).toMatchObject({ canEdit: false })
+  await records(item, 403)
+  remote.tool = 'codex'
+  expect(await show()).toMatchObject({ canEdit: true, records: [] })
+  alpha.configure({
+    members: { [member.email]: { role: 'reader', author: 'ali', guests: [peer.name] } },
+  })
+  await show(403)
+  await records(item, 403)
 })
 
 it('allows a named Team work reservation over the installed guest records route', async () => {
