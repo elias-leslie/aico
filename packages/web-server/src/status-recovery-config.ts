@@ -8,7 +8,7 @@ export const recoveryChecks = {
   workspaces: { label: 'Workspace restore check', expected: 'Every 5 minutes' },
   'git-recovery': { label: 'Git and installer recovery', expected: 'Every 15 minutes' },
   sites: { label: 'Hosting settings and sites', expected: 'Daily' },
-  d1: { label: 'Elias directory database', expected: 'Hourly' },
+  d1: { label: 'Elias and development databases', expected: 'Hourly' },
   'review-d1': { label: 'Review database', expected: 'Hourly' },
   'production-d1': { label: 'Production database', expected: 'Hourly' },
   'national-restore': { label: 'National search restore', expected: 'Weekly' },
@@ -35,6 +35,14 @@ interface Route {
   owner?: true
   restored?: true
 }
+
+const writable = {
+  kind: 'data',
+  check: 'd1',
+  route: ['Writable databases', 'Production, Review and development databases'],
+  path: ['Cloudflare D1', 'Encrypted copy'],
+  diskAndDrive: true,
+} satisfies Partial<Route>
 
 export const recoveryRoutes: readonly Route[] = [
   {
@@ -85,39 +93,44 @@ export const recoveryRoutes: readonly Route[] = [
     diskAndDrive: true,
   },
   {
+    ...writable,
     id: 'production-d1',
     label: 'Production · writable D1',
-    kind: 'data',
     check: 'production-d1',
     description:
       'The production export includes church accounts, activity, attachments and current signup lists. The backup job encrypts and checks a separate copy in memory.',
     evidence: 'Encrypted production export verified',
-    route: ['Writable databases', 'Production, Review and Elias D1'],
-    path: ['Cloudflare D1', 'Encrypted copy'],
-    diskAndDrive: true,
   },
   {
+    ...writable,
     id: 'review-d1',
     label: 'Review · writable D1',
-    kind: 'data',
     check: 'review-d1',
     description:
       'The encrypted Review database export is checked along with its schema. Recovery includes writable Review records and the change ledger.',
     evidence: 'Encrypted Review export verified',
-    route: ['Writable databases', 'Production, Review and Elias D1'],
-    path: ['Cloudflare D1', 'Encrypted copy'],
-    diskAndDrive: true,
   },
   {
+    ...writable,
     id: 'directory-d1',
     label: 'Elias · writable D1',
-    kind: 'data',
-    check: 'd1',
     description: 'The directory’s writable database has its own encrypted export and schema check.',
     evidence: 'Encrypted directory export verified',
-    route: ['Writable databases', 'Production, Review and Elias D1'],
-    path: ['Cloudflare D1', 'Encrypted copy'],
-    diskAndDrive: true,
+  },
+  {
+    ...writable,
+    id: 'development-hunt',
+    label: 'Hunt · original accounts',
+    description: 'The original development accounts are kept separately for rollback.',
+    evidence: 'Encrypted development accounts verified',
+  },
+  {
+    ...writable,
+    id: 'development-hunt-master',
+    label: 'Hunt · development master',
+    description:
+      'Hunt’s combined development database has its own encrypted copy and release checks.',
+    evidence: 'Encrypted development master verified',
   },
   {
     id: 'national-search',

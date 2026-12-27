@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { config } from './backup-plan'
-import { previewPoints, retentionPreview } from './backup-retention-preview'
+import { previewPoints, retentionLines, retentionPreview } from './backup-retention-preview'
 import * as runtime from './backup-runtime'
 import { backups, holdsBackupLock } from './backups'
 
@@ -22,6 +22,8 @@ function fixture() {
   const cfg = config({})
   cfg.cacheDir = root
   cfg.nativeTarget = root
+  cfg.btrbkConfig = join(root, 'btrbk.conf')
+  writeFileSync(cfg.btrbkConfig, cfg.retention.btrbk.join('\n'))
   cfg.drive = {
     ...Object.values(cfg.driveClients)[0],
     repository: 'rclone:mock:folder',
@@ -61,6 +63,9 @@ it('keeps all recent native captures, then the latest point on each of fourteen 
   ])
   expect(report).toMatchObject({
     dryRun: true,
+    policy: { recentHours: 48, daily: 14 },
+    configuredPolicy: { recentHours: 0, daily: 7 },
+    meetsPreview: false,
     count: 18,
     kept: 15,
     outsidePolicy: 3,
@@ -73,6 +78,47 @@ it('keeps all recent native captures, then the latest point on each of fourteen 
     point(336).id,
   ])
   expect(report.points[0].keepFor).toEqual(['recent', 'day'])
+  expect(retentionLines(report)).toContain('Scheduled retention · latest copy, 7 daily')
+  expect(retentionLines(report)).toContain('Proposed retention · all copies for 48 hours, 14 daily')
+})
+
+it('reads the actual native rules and refuses stale, ambiguous or missing settings', async () => {
+  const { rt, run } = fixture()
+  const read = () => retentionPreview(rt, 'native', 'srv-workspaces', [point(1)])
+  const { btrbkConfig, retention } = rt.cfg
+  for (const extra of ['target_preserve 1d', 'include other.conf']) {
+    writeFileSync(btrbkConfig, [...retention.btrbk, extra].join('\n'))
+    expect((await read()).configuredPolicy).toBeNull()
+  }
+  writeFileSync(btrbkConfig, 'target_preserve_min 2d\ntarget_preserve 14d')
+  expect((await read()).meetsPreview).toBeNull()
+  retention.btrbk = ['target_preserve_min 2d', 'target_preserve 14d']
+  expect(await read()).toMatchObject({
+    configuredPolicy: { recentHours: 48, daily: 14 },
+    meetsPreview: true,
+  })
+  rmSync(btrbkConfig)
+  expect(retentionLines(await read())).toContain('Scheduled retention · unknown')
+  expect(run).not.toHaveBeenCalled()
+})
+
+it('separates the Drive proposal from the qualified scheduled writer settings', async () => {
+  const { rt, run } = fixture()
+  const read = () => retentionPreview(rt, 'drive', 'workspaces', [])
+  rt.cfg.drive!.pruneQualified = true
+  expect(await read()).toMatchObject({
+    policy: { daily: 30, weekly: 12, monthly: 12 },
+    configuredPolicy: { daily: 7, weekly: 4, monthly: 3 },
+    meetsPreview: false,
+  })
+  Object.assign(rt.cfg.retention.drive, { daily: 30, weekly: 12, monthly: 12 })
+  expect((await read()).meetsPreview).toBe(true)
+  rt.cfg.retention.drive.monthly = Number.NaN
+  expect((await read()).configuredPolicy).toBeNull()
+  rt.cfg.retention.drive.monthly = 12
+  rt.cfg.drive!.pruneQualified = false
+  expect(await read()).toMatchObject({ configuredPolicy: null, meetsPreview: null })
+  expect(run).not.toHaveBeenCalled()
 })
 
 it('uses overlapping UTC buckets and protects distinct hosts and paths independently', () => {

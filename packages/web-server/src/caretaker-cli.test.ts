@@ -667,15 +667,21 @@ it('rechecks the provider switch before contacting a second service in the same 
   expect(generate).not.toHaveBeenCalled()
 })
 
-it.each(['agy', 'codex'] as const)(
-  'uses an approved available recovery model on %s',
-  async (selected) => {
+const recoveryCases = [
+  ['agy', 'coverage'],
+  ['codex', 'coverage'],
+  ['agy', 'production-d1'],
+  ['codex', 'd1'],
+] as const
+it.each(recoveryCases)(
+  'uses an approved available recovery model on %s for SeeYouSunday job %s',
+  async (selected, job) => {
     available(selected)
     const project = 'seeyousunday'
     const wake = {
       ...baseReq,
       project,
-      row: { ...baseReq.row, project, kind: 'job', id: 'jobs/seeyousunday-coverage' },
+      row: { ...baseReq.row, project, kind: 'job', id: `jobs/seeyousunday-${job}` },
     }
     const launches: string[][] = []
     const result = await wakeCaretakerFixAgent(

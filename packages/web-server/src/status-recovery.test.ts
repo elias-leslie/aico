@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { StatusAsset } from '@aico/shared/status-assets'
 import type { ShownRow } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { isProjectRecoveryCheck, projectRecovery } from './status-recovery'
+import { recoveryEvidence } from './status-recovery-evidence'
 
 const at = '2026-11-02T12:00:00.000Z'
 const failure = '2026-11-02T13:00:00.000Z'
@@ -216,6 +217,113 @@ describe('SeeYouSunday recovery projection', () => {
     expect(asset(await read(failure), 'directory-d1').state).toBe('unknown')
   })
 
+  it('checks each Hunt archive against the current inventory and caches only unchanged master bytes', async () => {
+    const folder = join(root, 'directory')
+    await mkdir(folder)
+    const worker = 'seeyousunday-development-hunt'
+    const uuid = (n: number) => `00000000-0000-0000-0000-00000000000${n}`
+    const master = { id: uuid(3), schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) }
+    const pins = { gazetteerDigest: 'c'.repeat(64), supplementDigest: 'd'.repeat(64), zipCount: 2 }
+    const hunt = {
+      db: uuid(1),
+      national: uuid(2),
+      edition: 'e'.repeat(64),
+      projections: pins,
+      master,
+    }
+    const inventory = {
+      workers: [worker],
+      databases: ['accounts', 'directory', 'master'].map((suffix, i) => ({
+        name: `${worker}-${suffix}`,
+        uuid: uuid(i + 1),
+      })),
+      development: { hunt },
+    }
+    const catalog = join(folder, 'cloudflare-inventory-20261102T120000.000000Z.json')
+    await writeFile(catalog, JSON.stringify(inventory))
+    const archive = 'encrypted'
+    const shared = {
+      target: 'hunt',
+      captured: '2026-11-02T12:00:05.123456+00:00',
+      tables: { [hidden]: 3 },
+      schemaSha256: master.schemaSha256,
+      sha256: createHash('sha256').update(archive).digest('hex'),
+    }
+    const accountProof = {
+      ...shared,
+      version: 2,
+      database: worker + '-accounts',
+      databaseId: hunt.db,
+      edition: worker + '-directory',
+      editionId: hunt.national,
+      editionDigest: hunt.edition,
+      projections: pins,
+    }
+    const masterProof = {
+      ...shared,
+      version: 3,
+      database: worker + '-master',
+      databaseId: master.id,
+      seedSha256: master.seedSha256,
+      revision: 0,
+      recipientSet: 'f'.repeat(64),
+    }
+    const stem = (database: string) => join(folder, database + '-20261102T120005.123456Z.sqlite')
+    const accountReceipt = stem(accountProof.database) + '.receipt.json'
+    const masterReceipt = stem(masterProof.database) + '.receipt.json'
+    const masterFile = stem(masterProof.database) + '.age'
+    for (const proof of [accountProof, masterProof]) {
+      await writeFile(stem(proof.database) + '.age', archive)
+      await writeFile(stem(proof.database) + '.receipt.json', JSON.stringify(proof))
+    }
+    const status = (time = at) =>
+      projectRecovery('seeyousunday', [job('d1', { last_run: time })], 'project')
+    const sample = await open(masterFile)
+    const streams = vi.spyOn(Object.getPrototypeOf(sample), 'createReadStream')
+    await sample.close()
+    try {
+      const result = await status()
+      for (const name of ['development-hunt', 'development-hunt-master']) {
+        expect(asset(result, name)).toMatchObject({
+          state: 'ok',
+          lastCapture: '2026-11-02T12:00:05.123Z',
+        })
+      }
+      expect(asset(result, 'directory-d1').state).toBe('unknown')
+      for (const value of [hidden, worker, master.id, master.seedSha256, pins.gazetteerDigest])
+        expect(JSON.stringify(result)).not.toContain(value)
+      expect(streams).toHaveBeenCalledTimes(2)
+      expect(asset(await status(failure), 'development-hunt-master').state).toBe('unknown')
+      expect(streams).toHaveBeenCalledTimes(3)
+    } finally {
+      streams.mockRestore()
+    }
+    const legacy = { ...shared, database: 'seeyousunday-elias-directory', version: 1 }
+    await writeFile(stem(legacy.database) + '.age', archive)
+    await writeFile(stem(legacy.database) + '.receipt.json', JSON.stringify(legacy))
+    expect(asset(await status(), 'check/d1').state).toBe('ok')
+    await writeFile(accountReceipt, JSON.stringify({ ...accountProof, editionId: uuid(9) }))
+    const changed = await status()
+    expect(asset(changed, 'check/d1').state).toBe('unknown')
+    expect(asset(changed, 'directory-d1').state).toBe('ok')
+    expect(asset(changed, 'development-hunt').state).toBe('unknown')
+    expect(asset(changed, 'development-hunt-master').state).toBe('ok')
+    for (const change of [
+      { revision: -1 },
+      { seedSha256: '1'.repeat(64) },
+      { recipientSet: null },
+    ]) {
+      await writeFile(masterReceipt, JSON.stringify({ ...masterProof, ...change }))
+      expect(asset(await status(), 'development-hunt-master').state).toBe('unknown')
+    }
+    await writeFile(masterReceipt, JSON.stringify(masterProof))
+    await writeFile(masterFile, 'corrupted')
+    expect(asset(await status(), 'development-hunt-master').state).toBe('unknown')
+    await writeFile(masterFile, archive)
+    await writeFile(join(folder, 'cloudflare-inventory-20261102T120001.000000Z.json'), '{}')
+    expect(asset(await status(), 'development-hunt-master').state).toBe('unknown')
+  })
+
   it('keeps a missing or late report visible after an earlier offline skip', async () => {
     const meaning = 'SeeYouSunday coverage offline'
     for (const shown of ['late', 'unknown'] as const) {
@@ -249,9 +357,39 @@ describe('SeeYouSunday recovery projection', () => {
       label: 'Production coverage audit pending',
       state: 'pending',
     })
-    expect(asset(result, 'disk').retention).toMatch(/^14 retained points/)
-    expect(asset(result, 'drive').retention).toMatch(/^8 retained points/)
+    expect(asset(result, 'disk').retention).toContain('preview would keep 14 restore points')
+    expect(asset(result, 'drive').retention).toContain('preview would keep 8 restore points')
     expect(JSON.stringify(result)).not.toContain(hidden)
+  })
+
+  it('keeps previously covered Hunt databases visible and filters bad retention states', async () => {
+    await writeFile(
+      join(root, 'coverage.json'),
+      JSON.stringify({
+        state: 'ok',
+        captured: at,
+        gaps: [],
+        metrics: {
+          nativeRetained: 2,
+          driveRetained: 4,
+          'development-huntTables': 50,
+          'development-huntBytes': 100,
+          'development-hunt-masterTables': 76,
+          'development-hunt-masterBytes': 200,
+        },
+        retention: { native: { state: { text: hidden } }, drive: { state: hidden } },
+      }),
+    )
+    const rows = [job('d1'), job('coverage')]
+    const status = await projectRecovery('seeyousunday', rows, 'project')
+    for (const name of ['development-hunt', 'development-hunt-master', 'check/d1'])
+      expect(asset(status, name).state).toBe('unknown')
+    const delegated = await recoveryEvidence(rows)
+    expect(delegated?.coverage?.retention).toMatchObject({
+      nativeState: 'unknown',
+      driveState: 'unknown',
+    })
+    expect(JSON.stringify(delegated?.coverage)).not.toContain(hidden)
   })
 
   it('tracks a failed audit separately from the older healthy retention preview', async () => {
@@ -262,6 +400,10 @@ describe('SeeYouSunday recovery projection', () => {
         captured: at,
         gaps: [],
         metrics: { nativeRetained: 9, driveRetained: 3, privateInputs: hidden },
+        retention: {
+          native: { state: 'pending-capacity', configured: hidden },
+          drive: { state: 'met' },
+        },
         fingerprints: { privateInputs: hidden },
       }),
     )
@@ -272,7 +414,7 @@ describe('SeeYouSunday recovery projection', () => {
           state: 'failed',
           shown: 'failed',
           last_run: failure,
-          meaning: `Exited 1: SeeYouSunday coverage attention uncovered-d1-database ${hidden}`,
+          meaning: `Exited 1: SeeYouSunday coverage attention uncovered-d1-database development-hunt-master-export-stale recovery-recipient-mismatch drive-retention-preview-shortened native-retention-evidence-unavailable ${hidden}`,
         }),
         job('drive-proof', {
           meaning:
@@ -290,13 +432,29 @@ describe('SeeYouSunday recovery projection', () => {
         evidence: expect.arrayContaining([
           { label: 'Last verified retention preview', state: 'ok', at },
           { label: 'An additional database needs coverage', state: 'uncovered', at: failure },
+          { label: 'Hunt’s master backup is overdue', state: 'uncovered', at: failure },
+          {
+            label: 'Backup encryption recipients need verification',
+            state: 'uncovered',
+            at: failure,
+          },
+          {
+            label: 'The proposed Drive retention is below the project target',
+            state: 'uncovered',
+            at: failure,
+          },
+          { label: 'Disk retention settings need verification', state: 'uncovered', at: failure },
         ]),
       },
     })
-    expect(asset(result, 'disk').retention).toMatch(/^9 retained points/)
+    expect(asset(result, 'disk').retention).toMatch(
+      /2026-11-02 preview would keep 9 restore points.*unconfirmed/,
+    )
     expect(asset(result, 'drive')).toMatchObject({
       state: 'off',
-      retention: expect.stringMatching(/^3 retained points/),
+      retention: expect.stringMatching(
+        /2026-11-02 preview would keep 3 restore points.*unconfirmed/,
+      ),
     })
     expect(asset(result, 'drive').lastRestore).toBeUndefined()
     expect(asset(result, 'directory-d1').state).toBe('running')

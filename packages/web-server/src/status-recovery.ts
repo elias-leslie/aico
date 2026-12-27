@@ -77,6 +77,7 @@ const coverageGaps: Readonly<Record<string, string>> = {
   ...driveGenerationGaps,
   'uncovered-ignored-inputs': 'Ignored project inputs need coverage',
   'uncovered-guest-inputs': 'Ignored workspace inputs need coverage',
+  'recovery-recipient-mismatch': 'Backup encryption recipients need verification',
   'database-needs-checkpoint': 'An additional database needs a checkpoint',
   'uncovered-worker-storage': 'Additional Worker storage needs coverage',
   'uncovered-worker-d1-binding': 'Additional Worker database binding needs coverage',
@@ -87,8 +88,25 @@ const coverageGaps: Readonly<Record<string, string>> = {
   'seeyousunday-production-d1-not-verified': 'Production backup job needs verification',
   'production-export-mismatch': 'Production backup and receipt differ',
   'production-evidence-unavailable': 'Production backup evidence unavailable',
+  'seeyousunday-d1-not-verified': 'Development backup job needs verification',
+  'development-inventory-incomplete': 'Development database inventory is incomplete',
+  'development-source-missing': 'Development source is missing from the archive',
+  'development-route-worker-missing': 'A development site has no matching Worker',
+  'development-directory-route-shadowed': 'Another route conflicts with a development directory',
+  'development-hunt-export-stale': 'Hunt’s original accounts backup is overdue',
+  'development-hunt-export-mismatch': 'Hunt’s original accounts backup and receipt differ',
+  'development-hunt-evidence-unavailable': 'Hunt’s original accounts backup evidence is missing',
+  'development-hunt-invalid-schema': 'Hunt’s original accounts schema needs verification',
+  'development-hunt-master-export-stale': 'Hunt’s master backup is overdue',
+  'development-hunt-master-export-mismatch': 'Hunt’s master backup and receipt differ',
+  'development-hunt-master-evidence-unavailable': 'Hunt’s master backup evidence is missing',
+  'development-hunt-master-invalid-schema': 'Hunt’s master schema needs verification',
   'native-retention-shortened': 'Disk retention is below the project minimum',
   'drive-retention-shortened': 'Drive retention is below the project minimum',
+  'native-retention-preview-shortened': 'The proposed disk retention is below the project target',
+  'drive-retention-preview-shortened': 'The proposed Drive retention is below the project target',
+  'native-retention-evidence-unavailable': 'Disk retention settings need verification',
+  'drive-retention-evidence-unavailable': 'Drive retention settings need verification',
   'missing-online-workspace': 'A connected workspace needs a verified receipt',
 }
 
@@ -185,10 +203,15 @@ async function workspaceEvidence(
   }
 }
 
-function retention(points: number | undefined) {
-  return points === undefined
-    ? 'No verified retention preview'
-    : `${points} retained point${points === 1 ? '' : 's'} at the last verified retention preview`
+function retention(points: number | undefined, state: unknown, at?: string) {
+  if (points === undefined) return 'No verified retention preview'
+  const preview = `The ${at?.slice(0, 10) ?? 'last'} preview would keep ${points} restore point${points === 1 ? '' : 's'}.`
+  if (state === 'pending-capacity')
+    return preview + ' The current policy stays in place pending a capacity check.'
+  if (state === 'met') return preview + ' The current policy meets the target.'
+  if (state === 'shortened') return preview + ' The current policy is below the project minimum.'
+  if (state === 'proposal-shortened') return preview + ' The proposal is below the project target.'
+  return preview + ' The current policy is unconfirmed.'
 }
 
 /** Reads project-local receipts and allows only fixed copy, states, times and aggregate counts out. */
@@ -200,9 +223,9 @@ export async function projectRecovery(
   allowedHosts: readonly string[] = [],
 ): Promise<StatusAsset[]> {
   if (project !== recoveryProject) return []
-  const source = await recoveryEvidence(rows, active)
+  const source = await recoveryEvidence(rows, active, true)
   if (!source) return []
-  const { root, jobs, reading, elias, db, production, coverage, git, sites } = source
+  const { root, jobs, reading, elias, db, production, coverage, git, sites, development } = source
   const workspace = await workspaceEvidence(
     root,
     audience,
@@ -225,8 +248,9 @@ export async function projectRecovery(
   const receiptMissing =
     auditCheck.state === 'ok' && (!auditAt || (auditCheck.at && auditAt < auditCheck.at))
   const productionPending = jobs.has('production-d1') && !coverage?.includesProduction
+  const huntPending = development && !coverage?.includesHunt
   const audit: Reading =
-    receiptMissing || (auditCheck.state === 'ok' && productionPending)
+    receiptMissing || (auditCheck.state === 'ok' && (productionPending || huntPending))
       ? { ...auditCheck, state: 'unknown', passedAt: undefined }
       : auditCheck
   const diskStep: RecoveryStep = { label: 'T7 disk', state: disk.state, at: disk.at }
@@ -241,6 +265,8 @@ export async function projectRecovery(
     'directory-d1': elias?.capturedAt,
     'review-d1': db?.capturedAt,
     'production-d1': production?.capturedAt,
+    'development-hunt': development?.original?.capturedAt,
+    'development-hunt-master': development?.combined?.capturedAt,
     source: git?.capturedAt,
     sites,
   }
@@ -260,6 +286,8 @@ export async function projectRecovery(
     'directory-d1': databaseEvidence(elias),
     'review-d1': databaseEvidence(db),
     'production-d1': databaseEvidence(production),
+    'development-hunt': databaseEvidence(development?.original),
+    'development-hunt-master': databaseEvidence(development?.combined),
     source: git
       ? [
           {
@@ -276,8 +304,9 @@ export async function projectRecovery(
   }
   const paths = recoveryRoutes
     .filter((route) => audience === 'owner' || !route.owner)
+    .filter((route) => development || !route.id.startsWith('development-'))
     .map((route) => {
-      const report = reading(route.check)
+      const report = reading(route.check, route.id)
       const isWorkspace = route.id === 'workspaces'
       const steps = route.path.map<RecoveryStep>((label, index) =>
         index === route.path.length - 1 ? { label, state: report.state, at: report.at } : { label },
@@ -314,7 +343,11 @@ export async function projectRecovery(
     {
       ...asset('disk', 'Shared disk checkpoint', 'backup', disk, 'disk-checkpoint'),
       detail: disk.state === 'ok' ? 'Project checkpoint passed' : stateDetail[disk.state],
-      retention: retention(coverage?.retention?.nativeRetained),
+      retention: retention(
+        coverage?.retention?.nativeRetained,
+        audit.state === 'ok' ? coverage?.retention?.nativeState : undefined,
+        auditAt,
+      ),
       recovery: {
         summary: true,
         description:
@@ -333,7 +366,11 @@ export async function projectRecovery(
             : stateDetail[drive.state],
       lastRestore: drive.passedAt,
       dependsOn: [diskId],
-      retention: retention(coverage?.retention?.driveRetained),
+      retention: retention(
+        coverage?.retention?.driveRetained,
+        audit.state === 'ok' ? coverage?.retention?.driveState : undefined,
+        auditAt,
+      ),
       recovery: {
         summary: true,
         description:
@@ -370,6 +407,9 @@ export async function projectRecovery(
           ...uncovered(coverageRow),
           ...(productionPending
             ? [{ label: 'Production coverage audit pending', state: 'pending' as const }]
+            : []),
+          ...(huntPending
+            ? [{ label: 'Hunt development coverage audit pending', state: 'pending' as const }]
             : []),
           ...(coverage?.retention
             ? [{ label: 'Last verified retention preview', state: 'ok' as const, at: auditAt }]

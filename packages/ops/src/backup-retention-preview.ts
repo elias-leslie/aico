@@ -1,5 +1,5 @@
 // Inventory only. No deletion plan or list of IDs to pass to a repository writer.
-import { mkdtempSync, rmSync, statfsSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readFileSync, rmSync, statfsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { backupTargetName } from '@aico/shared/backup-targets'
@@ -16,6 +16,46 @@ interface Point {
 }
 const hour = 3_600_000
 const day = 24 * hour
+
+// Only report settings used by scheduled writers. A preview must never run a
+// writer, and an unrecognized btrbk rule must not be presented as a guarantee.
+function configuredRetention(rt: Runtime, target: BackupTarget): Record<string, number> | null {
+  const { cfg } = rt
+  if (target === 'drive') {
+    if (!driveSpec(cfg).pruneQualified || !cfg.retention?.drive) return null
+    const { daily, weekly, monthly } = cfg.retention.drive
+    return [daily, weekly, monthly].every((n) => Number.isSafeInteger(n) && n >= 0)
+      ? { daily, weekly, monthly }
+      : null
+  }
+  if (target !== 'native') return null
+  try {
+    if (!lstatSync(cfg.btrbkConfig).isFile()) return null
+    const lines = readFileSync(cfg.btrbkConfig, 'utf8')
+      .split('\n')
+      .map((line) => line.trim())
+    if (
+      lines.some((line) => /^include\s/.test(line)) ||
+      cfg.retention.btrbk.some((rule) => !lines.includes(rule))
+    )
+      return null
+    const targets = lines.filter((line) => /^target_preserve(_min)?\s/.test(line))
+    if (targets.length !== 2) return null
+    const daily = targets
+      .find((line) => line.startsWith('target_preserve '))
+      ?.match(/^target_preserve (\d+)d$/)
+    const recent = targets
+      .find((line) => line.startsWith('target_preserve_min '))
+      ?.match(/^target_preserve_min (?:latest|(\d+)([hd]))$/)
+    if (!daily || !recent) return null
+    const recentHours = Number(recent[1] ?? 0) * (recent[2] === 'd' ? 24 : 1)
+    return Number.isSafeInteger(recentHours) && Number.isSafeInteger(Number(daily[1]))
+      ? { recentHours, daily: Number(daily[1]) }
+      : null
+  } catch {
+    return null
+  }
+}
 
 // Match the project preview's UTC buckets. Each host and original path set
 // keeps its own history, even after a machine or source moves.
@@ -154,6 +194,16 @@ function summarize(
   const rows = previewPoints(points, target, now.getTime())
   const kept = rows.filter((r) => r.keepFor.length > 0).length
   const warnings: string[] = []
+  const configuredPolicy = configuredRetention(rt, target)
+  const meetsPreview = configuredPolicy
+    ? Object.entries(policy.retention[target]).every(
+        ([key, count]) => configuredPolicy[key] >= count,
+      )
+    : null
+  if (target !== 'append' && !configuredPolicy)
+    warnings.push('Could not verify the scheduled retention settings.')
+  if (meetsPreview === false)
+    warnings.push('Scheduled retention is shorter than the proposal. Counts use the proposal.')
   if (!points.length) warnings.push('No verified snapshots found.')
   if (!space) warnings.push('Storage capacity was not checked. Available space is unknown.')
   // Independent of total_bytes_processed, which counts shared data over and over.
@@ -193,6 +243,8 @@ function summarize(
     target,
     at: now.toISOString(),
     policy: policy.retention[target],
+    configuredPolicy,
+    meetsPreview,
     calendar: 'UTC',
     count: rows.length,
     kept,
@@ -224,6 +276,19 @@ export function retentionLines(report: Awaited<ReturnType<typeof retentionPrevie
     `${source ?? `All sources for ${report.repositoryOwner}`} on ${backupTargetName(target)} · preview only · ${count} snapshots · ${kept} kept · ${outsidePolicy} outside policy`,
     report.notice,
   ]
+  const describe = (tiers: Record<string, number>) =>
+    Object.entries(tiers)
+      .map(([key, n]) => {
+        if (key !== 'recentHours') return `${n} ${key}`
+        return n ? `all copies for ${n} hours` : 'latest copy'
+      })
+      .join(', ')
+  if (target !== 'append') {
+    lines.push(
+      `Scheduled retention · ${report.configuredPolicy ? describe(report.configuredPolicy) : 'unknown'}`,
+    )
+    lines.push(`Proposed retention · ${describe(report.policy)}`)
+  }
   if (capacity) lines.push(`${gib(capacity.freeBytes)} free on the destination.`)
   if (growth.projectedAddedBytes !== null)
     lines.push(
