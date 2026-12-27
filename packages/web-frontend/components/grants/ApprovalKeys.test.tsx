@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { type ApprovalKeys, decideInBrowser } from '@/lib/approval-keys'
+import { ApprovalCard } from '../asks/ApprovalCard'
 import { ApprovalKeySettings, GrantDecision } from './ApprovalKeys'
 
 vi.mock(import('@/lib/approval-keys'), async (original) => ({
@@ -83,6 +84,41 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
+it('leads with the enrolled phone on a Needs you Chrome request and keeps keys optional', async () => {
+  const client = new QueryClient()
+  const devices = {
+    browser: { rp: 'aico.example', keys: [desktop] },
+    phones: { keys: [phone] },
+  }
+  vi.stubGlobal('fetch', async () => Response.json(devices))
+  render(
+    <QueryClientProvider client={client}>
+      <ApprovalCard
+        tap={{
+          ...request,
+          title: 'Open your main Chrome for 5 min?',
+          requester: 'Laika',
+          grant: 'owner-chrome',
+          approval_tier: 'routine',
+          expiresInS: 300,
+          url: '/grants?request=test',
+        }}
+      />
+    </QueryClientProvider>,
+  )
+  const guide = await screen.findByText('Open Aico Alerts on your phone.')
+  const approve = screen.getByRole('button', { name: 'Approve with key' })
+  expect(guide.parentElement).toHaveTextContent(
+    'Find this request under Needs you and tap Approve. A security key is optional.',
+  )
+  expect(approve).not.toHaveClass('primary')
+  expect(decideInBrowser).not.toHaveBeenCalled()
+  devices.phones.keys.pop()
+  await client.invalidateQueries({ queryKey: ['grant-keys'] })
+  await waitFor(() => expect(guide).not.toBeInTheDocument())
+  expect(approve).toHaveClass('primary')
+})
+
 it('renames by full fingerprint and offers both registered credentials', async () => {
   const { posts } = showKeys()
   await screen.findByText(travel.fingerprint)
@@ -157,6 +193,7 @@ it('never suggests a routine key for admin and reacts to a verified registration
     await screen.findByRole('link', { name: /Set up a YubiKey/ }),
   ).toHaveAttribute('href', 'https://aico.example/grants#approval-keys')
   expect(screen.queryByRole('button', { name: 'Approve with key' })).toBeNull()
+  expect(screen.queryByText(/Open Aico Alerts/)).toBeNull()
   devices.browser.keys[1] = { ...travel, hardware: true }
   await client.invalidateQueries({ queryKey: ['grant-keys'] })
   fireEvent.click(

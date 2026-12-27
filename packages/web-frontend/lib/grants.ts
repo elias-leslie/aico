@@ -18,6 +18,16 @@ export interface GrantRequest {
   ended?: number
 }
 
+/** The request can use the app. An enrolled phone is also required. */
+export function allowsPhoneApproval(
+  request: Pick<GrantRequest, 'mobile_approval' | 'approval_tier'>,
+): boolean {
+  return (
+    request.mobile_approval === true &&
+    (request.approval_tier === undefined || request.approval_tier === 'routine')
+  )
+}
+
 export interface GrantUse {
   at: number
   event: string
@@ -102,7 +112,7 @@ function classify(
             'Waiting',
             request.approval_tier === 'hardware_key'
               ? `Use your verified YubiKey on your phone or the desktop tray. Expires ${formatWhen(expiresMs, now)}`
-              : request.mobile_approval
+              : allowsPhoneApproval(request)
                 ? `Expires ${formatWhen(expiresMs, now)}`
                 : `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
             true,

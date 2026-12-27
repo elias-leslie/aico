@@ -12,7 +12,7 @@ import {
   type GrantPrompt,
   requestApproval,
 } from '@/lib/approval-keys'
-
+import { allowsPhoneApproval, type GrantRequest } from '@/lib/grants'
 import { SESSION_REFRESH_MS } from '@/lib/hooks/use-terminal-sessions'
 
 const keysQuery = ['grant-keys']
@@ -36,10 +36,8 @@ function failure(e: unknown, adding = false) {
   return e instanceof Error ? e.message : 'Could not complete the key check.'
 }
 
-type Request = Partial<GrantPrompt> & {
-  mobile_approval?: boolean
-  approval_tier?: 'routine' | 'desktop_only' | 'hardware_key'
-}
+type Request = Partial<GrantPrompt> &
+  Pick<GrantRequest, 'mobile_approval' | 'approval_tier'>
 
 function shortLabel(key: ApprovalKey, fallback = 'Key') {
   return `${key.name || fallback} · ${key.fingerprint.slice(-6)}`
@@ -53,7 +51,8 @@ export function GrantDecision({
   onDecision?: (decision: 'approve' | 'deny') => void
 }) {
   const hardware = request.approval_tier === 'hardware_key'
-  const query = useKeys(request.mobile_approval === true || hardware)
+  const mobile = allowsPhoneApproval(request)
+  const query = useKeys(mobile || hardware)
   const client = useQueryClient()
   const [error, setError] = useState('')
   const [decisionPending, setBusy] = useState<'approve' | 'deny' | null>(null)
@@ -62,7 +61,7 @@ export function GrantDecision({
   const keys = (browser?.keys ?? []).filter((k) => !hardware || k.hardware)
   const { id, minutes, title, grant, agent, reason, expires } = request
   if (
-    (!request.mobile_approval && !hardware) ||
+    (!mobile && !hardware) ||
     !id ||
     !minutes ||
     !title ||
@@ -72,7 +71,18 @@ export function GrantDecision({
     !expires
   )
     return null
-  if (query.isLoading) return <span role="status">Checking security keys…</span>
+  if (query.isLoading)
+    return <span role="status">Checking approval options…</span>
+  const phone = mobile && (query.data?.phones?.keys.length ?? 0) > 0
+  const instructions = phone && (
+    <div className="w-full min-w-0 text-sm">
+      <strong className="block" style={{ color: 'var(--lantern)' }}>
+        Open Aico Alerts on your phone.
+      </strong>
+      Find this request under <b>Needs you</b> and tap <b>Approve</b>. A
+      security key is optional.
+    </div>
+  )
   if (
     !keys.length ||
     !browser ||
@@ -80,22 +90,25 @@ export function GrantDecision({
     location.protocol !== 'https:'
   )
     return (
-      <a
-        className="lantern-btn small"
-        href={
-          browser
-            ? `https://${browser.rp}/grants${keys.length ? '?request=' + id : '#approval-keys'}`
-            : '/grants#approval-keys'
-        }
-      >
-        {query.isError
-          ? 'Check approval keys'
-          : keys.length
-            ? 'Open secure Aico'
-            : hardware
-              ? 'Set up a YubiKey for GitHub admin'
-              : 'Set up a security key'}
-      </a>
+      <>
+        {instructions}
+        <a
+          className="lantern-btn small"
+          href={
+            browser
+              ? `https://${browser.rp}/grants${keys.length ? `?request=${id}` : '#approval-keys'}`
+              : '/grants#approval-keys'
+          }
+        >
+          {query.isError
+            ? 'Check approval keys'
+            : keys.length
+              ? 'Open secure Aico'
+              : hardware
+                ? 'Set up a YubiKey for GitHub admin'
+                : 'Set up a security key'}
+        </a>
+      </>
     )
   const prompt = { id, minutes, title, grant, agent, reason, expires, hardware }
   async function sign(decision: 'approve' | 'deny', rp: string) {
@@ -117,6 +130,7 @@ export function GrantDecision({
   }
   return (
     <>
+      {instructions}
       {hardware && (
         <span className="self-center">
           Use your verified YubiKey via NFC or USB-C.
@@ -124,7 +138,7 @@ export function GrantDecision({
       )}
       <button
         type="button"
-        className="lantern-btn primary small"
+        className={phone ? 'lantern-btn small' : 'lantern-btn primary small'}
         disabled={busy}
         onClick={() => void sign('approve', browser.rp)}
       >

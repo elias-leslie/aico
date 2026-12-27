@@ -1,6 +1,7 @@
 'use client'
 
 import { lazy, Suspense } from 'react'
+import { allowsPhoneApproval } from '@/lib/grants'
 import type { Approval } from '@/lib/hooks/use-asks'
 import { LoginScope } from '../LoginActions'
 import { Meta } from './ask-shared'
@@ -19,6 +20,7 @@ export function ApprovalCard({
   onBackup?: (id: string) => void
 }) {
   const hardware = tap.approval_tier === 'hardware_key'
+  const mobile = allowsPhoneApproval(tap)
   const minutes = Math.max(1, Math.round(tap.expiresInS / 60))
   return (
     <li className="lantern-ask" data-blocking="true">
@@ -27,12 +29,11 @@ export function ApprovalCard({
           Grant request
         </span>
         <span className="min-w-0" style={{ color: 'var(--mist)' }}>
-          {hardware
-            ? 'Verified YubiKey or desktop tray'
-            : tap.mobile_approval
-              ? 'Phone or security key'
-              : 'Security key in the Aico tray'}{' '}
-          · expires in{' '}
+          {mobile
+            ? 'Expires in '
+            : hardware
+              ? 'Verified YubiKey or desktop tray · expires in '
+              : 'Security key in the Aico tray · expires in '}
           {minutes >= 60
             ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
             : `${minutes}m`}
@@ -47,7 +48,10 @@ export function ApprovalCard({
         </p>
       )}
       {tap.requester && <small>Requested by {tap.requester}</small>}
-      <div className="lantern-ask-actions" style={{ marginTop: 0 }}>
+      <div
+        className="lantern-ask-actions"
+        style={{ marginTop: mobile ? undefined : 0, flexWrap: 'wrap' }}
+      >
         {tap.grant === 'login-action' && <LoginScope id={tap.id} />}
         {tap.finishBackup ? (
           <button
@@ -58,7 +62,7 @@ export function ApprovalCard({
             Finish backup setup
           </button>
         ) : (
-          (tap.mobile_approval || hardware) && (
+          (mobile || hardware) && (
             <Suspense fallback={null}>
               <LazyGrantDecision
                 onDecision={(decision) => {
@@ -78,7 +82,7 @@ export function ApprovalCard({
           target="_blank"
           rel="noreferrer noopener"
           className={
-            tap.mobile_approval || hardware
+            mobile || hardware
               ? 'lantern-btn small'
               : 'lantern-btn primary small'
           }

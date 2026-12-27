@@ -111,12 +111,12 @@ describe('GrantsPage', () => {
       window.history.replaceState(null, '', '/grants')
     }
   })
-  it('shows the secure setup link for eligible requests on an unregistered browser', async () => {
+  it('shows how to approve by phone before offering browser key setup', async () => {
     api.view = view({
       requests: [
         {
           ...request('a'.repeat(32), 'pending', nowS + 60),
-          grant: 'test',
+          grant: 'owner-chrome',
           minutes: 10,
           mobile_approval: true,
         },
@@ -126,6 +126,8 @@ describe('GrantsPage', () => {
     expect(
       await screen.findByRole('link', { name: 'Set up a security key' }),
     ).toHaveAttribute('href', 'https://aico.example/grants#approval-keys')
+    expect(screen.getByText('Open Aico Alerts on your phone.')).toBeVisible()
+    expect(screen.getByText(/A security key is optional/)).toBeVisible()
   })
 
   it('opens and focuses the linked request even if it has since expired', async () => {

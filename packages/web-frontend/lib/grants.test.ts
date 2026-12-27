@@ -68,6 +68,23 @@ describe('splitGrants', () => {
     expect(by.e?.when).toMatch(/^Ended .*Time ran out/)
   })
 
+  it('respects a stricter approval tier even if the mobile flag is set', () => {
+    const { active } = splitGrants(
+      {
+        requests: ['hardware_key', 'desktop_only'].map((approval_tier) =>
+          req(approval_tier, 'pending', s(5), {
+            approval_tier,
+            mobile_approval: true,
+          }),
+        ),
+        uses: [],
+      },
+      NOW,
+    )
+    expect(active[0]?.when).toContain('verified YubiKey')
+    expect(active[1]?.when).toContain('security key in the Aico tray')
+  })
+
   it('keeps the question title only while it waits', () => {
     const { active } = splitGrants(
       { requests: [req('p', 'pending', s(5))], uses: [] },
