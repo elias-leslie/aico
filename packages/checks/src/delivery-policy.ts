@@ -11,7 +11,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import type { DeployExecutor } from './deploy'
+import type { DeployExecutor } from './delivery-types'
 
 // Capture the entire owner policy. If any concurrent edit occurred during
 // the first launch, retain it and refuse to change the production switch.

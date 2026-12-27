@@ -48,7 +48,10 @@ export interface DispatchExecutor {
   reviewMembers?: Record<string, string>
   reviewSources?: Record<string, ReviewProjection>
   /** Full-checkout Team editors explicitly paired for directory changes and backups. */
-  reviewDirectoryPeers?: Record<string, { actor: string; identity: 'team' | 'dedicated' }>
+  reviewDirectoryPeers?: Record<
+    string,
+    { actor: string; identity: 'team' | 'dedicated'; transport?: 'hub' }
+  >
   /** Opt in a directory actor to live, aggregate-only Review status. */
   reviewInspections?: Record<string, string>
   targets: Record<string, DeployTarget>

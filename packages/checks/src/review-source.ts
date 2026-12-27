@@ -35,7 +35,7 @@ type ReviewSource = {
   taskBranch?: string
   project?: string
   actor?: string
-  ownerGuest?: boolean
+  useHubPack?: boolean
   root: string
   peer: string
   source: string
@@ -359,17 +359,20 @@ export async function planReviewSync(
     await reviewCheckout(options)
   const diverged = { state: 'diverged', revision } as const
   const { guestTip, hubTip } = previousGuest(repo, peer, projection, upstream, label)
+  // Reuse only this inspection's immutable commit tree. Branch and checkout
+  // state must be read again even when the revision hasn't changed.
+  const manifest = (oid: string) => (oid === guestBase ? baseline : listGuest(oid))
   const [head, subject, actual] = await Promise.all([
     remote('rev-parse', '--symbolic-full-name', 'HEAD'),
-    remote('log', '-1', '--format=%s', revision),
-    listGuest(revision),
+    revision === guestTip ? undefined : remote('log', '-1', '--format=%s', revision),
+    manifest(revision),
   ])
   if (head.toString('utf8').trimEnd() !== branch) return diverged
 
   // Only an actual import or a sync at HEAD can be a starting point. A local
   // commit coincidentally matching an older Review tree is still local work.
   let from =
-    revision === guestTip
+    subject === undefined
       ? hubTip
       : /^Sync .+ from ([0-9a-f]{40})$/.exec(subject.toString('utf8').trimEnd())?.[1]
   const pending = !from
@@ -400,7 +403,7 @@ export async function planReviewSync(
     repo.git(['merge-base', '--is-ancestor', sourceBase, hubTip])
     repo.git(['merge-base', '--is-ancestor', hubTip, from])
     repo.git(['merge-base', '--is-ancestor', from, upstream])
-    await remote('merge-base', '--is-ancestor', guestBase, guestTip)
+    if (guestBase !== guestTip) await remote('merge-base', '--is-ancestor', guestBase, guestTip)
     await remote('merge-base', '--is-ancestor', guestTip, revision)
   } catch {
     return diverged
@@ -410,7 +413,7 @@ export async function planReviewSync(
   const original = list(sourceBase)
   const before = from === sourceBase ? original : list(from)
   const current = from === upstream ? before : list(upstream)
-  const checked = pending ? await listGuest(checkpoint) : actual
+  const checked = pending ? await manifest(checkpoint) : actual
   const rules = projectionRules(policy, original, baseline, current)
   const plan = filteredPlan(
     repo,
@@ -597,7 +600,7 @@ export async function prepareReviewTask(
     | 'peer'
     | 'project'
     | 'actor'
-    | 'ownerGuest'
+    | 'useHubPack'
     | 'source'
     | 'upstream'
     | 'revision'
@@ -1072,15 +1075,16 @@ async function publishFull(options: Full): Promise<ReviewResult> {
         .trim()
       if (!sha.test(candidate)) throw invalid()
       await recheckGuest()
-      // Only an authorized owner mirror gets the pack. Other full guests
-      // fetch with their own existing repository access.
-      if (options.ownerGuest) {
+      // Use the same installed full-mirror transport as scheduled sync.
+      if (options.useHubPack) {
         if (!repo.ownerPack) throw invalid()
+        const incoming = repo.ownerPack(base)
+        recheck()
         await onGuest(
           root,
           peer,
           reviewGit(checkout, 'index-pack', '--strict', '--stdin'),
-          repo.ownerPack(base),
+          incoming,
         )
       } else {
         await run([

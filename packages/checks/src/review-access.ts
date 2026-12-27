@@ -14,6 +14,20 @@ export function dedicatedReviewPeer(executor: DispatchExecutor, peer: string) {
   return grant?.identity === 'dedicated' && grant.actor === executor.reviewPeers?.[peer]
 }
 
+// Full source history is a separate, installed opt-in for an already paired
+// dedicated mirror. Neither Team membership nor a directory grant implies it.
+export function hubReviewPack(executor: DispatchExecutor, peer: string, actor: string) {
+  const grant = executor.reviewDirectoryPeers?.[peer]
+  return (
+    grant?.transport === 'hub' &&
+    grant.identity === 'dedicated' &&
+    grant.actor === actor &&
+    executor.reviewPeers?.[peer] === actor &&
+    !!executor.reviewMembers?.[actor] &&
+    !Object.hasOwn(executor.reviewSources ?? {}, peer)
+  )
+}
+
 export function reviewAccess(
   call: { project: string; source: string },
   peer: string | undefined,

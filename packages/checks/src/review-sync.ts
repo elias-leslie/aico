@@ -15,7 +15,7 @@ import {
 } from './deploy-source'
 import { git } from './git'
 import { productionDestination, provisionProduction } from './production-sync'
-import { dedicatedReviewPeer } from './review-access'
+import { dedicatedReviewPeer, hubReviewPack } from './review-access'
 import { applyReviewSync, fastForwardReview } from './review-apply'
 import { planReviewSync } from './review-source'
 import { fullCheckout } from './review-source-guest'
@@ -123,7 +123,8 @@ async function receiveSource(
   upstream: string,
   revision: string,
   repo: ReviewSourceRepo,
-  owner: boolean,
+  useHubPack: boolean,
+  authorizePack: () => Promise<void>,
 ) {
   const git = [
     '/usr/bin/env',
@@ -133,11 +134,12 @@ async function receiveSource(
     '-C',
     checkout,
   ]
-  if (owner) {
-    // This is the owner's full mirror. Its VM has no GitHub credentials.
-    // Dedicated guests never reach this branch and receive filtered diffs only.
+  if (useHubPack) {
+    // Only full mirrors with an explicit route receive Review history.
     if (!repo.ownerPack) throw new Error('No verified source pack.')
-    await run([...git, 'index-pack', '--strict', '--stdin'], repo.ownerPack(revision))
+    const pack = repo.ownerPack(revision)
+    await authorizePack()
+    await run([...git, 'index-pack', '--strict', '--stdin'], pack)
   } else {
     // Other full workspaces use their own existing repository permission.
     await run([
@@ -350,14 +352,13 @@ export async function reviewSync(
           const transfer = async (ensure?: () => Promise<void>): Promise<State> => {
             const recheck = async () => {
               checkPolicy()
-              const latest = await authorize(origin, project, peer, target)
-              if (
-                JSON.stringify(latest) !== JSON.stringify(grant) ||
-                !(await online()).has(peer) ||
-                (await tip()) !== upstream
-              )
+              if (!(await online()).has(peer) || (await tip()) !== upstream)
                 throw new Error('Review route changed.')
               await ensure?.()
+              const latest = await authorize(origin, project, peer, target)
+              checkPolicy()
+              if (JSON.stringify(latest) !== JSON.stringify(grant))
+                throw new Error('Review route changed.')
             }
             step = 'transfer'
             if (setup) {
@@ -385,14 +386,16 @@ export async function reviewSync(
                 upstream,
                 recheck,
                 receive: async () => {
-                  await recheck()
+                  const pack = !!grant.ownerGuest || hubReviewPack(executor, peer, expectedActor)
+                  if (!pack) await recheck()
                   await receiveSource(
                     run,
                     plan.checkout,
                     upstream,
                     plan.revision,
                     repo,
-                    !!grant.ownerGuest,
+                    pack,
+                    recheck,
                   )
                   step = 'verify'
                 },
@@ -530,7 +533,8 @@ export async function prepareReview(
           upstream,
           run,
           preparingSession: session,
-          receive: () => receiveSource(run, checkout, upstream, revision, repo, true),
+          receive: () =>
+            receiveSource(run, checkout, upstream, revision, repo, true, async () => recheck()),
           recheck: async () => {
             recheck()
             if ((await tip()) !== upstream) throw new Error('Review source changed.')

@@ -370,7 +370,7 @@ it('publishes only the checked full guest candidate, serializes Review and recon
     expect.objectContaining({
       peer: f.peer,
       actor: 'nate',
-      ownerGuest: false,
+      useHubPack: false,
       project: policy.project,
       projection: undefined,
       upstream: prior.revision,

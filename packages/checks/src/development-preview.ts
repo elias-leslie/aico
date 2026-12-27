@@ -12,7 +12,7 @@ import {
 } from './deploy-source'
 import { matchesDevelopmentTarget, verifyDevelopmentDomain } from './development-domain'
 import { previewTaskBranch, publishPreviewSource } from './preview-source'
-import { type ReviewActor, reviewAccess } from './review-access'
+import { hubReviewPack, type ReviewActor, reviewAccess } from './review-access'
 import { lastSubmission, lockedReview, type ReviewLog } from './review-receipt'
 import { deliveryResult, existingSubmission, submitReview } from './review-run'
 import type { ReviewResult } from './review-source'
@@ -222,7 +222,7 @@ export async function runPersonalPreview(
     root,
     peer,
     actor,
-    ownerGuest: !!peer && owner.actor === actor,
+    useHubPack: !!peer && (owner.actor === actor || hubReviewPack(installed, peer, actor)),
     source,
     branch,
     target: executor.targets[actor],

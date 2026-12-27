@@ -6,7 +6,7 @@ This is opt-in. The templates do not create repositories, grant access, create W
 
 ## Keep the shared Review copy current
 
-The project hub runs `st -P seeyousunday delivery sync --target review`. Use `--dry-run` to inspect candidates and `--peer HOST` for one device. A connected, authorized full checkout must be on the registered branch and able to fast-forward. An authorized dedicated guest receives only the verified shared paths. The hub checks the old projection, applies changes to a temporary worktree and checks the result before advancing the branch. It never publishes a VM's local commits. Personal branches are outside this routine.
+The project hub runs `st -P seeyousunday delivery sync --target review`. Use `--dry-run` to inspect candidates and `--peer HOST` for one device. A connected, authorized full checkout must be on the registered branch and able to fast-forward. A filtered guest receives only the verified shared paths. The hub checks the old projection, applies changes to a temporary worktree and checks the result before advancing the branch. It never publishes a VM's local commits. Personal branches are outside this routine.
 
 Offline devices can catch up on their next connected pass. Leave a busy copy alone. If a copy has diverged, preserve the local changes and reconcile them with the current Review branch. Recheck the team work list, authorization and branch tip before sharing.
 
@@ -122,7 +122,7 @@ Run `st -P seeyousunday delivery status --target review` on the guest to read th
 
 #### Live Review directory counts
 
-For a full checkout, map the approved guest in the hub executor’s `reviewDirectoryPeers` to its `actor` and `identity`. The actor must match `reviewPeers`. Use `team` for a signed editor device or `dedicated` for an assigned host with the corresponding `reviewMembers` entry. Both use the editor’s existing Git access. A filtered checkout keeps its existing `reviewSources` and `reviewMembers` checks. Both routes support Review backups and directory, schema and data operations. The private executor must separately allow the author under `directory.reviewHub`. Keep recovery administration with the owner.
+For a full checkout, map the approved guest in the hub executor’s `reviewDirectoryPeers` to its `actor` and `identity`. The actor must match `reviewPeers`. Use `team` for a signed editor device or `dedicated` for an assigned host with the corresponding `reviewMembers` entry. Both normally use the editor’s existing Git access. For a dedicated full mirror explicitly authorized to receive the repository’s Review history, set `transport` to `hub` on that existing `reviewDirectoryPeers` entry. Aico verifies the assigned actor and sends the Git objects needed to advance from the existing commit. This requires preexisting directory and backup access. No login is copied. This setting does not apply to signed Team devices, filtered workspaces or production. A filtered checkout keeps its existing `reviewSources` and `reviewMembers` checks. Both routes support Review backups and directory, schema and data operations. The private executor must separately allow the author under `directory.reviewHub`. Keep recovery administration with the owner.
 
 To include aggregate counts, map the approved author to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
 

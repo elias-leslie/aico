@@ -49,7 +49,7 @@ type PreviewSource = {
   root: string
   peer?: string
   actor: string
-  ownerGuest?: boolean
+  useHubPack?: boolean
   source: string
   target: DeployTarget
   projection?: ReviewProjection
@@ -146,7 +146,7 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Pers
     project,
     root,
     source,
-    ownerGuest,
+    useHubPack,
     projection,
     branch,
     target,
@@ -159,7 +159,7 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Pers
   if (
     target.branch !== personalBranch(actor) ||
     target.workflowSha256 ||
-    (peer === undefined && (projection || ownerGuest))
+    (peer === undefined && (projection || useHubPack))
   )
     throw new ReviewDenied('Use the personal preview assigned to this account.')
   if (
@@ -186,7 +186,7 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Pers
               actor,
               peer,
               source,
-              ownerGuest,
+              useHubPack,
               projection,
               revision,
               upstream: reviewRevision,

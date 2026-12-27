@@ -219,6 +219,22 @@ esac
   }
 }
 
+it('reuses the verified guest baseline within one sync plan and rechecks the next checkout', async () => {
+  const { opts, guest, localFile, commit, plan } = fixture()
+  guest(['rm', '-q', localFile])
+  const revision = commit(guest)
+  opts.projection.guestBase = revision
+  const remote = vi.mocked(execFile)
+  remote.mockClear()
+  expect(await plan(opts.projection.sourceBase)).toEqual({ state: 'current', revision })
+  expect(remote).toHaveBeenCalledTimes(6)
+  const treeReads = () => remote.mock.calls.filter(([, args]) => args?.includes('ls-tree'))
+  expect(treeReads()).toHaveLength(1)
+  guest(['switch', '-qc', 'task/other'])
+  expect(await plan(opts.projection.sourceBase)).toEqual({ state: 'diverged', revision })
+  expect(treeReads()).toHaveLength(2)
+})
+
 it('plans a literal, filtered guest refresh with binary additions and removals, then recognizes the result', async () => {
   const {
     opts,
@@ -819,6 +835,48 @@ it('imports a full guest one checked commit ahead without rewriting its commit, 
   await publish(revision, revision)
   expect(push).toHaveBeenCalledTimes(2)
 })
+
+it.each(['shared', 'personal'])(
+  'combines %s full mirror edits without a guest GitHub login',
+  async (kind) => {
+    const { opts, guest, candidate, candidatePath, edit, publicFile, upstreamEdit, push } =
+      fullFixture()
+    const branch = 'task/private'
+    if (kind === 'personal') guest(['switch', '-qc', branch])
+    const revision = edit(publicFile, 'mine')
+    const other = 'web/preview/app/other.ts'
+    const upstream = upstreamEdit(other, 'theirs')
+    fleet.source = '/no-guest-origin'
+    const repo = {
+      git: candidate,
+      push,
+      ownerPack: (previous: string) =>
+        execFileSync('git', ['-C', candidatePath, 'pack-objects', '--stdout', '--revs'], {
+          input: upstream + '\n^' + previous + '\n',
+        }),
+    }
+    const options = {
+      ...opts,
+      project: 'site',
+      actor: 'editor',
+      projection: undefined,
+      useHubPack: true,
+      upstream,
+      revision,
+    }
+    const result =
+      kind === 'personal'
+        ? await prepareReviewTask(options, branch, repo)
+        : await publishReviewSource({
+            ...options,
+            dryRun: true,
+            withSourceRepo: (use) => use(repo),
+          })
+    expect(guest(['show', result.revision + ':' + other])).toBe('theirs')
+    expect(guest(['show', result.revision + ':' + publicFile])).toBe('mine')
+    expect(guest(['rev-parse', 'HEAD']).trim()).toBe(revision)
+  },
+)
 
 it('preserves both full guest histories, testing the exact combined commit and leaving the checkout untouched', async () => {
   const { publish, edit, publicFile, guest, candidate, upstreamEdit } = fullFixture()

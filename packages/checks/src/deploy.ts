@@ -27,6 +27,7 @@ import {
   withReviewRepo,
 } from './deploy-source'
 import { checkedTaskPreview } from './preview-source'
+import { hubReviewPack } from './review-access'
 import { ownerCandidate } from './review-owner'
 import {
   hasReviewRun,
@@ -255,7 +256,7 @@ function dedicatedSource(executor: DispatchExecutor, actor: string, peer: string
     throw new ReviewDenied('Dedicated Review source unavailable.')
 }
 
-// A full checkout uses the guest's existing Git access. Never turn a normal
+// The source transport is independent of D1 access. Never turn a normal
 // preview grant or an inspection setting alone into permission to change D1.
 function fullDirectoryEditor(ctx: PairedContext, actor: string, peer: string) {
   const { executor } = ctx
@@ -539,7 +540,7 @@ export async function hubPreview(
   const output = await publishReviewSource({
     project,
     actor,
-    ownerGuest: actor === ctx.actor,
+    useHubPack: actor === ctx.actor || hubReviewPack(executor, peer, actor),
     root,
     peer,
     source: executor.source,

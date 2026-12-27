@@ -193,6 +193,58 @@ it('checks the hosted identity but keeps a full editor on its own Git transport'
   expect(f.plan).not.toHaveBeenCalled()
   expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(true)
 })
+function hostedMirror() {
+  const context = fixture('editor')
+  const paired = {
+    ...context.executor,
+    reviewDirectoryPeers: { [peer]: { actor: 'editor', identity: 'dedicated', transport: 'hub' } },
+    reviewMembers: { editor: 'editor@example.org' },
+  }
+  context.grant.mockImplementation(async () => Response.json({ actor: 'editor', dedicated: true }))
+  setPolicy(paired)
+  function setPolicy(executor: unknown) {
+    f.policy.mockReturnValue({ actor: 'owner', executor })
+  }
+  return { ...context, paired, setPolicy }
+}
+it('sends checked Review history to an explicitly paired full mirror without a guest login', async () => {
+  const { run, remote } = hostedMirror()
+  expect((await run('--dry-run')).results[0].state).toBe('ready')
+  expect(f.pack).not.toHaveBeenCalled()
+  expect((await run()).results[0].state).toBe('updated')
+  expect(f.pack).toHaveBeenCalledExactlyOnceWith(base)
+  expect(remote.mock.calls.some(([, args]) => args.includes('fetch'))).toBe(false)
+  expect(remote.mock.calls.find(([, args]) => args.includes('index-pack'))?.[2]).toEqual(
+    Buffer.from('pack'),
+  )
+})
+it('never sends the full history to a projection, an unpaired actor or a revoked mirror', async () => {
+  const { run, grant, remote, paired, setPolicy } = hostedMirror()
+  setPolicy({ ...paired, reviewSources: { [peer]: { checkout: '/guest' } } })
+  expect((await run()).results[0].state).toBe('updated')
+  expect(f.apply).toHaveBeenCalledTimes(1)
+  setPolicy({ ...paired, reviewMembers: {} })
+  await run()
+  expect(f.pack).not.toHaveBeenCalled()
+  setPolicy(paired)
+  grant
+    .mockResolvedValueOnce(Response.json({ actor: 'editor', dedicated: true }))
+    .mockResolvedValueOnce(new Response(null, { status: 403 }))
+  expect((await run()).results[0]).toMatchObject({ state: 'failed', step: 'transfer' })
+  expect(remote.mock.calls.some(([, args]) => args.includes('index-pack'))).toBe(false)
+})
+it('rechecks installed transport and identity after preparing the pack and reading the tip', async () => {
+  const { run, remote, paired, setPolicy } = hostedMirror()
+  f.tip.mockResolvedValueOnce(upstream).mockImplementationOnce(async () => {
+    setPolicy({
+      ...paired,
+      reviewDirectoryPeers: { [peer]: { actor: 'editor', identity: 'dedicated' } },
+    })
+    return upstream
+  })
+  expect((await run()).results[0]).toMatchObject({ state: 'failed', step: 'transfer' })
+  expect(remote.mock.calls.some(([, args]) => args.includes('index-pack'))).toBe(false)
+})
 it('fails closed without a public claim if access changes during transfer', async () => {
   const { run, grant, actions } = fixture()
   grant
