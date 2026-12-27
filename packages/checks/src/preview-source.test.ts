@@ -308,6 +308,7 @@ for (const filtered of [false, true]) {
   it(`rechecks the selected ${kind} worktree before sending and leaves rehearsals untouched`, async () => {
     const { options, work, push, repo } = fixture(filtered)
     const dry = await publishPreviewSource({ ...options, dryRun: true })
+    expect(dry.treeSha).toBe(repo(['rev-parse', dry.revision + '^{tree}']).trim())
     expect(push).toHaveBeenCalledExactlyOnceWith(dry.revision, options.upstream, true)
     expect(repo(['rev-parse', ref]).trim()).toBe(options.upstream)
     const submit = vi.fn(async (_result: unknown, send: () => Promise<void>) => {

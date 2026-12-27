@@ -42,7 +42,7 @@ export function checkedTaskPreview(root: string, source: string, actor: string) 
   return { revision: checkedPreview(root, target, source, branch), branch }
 }
 
-type PersonalResult = ReviewResult & { pendingChanges?: PersonalPlan[] }
+type PersonalResult = ReviewResult & { treeSha: string; pendingChanges?: PersonalPlan[] }
 
 type PreviewSource = {
   project: string
@@ -219,11 +219,11 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Pers
     }
     // Preserve prior preview history without carrying its files, or start a
     // first preview directly from the verified Review base.
-    const tree = repo.git(['rev-parse', `${result.revision}^{tree}`]).trim()
+    const treeSha = repo.git(['rev-parse', `${result.revision}^{tree}`]).trim()
     const candidate = repo
       .git([
         'commit-tree',
-        tree,
+        treeSha,
         '-p',
         upstream || reviewRevision,
         '-m',
@@ -234,6 +234,7 @@ export async function publishPreviewSource(options: PreviewSource): Promise<Pers
     const output = {
       ...result,
       revision: candidate,
+      treeSha,
       baseRevision: upstream,
       ...(pendingChanges.length && { pendingChanges }),
     }

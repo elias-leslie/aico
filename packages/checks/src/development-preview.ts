@@ -273,6 +273,7 @@ export async function runPersonalPreview(
       ...route,
       guestRevision,
       revision: output.revision,
+      treeSha: output.treeSha,
       state: 'dry_run',
       deployment: 'unverified',
       ...(output.pendingChanges && { pendingChanges: output.pendingChanges }),

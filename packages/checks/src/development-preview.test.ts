@@ -32,6 +32,7 @@ const requested = '1'.repeat(40)
 const published = '2'.repeat(40)
 const prior = '3'.repeat(40)
 const shared = '4'.repeat(40)
+const treeSha = '5'.repeat(40)
 const task = {
   op,
   project,
@@ -132,6 +133,7 @@ function fixture(actor = 'nate') {
       baseRevision: opts.upstream,
       guestRevision: opts.revision,
       checkedRevision: requested,
+      treeSha,
       pendingChanges: state.pendingChanges,
       recheckGuest,
     }
@@ -434,6 +436,7 @@ it('rehearses the selected task without dispatching, pushing or publishing a Tea
     state: 'dry_run',
     deployment: 'unverified',
     revision: published,
+    treeSha,
   })
   expect(push).not.toHaveBeenCalled()
   expect(inputs).toEqual([])

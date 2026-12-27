@@ -32,7 +32,7 @@ afterEach(() => {
 })
 it('relays only the checked task, leaving the authenticated actor and destination to the hub', async () => {
   mocks.check.mockReturnValue({ branch: 'tasks/copy', revision })
-  const result = { ...receipt, guestRevision: revision, state: 'dry_run' }
+  const result = { ...receipt, guestRevision: revision, treeSha: 'c'.repeat(40), state: 'dry_run' }
   const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json(result))
   vi.stubGlobal('fetch', request)
   expect(await run(['preview', '--target', 'mine', '--dry-run'])).toEqual(result)

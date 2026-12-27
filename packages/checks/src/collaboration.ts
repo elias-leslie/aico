@@ -40,7 +40,8 @@ Private setup threads on this Aico hub. A reply sends one plain line to the coll
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
 On projects with personal development enabled, select one clean task branch and run st check --acceptance there.
-Use delivery preview --target mine --dry-run first. Check delivery status --target mine after dispatch or reconnect.
+Use delivery preview --target mine --dry-run first. Compare treeSha across runs to confirm the same files even if the commit changes.
+Check delivery status --target mine after dispatch or reconnect.
 For supported private DB plans, dry-run lists pendingChanges. Only a real personal preview applies plans. Status and history list verified changes. Worker rollback preserves the database.
 st -P PROJECT delivery source --target review|OWNER [--dry-run] (owner hub, initial setup only)
 Share the checked personal build with Review, then create the owner's private source ref at the same revision. No site is deployed.
