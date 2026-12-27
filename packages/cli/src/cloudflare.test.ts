@@ -234,6 +234,58 @@ esac
     },
   )
 
+  it('selects only Hunt’s current master alongside his registered development pair', () => {
+    const worker = 'seeyousunday-development-hunt'
+    const selector = worker + '-master'
+    const national = '22222222-2222-3333-4444-666666666666'
+    const id = 'aaaaaaaa-2222-3333-4444-777777777777'
+    const pair = { db: database, national }
+    const entry = { ...pair, master: { id } }
+    const databases = [
+      { name: worker + '-accounts', uuid: database },
+      { name: worker + '-directory', uuid: national },
+      { name: selector, uuid: id },
+    ]
+    const catalog = { workers: { [worker]: {} }, databases, development: { hunt: entry } }
+    const login = 'cloudflare-d1-backup-' + selector
+    expect(cf.projectLogin('seeyousunday', login)).toMatchObject({
+      job: 'seeyousunday-d1',
+      selector,
+      backupOnly: true,
+      d1: true,
+    })
+    expect(cf.developmentBindings('seeyousunday', catalog)).toEqual(
+      new Map(databases.map((d) => [d.name, d.uuid])),
+    )
+    for (const target of ['nate', 'elias']) {
+      expect(() => cf.projectLogin('seeyousunday', login.replace('hunt', target))).toThrow()
+      const other = JSON.parse(JSON.stringify(catalog).replaceAll('hunt', target))
+      expect(cf.developmentBindings('seeyousunday', other).size).toBe(2)
+    }
+
+    // A staged catalog can still introduce an ordinary pair, never the pilot master.
+    const empty = { workers: {}, databases: [] }
+    expect(cf.developmentBindings('seeyousunday', empty, catalog)).toEqual(
+      new Map(databases.slice(0, 2).map((d) => [d.name, d.uuid])),
+    )
+    for (const change of [
+      { workers: [] },
+      { databases: databases.slice(1) },
+      { databases: databases.slice(0, 2) },
+      { databases: [...databases.slice(0, 2), { name: selector + '-other', uuid: id }] },
+      { databases: [...databases, { name: 'other', uuid: id.toUpperCase() }] },
+      { development: { hunt: pair } },
+      { development: { hunt: { ...entry, db: national } } },
+      { development: { hunt: { ...pair, master: id } } },
+      { development: { hunt: { ...pair, master: { id: national } } } },
+      { development: { hunt: { ...pair, master: { id, name: 'other' } } } },
+    ]) {
+      expect(
+        cf.developmentBindings('seeyousunday', { ...catalog, ...change }, catalog).has(selector),
+      ).toBe(false)
+    }
+  })
+
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
     const reader = d1.name
     expect(cf.readerProfiles()).toEqual(

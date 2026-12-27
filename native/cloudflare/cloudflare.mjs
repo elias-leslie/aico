@@ -143,11 +143,14 @@ function projectReader(profile, argv) {
 
 function backups(profile) {
   const development = profile?.development
-  const extra = development?.targets.flatMap((target) =>
-    Object.values(development.bindings).map((suffix) => {
+  const extra = development?.targets.flatMap((target) => {
+    const suffixes = Object.values(development.bindings)
+    if (target === development.masterTarget) suffixes.push('master')
+    return suffixes.map((suffix) => {
       const selector = development.prefix + target + '-' + suffix
       return { job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector }
-    })) ?? []
+    })
+  }) ?? []
   return [...(profile?.d1Backups ?? []), ...extra]
 }
 
@@ -184,11 +187,12 @@ export function developmentBindings(project, catalog, staged) {
       !catalog.databases.every((item) => typeof item?.name === 'string' && databaseId(item.uuid))) return bindings
   const registered = new Set(Array.isArray(workers) ? workers : Object.keys(workers))
   const names = new Map(catalog.databases.map(({ name, uuid }) => [name, uuid]))
-  if (names.size !== catalog.databases.length || new Set(names.values()).size !== names.size) return bindings
+  const ids = new Set(catalog.databases.map(({ uuid }) => uuid.toLowerCase()))
+  if (names.size !== catalog.databases.length || ids.size !== names.size) return bindings
+  const matches = (name, uuid) => databaseId(uuid) && uuid === uuid.toLowerCase() && names.get(name) === uuid
   // A first, isolated capture may precede enrollment. Never let the stage
   // overwrite a current Worker, pair, or database, even when incomplete.
   const pending = staged ? developmentBindings(project, staged) : new Map()
-  const ids = new Set(names.values())
   for (const target of policy.targets) {
     const worker = policy.prefix + target
     const entry = catalog.development?.[target]
@@ -201,8 +205,15 @@ export function developmentBindings(project, catalog, staged) {
     }
     if (!entry) continue
     const pair = Object.entries(policy.bindings).map(([key, suffix]) => [worker + '-' + suffix, entry[key]])
-    if (pair.every(([name, uuid]) => databaseId(uuid) && uuid === uuid.toLowerCase() && names.get(name) === uuid))
-      for (const [name, uuid] of pair) bindings.set(name, uuid)
+    if (!pair.every(([name, uuid]) => matches(name, uuid))) continue
+    for (const [name, uuid] of pair) bindings.set(name, uuid)
+
+    // An optional master belongs only to an already registered pair. The
+    // staged branch above admits the two ordinary bindings and nothing else.
+    const master = entry.master
+    const name = worker + '-master'
+    if (target === policy.masterTarget && matches(name, master?.id) &&
+        (master.name === undefined || master.name === name)) bindings.set(name, master.id)
   }
   return bindings
 }

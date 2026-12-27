@@ -25,6 +25,7 @@
       "development": {
         "prefix": "seeyousunday-development-",
         "targets": ["elias", "nate", "hunt"],
+        "masterTarget": "hunt",
         "bindings": { "db": "accounts", "national": "directory" }
       },
       "d1Backups": [
