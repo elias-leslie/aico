@@ -18,7 +18,7 @@ import { productionDestination, provisionProduction } from './production-sync'
 import { dedicatedReviewPeer, hubReviewPack } from './review-access'
 import { applyReviewSync, fastForwardReview } from './review-apply'
 import { planReviewSync } from './review-source'
-import { fullCheckout } from './review-source-guest'
+import { fullCheckout, reviewGit } from './review-source-guest'
 import { webUrl } from './status'
 import { teamSession } from './team-threads'
 import { teamWork } from './team-work'
@@ -89,6 +89,13 @@ async function fullPlan(
 ) {
   const full = await fullCheckout(project, actor, source, run)
   if (!full) return { state: 'protected' } as const
+  if (full.revision === upstream && full.tracking && full.tracking !== upstream)
+    return {
+      state: 'current',
+      revision: upstream,
+      tracking: full.tracking,
+      checkout: full.checkout,
+    } as const
   return fullHistory(full, repo, upstream)
 }
 
@@ -163,10 +170,12 @@ function withSyncLock<T>(
   env: NodeJS.ProcessEnv,
   peer: string,
   use: () => Promise<T>,
+  target: Target = 'review',
 ) {
   if (!/^[a-z][a-z0-9-]*$/.test(project) || !(peerName.test(peer) || peer === 'owner'))
     throw new DeploymentError('Invalid Review sync route.')
-  return withFileLock(join(aicoDataDir(env), 'delivery', project, 'sync-' + peer), use)
+  const key = target === 'review' ? 'sync-' + peer : 'production-sync-' + peer
+  return withFileLock(join(aicoDataDir(env), 'delivery', project, key), use)
 }
 
 async function coordinateProduction(
@@ -346,6 +355,34 @@ export async function reviewSync(
               : await fullPlan(project, expectedActor, executor.source, run, repo, upstream)
           if (preparing && 'revision' in plan && plan.revision !== preparing.revision)
             return plan.state === 'current' ? 'updated' : 'busy'
+          // A full editor may submit through the hub without ever running
+          // git fetch. Repair an older tracking ref only on a verified mirror.
+          if (
+            plan.state === 'current' &&
+            'tracking' in plan &&
+            !values['dry-run'] &&
+            !projection &&
+            !production &&
+            oid.test(plan.tracking) &&
+            (grant.ownerGuest || hubReviewPack(executor, peer, expectedActor))
+          ) {
+            try {
+              repo.git(['merge-base', '--is-ancestor', plan.tracking, upstream])
+            } catch {
+              return 'current' // A concurrent or unrelated fetch owns this ref.
+            }
+            checkPolicy()
+            await run(
+              reviewGit(
+                plan.checkout,
+                'update-ref',
+                '--no-deref',
+                'refs/remotes/origin/preview/review',
+                upstream,
+                plan.tracking,
+              ),
+            )
+          }
           if (plan.state === 'ahead') pending = plan.revision
           if (plan.state !== 'ready' || values['dry-run']) return plan.state
           step = 'coordinate'
@@ -408,7 +445,7 @@ export async function reviewSync(
         try {
           results.push({
             peer,
-            state: production ? await sync() : await withSyncLock(project, env, peer, sync),
+            state: await withSyncLock(project, env, peer, sync, target),
             ...pins,
             ...(pending && { revision: pending }),
           })

@@ -114,9 +114,11 @@ export async function fullCheckout(
     !matchesReviewSource(await read('remote', 'get-url', '--all', 'origin'), source)
   )
     return
-  const revision = await read('rev-parse', 'HEAD')
+  const [revision, tracking] = (
+    await read('rev-parse', '--revs-only', 'HEAD', 'refs/remotes/origin/preview/review')
+  ).split('\n')
   if (!/^[0-9a-f]{40}$/.test(revision)) throw new DeploymentError('Missing Review checkout.')
-  return { checkout, revision, read }
+  return { checkout, revision, read, ...(tracking && { tracking }) }
 }
 
 export async function recheckCheckout(

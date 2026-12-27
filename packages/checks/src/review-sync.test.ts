@@ -245,6 +245,30 @@ it('rechecks installed transport and identity after preparing the pack and readi
   expect((await run()).results[0]).toMatchObject({ state: 'failed', step: 'transfer' })
   expect(remote.mock.calls.some(([, args]) => args.includes('index-pack'))).toBe(false)
 })
+it('catches up a stale tracking ref after hub publication without rewriting an unrelated one', async () => {
+  const { run, remote } = hostedMirror()
+  const original = remote.getMockImplementation()!
+  remote.mockImplementation(async (root, args) =>
+    args.includes('--revs-only') ? upstream + '\n' + base : original(root, args),
+  )
+  const writes = () => remote.mock.calls.filter(([, args]) => args.includes('update-ref'))
+  expect((await run('--dry-run')).results[0].state).toBe('current')
+  expect(writes()).toHaveLength(0)
+  expect((await run()).results[0].state).toBe('current')
+  expect(writes()[0][1].slice(-4)).toEqual([
+    '--no-deref',
+    'refs/remotes/origin/preview/review',
+    upstream,
+    base,
+  ])
+  f.git.mockImplementationOnce(() => {
+    throw new Error('unrelated')
+  })
+  expect((await run()).results[0].state).toBe('current')
+  expect(writes()).toHaveLength(1)
+  expect(f.pack).not.toHaveBeenCalled()
+})
+
 it('fails closed without a public claim if access changes during transfer', async () => {
   const { run, grant, actions } = fixture()
   grant
@@ -285,6 +309,9 @@ it.each(['guest', 'owner', 'editor'] as const)(
     configure()
     expect((await production()).results[0]).toEqual({ peer, state: 'updated' })
     expect(f.branch).toHaveBeenCalledWith('release/public')
+    expect(f.lock).toHaveBeenCalledWith(
+      expect.stringContaining('/delivery/app/production-sync-' + peer),
+    )
     expect(f.read).not.toHaveBeenCalled()
     expect(f.ff).not.toHaveBeenCalled()
     expect(f.pack).not.toHaveBeenCalled()

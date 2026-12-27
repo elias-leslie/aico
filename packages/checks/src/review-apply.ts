@@ -96,6 +96,8 @@ git worktree add -q --detach "$work" "$base"
 // editor for a dependency check, a hub round trip or the acceptance suite.
 const install =
   String.raw`
+verified_remote=$1
+shift
 notice=$("$st" lease --hold "Fast-forward shared $label files")
 [[ $notice =~ --release[[:space:]]([a-f0-9]+)$ ]]
 hold=$(printf '%s' "$notice" | awk '{print $NF}')
@@ -105,11 +107,13 @@ trap '"$st" lease --release "$hold" >/dev/null' EXIT
   String.raw`
 git merge --ff-only --no-overwrite-ignore --no-autostash --no-edit -q "$target"
 [[ $(git rev-parse HEAD) == "$target" ]]
-# The owner's credential-free mirror imports verified objects without a fetch.
-# Advance only the old matching tracking ref and never rewind another fetch.
+# A full mirror can be several publications ahead of its last fetch.
+# Compare and swap only an ancestor. Never rewind a concurrent fetch.
 tracking=refs/remotes/origin/$expected_branch
-if [[ $(git rev-parse --verify -q "$tracking") == "$base" ]]; then
-  git update-ref "$tracking" "$target" "$base"
+if previous=$(git rev-parse --verify -q "$tracking") &&
+   [[ $previous == "$base" || ( $expected_branch == preview/review && $target == "$verified_remote" ) ]] &&
+   git merge-base --is-ancestor "$previous" "$base"; then
+  git update-ref --no-deref "$tracking" "$target" "$previous"
 fi
 echo updated
 `
@@ -190,7 +194,7 @@ async function apply(options: Guest | Restricted): Promise<Outcome> {
   )
   await recheck()
   if (await busy()) return 'busy'
-  const result = (await exec(install, candidate, paths)).trim()
+  const result = (await exec(install, candidate, [upstream, ...paths])).trim()
   if (result !== 'busy' && result !== 'diverged' && result !== 'updated')
     throw new Error('Could not confirm the Review update.')
   return result

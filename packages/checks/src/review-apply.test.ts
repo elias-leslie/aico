@@ -125,6 +125,30 @@ it('fast-forwards the full Review copy across an empty commit', async () => {
   clean()
 })
 
+it('advances a tracking ref left behind by a separate hub publication and preserves a newer fetch', async () => {
+  const { shared, repo, clean } = fixture()
+  const ref = 'refs/remotes/origin/preview/review'
+  repo('update-ref', ref, shared.revision)
+  repo('commit', '--allow-empty', '-qm', 'published via hub')
+  const middle = repo('rev-parse', 'HEAD')
+  repo('commit', '--allow-empty', '-qm', 'next')
+  const tip = repo('rev-parse', 'HEAD')
+  repo('commit', '--allow-empty', '-qm', 'newer')
+  const newest = repo('rev-parse', 'HEAD')
+  repo('reset', '--hard', middle)
+  expect(await fastForwardReview({ ...shared, revision: middle, upstream: tip, paths: [] })).toBe(
+    'updated',
+  )
+  expect(repo('rev-parse', ref)).toBe(tip)
+  repo('update-ref', ref, newest)
+  repo('reset', '--hard', middle)
+  expect(await fastForwardReview({ ...shared, revision: middle, upstream: tip, paths: [] })).toBe(
+    'updated',
+  )
+  expect(repo('rev-parse', ref)).toBe(newest)
+  clean()
+})
+
 it('never transfers full source to a busy checkout', async () => {
   const { shared, mark, clean } = fixture()
   mark('working')
