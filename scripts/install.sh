@@ -250,7 +250,9 @@ if [ -n "${AICO_INSTALL_SOURCE_SHA:-}" ]; then
   if [ "$REPO" = "$base/releases/$AICO_INSTALL_SOURCE_SHA" ]; then
     # An older updater may already be waiting for this lock. It reads
     # disabled before installing, even if it loaded the old script.
-    if [ "$DRY_RUN" = 0 ] && { [ -L "$base/collab/current" ] || [ -f "$release_state/active.json" ]; }; then
+    # A deferred first activation has the channel config but no receipt yet.
+    if [ "$DRY_RUN" = 0 ] && { [ -f "$HOME/.config/aico/collab-release.json" ] ||
+         [ -L "$base/collab/current" ] || [ -f "$release_state/active.json" ]; }; then
       : >>"$release_state/disabled"
     fi
     if [ "$(readlink "$base/collab/updater.py" || true)" = "$base/collab/current/scripts/collab-release.py" ]; then

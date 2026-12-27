@@ -186,6 +186,20 @@ def test_hosted_install_moves_signed_web_and_timer_links_with_ops(env, home):
     subprocess.run(command, env=env, check=True)
     assert (state / "lock").is_file()
     assert not (state / "disabled").exists()
+    # Enrollment writes a config and a standalone bootstrap before a first
+    # signed activation. Its deferred timer must not take over after install.
+    updater = base / "collab/updater.py"
+    updater.unlink()
+    updater.write_text("# enrolled bootstrap")
+    config = home / ".config/aico/collab-release.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("{}")
+    (state / "mode.json").write_text('{"mode":"manual"}')
+    subprocess.run(command, env=env, check=True)
+    assert (state / "disabled").is_file()
+    assert updater.read_text() == "# enrolled bootstrap"
+    assert (state / "mode.json").read_text() == '{"mode":"manual"}'
+    (state / "disabled").unlink()
     (state / "pending.json").write_text("{}")
     (base / "ops").unlink()
     result = subprocess.run(command, env=env, check=False)
