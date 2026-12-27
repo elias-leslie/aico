@@ -6,7 +6,7 @@ import { AnsweredCard } from '../asks/AnsweredCard'
 
 /** Answered asks moved out of Needs you into History. */
 export function HistoryAnswered() {
-  const { asks, isLoading, isError, refetch } = useOwnerAsks()
+  const { asks, isLoading, isError, refetch } = useOwnerAsks('history')
   const now = useClock(60_000)
   const answered = answeredAsks(asks, now)
 

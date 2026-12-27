@@ -205,16 +205,24 @@ export function answeredAsks(
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-function useAskInbox(view: 'personal' | 'team', active: boolean) {
+const inboxUrl = {
+  personal: '/api/asks?state=open',
+  history: '/api/asks',
+  team: '/api/asks?view=team',
+}
+
+function useAskInbox(view: keyof typeof inboxUrl, active: boolean) {
   const auth = useAuthSession()
-  const available =
-    view === 'personal' || (auth.multiUser && auth.role === 'owner')
+  const available = view !== 'team' || (auth.multiUser && auth.role === 'owner')
   const enabled = auth.status === 'ready' && available && active
   const query = useQuery({
-    queryKey: [...ASKS_KEY, view, auth.role, auth.email],
+    queryKey:
+      view === 'history'
+        ? [...ASKS_KEY, 'personal', auth.role, auth.email, 'history']
+        : [...ASKS_KEY, view, auth.role, auth.email],
     enabled,
     queryFn: ({ signal }) =>
-      apiFetch<unknown>(view === 'team' ? '/api/asks?view=team' : '/api/asks', {
+      apiFetch<unknown>(inboxUrl[view], {
         signal,
         cache: 'no-store',
       }).then(parseAsks),
@@ -231,8 +239,8 @@ function useAskInbox(view: 'personal' | 'team', active: boolean) {
   }
 }
 
-export function useOwnerAsks() {
-  return useAskInbox('personal', true)
+export function useOwnerAsks(view: 'personal' | 'history' = 'personal') {
+  return useAskInbox(view, true)
 }
 
 export function useTeamAsks(active: boolean) {
@@ -292,7 +300,7 @@ export function useAskReply() {
       )
     },
     onSuccess: ({ ask }) => {
-      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
+      client.setQueriesData<OwnerAsk[]>({ queryKey: personal }, (asks) =>
         asks?.map((item) => (item.id === ask.id ? { ...item, ...ask } : item)),
       )
       void client.invalidateQueries({ queryKey: ASKS_KEY })
@@ -309,7 +317,7 @@ export function useSnoozeAsk() {
     mutationFn: ({ askId, until }: { askId: string; until: number }) =>
       snoozeAsk(askId, until),
     onSuccess: (snooze) => {
-      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
+      client.setQueriesData<OwnerAsk[]>({ queryKey: personal }, (asks) =>
         asks?.map((item) =>
           item.id === snooze.askId
             ? { ...item, snoozedUntil: snooze.until }
@@ -328,7 +336,7 @@ export function useWakeAsk() {
   return useMutation({
     mutationFn: (askId: string) => wakeSnoozedAsk(askId),
     onSuccess: ({ askId }) => {
-      client.setQueryData<OwnerAsk[]>(personal, (asks) =>
+      client.setQueriesData<OwnerAsk[]>({ queryKey: personal }, (asks) =>
         asks?.map((item) => {
           if (item.id !== askId) return item
           const { snoozedUntil: _dropped, ...rest } = item

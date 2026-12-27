@@ -43,7 +43,7 @@ it('fetches only the personal ask inbox when a collaborator opens shared views',
   await waitFor(() =>
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       '/api/auth/session',
-      '/api/asks',
+      '/api/asks?state=open',
     ]),
   )
   expect(fetch).toHaveBeenCalledWith('/api/auth/session', {

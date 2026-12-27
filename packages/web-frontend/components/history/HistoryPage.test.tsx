@@ -59,6 +59,7 @@ vi.mock('@/lib/api-fetch', async () => {
       if (url.startsWith('/api/history/search'))
         api.signals.push(options?.signal ?? undefined)
       if (url === '/api/history/live') return api.live
+      if (url === '/api/asks?state=open') return { asks: [] }
       if (url === '/api/asks') return api.asks
       if (url.startsWith('/api/digest')) return api.digest
       if (url === '/api/agent-tools')
@@ -473,6 +474,8 @@ describe('row names', () => {
     ).toHaveAttribute('open')
     expect(await screen.findByTestId('history-rows')).toBeVisible()
 
+    expect(api.calls).toContain('/api/asks?state=open')
+    expect(api.calls).toContain('/api/asks')
     fireEvent.click(screen.getByRole('tab', { name: /^Answered/ }))
     expect(await screen.findByTestId('history-answered')).toBeVisible()
     expect(screen.getByText('Drop unused roles?')).toBeVisible()

@@ -51,7 +51,7 @@ function show(role: 'owner' | 'collaborator') {
     if (url === '/api/auth/session')
       return Response.json({ enabled: true, role })
     if (url === '/api/team/requests') return Response.json({ requests })
-    if (url === '/api/asks' && role === 'collaborator')
+    if (url === '/api/asks?state=open' && role === 'collaborator')
       return Response.json({ asks: [] })
     if (url === '/api/approvals')
       return Response.json({ state: 'ok', taps: [] })
@@ -94,7 +94,11 @@ it('lists each personal request in a room once and never reads owner-only questi
   }
   expect(screen.queryByText(/Private|Answered/)).toBeNull()
   expect(new Set(urls)).toEqual(
-    new Set(['/api/auth/session', '/api/team/requests', '/api/asks']),
+    new Set([
+      '/api/auth/session',
+      '/api/team/requests',
+      '/api/asks?state=open',
+    ]),
   )
   client.setQueryData(
     ['team-requests', null, 'collaborator'],

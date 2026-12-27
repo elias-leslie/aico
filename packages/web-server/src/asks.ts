@@ -461,14 +461,17 @@ export class Asks {
   ) {}
 
   private route(ask: Ask, user?: RequestUser) {
-    return this.options.routing?.ask(user, ask)
+    return (
+      this.options.routing?.ask(user, ask) ?? {
+        inbox: user?.role === 'collaborator' ? 'hidden' : 'personal',
+        attribution: undefined,
+        canTakeResponsibility: false,
+      }
+    )
   }
 
   isPersonal(ask: Ask, user?: RequestUser): boolean {
-    return (
-      (this.route(ask, user)?.inbox ?? (user?.role === 'collaborator' ? 'hidden' : 'personal')) ===
-      'personal'
-    )
+    return this.route(ask, user).inbox === 'personal'
   }
 
   requirePersonal(ask: Ask, user?: RequestUser): void {
@@ -480,13 +483,8 @@ export class Asks {
     this.options.onAnswered?.(ask, user)
   }
 
-  private canTakeResponsibility(ask: Ask, user?: RequestUser): boolean {
-    return (
-      ask.state === 'open' &&
-      !ask.peer &&
-      ask.answeredBy !== undefined &&
-      this.route(ask, user)?.canTakeResponsibility === true
-    )
+  private canTakeResponsibility(ask: Ask, allowed: boolean): boolean {
+    return ask.state === 'open' && !ask.peer && ask.answeredBy !== undefined && allowed === true
   }
 
   /** Asks the starting session was told about (or not yet failed to be): the owner never sees them. */
@@ -588,6 +586,7 @@ export class Asks {
   /** Open and answered asks plus recently closed ones; any failing the checks are left out.
    * Active local snoozes are annotated as `snoozedUntil` without ever mutating `ask.state`. */
   async list(options?: {
+    openOnly?: boolean
     excludeSnoozed?: boolean
     user?: RequestUser
     team?: boolean
@@ -597,23 +596,28 @@ export class Asks {
         this.listing = null
       })
     }
+    // Keep the full event projection for chat and replay protection. Skip
+    // starter and per-user routing for history on routine Needs You polls.
     const items = (await this.listing).flatMap((ask) => {
+      if ((options?.openOnly && ask.state !== 'open') || this.routed(ask)) return []
       const routing = this.route(ask, options?.user)
       if (options?.team) {
-        return routing && (routing.inbox === 'team' || routing.inbox === 'unassigned')
+        return routing.inbox === 'team' || routing.inbox === 'unassigned'
           ? [
               {
                 ...ask,
                 attribution: routing.attribution,
                 unassigned: routing.inbox === 'unassigned',
-                canTakeResponsibility: this.canTakeResponsibility(ask, options?.user),
+                canTakeResponsibility: this.canTakeResponsibility(
+                  ask,
+                  routing.canTakeResponsibility,
+                ),
               },
             ]
           : []
       }
-      return this.isPersonal(ask, options?.user)
-        ? [routing ? { ...ask, attribution: routing.attribution } : ask]
-        : []
+      if (routing.inbox !== 'personal') return []
+      return [routing.attribution ? { ...ask, attribution: routing.attribution } : ask]
     })
     const snoozes = this.activeSnoozes()
     if (snoozes.size === 0) return items
@@ -647,7 +651,7 @@ export class Asks {
       this.loaded = true
       this.listFailed = false
       this.onChange?.()
-      return [...latest.values()].filter((ask) => !this.routed(ask))
+      return [...latest.values()]
     } catch (error) {
       this.listFailed = true
       this.onChange?.()
@@ -758,7 +762,10 @@ export class Asks {
     const body: Record<string, unknown> = { ...rest }
     const ask = await this.get(id)
     if (takeResponsibility) {
-      if (!this.canTakeResponsibility(ask, user) || files?.length)
+      if (
+        !this.canTakeResponsibility(ask, this.route(ask, user).canTakeResponsibility) ||
+        files?.length
+      )
         throw new HttpError(404, 'That question is gone')
     } else this.requirePersonal(ask, user)
     // Older peers reject the new attribution field.
@@ -817,7 +824,8 @@ export function registerAskRoutes(
       const team = ctx.query.get('view') === 'team'
       if (team && ctx.user?.role === 'collaborator')
         throw new HttpError(403, 'Only the hub owner may review Team questions')
-      return { asks: await asks.list({ excludeSnoozed, user: ctx.user, team }) }
+      const openOnly = ctx.query.get('state') === 'open'
+      return { asks: await asks.list({ openOnly, excludeSnoozed, user: ctx.user, team }) }
     },
     { collaborator: true },
   )

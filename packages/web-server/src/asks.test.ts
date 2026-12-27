@@ -280,6 +280,37 @@ describe('asks from a linked host', () => {
 })
 
 describe('list and answer', () => {
+  it('routes only open questions on refresh while preserving history and stale-event protection', async () => {
+    const history = Array.from({ length: 199 }, (_, i) => ({
+      ...ASK,
+      id: i.toString(16).padStart(12, '0'),
+      state: i === 0 ? 'answered' : i % 2 ? 'withdrawn' : 'done',
+      body: 'x'.repeat(800),
+    }))
+    const tether = fakeTether({ 'GET /v1/asks?hosts=all': { items: [ASK, ...history] } })
+    const { sink, received } = recorder()
+    const checked: string[] = []
+    const asks = new Asks({
+      tether: tether.client as never,
+      publicHost: null,
+      notices: sink,
+      starterOf: (ask) => {
+        checked.push(ask.id)
+        return null
+      },
+    })
+    const inbox = await asks.list({ openOnly: true })
+    expect(inbox).toEqual([ASK])
+    expect(checked).toEqual([ASK.id])
+    await asks.receive({ ask: { ...history[0], state: 'open' }, created: true })
+    expect(received).toEqual([])
+    expect(asks.snapshot().asks).toEqual([ASK, ...history])
+    const [open, all] = await Promise.all([asks.list({ openOnly: true }), asks.list()])
+    expect(open).toEqual([ASK])
+    expect(all).toEqual([ASK, ...history])
+    expect(tether.calls).toHaveLength(2)
+  })
+
   it('lists only asks that check out and passes the answer through', async () => {
     const tether = fakeTether({
       'GET /v1/asks?hosts=all': { items: [ASK, { ...ASK, id: 'bad' }] },
@@ -810,7 +841,9 @@ describe('local snooze annotation and cleanup', () => {
       updatedAt: 2_000,
     }
     const tether = fakeTether({
-      'GET /v1/asks?hosts=all': { items: [ASK, secondAsk] },
+      'GET /v1/asks?hosts=all': {
+        items: [ASK, secondAsk, { ...ASK, id: '444444444444', state: 'done' }],
+      },
       [`POST /v1/asks/${ASK.id}/answer`]: { ...ASK, state: 'answered', answer: 'Finish it now' },
     })
     const asks = new Asks({
@@ -835,12 +868,14 @@ describe('local snooze annotation and cleanup', () => {
 
       // GET /api/asks annotates the snoozed ask while keeping ask.state === 'open';
       // a second ask from the same session stays unsnoozed immediately.
-      const fullRes = await fetch(`http://127.0.0.1:${port}/api/asks`)
+      const fullRes = await fetch(`http://127.0.0.1:${port}/api/asks?state=open`)
       const full = (await fullRes.json()) as { asks: Ask[] }
       expect(full.asks).toEqual([{ ...ASK, state: 'open', snoozedUntil: until }, secondAsk])
 
       // excludeSnoozed=1 filters out actively snoozed asks.
-      const filteredRes = await fetch(`http://127.0.0.1:${port}/api/asks?excludeSnoozed=1`)
+      const filteredRes = await fetch(
+        `http://127.0.0.1:${port}/api/asks?state=open&excludeSnoozed=1`,
+      )
       const filtered = (await filteredRes.json()) as { asks: Ask[] }
       expect(filtered.asks).toEqual([secondAsk])
 
@@ -1005,6 +1040,8 @@ it('keeps answers, dismissals, snoozes and phone alerts within the verified pers
     expect(
       ((await (await get('/api/asks')).json()) as { asks: Ask[] }).asks.map((ask: Ask) => ask.id),
     ).toEqual([routine.id])
+    const inbox = (await (await get('/api/asks?state=open')).json()) as { asks: Ask[] }
+    expect(inbox.asks.map((ask) => ask.id)).toEqual([routine.id])
     for (const denied of [
       protectedAsk,
       unassigned,

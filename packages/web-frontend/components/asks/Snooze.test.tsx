@@ -104,7 +104,7 @@ describe('Local ask-only snooze UI', () => {
 
         if (url === '/api/auth/session') return jsonResponse({ enabled: false })
         if (url === '/api/team/requests') return jsonResponse({ requests: [] })
-        if (url === '/api/asks' && method === 'GET') {
+        if (url === '/api/asks?state=open' && method === 'GET') {
           return jsonResponse({ asks: asksState })
         }
         if (url === '/api/approvals' && method === 'GET') {

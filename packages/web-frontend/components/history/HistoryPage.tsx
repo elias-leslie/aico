@@ -20,7 +20,7 @@ function OwnerHistoryTabs({
   tab: HistoryTab
   onSelect: (tab: HistoryTab) => void
 }) {
-  const { asks } = useOwnerAsks()
+  const { asks } = useOwnerAsks('history')
   const now = useClock(60_000)
   const answeredCount = answeredAsks(asks, now).length
   return (
