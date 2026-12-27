@@ -168,6 +168,32 @@ function fallback(project: Project, root?: string) {
     .join('\n')
 }
 
+// The same branch may exist in several local clones. Show the active
+// assignment, never the whole delivery policy or a path supplied by the repo.
+function guestWorkspaces(project: Project, env: NodeJS.ProcessEnv) {
+  const home = userInfo().homedir
+  if (env.HOME !== home) return ''
+  try {
+    const policy = readPrimerBytes(join(home, '.config/aico/delivery.json'), true)
+    if (!policy) return ''
+    const row = JSON.parse(policy.toString('utf8')).projects?.[project.id]
+    if (!row?.reviewHub) return ''
+    const lines: string[] = []
+    function assigned(label: string, path: unknown) {
+      if (typeof path !== 'string' || !path.startsWith(home + sep) || resolve(path) !== path) return
+      const local = path.slice(home.length + 1)
+      if (!/^[a-zA-Z0-9_./-]+$/.test(local) || realpathSync(path) !== path) return
+      if (lstatSync(join(path, '.git'), { throwIfNoEntry: false }))
+        lines.push(label + ' · ~/' + local)
+    }
+    assigned('Shared Review', row.reviewHub.checkout ?? project.root_path)
+    assigned('Production', row.productionCheckout)
+    return lines.length ? '\n' + maskSecrets(maskKnownSecrets(lines.join('\n'))) : ''
+  } catch {
+    return ''
+  }
+}
+
 export function projectOverview(
   args: string[],
   id: string | null,
@@ -234,5 +260,6 @@ export function projectOverview(
     args[0] === '--full' || short === full
       ? full
       : short + '\n\nRead more with st -P ' + project.id + ' overview --full'
-  return `${project.id} · ${source} · Project reference\n\n${body}`
+  const paths = collab ? guestWorkspaces(project, env) : ''
+  return `${project.id} · ${source} · Project reference${paths}\n\n${body}`
 }

@@ -346,3 +346,36 @@ it.runIf(process.platform === 'linux')(
     expect((await run(['overview'])).text).toContain('Shared reference')
   },
 )
+
+it('names only the selected guest worktrees even when an older clone has the same branch', async () => {
+  const { home, docs, primer, run, env } = setup()
+  mkdirSync(docs)
+  writeFileSync(primer, 'Start here')
+  const review = join(home, 'workspaces/review')
+  const production = join(home, 'workspaces/live')
+  mkdirSync(join(production, '.git'), { recursive: true })
+  mkdirSync(review)
+  writeFileSync(join(review, '.git'), 'gitdir: linked')
+  const config = join(home, '.config/aico')
+  chmodSync(config, 0o700)
+  const file = join(config, 'delivery.json')
+  const projects = {
+    app: {
+      reviewHub: { checkout: review },
+      productionCheckout: production,
+      executor: { login: 'private-login' },
+    },
+    other: { reviewHub: { checkout: join(home, 'another-project') } },
+  }
+  writeFileSync(file, JSON.stringify({ projects }), { mode: 0o600 })
+  expect((await run(['overview'])).text).not.toContain('workspaces')
+  env.AICO_HOST_NAME = 'collab-guest'
+  for (const args of [['overview'], ['overview', '--full']]) {
+    const { text } = await run(args)
+    expect(text).toContain('Shared Review · ~/workspaces/review')
+    expect(text).toContain('Production · ~/workspaces/live')
+    expect(text).not.toMatch(/another-project|private-login|delivery.json/)
+  }
+  chmodSync(file, 0o644)
+  expect((await run(['overview'])).text).not.toContain('workspaces')
+})
