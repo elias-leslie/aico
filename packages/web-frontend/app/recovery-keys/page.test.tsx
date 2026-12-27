@@ -20,26 +20,29 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('requires a named person and deliberate approval for this project and key', async () => {
-  const request = show(
-    Response.json({
-      keys: [{ ...key, people: [{ name: 'Recipient', email }] }],
-    }),
-  )
-  const button = await screen.findByRole('button', { name: 'Allow download' })
-  expect(button).toBeDisabled()
-  fireEvent.change(
-    screen.getByRole('combobox', { name: 'Project collaborator' }),
-    { target: { value: email } },
-  )
-  expect(request).toHaveBeenCalledTimes(1)
-  request.mockResolvedValueOnce(Response.json({ ok: true }))
-  fireEvent.click(button)
-  const revoke = await screen.findByRole('button', {
-    name: 'Revoke download access',
+it('requires an explicit action for the named person and confirms it with the hub', async () => {
+  const shared = { ...key, people: [{ name: 'Recipient', email }] }
+  const request = show(Response.json({ keys: [shared] }))
+  const button = await screen.findByRole('button', {
+    name: 'Allow download for Recipient',
   })
+  expect(screen.queryByRole('combobox')).toBeNull()
+  expect(screen.getByRole('status')).toHaveTextContent('Cannot download')
   expect(screen.getByRole('status')).toHaveTextContent(email)
-  expect(request).toHaveBeenLastCalledWith(
+  expect(request).toHaveBeenCalledTimes(1)
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(
+      Response.json({ keys: [{ ...shared, granted: email }] }),
+    )
+  fireEvent.click(button)
+  expect(button).toBeDisabled()
+  const revoke = await screen.findByRole('button', {
+    name: 'Revoke access for Recipient',
+  })
+  expect(screen.getByRole('status')).toHaveTextContent('Can download')
+  expect(request).toHaveBeenNthCalledWith(
+    2,
     endpoint + '/grant',
     expect.objectContaining({
       method: 'POST',
@@ -51,10 +54,16 @@ it('requires a named person and deliberate approval for this project and key', a
       }),
     }),
   )
-  request.mockResolvedValueOnce(Response.json({ ok: true }))
+  expect(request).toHaveBeenLastCalledWith(endpoint, { cache: 'no-store' })
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ keys: [shared] }))
   fireEvent.click(revoke)
-  expect(await screen.findByRole('combobox')).toHaveValue('')
-  expect(request).toHaveBeenLastCalledWith(
+  expect(
+    await screen.findByRole('button', { name: 'Allow download for Recipient' }),
+  ).toBeEnabled()
+  expect(request).toHaveBeenNthCalledWith(
+    4,
     endpoint + '/grant',
     expect.objectContaining({
       method: 'POST',
@@ -91,41 +100,122 @@ it('keeps downloads hidden when the hub requires sign-in', async () => {
   expect(screen.queryByRole('button')).toBeNull()
 })
 
-it('adds and revokes a second download without displacing the first person', async () => {
+it('shows each current grant without displacing another person', async () => {
   const second = 'second@example.test'
-  const request = show(
+  const list = (recipients: string[]) =>
     Response.json({
       keys: [
         {
           ...key,
           project: 'seeyousunday',
-          recipients: [email],
+          recipients,
           people: [
             { name: 'Recipient', email },
             { name: 'Second', email: second },
           ],
         },
       ],
+    })
+  const request = show(list([email]))
+  expect(
+    await screen.findByRole('button', { name: 'Revoke access for Recipient' }),
+  ).toBeEnabled()
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(list([email, second]))
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Allow download for Second' }),
+  )
+  const remove = await screen.findByRole('button', {
+    name: 'Revoke access for Second',
+  })
+  expect(screen.getAllByText('Can download')).toHaveLength(2)
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(list([email]))
+  fireEvent.click(remove)
+  expect(
+    await screen.findByRole('button', { name: 'Allow download for Second' }),
+  ).toBeEnabled()
+  expect(
+    screen.getByRole('button', { name: 'Revoke access for Recipient' }),
+  ).toBeEnabled()
+  expect(
+    JSON.parse(String(request.mock.calls.at(-2)?.[1]?.body)),
+  ).toMatchObject({ action: 'revoke', email: second })
+})
+
+it('never shows an unconfirmed grant, even on a successful POST', async () => {
+  const snapshot = () =>
+    Response.json({
+      keys: [
+        { ...key, recipients: [], people: [{ name: 'Recipient', email }] },
+      ],
+    })
+  const request = show(snapshot())
+  const allow = await screen.findByRole('button', {
+    name: 'Allow download for Recipient',
+  })
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(snapshot())
+  fireEvent.click(allow)
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    /could not confirm/i,
+  )
+  expect(screen.getByRole('status')).toHaveTextContent('Cannot download')
+  expect(screen.queryByRole('button', { name: /revoke/i })).toBeNull()
+})
+
+it('removes stale controls if it cannot verify the current recipients after a change', async () => {
+  const request = show(
+    Response.json({
+      keys: [
+        { ...key, recipients: [email], people: [{ name: 'Recipient', email }] },
+      ],
+    }),
+  )
+  const revoke = await screen.findByRole('button', {
+    name: 'Revoke access for Recipient',
+  })
+  request
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockRejectedValueOnce(new Error('offline'))
+  fireEvent.click(revoke)
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Could not verify access',
+  )
+  expect(screen.queryByRole('button')).toBeNull()
+})
+
+it('does not displace the current recipient for a single-recipient project', async () => {
+  show(
+    Response.json({
+      keys: [
+        {
+          ...key,
+          granted: email,
+          people: [
+            { name: 'Recipient', email },
+            { name: 'Second', email: 'second@example.test' },
+          ],
+        },
+      ],
     }),
   )
   expect(
+    await screen.findByRole('button', { name: 'Revoke access for Recipient' }),
+  ).toBeEnabled()
+  expect(screen.queryByRole('button', { name: /Allow download/i })).toBeNull()
+})
+
+it('keeps old grants revocable without offering to grant a former member', async () => {
+  show(Response.json({ keys: [{ ...key, recipients: [email], people: [] }] }))
+  expect(
     await screen.findByRole('button', { name: 'Revoke access for ' + email }),
   ).toBeEnabled()
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: second } })
-  request.mockResolvedValueOnce(Response.json({ ok: true }))
-  fireEvent.click(screen.getByRole('button', { name: 'Allow download' }))
-  const remove = await screen.findByRole('button', {
-    name: 'Revoke access for ' + second,
-  })
-  request.mockResolvedValueOnce(Response.json({ ok: true }))
-  fireEvent.click(remove)
-  expect(await screen.findByRole('combobox')).toBeEnabled()
-  expect(
-    screen.getByRole('button', { name: 'Revoke access for ' + email }),
-  ).toBeEnabled()
-  expect(
-    JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body)),
-  ).toMatchObject({ action: 'revoke', email: second })
+  expect(screen.getByRole('status')).toHaveTextContent('No project access')
+  expect(screen.queryByRole('button', { name: /Allow download/i })).toBeNull()
 })
 
 it('offers only live project targets, and a link never approves a reader', async () => {

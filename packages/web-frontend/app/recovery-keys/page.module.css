@@ -61,3 +61,31 @@
   color: var(--bone);
   padding: 8px;
 }
+.person {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--frame-edge);
+}
+.person > div {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.person span {
+  display: block;
+  font-size: 0.9375rem;
+  color: var(--mist);
+}
+.person .active {
+  color: var(--lantern);
+}
+.person button {
+  margin-top: 0;
+  flex: 1 0 10rem;
+  min-width: 0;
+  max-width: 100%;
+}
