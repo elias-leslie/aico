@@ -625,3 +625,20 @@ it('keeps D1 OAuth local, reader-only and bound across refresh and revocation', 
   expect(() => store.projectValue(reader, caller)).toThrow()
   expect(readFileSync(store.path, 'utf8')).not.toContain(synthetic)
 })
+
+it('accepts only the requested project reader on the configured Aico host', async () => {
+  configureHub()
+  const reader = 'seeyousunday-development-hunt-master'
+  const args = [...ask, '--reader', reader]
+  const url = 'https://hub.example/recovery-keys#reader-' + reader
+  request.mockResolvedValueOnce(Response.json({ url }))
+  expect((await run(args, localAgent)).out).toContain(url)
+  for (const wrong of [
+    url.replace('hunt', 'nate'),
+    url.replace('hub.example', 'other.example'),
+    url + '?other',
+  ]) {
+    request.mockResolvedValueOnce(Response.json({ url: wrong }))
+    expect((await run(args, localAgent)).code).toBe(1)
+  }
+})

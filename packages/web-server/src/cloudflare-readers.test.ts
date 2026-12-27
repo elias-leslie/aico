@@ -47,6 +47,7 @@ const hostCall = vi.fn(async (msg: Record<string, unknown>) => {
 })
 const token = 'test-private-fixture'
 const issued = { access_token: token, refresh_token: 'test-refresh', expires_in: 3600 }
+let teamEnabled = false
 let home: string,
   base: string,
   server: Server,
@@ -86,10 +87,12 @@ beforeEach(async () => {
   store = new LoginStore(env)
   user = { ...identity }
   hostname = host
+  teamEnabled = false
   const router = new Router()
   registerCloudflareReaders(router, {
     env,
     grant: hostCall,
+    teamReaders: (user) => teamEnabled && (!user || user.email === identity.email),
     publicHost: host,
     project: (id) => (id === project ? { name: 'Example', root_path: home } : null),
   })
@@ -639,4 +642,102 @@ it('local ST requests only start a signed prompt, then the approving browser own
   user = { ...identity, mode: 'local' }
   expect(await (await ask()).json()).toEqual({ ok: true })
   expect(hostCall.mock.calls.filter(([msg]) => msg.op === 'backup-approval')).toHaveLength(1)
+})
+
+it('keeps project approvals in authenticated browsers and rechecks the grant during consent', async () => {
+  teamEnabled = true
+  user = { ...identity, role: 'collaborator' }
+  expect((await list()).readers).toHaveLength(1)
+  expect((await post({ ...d1, project: 'other' })).status).toBe(403)
+  expect((await post(d1, 'https://other.test')).status).toBe(403)
+  expect((await local(base + '/api/logins')).status).toBe(403)
+  const complete = await start()
+  teamEnabled = false
+  expect((await complete()).status).toBe(403)
+  teamEnabled = true
+  const again = await start()
+  provider.mockImplementationOnce(async () => {
+    teamEnabled = false
+    return Response.json(issued)
+  })
+  expect((await again()).headers.get('location')).toContain('failed')
+  expect(store.projectReadState(reader, owner, destination).present).toBe(false)
+  teamEnabled = true
+  const approve = await start()
+  expect((await approve()).headers.get('location')).toContain('/recovery-keys?cloudflare=connected')
+  expect(store.projectReadState(reader, owner, destination).enabled).toBe(true)
+  expect((await post({ ...d1, enabled: false })).status).toBe(200)
+  expect(store.projectReadState(reader, owner, destination).enabled).toBe(false)
+  expect(hostCall).not.toHaveBeenCalled()
+  user = { ...user, mode: 'local' }
+  expect((await post(d1)).status).toBe(403)
+  expect((await local(base + path)).status).toBe(403)
+})
+
+it('links an ST request to the verified project page and keeps the master tied to the current inventory', async () => {
+  teamEnabled = true
+  const dir = join(home, 'trusted', 'directory')
+  mkdirSync(dir, { recursive: true })
+  const worker = 'seeyousunday-development-hunt'
+  const selector = worker + '-master'
+  const databases = ['accounts', 'directory', 'master'].map((s, i) => ({
+    name: worker + '-' + s,
+    uuid: database.replace('1', String(i + 5)),
+  }))
+  const master = databases[2].uuid
+  const catalog = {
+    workers: [worker],
+    databases,
+    development: {
+      hunt: { db: databases[0].uuid, national: databases[1].uuid, master: { id: master } },
+    },
+  }
+  writeFileSync(
+    join(dir, 'cloudflare-inventory-20261224T111101.000000Z.json'),
+    JSON.stringify(catalog),
+  )
+  store.deposit(
+    reader.name,
+    Buffer.from(
+      JSON.stringify({
+        profile: project,
+        account_id: account,
+        database_id: database,
+        api_token: token,
+      }),
+    ),
+    'API key',
+    owner,
+    '',
+    reader,
+  )
+  user = { ...identity, mode: 'local' }
+  hostname = '127.0.0.1:3002'
+  const proposal = await local(base + path + '/request', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ project, reader: selector, enabled: true }),
+  })
+  expect(await proposal.json()).toEqual({ url: origin + '/recovery-keys#reader-' + selector })
+  expect(hostCall).not.toHaveBeenCalled()
+  expect(provider).not.toHaveBeenCalled()
+  hostname = host
+  user = { ...identity, role: 'collaborator' }
+  const body = { ...d1, reader: selector, database: master }
+  expect((await post({ ...body, database: databases[0].uuid })).status).toBe(409)
+  const response = await post(body)
+  expect(response.status).toBe(200)
+  const url = new URL(((await response.json()) as { authorize: string }).authorize)
+  const result = await local(
+    base + callback + '?state=' + url.searchParams.get('state') + '&code=mock',
+    { redirect: 'manual', headers: { cookie: response.headers.get('set-cookie')!.split(';')[0] } },
+  )
+  expect(result.headers.get('location')).toContain('connected')
+  expect(store.selectD1(project, reader.job, master, agent)).toBe(
+    'cloudflare-d1-backup-' + selector,
+  )
+  expect(store.audit(owner).some((event) => event.detail?.includes(identity.email!))).toBe(true)
+  expect((await post({ ...body, enabled: false })).status).toBe(200)
+  expect(() => store.selectD1(project, reader.job, master, agent)).toThrow()
+  expect(store.projectReadState(reader, owner, destination).enabled).toBe(true)
 })

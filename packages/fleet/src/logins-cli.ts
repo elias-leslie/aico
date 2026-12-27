@@ -75,7 +75,7 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
   run --with NAME[=ENV] ... -- CMD      inject into one command's environment
   delivery-status RESEND_LOGIN --message UUID --from EMAIL [--request ID]
   request-read --project PROJECT [--reader both|metadata|d1|READER] [--off]
-                                      Ask the owner to approve Cloudflare backup access in Aico.
+                                      Request Cloudflare backup access from an authorized person in Aico.
                                       Defaults to both standard readers. Use the configured reader name for
                                       a backup-only database. To stop one, add --off. No token input.
   project-read NAME --project PROJECT [--off]
@@ -831,6 +831,12 @@ async function requestReader(run: LoginRun): Promise<number> {
   }
   const prefix = `https://${host.toLowerCase()}/grants?request=`
   const url = result?.url
+  if (url === `https://${host.toLowerCase()}/recovery-keys#reader-${reader}`) {
+    io.out(
+      `A signed-in project approver can ${off ? 'stop' : 'allow'} ${reader} in Aico.\n${url}\n`,
+    )
+    return 0
+  }
   if (
     typeof url !== 'string' ||
     !url.startsWith(prefix) ||

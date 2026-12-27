@@ -62,7 +62,7 @@ beforeEach(async () => {
     users: directory,
     env,
     publicHost: host,
-    project: (id) => (id === project ? { name: 'Example' } : null),
+    project: (id) => (id === project || id === 'seeyousunday' ? { name: 'Example' } : null),
   })
   registerLoginRoutes(router, env)
   server = createServer((req, res) => {
@@ -171,4 +171,37 @@ it('rejects wrong host, foreign origin, JavaScript reads, and unverified local o
   expect((await post('/../' + name + '/reveal')).ok).toBe(false)
   user = undefined
   expect((await post(download)).status).toBe(403)
+})
+
+it('keeps existing SeeYouSunday recipients when another person is added or revoked', async () => {
+  const project = 'seeyousunday'
+  const identity = project + '-recovery-identity'
+  const key = spawnSync('/usr/bin/age-keygen', [], { stdio: ['ignore', 'pipe', 'ignore'] })
+  store.deposit(identity, key.stdout, 'tool login', actor)
+  key.stdout.fill(0)
+  const revision = store.recoveryCandidates(actor).find((k) => k.name === identity)!.revision
+  const path = '/download/' + project + '/' + revision
+  directory.replace({ users: [owner, member('Recipient', [project]), member('Other', [project])] })
+  const select = (email: string, action = 'allow') => change({ project, revision, email, action })
+  expect((await select(recipient.email)).status).toBe(200)
+  expect((await select(other.email)).status).toBe(200)
+  expect((await select(other.email)).status).toBe(409)
+  expect(await list()).toMatchObject({
+    keys: expect.arrayContaining([
+      expect.objectContaining({ project, recipients: [recipient.email, other.email] }),
+    ]),
+  })
+  for (const person of [recipient, other]) {
+    signIn(person.email)
+    expect(await list()).toEqual({ keys: [{ project, revision, label: 'Example' }] })
+    expect((await post(path)).status).toBe(200)
+    expect((await select(other.email, 'revoke')).status).toBe(403)
+  }
+  signIn(owner.email)
+  expect((await select(other.email, 'revoke')).status).toBe(200)
+  expect((await select(other.email, 'revoke')).status).toBe(409)
+  signIn(other.email)
+  expect((await post(path)).status).toBe(403)
+  signIn(recipient.email)
+  expect((await post(path)).status).toBe(200)
 })

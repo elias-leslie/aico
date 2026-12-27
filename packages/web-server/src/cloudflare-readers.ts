@@ -9,6 +9,7 @@ import { fromThisMachine } from './guard'
 import { objectBody, RAW, type RequestContext, type Router } from './http'
 import { defaultRecoveryRoot, recoveryProject } from './status-recovery-config'
 import { HttpError } from './tether'
+import type { RequestUser } from './users'
 
 const path = '/api/logins/cloudflare/readers'
 const callback = '/api/logins/cloudflare/callback'
@@ -57,6 +58,7 @@ type Options = {
   project: (id: string) => { name: string; root_path: string | null } | undefined | null
   env?: NodeJS.ProcessEnv
   grant?: GrantCall
+  teamReaders?: (user?: RequestUser) => boolean
 }
 const adapter = (): Promise<Flow> =>
   import(new URL('../../../native/cloudflare/cloudflare.mjs', import.meta.url).href)
@@ -147,13 +149,24 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
   const approvals = new Map<string, Change & Binding & { id: string; fromAgent: boolean }>()
   const hostGrant = opts.grant ?? grantCall
   const owner = { owner: true, role: 'owner', machine: loginMachine() }
-  // A local connection has no Access assertion. Its owner identity can only
-  // identify the hub. Every local change also needs a signed host decision.
+  // A local connection may propose a change. Only an authenticated browser
+  // can use a project member grant, including at the end of provider consent.
+  function team(ctx: RequestContext) {
+    const user = ctx.user
+    return !!(
+      origin &&
+      ctx.req.headers.host === host &&
+      user?.multiUser &&
+      user.email &&
+      user.mode === 'cloudflare-access' &&
+      opts.teamReaders?.(user)
+    )
+  }
   function onHub(ctx: RequestContext) {
     const user = ctx.user
     return origin &&
       user?.multiUser &&
-      user.role === 'owner' &&
+      (user.role === 'owner' || team(ctx)) &&
       (user.mode === 'cloudflare-access' || user.mode === 'local') &&
       ctx.req.headers.host === host &&
       user.email
@@ -221,13 +234,15 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     'GET',
     path,
     async (ctx) => {
-      if (!origin || !ctx.user?.multiUser || ctx.user.role !== 'owner') return { readers: [] }
+      if (!origin || !ctx.user?.multiUser) return { readers: [] }
+      const limited = ctx.user.role !== 'owner'
       const flow = await adapter()
+      if (limited && !team(ctx)) throw new HttpError(403, 'Project backup access is required.')
       if (!onHub(ctx))
         return configuredTargets(opts, flow).length
           ? { ownerUrl: origin + '/grants', readers: [] }
           : { readers: [] }
-      const all = targets(flow)
+      const all = targets(flow).filter((t) => !limited || t.project === recoveryProject)
       const items = all.filter((t) => !t.job)
       if (!all.length) return { readers: [] }
       const logins = store()
@@ -261,13 +276,15 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         }),
       }
     },
-    { ownerOnly: true },
+    { collaborator: true },
   )
 
   const stale = () =>
     new HttpError(409, 'The backup target changed. Refresh Logins and check the destination.')
   async function apply(ctx: RequestContext, email: string, flow: Flow, change: Change) {
     const { target, reader, metadata, enabled } = change
+    if (ctx.user?.role !== 'owner' && (target.project !== recoveryProject || !team(ctx)))
+      throw stale()
     if (
       !targets(flow, reader).some(
         (t) =>
@@ -286,7 +303,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       const existing = logins.projectReadState(reader, owner, target)
       if (!enabled && !existing.present) return { ok: true }
       if (!enabled || !reader.d1 || existing.present) {
-        logins.projectRead(reader, owner, enabled, target, metadata)
+        logins.projectRead(reader, { ...owner, userEmail: email }, enabled, target, metadata)
         return { ok: true }
       }
       const request = { ...change, ...binding(), state: { state: '' } }
@@ -335,8 +352,10 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       : ['project', 'account', 'database', 'reader', 'enabled']
     const both = body.reader === 'both'
     const flow = await adapter()
+    if (caller?.role !== 'owner' && (body.project !== recoveryProject || !team(ctx)))
+      throw new HttpError(403, 'Project backup access is required.')
     const backup =
-      fromAgent || body.enabled === false
+      fromAgent || body.enabled === false || (body.project === recoveryProject && team(ctx))
         ? flow
             .readerProfiles()
             .find(
@@ -380,6 +399,10 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       })
     )
       return { ok: true }
+    // A link only locates the reader. The browser loads fresh server targets.
+    // No bearer approval or owner-device challenge is sent to the requester.
+    if (fromAgent && target.project === recoveryProject && opts.teamReaders?.())
+      return { url: origin + '/recovery-keys#reader-' + body.reader }
     const last = approvals.get(email)
     if (
       fromAgent &&
@@ -468,7 +491,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
       throw new HttpError(503, 'Aico could not request owner approval. Check the approval service.')
     }
   }
-  router.on('POST', path, (ctx) => requestChange(ctx, false), { ownerOnly: true })
+  router.on('POST', path, (ctx) => requestChange(ctx, false), { collaborator: true })
   router.on('POST', path + '/request', (ctx) => requestChange(ctx, true), { ownerOnly: true })
   router.on(
     'POST',
@@ -515,13 +538,13 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
     callback,
     async (ctx) => {
       const email = onHub(ctx)
-      if (!email) throw new HttpError(403, 'Return through the signed-in owner hub.')
+      if (!email) throw new HttpError(403, 'Return through the signed-in Aico hub.')
       type Step = 'browser' | 'exchange' | 'permissions' | 'account' | 'target' | 'save'
       const finish = (outcome: 'connected' | `failed-${Step}` | 'denied') => {
         ctx.res.writeHead(303, {
           'Cache-Control': 'no-store',
           'Referrer-Policy': 'no-referrer',
-          Location: `/grants?cloudflare=${outcome}`,
+          Location: (team(ctx) ? '/recovery-keys' : '/grants') + '?cloudflare=' + outcome,
         })
         ctx.res.end()
         return RAW
@@ -552,6 +575,7 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         step = 'target'
         if (
           pending.get(email) !== current ||
+          (ctx.user?.role !== 'owner' && (target.project !== recoveryProject || !team(ctx))) ||
           !targets(flow, reader).some((t) => !t.retired && matches(t, target)) ||
           grant.account_id !== target.account ||
           grant.database_id !== target.database
@@ -560,7 +584,15 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         step = 'save'
         const value = Buffer.from(serialized)
         try {
-          store().deposit(reader.name, value, 'tool login', owner, '', reader, current.metadata)
+          store().deposit(
+            reader.name,
+            value,
+            'tool login',
+            { ...owner, userEmail: email },
+            '',
+            reader,
+            current.metadata,
+          )
         } finally {
           value.fill(0)
         }
@@ -576,6 +608,6 @@ export function registerCloudflareReaders(router: Router, opts: Options) {
         if (pending.get(email) === current) pending.delete(email)
       }
     },
-    { ownerOnly: true },
+    { collaborator: true },
   )
 }

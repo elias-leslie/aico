@@ -578,6 +578,27 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   }
   return {
     actor,
+    // With no user, only check whether ST should link to a team decision.
+    // A decision itself always checks the authenticated member and current signer.
+    canManageReaders(id: string, user?: RequestUser) {
+      try {
+        if (!user)
+          return [...(project(id)?.members.values() ?? [])].some(
+            (m) => m.backupReaders && m.role === 'editor' && active(m, now()),
+          )
+        if (!user.multiUser || user.mode !== 'cloudflare-access' || !user.email) return false
+        const current = users().resolve({ viaCloudflare: true, email: user.email })
+        if (!current.ok || current.user.role !== user.role) return false
+        const account = actor(id, user)
+        return (
+          !!account?.canEdit &&
+          (user.role === 'owner' ||
+            account.project.members.get(user.email.toLowerCase())?.backupReaders === true)
+        )
+      } catch {
+        return false
+      }
+    },
     projectHosts(id: string) {
       try {
         const cfg = project(id)

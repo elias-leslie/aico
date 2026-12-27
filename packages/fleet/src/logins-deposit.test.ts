@@ -282,7 +282,7 @@ it('grants the signed-in human one current recovery identity, with no general gr
     expect.objectContaining({ action: 'recovery download', detail: grant.email }),
   )
   expect(readFileSync(store.path).includes(own)).toBe(false)
-  store.grantRecovery(name, self, null)
+  store.grantRecovery(name, self, grant, 'revoke')
   expect(() => store.recoveryKey(name, grant)).toThrow()
   expect(store.recoveryGrants(owner)).toEqual([])
 })
@@ -314,7 +314,7 @@ it('binds recovery authorization to one project, person, identity file and revis
   writePrivate(path, key)
   expect(() => store.recoveryKey(name, changed)).toThrow()
   expect(store.recoveryGrants(owner)).toEqual([])
-  store.grantRecovery(name, owner, null)
+  store.grantRecovery(name, owner, changed, 'revoke')
   expect(store.audit(owner)).toContainEqual(expect.objectContaining({ action: 'recovery revoke' }))
 })
 

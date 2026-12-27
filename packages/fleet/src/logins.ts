@@ -152,8 +152,8 @@ interface RecoveryGrant {
 }
 interface Index {
   version: 1
-  /** One named human per recovery identity. Never part of Login or LoginSnapshot. */
-  recoveryGrants?: Record<string, RecoveryGrant>
+  /** A single legacy recipient or individually revocable recipients. Never replicated. */
+  recoveryGrants?: Record<string, RecoveryGrant | RecoveryGrant[]>
   entries: Login[]
   assignments: Record<string, string[]>
   audit: LoginAudit[]
@@ -848,12 +848,20 @@ export class LoginStore {
   recoveryGrantsForRecipient(email: string) {
     return this.currentRecoveryGrants().filter((grant) => grant.email === email.toLowerCase())
   }
+  private recipients(index: Index, name: string, revision: string) {
+    const saved = index.recoveryGrants?.[name]
+    const grants = !saved ? [] : Array.isArray(saved) ? saved : [saved]
+    return grants.filter(
+      (g) => g.revision === revision && g.project + '-recovery-identity' === name,
+    )
+  }
   private currentRecoveryGrants() {
     const index = this.read()
     return index.entries.flatMap((entry) => {
-      const grant = index.recoveryGrants?.[entry.name]
-      return grant?.revision && grant.revision === this.recoveryRevision(entry)
-        ? [{ name: entry.name, ...grant }]
+      if (!index.recoveryGrants?.[entry.name]) return []
+      const revision = this.recoveryRevision(entry)
+      return revision
+        ? this.recipients(index, entry.name, revision).map((g) => ({ name: entry.name, ...g }))
         : []
     })
   }
@@ -870,18 +878,30 @@ export class LoginStore {
       throw new LoginError('Recovery identity unavailable or changed')
     return entry
   }
-  grantRecovery(name: string, owner: LoginCaller, grant: RecoveryGrant | null) {
+  grantRecovery(
+    name: string,
+    owner: LoginCaller,
+    grant: RecoveryGrant,
+    action: 'allow' | 'add' | 'revoke' = 'allow',
+  ) {
     this.recoveryOwner(owner)
     loginName(name)
     this.change((index) => {
-      if (!grant) {
-        const old = index.recoveryGrants?.[name]
-        if (!old || !index.recoveryGrants || !name.endsWith('-recovery-identity'))
+      if (name !== grant.project + '-recovery-identity')
+        throw new LoginError('Invalid recovery project')
+      const email = grant.email.toLowerCase()
+      const current = this.recipients(index, name, grant.revision)
+      const others = current.filter((g) => g.email !== email)
+      if (action === 'revoke') {
+        if (others.length === current.length || !index.recoveryGrants)
           throw new LoginError('No recovery grant to revoke')
-        delete index.recoveryGrants[name]
-        this.record(index, owner, 'recovery revoke', name, false, old.email)
+        if (!others.length) delete index.recoveryGrants[name]
+        else index.recoveryGrants[name] = others.length === 1 ? others[0] : others
+        this.record(index, owner, 'recovery revoke', name, false, email)
         return
       }
+      if (others.length !== current.length || (current.length && action !== 'add'))
+        throw new LoginError('Recovery access changed')
       const entry = this.recoveryEntry(index, name, grant)
       const identity = privateFile(join(this.folder, entry.file))
       try {
@@ -889,9 +909,9 @@ export class LoginStore {
       } finally {
         identity.fill(0)
       }
-      const email = grant.email.toLowerCase()
+      const next = { project: grant.project, email, revision: grant.revision }
       index.recoveryGrants ??= {}
-      index.recoveryGrants[name] = { project: grant.project, email, revision: grant.revision }
+      index.recoveryGrants[name] = current.length ? [...current, next] : next
       this.record(index, owner, 'recovery grant', name, false, email)
     })
   }
@@ -902,14 +922,10 @@ export class LoginStore {
     return this.change((index) => {
       const entry = this.recoveryEntry(index, name, grant)
       const email = grant.email.toLowerCase()
-      const saved = index.recoveryGrants?.[name]
       if (
         owner
           ? owner.userEmail?.toLowerCase() !== email
-          : !saved ||
-            saved.project !== grant.project ||
-            saved.email !== email ||
-            saved.revision !== grant.revision
+          : !this.recipients(index, name, grant.revision).some((g) => g.email === email)
       )
         throw new LoginError('Recovery access unavailable')
       const identity = privateFile(join(this.folder, entry.file))
@@ -1035,7 +1051,8 @@ export class LoginStore {
               'scope',
               name,
               false,
-              `Project reader ${reader.project} for ${reader.job}`,
+              `Project reader ${reader.project} for ${reader.job}` +
+                (caller.userEmail ? ' by ' + caller.userEmail : ''),
             )
           }
         },
@@ -1411,7 +1428,8 @@ export class LoginStore {
       'scope',
       name,
       false,
-      `${enabled ? 'Allow' : 'Stop'} project reader ${project} for ${job}`,
+      `${enabled ? 'Allow' : 'Stop'} project reader ${project} for ${job}` +
+        (caller.userEmail ? ' by ' + caller.userEmail : ''),
     )
   }
 

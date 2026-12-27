@@ -2,8 +2,9 @@ import { LoginStore, loginMachine } from '@aico/fleet/logins'
 import { loginPeers } from '@aico/fleet/logins-client'
 import { API_CSP } from './guard'
 import { objectBody, RAW, type RequestContext, type Router, requiredString } from './http'
+import { recoveryProject } from './status-recovery-config'
 import { HttpError } from './tether'
-import { canAccessProject, type UserDirectory } from './users'
+import { canAccessProject, type RequestUser, type UserDirectory } from './users'
 
 const path = '/api/logins/recovery'
 const suffix = '-recovery-identity'
@@ -12,6 +13,7 @@ const revisionId = /^[a-f0-9]{64}$/
 type Options = {
   publicHost: string | null
   users: UserDirectory
+  teamReaders?: (user: RequestUser) => boolean
   project: (id: string) => { name: string } | null | undefined
   env?: NodeJS.ProcessEnv
 }
@@ -61,6 +63,7 @@ export function registerRecoveryLogins(router: Router, opts: Options) {
     path,
     (ctx) => {
       const { user, email, owner, store } = access(ctx)
+      const readerProject = opts.teamReaders?.(user) ? recoveryProject : undefined
       if (!owner) {
         const keys = store.recoveryGrantsForRecipient(email).flatMap(({ project, revision }) => {
           const registered = opts.project(project)
@@ -68,21 +71,31 @@ export function registerRecoveryLogins(router: Router, opts: Options) {
             ? [{ project, revision, label: registered.name }]
             : []
         })
-        return { keys }
+        return { keys, readerProject }
       }
       const grants = store.recoveryGrants(owner)
       const keys = store.recoveryCandidates(owner).flatMap(({ name, revision }) => {
         const project = name.slice(0, -suffix.length)
         const registered = opts.project(project)
         if (!registered) return []
-        const granted = grants.find((g) => g.name === name && g.revision === revision)?.email
+        const recipients = grants
+          .filter((g) => g.name === name && g.revision === revision)
+          .map((g) => g.email)
         const people = users
           .list()
           .filter((person) => eligible(person.email, project))
           .map(({ name, email }) => ({ name, email }))
-        return [{ project, revision, label: registered.name, granted, people }]
+        return [
+          {
+            project,
+            revision,
+            label: registered.name,
+            ...(project === recoveryProject ? { recipients } : { granted: recipients[0] }),
+            people,
+          },
+        ]
       })
-      return { keys }
+      return { keys, readerProject }
     },
     { collaborator: true },
   )
@@ -98,23 +111,21 @@ export function registerRecoveryLogins(router: Router, opts: Options) {
       const revision = requiredString(body, 'revision', { pattern: revisionId })
       const email = requiredString(body, 'email')
       const name = project + suffix
-      const active = store.recoveryGrants(owner).find((g) => g.name === name)
       const changed = new HttpError(
         409,
         'Recovery access changed. Refresh the page and check the current key and recipient.',
       )
-      if (body.action === 'revoke') {
-        if (!active || active.revision !== revision || active.email !== email) throw changed
-      } else if (body.action === 'allow') {
-        if (active) throw changed
+      if (body.action === 'allow') {
         if (!opts.project(project) || !eligible(email, project))
           throw new HttpError(403, 'Choose a current project collaborator.')
-      } else throw new HttpError(422, 'Choose whether to allow or revoke access.')
+      } else if (body.action !== 'revoke')
+        throw new HttpError(422, 'Choose whether to allow or revoke access.')
       try {
         store.grantRecovery(
           name,
           owner,
-          body.action === 'allow' ? { project, revision, email } : null,
+          { project, revision, email },
+          body.action === 'revoke' ? 'revoke' : project === recoveryProject ? 'add' : 'allow',
         )
       } catch {
         throw changed

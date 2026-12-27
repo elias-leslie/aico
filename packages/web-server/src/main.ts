@@ -122,6 +122,7 @@ import {
 } from './status-actions'
 import { registerStatusAssets } from './status-assets'
 import { discoverInventory } from './status-inventory'
+import { recoveryProject } from './status-recovery-config'
 import { liveTeamRole, registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { listTools } from './tether'
@@ -130,7 +131,7 @@ import { TimeActivityRecorder } from './time'
 import { registerTimelineShare } from './timeline-share'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
-import { loadUsersConfig, UserDirectory } from './users'
+import { loadUsersConfig, type RequestUser, UserDirectory } from './users'
 import { collectWorkNotes } from './work-journal'
 
 function serve(): void {
@@ -690,11 +691,14 @@ function serve(): void {
     dataDir: config.dataDir,
     projects: () => registry.list().map((project) => ({ id: project.id, name: project.name })),
   })
+  const teamReaders = (user?: RequestUser) => projectRecords.canManageReaders(recoveryProject, user)
   registerCloudflareReaders(api, {
+    teamReaders,
     publicHost: config.publicHost,
     project: (id) => registry.get(id),
   })
   registerRecoveryLogins(api, {
+    teamReaders,
     publicHost: config.publicHost,
     users,
     project: (id) => registry.get(id),

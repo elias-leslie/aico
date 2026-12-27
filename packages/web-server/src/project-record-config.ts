@@ -18,6 +18,8 @@ interface Member extends Grant {
   author: string
   /** Read the project's published health projection. Team membership alone grants none. */
   status?: true
+  /** Signed-in project editors may manage this project's fixed backup readers. */
+  backupReaders?: true
   /** Dedicated managed VMs allowed to act through this hub, without their own signer. */
   guests?: string[]
 }
@@ -140,6 +142,7 @@ export function projectConfig(id: string, input: unknown, local: boolean): Recor
       author,
       ...(guests && { guests }),
       ...(entry.status === true && { status: true }),
+      ...(entry.backupReaders === true && { backupReaders: true }),
     })
   }
   const github = data.githubCli === undefined ? undefined : objectBody(data.githubCli)

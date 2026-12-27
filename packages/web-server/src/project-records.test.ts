@@ -239,7 +239,7 @@ it('requires a live per-member Status grant and both host grants for an individu
   const { hub, users, devices } = fixture()
   const { configure, controls, project } = hub('alpha')
   const user = { ...editor, permissions: { ...editor.permissions, hosts: ['beta'] } }
-  const grant = { role: 'editor', author: 'ali', status: true }
+  const grant = { role: 'editor', author: 'ali', status: true, backupReaders: true }
   const update = (member: object) =>
     configure({
       members: {
@@ -249,7 +249,13 @@ it('requires a live per-member Status grant and both host grants for an individu
       devices: { ...devices, beta: { ...devices.beta, authors: ['ali'] } },
     })
   expect(controls.statusAccess(user).size).toBe(0)
+  expect(controls.canManageReaders('app', user)).toBe(false)
+  update({ ...grant, backupReaders: false })
+  expect(controls.canManageReaders('app', user)).toBe(false)
   update(grant)
+  expect(controls.canManageReaders('app', user)).toBe(true)
+  expect(controls.canManageReaders('app', reader)).toBe(false)
+  expect(controls.canManageReaders('app', { ...user, mode: 'local' })).toBe(false)
   expect(controls.statusAccess(user).get('app')).toEqual([])
   users.replace({ users: [owner, user, reader].map((u) => ({ ...u, email: u.email! })) })
   expect(controls.statusAccess(user).get('app')).toEqual(['beta'])
@@ -259,6 +265,7 @@ it('requires a live per-member Status grant and both host grants for an individu
     controls.statusAccess({ ...user, permissions: { ...user.permissions, projects: [] } }).size,
   ).toBe(0)
   update({ ...grant, expiresAt: 100 })
+  expect(controls.canManageReaders('app', user)).toBe(false)
   expect(controls.statusAccess(user).size).toBe(0)
   update(grant)
   project.archived = true
