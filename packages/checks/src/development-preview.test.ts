@@ -121,6 +121,7 @@ function fixture(actor = 'nate') {
     lost: false,
     pendingChanges: undefined as PersonalPlan[] | undefined,
     evidence: undefined as unknown,
+    inspection: {} as Record<string, unknown>,
   }
   const authorize = vi.fn(() => state.actor)
   const push = vi.fn(async () => {
@@ -217,6 +218,7 @@ function fixture(actor = 'nate') {
         run: String(id),
         active: input.action === 'rollback' ? old : version,
         versions: [item, { ...item, version: old, revision: prior }],
+        ...(input.action === 'inspect' && state.inspection),
         ...(input.action === 'preview' &&
           state.evidence !== undefined && { changes: state.evidence }),
         ...(state.wrongEvidence && { actor: 'other' }),
@@ -579,6 +581,57 @@ it('verifies history and rolls back to a version inspected on this Worker only',
   })
   expect(inputs.map((i) => i.action)).toEqual(['inspect', 'inspect', 'inspect', 'rollback'])
   expect(inputs.at(-1)).toMatchObject({ revision: prior, version: old, target: 'nate' })
+})
+
+it('reports only Hunt’s optional database labels in personal status and history', async () => {
+  const { call, state } = fixture('hunt')
+  const before = await call(inspect)
+  expect(before).not.toHaveProperty('activeDatabase')
+  expect(before).not.toHaveProperty('databaseTransitionState')
+  const pending = { activeDatabase: 'master', databaseTransitionState: 'pending' }
+  state.inspection = { ...pending, databaseId: 'private-id', transition: { key: 'private-id' } }
+  const status = await call({ ...inspect, action: 'status' })
+  expect(status).toMatchObject(pending)
+  expect(status).not.toHaveProperty('versions')
+  expect(JSON.stringify(status)).not.toContain('private-id')
+  state.inspection = { activeDatabase: 'migration', databaseTransitionState: 'destination-active' }
+  expect(await call(inspect)).toMatchObject({
+    ...state.inspection,
+    versions: [{ version }, { version: old }],
+  })
+  state.inspection = { activeDatabase: 'master' }
+  const single = await call(inspect)
+  expect(single.activeDatabase).toBe('master')
+  expect(single).not.toHaveProperty('databaseTransitionState')
+  state.inspection = { databaseTransitionState: 'pending' }
+  const onlyState = await call({ ...inspect, action: 'status' })
+  expect(onlyState.databaseTransitionState).toBe('pending')
+  expect(onlyState).not.toHaveProperty('activeDatabase')
+})
+
+it('rejects malformed Hunt labels without echoing them or changing rollback', async () => {
+  const { call, state } = fixture('hunt')
+  for (const invalid of [
+    { activeDatabase: 'private-id' },
+    { activeDatabase: null },
+    { databaseTransitionState: ['pending'] },
+    { activeDatabase: 'migration', databaseTransitionState: 'private-id' },
+  ]) {
+    state.inspection = invalid
+    await expect(call(inspect)).rejects.toThrow(/^Invalid personal database evidence\.$/)
+  }
+  const rollback = await call({ ...inspect, action: 'rollback', version: old })
+  expect(rollback.state).toBe('submitted')
+  expect(rollback).not.toHaveProperty('activeDatabase')
+  expect(rollback).not.toHaveProperty('databaseTransitionState')
+})
+
+it('omits database labels for other personal previews', async () => {
+  const { call, state } = fixture('nate')
+  state.inspection = { activeDatabase: 'migration', databaseTransitionState: 'pending' }
+  const result = await call(inspect)
+  expect(result).not.toHaveProperty('activeDatabase')
+  expect(result).not.toHaveProperty('databaseTransitionState')
 })
 
 it('does not return another actor’s Worker evidence', async () => {

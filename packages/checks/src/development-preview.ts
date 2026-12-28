@@ -128,6 +128,16 @@ export async function runPersonalPreview(
     const evidence = await transport.inspect()
     await checkDomain()
     if (call.action !== 'rollback') {
+      const { activeDatabase, databaseTransitionState } = evidence
+      if (
+        (activeDatabase !== undefined &&
+          activeDatabase !== 'master' &&
+          activeDatabase !== 'migration') ||
+        (databaseTransitionState !== undefined &&
+          databaseTransitionState !== 'pending' &&
+          databaseTransitionState !== 'destination-active')
+      )
+        throw new ReviewUnavailable('Invalid personal database evidence.')
       const { latest, changes } = await locked(async (log) => ({
         latest: log.entries[0],
         changes: log.changes,
@@ -137,6 +147,8 @@ export async function runPersonalPreview(
         state: 'observed',
         active: evidence.active,
         url: evidence.url,
+        ...(activeDatabase !== undefined && { activeDatabase }),
+        ...(databaseTransitionState !== undefined && { databaseTransitionState }),
         ...(latest && { delivery: deliveryResult(latest) }),
         ...(changes?.length && { changes }),
         ...(call.action === 'history' && { versions: evidence.versions }),

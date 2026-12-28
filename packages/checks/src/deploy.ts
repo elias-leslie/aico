@@ -863,7 +863,20 @@ async function inspect(executor: DispatchExecutor, key: string, inputs: Record<s
   const active = versions.find((item) => item.version === data.active)
   if (!active || new Set(versions.map((item) => item.version)).size !== versions.length)
     throw new DeploymentError('Active Worker version is missing or ambiguous.')
-  return { active, versions, url: run.url }
+  const huntPreview =
+    executor.development?.workflow === executor.workflow &&
+    inputs.action === 'inspect' &&
+    inputs.actor === 'hunt' &&
+    inputs.target === 'hunt'
+  return {
+    active,
+    versions,
+    url: run.url,
+    ...(huntPreview && {
+      activeDatabase: data.activeDatabase,
+      databaseTransitionState: data.databaseTransitionState,
+    }),
+  }
 }
 
 // Keep both credentials inside the trusted transport. The development
