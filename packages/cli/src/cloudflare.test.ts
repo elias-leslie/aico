@@ -286,6 +286,77 @@ esac
     }
   })
 
+  it('accepts only a distinct Hunt migration and cannot stage a replacement or change its sources', () => {
+    const worker = 'seeyousunday-development-hunt'
+    const selector = worker + '-migration'
+    const uuid = (n: number) => `aaaaaaaa-0000-0000-0000-00000000000${n}`
+    const databases = ['accounts', 'directory', 'master'].map((suffix, i) => ({
+      name: worker + '-' + suffix,
+      uuid: uuid(i),
+    }))
+    const hunt = { db: uuid(0), national: uuid(1), master: { id: uuid(2) } }
+    const current = { workers: [worker], databases, development: { hunt } }
+    const migration = { id: uuid(3), schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) }
+    const candidate = { name: selector, uuid: migration.id }
+    const staged = {
+      ...current,
+      databases: [...databases, candidate],
+      development: { hunt: { ...hunt, migration } },
+    }
+    const resolve = (live: unknown, stage?: unknown) =>
+      cf.developmentBindings('seeyousunday', live, stage)
+    const all = new Map(staged.databases.map((d) => [d.name, d.uuid]))
+    expect(resolve(current).has(selector)).toBe(false)
+    expect(resolve(current, staged)).toEqual(all)
+    expect(resolve(staged)).toEqual(all)
+    expect(resolve({ workers: [], databases: [] }, staged).has(selector)).toBe(false)
+    const login = 'cloudflare-d1-backup-' + selector
+    expect(cf.projectLogin('seeyousunday', login)).toMatchObject({
+      selector,
+      job: 'seeyousunday-d1',
+      backupOnly: true,
+      d1: true,
+    })
+    for (const target of ['nate', 'elias']) {
+      expect(() => cf.projectLogin('seeyousunday', login.replace('hunt', target))).toThrow()
+      expect(resolve(JSON.parse(JSON.stringify(staged).replaceAll('hunt', target))).size).toBe(2)
+    }
+    for (const change of [
+      { workers: [] },
+      { databases: [...databases, { ...candidate, name: 'different' }] },
+      { databases: [...staged.databases, { name: 'other', uuid: migration.id.toUpperCase() }] },
+      { development: { hunt: { ...hunt, migration: { ...migration, name: 'different' } } } },
+      { development: { hunt: { ...hunt, migration: { ...migration, id: hunt.master.id } } } },
+      {
+        development: {
+          hunt: { ...hunt, migration: { ...migration, id: migration.id.toUpperCase() } },
+        },
+      },
+    ]) {
+      const invalid = { ...staged, ...change }
+      expect(resolve(invalid, staged).has(selector)).toBe(false)
+      expect(resolve(current, invalid).has(selector)).toBe(false)
+    }
+    for (const id of [hunt.db, hunt.national, hunt.master.id]) {
+      const changed = JSON.parse(JSON.stringify(staged).replaceAll(id, uuid(9)))
+      expect(resolve(current, changed).has(selector)).toBe(false)
+    }
+    for (const change of [
+      { development: { hunt: { ...hunt, migration: null } } },
+      { databases: [...databases, { name: 'other', uuid: migration.id }] },
+      { databases: [...databases, { name: selector, uuid: uuid(7) }] },
+    ])
+      expect(resolve({ ...current, ...change }, staged).has(selector)).toBe(false)
+    const replacement = JSON.parse(JSON.stringify(staged).replaceAll(migration.id, uuid(8)))
+    expect(resolve(staged, replacement)).toEqual(all)
+    expect(
+      resolve(current, {
+        ...staged,
+        development: { hunt: { ...hunt, migration: { id: uuid(3) } } },
+      }).has(selector),
+    ).toBe(false)
+  })
+
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
     const reader = d1.name
     expect(cf.readerProfiles()).toEqual(

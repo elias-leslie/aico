@@ -133,6 +133,13 @@ export const recoveryRoutes: readonly Route[] = [
     evidence: 'Encrypted development master verified',
   },
   {
+    ...writable,
+    id: 'development-hunt-migration',
+    label: 'Hunt · migration database',
+    description: 'Hunt’s isolated migration database has its own encrypted copy and schema check.',
+    evidence: 'Encrypted migration database verified',
+  },
+  {
     id: 'national-search',
     label: 'National search edition',
     kind: 'data',

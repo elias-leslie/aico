@@ -678,17 +678,18 @@ it('keeps project approvals in authenticated browsers and rechecks the grant dur
   expect((await local(base + path)).status).toBe(403)
 })
 
-it('links an ST request to the verified project page and keeps the master tied to the current inventory', async () => {
+it.each(['master', 'migration'])('pins Hunt’s %s link and consent', async (kind) => {
   teamEnabled = true
   const dir = join(home, 'trusted', 'directory')
   mkdirSync(dir, { recursive: true })
   const worker = 'seeyousunday-development-hunt'
-  const selector = worker + '-master'
+  const selector = worker + '-' + kind
   const databases = ['accounts', 'directory', 'master'].map((s, i) => ({
     name: worker + '-' + s,
     uuid: database.replace('1', String(i + 5)),
   }))
   const master = databases[2].uuid
+  const selected = kind === 'master' ? master : database.replace('1', '8')
   const catalog = {
     workers: [worker],
     databases,
@@ -700,6 +701,19 @@ it('links an ST request to the verified project page and keeps the master tied t
     join(dir, 'cloudflare-inventory-20261224T111101.000000Z.json'),
     JSON.stringify(catalog),
   )
+  const stage = join(dir, 'pending-development.json')
+  const candidate = (id: string) =>
+    JSON.stringify({
+      ...catalog,
+      databases: [...databases, { name: selector, uuid: id }],
+      development: {
+        hunt: {
+          ...catalog.development.hunt,
+          migration: { id, schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) },
+        },
+      },
+    })
+  if (kind === 'migration') writeFileSync(stage, candidate(selected), { mode: 0o600 })
   store.deposit(
     reader.name,
     Buffer.from(
@@ -727,22 +741,38 @@ it('links an ST request to the verified project page and keeps the master tied t
   expect(provider).not.toHaveBeenCalled()
   hostname = host
   user = { ...identity, role: 'collaborator' }
-  const body = { ...d1, reader: selector, database: master }
+  const body = { ...d1, reader: selector, database: selected }
   expect((await post({ ...body, database: databases[0].uuid })).status).toBe(409)
-  const response = await post(body)
-  expect(response.status).toBe(200)
-  const url = new URL(((await response.json()) as { authorize: string }).authorize)
-  const result = await local(
-    base + callback + '?state=' + url.searchParams.get('state') + '&code=mock',
-    { redirect: 'manual', headers: { cookie: response.headers.get('set-cookie')!.split(';')[0] } },
-  )
+  async function consent() {
+    const response = await post(body)
+    expect(response.status).toBe(200)
+    const url = new URL(((await response.json()) as { authorize: string }).authorize)
+    return () =>
+      local(base + callback + '?state=' + url.searchParams.get('state') + '&code=mock', {
+        redirect: 'manual',
+        headers: { cookie: response.headers.get('set-cookie')!.split(';')[0] },
+      })
+  }
+  if (kind === 'migration') {
+    expect((await post({ ...body, database: master })).status).toBe(409)
+    chmodSync(stage, 0o644)
+    expect((await post(body)).status).toBe(409)
+    chmodSync(stage, 0o600)
+    const finish = await consent()
+    writeFileSync(stage, candidate(database.replace('1', '9')))
+    expect((await finish()).headers.get('location')).toContain('failed-target')
+    expect(() => store.selectD1(project, reader.job, selected, agent)).toThrow()
+    writeFileSync(stage, candidate(selected))
+  }
+  const finish = await consent()
+  const result = await finish()
   expect(result.headers.get('location')).toContain('connected')
-  expect(store.selectD1(project, reader.job, master, agent)).toBe(
+  expect(store.selectD1(project, reader.job, selected, agent)).toBe(
     'cloudflare-d1-backup-' + selector,
   )
   expect(store.audit(owner).some((event) => event.detail?.includes(identity.email!))).toBe(true)
   expect((await post({ ...body, enabled: false })).status).toBe(200)
-  expect(() => store.selectD1(project, reader.job, master, agent)).toThrow()
+  expect(() => store.selectD1(project, reader.job, selected, agent)).toThrow()
   expect(store.projectReadState(reader, owner, destination).enabled).toBe(true)
 })
 
@@ -791,6 +821,7 @@ it('only redirects a registered reader on the configured hub and never changes a
     'd1',
     'seeyousunday-review-d1',
     'seeyousunday-development-hunt-master',
+    'seeyousunday-development-hunt-migration',
   ]) {
     const res = await get(name)
     expect(res.status).toBe(303)
@@ -798,6 +829,7 @@ it('only redirects a registered reader on the configured hub and never changes a
   }
   for (const bad of [
     'seeyousunday-development-nate-master',
+    'seeyousunday-development-nate-migration',
     'other',
     'd1?to=other',
     '%64%31',

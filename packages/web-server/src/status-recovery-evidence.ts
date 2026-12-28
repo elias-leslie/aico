@@ -63,10 +63,11 @@ const load = createRequire(import.meta.url)
 const digest = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 
-// The unchanged master is hard-linked between hourly captures. Share one
-// in-flight or completed hash, never a receipt or its freshness decision.
-let masterHash: { key: string; value: Promise<string> } | undefined
-async function matches(path: string, sha256: unknown, master = false) {
+// Unchanged snapshots are hard-linked between hourly captures. Share one hash
+// per database, never a receipt or its freshness decision.
+type Snapshot = 'master' | 'migration'
+const hashes = new Map<Snapshot, { key: string; value: Promise<string> }>()
+async function matches(path: string, sha256: unknown, snapshot?: Snapshot) {
   if (!digest(sha256)) return false
   const file = await open(path, flags)
   try {
@@ -79,11 +80,12 @@ async function matches(path: string, sha256: unknown, master = false) {
       for await (const block of file.createReadStream({ autoClose: false })) sum.update(block)
       return sum.digest('hex')
     }
-    const result = master && masterHash?.key === key ? masterHash.value : hash()
-    if (master) masterHash = { key, value: result }
+    const cached = snapshot && hashes.get(snapshot)
+    const result = cached?.key === key ? cached.value : hash()
+    if (snapshot) hashes.set(snapshot, { key, value: result })
     return (await result) === sha256 && identity(await file.stat({ bigint: true })) === key
   } catch (error) {
-    if (master) masterHash = undefined
+    if (snapshot) hashes.delete(snapshot)
     throw error
   } finally {
     await file.close()
@@ -123,7 +125,7 @@ async function capture(
   root: string,
   database: string,
   identifies: (proof: Record<string, unknown>) => boolean,
-  master = false,
+  snapshot?: Snapshot,
 ) {
   try {
     const folder = join(root, 'directory')
@@ -164,7 +166,7 @@ async function capture(
       tables.some((n) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0)
     )
       return
-    if (await matches(join(folder, archive), proof.sha256, master))
+    if (await matches(join(folder, archive), proof.sha256, snapshot))
       return { capturedAt, tables: tables.length }
   } catch {
     return undefined
@@ -188,7 +190,6 @@ async function developmentCopies(root: string) {
   const worker = `${recoveryProject}-development-hunt`
   const accounts = worker + '-accounts'
   const national = worker + '-directory'
-  const master = worker + '-master'
   try {
     if (!(await lstat(folder).catch(() => undefined))?.isDirectory()) return
     const names = await readdir(folder)
@@ -202,7 +203,25 @@ async function developmentCopies(root: string) {
     const bindings: Map<string, string> = load(
       '../../../native/cloudflare/cloudflare.mjs',
     ).developmentBindings(recoveryProject, catalog)
-    const pins = object(target?.master)
+    function snapshot(kind: Snapshot) {
+      const database = worker + '-' + kind
+      const pins = object(target?.[kind])
+      if (!bindings.has(database)) return
+      return capture(
+        root,
+        database,
+        (p) =>
+          p.version === 3 &&
+          p.target === 'hunt' &&
+          p.databaseId === bindings.get(database) &&
+          p.schemaSha256 === pins?.schemaSha256 &&
+          digest(p.seedSha256) &&
+          p.seedSha256 === pins?.seedSha256 &&
+          count(p.revision) !== undefined &&
+          digest(p.recipientSet),
+        kind,
+      )
+    }
     const edition = target?.edition ?? 'personal-preview-directory-v1'
     const projections = object(target?.projections)
     const validEdition =
@@ -212,7 +231,7 @@ async function developmentCopies(root: string) {
           digest(projections?.gazetteerDigest) &&
           digest(projections?.supplementDigest) &&
           !!count(projections?.zipCount)
-    const [original, combined] = await Promise.all([
+    const [original, combined, migration] = await Promise.all([
       capture(
         root,
         accounts,
@@ -227,25 +246,18 @@ async function developmentCopies(root: string) {
           p.editionDigest === edition &&
           isDeepStrictEqual(p.projections, projections),
       ),
-      capture(
-        root,
-        master,
-        (p) =>
-          p.version === 3 &&
-          p.target === 'hunt' &&
-          bindings.has(master) &&
-          p.databaseId === bindings.get(master) &&
-          p.schemaSha256 === pins?.schemaSha256 &&
-          digest(p.seedSha256) &&
-          p.seedSha256 === pins?.seedSha256 &&
-          count(p.revision) !== undefined &&
-          digest(p.recipientSet),
-        true,
-      ),
+      snapshot('master'),
+      snapshot('migration'),
     ])
-    return { original, combined }
+    const hasMigration = target && Object.hasOwn(target, 'migration')
+    return { original, combined, migration, hasMigration }
   } catch {
-    return { original: undefined, combined: undefined }
+    return {
+      original: undefined,
+      combined: undefined,
+      migration: undefined,
+      hasMigration: undefined,
+    }
   }
 }
 
@@ -274,14 +286,13 @@ async function coverageReceipt(root: string) {
   const retention = object(report.retention)
   const nativeRetained = count(metrics?.nativeRetained)
   const driveRetained = count(metrics?.driveRetained)
+  const covered = (key: string) =>
+    Boolean(count(metrics?.[key + 'Tables']) && count(metrics?.[key + 'Bytes']))
   return {
     verifiedAt,
-    includesProduction: Boolean(
-      count(metrics?.productionTables) && count(metrics?.productionBytes),
-    ),
-    includesHunt: ['development-hunt', 'development-hunt-master'].every(
-      (key) => count(metrics?.[key + 'Tables']) && count(metrics?.[key + 'Bytes']),
-    ),
+    includesProduction: covered('production'),
+    includesHunt: ['development-hunt', 'development-hunt-master'].every(covered),
+    includesMigration: covered('development-hunt-migration'),
     retention:
       nativeRetained && driveRetained
         ? {
@@ -375,17 +386,23 @@ export async function recoveryEvidence(
 
   // Each card reports its own proof. The shared job can only be green if
   // every enrolled copy belongs to the latest run.
+  const previouslyCovered =
+    includeDevelopment && jobs.has('d1') && (coverage?.includesHunt || coverage?.includesMigration)
   const development =
-    currentDevelopment ??
-    (includeDevelopment && jobs.has('d1') && coverage?.includesHunt
-      ? { original: undefined, combined: undefined }
-      : undefined)
+    currentDevelopment || previouslyCovered
+      ? {
+          ...currentDevelopment,
+          hasMigration: currentDevelopment?.hasMigration ?? coverage?.includesMigration,
+        }
+      : undefined
   const shared = development ? [elias, development.original, development.combined] : [elias]
+  if (development?.hasMigration) shared.push(development.migration)
   const copies = new Map<string, string | undefined>([
     ['d1', shared.map((copy) => copy?.capturedAt ?? '').sort()[0]],
     ['directory-d1', elias?.capturedAt],
     ['development-hunt', development?.original?.capturedAt],
     ['development-hunt-master', development?.combined?.capturedAt],
+    ['development-hunt-migration', development?.migration?.capturedAt],
     ['review-d1', db?.capturedAt],
     ['production-d1', production?.capturedAt],
     ['sites', sites],

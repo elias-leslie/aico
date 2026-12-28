@@ -144,8 +144,7 @@ function projectReader(profile, argv) {
 function backups(profile) {
   const development = profile?.development
   const extra = development?.targets.flatMap((target) => {
-    const suffixes = Object.values(development.bindings)
-    if (target === development.masterTarget) suffixes.push('master')
+    const suffixes = [...Object.values(development.bindings), ...(development.extraBindings[target] ?? [])]
     return suffixes.map((suffix) => {
       const selector = development.prefix + target + '-' + suffix
       return { job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector }
@@ -208,12 +207,27 @@ export function developmentBindings(project, catalog, staged) {
     if (!pair.every(([name, uuid]) => matches(name, uuid))) continue
     for (const [name, uuid] of pair) bindings.set(name, uuid)
 
-    // An optional master belongs only to an already registered pair. The
-    // staged branch above admits the two ordinary bindings and nothing else.
-    const master = entry.master
-    const name = worker + '-master'
-    if (target === policy.masterTarget && matches(name, master?.id) &&
-        (master.name === undefined || master.name === name)) bindings.set(name, master.id)
+    // Extra readers never enroll a new Worker or replace the ordinary pair.
+    for (const suffix of policy.extraBindings[target] ?? []) {
+      const pin = entry[suffix]
+      const name = worker + '-' + suffix
+      if (matches(name, pin?.id) && (pin.name === undefined || pin.name === name))
+        bindings.set(name, pin.id)
+    }
+
+    // Only the first migration may be proposed before its first capture.
+    // The private candidate must independently resolve the same live sources.
+    const migration = worker + '-migration'
+    const candidate = pending.get(migration)
+    const master = worker + '-master'
+    if (candidate && !Object.hasOwn(entry, 'migration') && bindings.has(master) &&
+        pending.get(master) === bindings.get(master) &&
+        pair.every(([name, id]) => pending.get(name) === id) &&
+        !names.has(migration) && !ids.has(candidate)) {
+      const pin = staged.development[target].migration
+      const digest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+      if (digest(pin.schemaSha256) && digest(pin.seedSha256)) bindings.set(migration, candidate)
+    }
   }
   return bindings
 }

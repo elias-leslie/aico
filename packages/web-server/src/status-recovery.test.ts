@@ -217,7 +217,7 @@ describe('SeeYouSunday recovery projection', () => {
     expect(asset(await read(failure), 'directory-d1').state).toBe('unknown')
   })
 
-  it('checks each Hunt archive against the current inventory and caches only unchanged master bytes', async () => {
+  async function huntCopies() {
     const folder = join(root, 'directory')
     await mkdir(folder)
     const worker = 'seeyousunday-development-hunt'
@@ -269,13 +269,23 @@ describe('SeeYouSunday recovery projection', () => {
       recipientSet: 'f'.repeat(64),
     }
     const stem = (database: string) => join(folder, database + '-20261102T120005.123456Z.sqlite')
-    const accountReceipt = stem(accountProof.database) + '.receipt.json'
-    const masterReceipt = stem(masterProof.database) + '.receipt.json'
-    const masterFile = stem(masterProof.database) + '.age'
-    for (const proof of [accountProof, masterProof]) {
+    async function save(proof: { database: string }) {
       await writeFile(stem(proof.database) + '.age', archive)
       await writeFile(stem(proof.database) + '.receipt.json', JSON.stringify(proof))
     }
+    await save(accountProof)
+    await save(masterProof)
+    const legacy = { ...shared, database: 'seeyousunday-elias-directory', version: 1 }
+    return { folder, catalog, inventory, archive, stem, save, legacy, accountProof, masterProof }
+  }
+
+  it('checks each Hunt archive against the current inventory and caches only unchanged master bytes', async () => {
+    const { folder, inventory, archive, stem, save, legacy, accountProof, masterProof } =
+      await huntCopies()
+    const { master, projections: pins } = inventory.development.hunt
+    const accountReceipt = stem(accountProof.database) + '.receipt.json'
+    const masterReceipt = stem(masterProof.database) + '.receipt.json'
+    const masterFile = stem(masterProof.database) + '.age'
     const status = (time = at) =>
       projectRecovery('seeyousunday', [job('d1', { last_run: time })], 'project')
     const sample = await open(masterFile)
@@ -290,7 +300,13 @@ describe('SeeYouSunday recovery projection', () => {
         })
       }
       expect(asset(result, 'directory-d1').state).toBe('unknown')
-      for (const value of [hidden, worker, master.id, master.seedSha256, pins.gazetteerDigest])
+      for (const value of [
+        hidden,
+        inventory.workers[0],
+        master.id,
+        master.seedSha256,
+        pins.gazetteerDigest,
+      ])
         expect(JSON.stringify(result)).not.toContain(value)
       expect(streams).toHaveBeenCalledTimes(2)
       expect(asset(await status(failure), 'development-hunt-master').state).toBe('unknown')
@@ -298,11 +314,9 @@ describe('SeeYouSunday recovery projection', () => {
     } finally {
       streams.mockRestore()
     }
-    const legacy = { ...shared, database: 'seeyousunday-elias-directory', version: 1 }
-    await writeFile(stem(legacy.database) + '.age', archive)
-    await writeFile(stem(legacy.database) + '.receipt.json', JSON.stringify(legacy))
+    await save(legacy)
     expect(asset(await status(), 'check/d1').state).toBe('ok')
-    await writeFile(accountReceipt, JSON.stringify({ ...accountProof, editionId: uuid(9) }))
+    await writeFile(accountReceipt, JSON.stringify({ ...accountProof, editionId: master.id }))
     const changed = await status()
     expect(asset(changed, 'check/d1').state).toBe('unknown')
     expect(asset(changed, 'directory-d1').state).toBe('ok')
@@ -322,6 +336,97 @@ describe('SeeYouSunday recovery projection', () => {
     await writeFile(masterFile, archive)
     await writeFile(join(folder, 'cloudflare-inventory-20261102T120001.000000Z.json'), '{}')
     expect(asset(await status(), 'development-hunt-master').state).toBe('unknown')
+  })
+
+  it('requires independent migration proof and coverage only after enrollment', async () => {
+    const { folder, catalog, inventory, stem, save, legacy, masterProof } = await huntCopies()
+    await save(legacy)
+    const route = 'development-hunt-migration'
+    const database = 'seeyousunday-' + route
+    const migration = {
+      id: '00000000-0000-0000-0000-000000000004',
+      seedSha256: '1'.repeat(64),
+      schemaSha256: '2'.repeat(64),
+    }
+    const next = JSON.stringify({
+      ...inventory,
+      databases: [...inventory.databases, { name: database, uuid: migration.id }],
+      development: { hunt: { ...inventory.development.hunt, migration } },
+    })
+    const audit = async (extra = {}) =>
+      writeFile(
+        join(root, 'coverage.json'),
+        JSON.stringify({
+          state: 'ok',
+          captured: at,
+          gaps: [],
+          metrics: {
+            'development-huntTables': 1,
+            'development-huntBytes': 1,
+            'development-hunt-masterTables': 1,
+            'development-hunt-masterBytes': 1,
+            ...extra,
+          },
+        }),
+      )
+    const status = (coverage = job('coverage')) =>
+      projectRecovery('seeyousunday', [job('d1'), coverage], 'project')
+    await audit()
+    await writeFile(join(folder, 'pending-development.json'), next, { mode: 0o600 })
+    const before = await status()
+    expect(before.some((item) => item.id.endsWith(route))).toBe(false)
+    expect(asset(before, 'check/d1').state).toBe('ok')
+    expect(asset(before, 'coverage').state).toBe('ok')
+
+    await writeFile(catalog, next)
+    const missing = await status()
+    for (const id of [route, 'check/d1', 'coverage'])
+      expect(asset(missing, id).state).toBe('unknown')
+    for (const id of ['development-hunt', 'development-hunt-master', 'directory-d1'])
+      expect(asset(missing, id).state).toBe('ok')
+    const proof = {
+      ...masterProof,
+      database,
+      databaseId: migration.id,
+      schemaSha256: migration.schemaSha256,
+      seedSha256: migration.seedSha256,
+    }
+    for (const change of [
+      { databaseId: masterProof.databaseId },
+      { schemaSha256: masterProof.schemaSha256 },
+      { seedSha256: masterProof.seedSha256 },
+    ]) {
+      await save({ ...proof, ...change })
+      expect(asset(await status(), route).state).toBe('unknown')
+    }
+    await save(proof)
+    const copied = await status()
+    expect(asset(copied, 'check/d1').state).toBe('ok')
+    expect(asset(copied, 'coverage').state).toBe('unknown')
+    expect(asset(copied, route)).toMatchObject({
+      state: 'ok',
+      lastCapture: '2026-11-02T12:00:05.123Z',
+    })
+    for (const value of [migration.id, migration.seedSha256, hidden])
+      expect(JSON.stringify(copied)).not.toContain(value)
+    await audit({ [route + 'Tables']: 1, [route + 'Bytes']: 12 })
+    expect(asset(await status(), 'coverage').state).toBe('ok')
+    const stale = await status(
+      job('coverage', {
+        state: 'failed',
+        shown: 'failed',
+        meaning: 'SeeYouSunday coverage attention ' + route + '-export-stale',
+      }),
+    )
+    expect(asset(stale, 'coverage').recovery?.evidence).toContainEqual({
+      label: 'Hunt’s migration backup is overdue',
+      state: 'uncovered',
+      at,
+    })
+    await writeFile(stem(database) + '.age', 'damaged')
+    expect(asset(await status(), route).state).toBe('unknown')
+    await writeFile(catalog, '{}')
+    expect(asset(await status(), route).state).toBe('unknown')
   })
 
   it('keeps a missing or late report visible after an earlier offline skip', async () => {

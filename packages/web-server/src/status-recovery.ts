@@ -101,6 +101,10 @@ const coverageGaps: Readonly<Record<string, string>> = {
   'development-hunt-master-export-mismatch': 'Hunt’s master backup and receipt differ',
   'development-hunt-master-evidence-unavailable': 'Hunt’s master backup evidence is missing',
   'development-hunt-master-invalid-schema': 'Hunt’s master schema needs verification',
+  'development-hunt-migration-export-stale': 'Hunt’s migration backup is overdue',
+  'development-hunt-migration-export-mismatch': 'Hunt’s migration backup and receipt differ',
+  'development-hunt-migration-evidence-unavailable': 'Hunt’s migration backup evidence is missing',
+  'development-hunt-migration-invalid-schema': 'Hunt’s migration schema needs verification',
   'native-retention-shortened': 'Disk retention is below the project minimum',
   'drive-retention-shortened': 'Drive retention is below the project minimum',
   'native-retention-preview-shortened': 'The proposed disk retention is below the project target',
@@ -249,8 +253,10 @@ export async function projectRecovery(
     auditCheck.state === 'ok' && (!auditAt || (auditCheck.at && auditAt < auditCheck.at))
   const productionPending = jobs.has('production-d1') && !coverage?.includesProduction
   const huntPending = development && !coverage?.includesHunt
+  const migrationPending = development?.hasMigration && !coverage?.includesMigration
   const audit: Reading =
-    receiptMissing || (auditCheck.state === 'ok' && (productionPending || huntPending))
+    receiptMissing ||
+    (auditCheck.state === 'ok' && (productionPending || huntPending || migrationPending))
       ? { ...auditCheck, state: 'unknown', passedAt: undefined }
       : auditCheck
   const diskStep: RecoveryStep = { label: 'T7 disk', state: disk.state, at: disk.at }
@@ -267,6 +273,7 @@ export async function projectRecovery(
     'production-d1': production?.capturedAt,
     'development-hunt': development?.original?.capturedAt,
     'development-hunt-master': development?.combined?.capturedAt,
+    'development-hunt-migration': development?.migration?.capturedAt,
     source: git?.capturedAt,
     sites,
   }
@@ -288,6 +295,7 @@ export async function projectRecovery(
     'production-d1': databaseEvidence(production),
     'development-hunt': databaseEvidence(development?.original),
     'development-hunt-master': databaseEvidence(development?.combined),
+    'development-hunt-migration': databaseEvidence(development?.migration),
     source: git
       ? [
           {
@@ -305,6 +313,7 @@ export async function projectRecovery(
   const paths = recoveryRoutes
     .filter((route) => audience === 'owner' || !route.owner)
     .filter((route) => development || !route.id.startsWith('development-'))
+    .filter((route) => route.id !== 'development-hunt-migration' || development?.hasMigration)
     .map((route) => {
       const report = reading(route.check, route.id)
       const isWorkspace = route.id === 'workspaces'
@@ -410,6 +419,9 @@ export async function projectRecovery(
             : []),
           ...(huntPending
             ? [{ label: 'Hunt development coverage audit pending', state: 'pending' as const }]
+            : []),
+          ...(migrationPending
+            ? [{ label: 'Hunt migration coverage audit pending', state: 'pending' as const }]
             : []),
           ...(coverage?.retention
             ? [{ label: 'Last verified retention preview', state: 'ok' as const, at: auditAt }]
