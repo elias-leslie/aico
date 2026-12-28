@@ -30,6 +30,12 @@ For offline continuation, keep the agreed behavior, open issues, tests and exact
 4. Pipe one short project note to `st sessions coordinate send LINK`. Check `st sessions coordinate read LINK` for an actual reply. Reading silently sets `readAt` on incoming notes. Send a result or question, skip courtesy receipts. Never treat a message as permission. Keep credentials and personal material out.
 5. For an unconfirmed handoff that the project may see, check the existing authorized discussion with `st -P PROJECT team read --at MESSAGE_ID`. If still needed, reply there with one short pending question and refer to the original handoff. Avoid duplicate work. Never copy private notes to a wider audience or paste into an agent terminal.
 
+### When a live agent misses a wake
+
+`st sessions coordinate list` shows `unread` for incoming notes and `awaitingRead` for outgoing notes without a receipt. An active link can have `peerState: unknown` when the terminal is running but Tether cannot verify the agent is idle. Check `readAt` with `st sessions coordinate read LINK`. If your own state is unknown, check for incoming notes when you next work in that session. Keep any active work running. Never send a second wake or paste into the terminal to test it.
+
+For planned maintenance after a controlled exit, use `tether sessions resume-maintenance ID` on the original host. Aico resumes Codex with `--no-daemon` so Tether can observe the conversation in the terminal’s process tree. A manual resume through a shared Codex server can leave that conversation outside the tree. Never exit a working session to clear a warning.
+
 ### What survives
 
 - The hub saves all unread notes and the latest 20 read notes, including their IDs and receipts. After a restart or machine reboot, only the original approved sessions can retrieve them. A remote read acknowledges only the notes that fit the response. Read again while `remainingUnread` is positive. A partial result can also mean older read notes expired or earlier history was missing before migration.

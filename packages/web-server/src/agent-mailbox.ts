@@ -85,11 +85,12 @@ export function readPage(
   project: string,
   states: Map<string, string>,
   maxBytes: number,
+  wakeWarning?: string,
 ) {
   const at = Date.now()
   const incoming = (m: Note) => m.from === peer && m.readAt === undefined
   const received = (m: Note) => (incoming(m) ? { ...m, readAt: at } : m)
-  const envelope = { project, peer, untrusted: true, partial: window.partial }
+  const envelope = { project, peer, untrusted: true, partial: window.partial, wakeWarning }
   const messages = window.messages.map(received)
   const reply = { ...envelope, messages: messages.map((m) => publicNote(m, states)) }
   if (!Number.isFinite(maxBytes)) return { reply, messages }

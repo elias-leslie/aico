@@ -19,7 +19,7 @@ type Agent = Pick<
   | 'taskName'
   | 'workRole'
   | 'coordinator'
-> & { linked?: boolean; unread?: number }
+> & { linked?: boolean; unread?: number; awaitingRead?: number }
 const address = (s: Agent) => s.id + (s.host ? '@' + s.host : '')
 const label = (s: Agent) => agentName(s.id, s.tool)
 const online = (s: Agent) => !s.peer && s.available && s.status === 'running'
@@ -55,6 +55,8 @@ export function includePeers(sessions: Agent[], links: Awaited<ReturnType<typeof
     if (found) {
       found.linked = true
       found.unread = link.unread
+      found.awaitingRead = link.awaitingRead
+      found.state ??= link.peerState
     } else
       sessions.push({
         id: link.peer,
@@ -66,7 +68,9 @@ export function includePeers(sessions: Agent[], links: Awaited<ReturnType<typeof
         workRole: link.role,
         rootRequestId: null,
         linked: true,
+        state: link.peerState,
         unread: link.unread,
+        awaitingRead: link.awaitingRead,
       })
   }
 }
@@ -114,7 +118,9 @@ export function listAgents(
       s.projectId,
       (s.workRole || s.coordinator) && 'role=' + role(s),
       s.linked
-        ? 'coordinate list · unread=' + (s.unread ?? 0)
+        ? 'coordinate list · unread=' +
+          (s.unread ?? 0) +
+          (s.awaitingRead ? ' awaitingRead=' + s.awaitingRead : '')
         : s.host?.startsWith('collab-')
           ? 'coordinate list'
           : undefined,

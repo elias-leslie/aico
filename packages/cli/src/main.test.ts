@@ -353,6 +353,8 @@ describe('CLI cutover', () => {
                   host: 'main',
                   role: 'coordinator',
                   unread: 1,
+                  peerState: 'unknown',
+                  awaitingRead: 2,
                 },
                 {
                   state: 'pending',
@@ -384,6 +386,8 @@ describe('CLI cutover', () => {
       expect(output[0]).toContain('Nova f0000000@main')
       expect(output[0]).toContain('coordinate list')
       expect(output[0]).toContain('unread=1')
+      expect(output[0]).toContain('agent unknown')
+      expect(output[0]).toContain('awaitingRead=2')
       expect(output[0]).not.toContain('ffff0001')
       expect(await go('Nova@main')).toBe(0)
       expect(output[1]).toBe(output[0])

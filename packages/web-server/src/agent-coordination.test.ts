@@ -554,6 +554,39 @@ describe('live agent message links', () => {
     expect(later.links.active()).toEqual([])
   })
 
+  it('flags an unobservable peer without acknowledging, retrying or losing the queued handoff', async () => {
+    const hub = await fixture()
+    await hub.call(ask)
+    hub.access.state = 'confirmed'
+    await hub.links.tick()
+    hub.sessions[agent].state = 'unknown'
+    const list = async () => (await hub.call({ action: 'list' })).json()
+    const read = async () => (await hub.call({ action: 'read', id })).json()
+    const send = { action: 'send', id, text: message, sourceKey: 'unknown-wake' }
+    const warning = { wakeWarning: expect.stringMatching(/unknown.*Team/) }
+    expect(await list()).toMatchObject({ links: [{ peerState: 'unknown', awaitingRead: 0 }] })
+    const sent = await (await hub.call(send)).json()
+    expect(sent).toMatchObject({ notice: 'queued', ...warning })
+    expect(await (await hub.call(send)).json()).toMatchObject({ duplicate: true, ...warning })
+    expect(await read()).toMatchObject({ messages: [{ notice: 'queued' }], ...warning })
+    expect(await list()).toMatchObject({ links: [{ unread: 0, awaitingRead: 1 }] })
+    expect(await hub.incoming({ action: 'list' })).toMatchObject({
+      selfWakeWarning: expect.stringContaining('Keep this session running'),
+      links: [{ unread: 1, awaitingRead: 0 }],
+    })
+    hub.sessions[agent].state = 'working'
+    expect(await hub.incoming({ action: 'list' })).not.toHaveProperty('selfWakeWarning')
+    expect(await read()).not.toHaveProperty('wakeWarning')
+    hub.sessions[agent].state = 'unknown'
+    hub.deliveries.get('b'.repeat(12))!.state = 'delivered'
+    expect(await read()).not.toHaveProperty('wakeWarning')
+    expect(hub.requests).toHaveBeenCalledTimes(1)
+    await hub.incoming({ action: 'read' })
+    expect(await list()).toMatchObject({ links: [{ awaitingRead: 0 }] })
+    expect(await read()).toMatchObject({ messages: [{ readAt: expect.any(Number) }] })
+    expect(await (await hub.call(send)).json()).not.toHaveProperty('wakeWarning')
+  })
+
   it('checks the receiving Tether on demand, preserves both directions and never requeues a duplicate', async () => {
     const local = state()
     const first = await fixture(undefined, local)

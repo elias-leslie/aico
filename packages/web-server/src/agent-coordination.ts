@@ -33,6 +33,12 @@ type Pair = {
 }
 const denied = () => new HttpError(403, 'This live agent has no matching coordination permission.')
 const malformed = () => new HttpError(422, 'Check the session and coordination command.')
+// A running pane can outlive Tether's observation of the agent. Preserve
+// the note and the single wake without guessing that the agent is idle.
+function wakeWarning(peer: SessionDescriptor) {
+  if (peer.state === 'unknown')
+    return 'Agent state unknown. Tether cannot confirm a safe wake. Check readAt before relying on this handoff. If needed, use the authorized Team thread for shared work only. Do not resend or type into the session.'
+}
 // Keep a literal acknowledgement readable in the conversation, but never
 // wake the other agent for it. Any accompanying question or result is sent.
 const bareReceipt =
@@ -355,11 +361,20 @@ export function registerAgentCoordination(
           agentName: agentName(peer.id),
           host: peer.host,
           role: peer.workRole || (descriptor.coordinator ? 'coordinator' : 'agent'),
+          peerState: p.active ? descriptor.state : undefined,
           unread: p.window.messages.filter((m) => m.from === peer.id && !m.readAt).length,
+          awaitingRead: p.window.messages.filter((m) => m.from === caller.id && !m.readAt).length,
           partial: p.window.partial,
         })
       }
-      return { links }
+      return {
+        links,
+        ...(s.state === 'unknown' &&
+          links.some((l) => l.state === 'active') && {
+            selfWakeWarning:
+              'Tether cannot verify your agent state. Read unread links now and check for handoffs on your next turn. Keep this session running.',
+          }),
+      }
     }
     const p = typeof body.id === 'string' && pairs.get(body.id)
     if (!p) throw denied()
@@ -368,23 +383,28 @@ export function registerAgentCoordination(
     if (op === 'stop') return stop(p)
     await activate(p)
     if (!p.active) throw denied()
-    const currentPair = await check(p)
+    let currentPair = await check(p)
+    const recipient = () => (peer.id === currentPair.a.id ? currentPair.a : currentPair.b)
     if (p.window.unavailable) throw new HttpError(503, 'Could not open the conversation.')
     if (op === 'read') {
       let states = new Map<string, string>()
       if (p.window.messages.some((m) => m.from === caller.id && !m.readAt && m.delivery)) {
         states = await noticeStates(receipts(peer), p.window.messages, peer.id)
         // A receipt lookup can cross a machine boundary. Recheck before releasing text.
-        await check(p)
+        currentPair = await check(p)
       }
       const source = pending(p, peer)
       const window = p.window
+      const waiting = window.messages.some(
+        (m) => m.from === caller.id && !m.readAt && m.source && states.get(m.id) !== 'delivered',
+      )
       const { reply, messages } = readPage(
         window,
         peer.id,
         p.b.project,
         states,
         s.host ? opts.maxResponseBytes : Infinity,
+        waiting ? wakeWarning(recipient()) : undefined,
       )
       if (messages.some((m, i) => m !== window.messages[i])) {
         save(p, retain({ ...window, messages }))
@@ -422,6 +442,7 @@ export function registerAgentCoordination(
         duplicate: true,
         readAt: prior.readAt,
         notice: prior.readAt ? undefined : prior.source ? 'unconfirmed' : 'silent',
+        wakeWarning: !prior.readAt && prior.source ? wakeWarning(recipient()) : undefined,
       }
     }
     const entry: Note = { from: caller.id, at: Date.now(), id: randomUUID(), text, sourceKey }
@@ -429,13 +450,11 @@ export function registerAgentCoordination(
       ? undefined
       : (pending(p, caller) ?? 'coordination:' + entry.id)
     entry.source = source
-    if (source)
-      entry.notifiedGeneration = (
-        currentPair.a.id === peer.id ? currentPair.a : currentPair.b
-      ).generation
+    if (source) entry.notifiedGeneration = recipient().generation
     save(p, { ...p.window, messages: [...p.window.messages, entry] })
     if (!source) return { id: entry.id, notice: 'silent' }
-    return notify(p, caller, peer, entry, source)
+    const result = await notify(p, caller, peer, entry, source)
+    return { ...result, wakeWarning: result.readAt ? undefined : wakeWarning(recipient()) }
   }
   async function refresh(p: Pair) {
     const { a, b } = await check(p)

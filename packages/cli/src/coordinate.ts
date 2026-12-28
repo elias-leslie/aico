@@ -1,4 +1,5 @@
 import { isAgentName } from '@aico/shared/agent-name'
+import type { SessionDescriptor } from '@aico/tether-client'
 
 // Session proof uses the actual local connection. Never forward text to a
 // URL from a project, a remote CLI override or an HTTP redirect.
@@ -10,7 +11,7 @@ type Io = {
   out: (text: string) => void
   err: (text: string) => void
 }
-const help = `st sessions coordinate list             approved peers, hosts, roles and unread counts
+const help = `st sessions coordinate list             approved peers, agent state and unread counts
 st sessions coordinate request NAME_OR_ID[@HOST]  ask the owner to link two live agents
 st sessions coordinate read LINK        check incoming notes, receipts and replies
 st sessions coordinate send LINK [--source-key KEY] < note.txt
@@ -19,6 +20,8 @@ Use st -P PROJECT sessions agents --live [--role ROLE] [--host HOST] for discove
 Use your sessions on two managed guests in the same project or an owner coordinator and a
 project agent. Check list first. On an active link send once. Keep a retry key for the same note.
 Queued or delivered describes the wake only. Check read for readAt and an actual reply.
+unread counts incoming notes. awaitingRead counts your notes the peer has not read.
+An unknown peerState holds the wake. Do not resend or type into the terminal.
 Reading acknowledges silently. Never reply just to acknowledge. For an unconfirmed shared
 handoff use the existing authorized Team thread. Never forward private material.
 A restart or verified recovery keeps the link, all unread notes and the latest 20 read notes.
@@ -50,6 +53,8 @@ export async function approvedPeers(io: Local) {
       project: string
       role?: string
       unread?: number
+      peerState?: SessionDescriptor['state']
+      awaitingRead?: number
     }[]
   }
   return links.filter((row) => row.state === 'active' && row.host)
