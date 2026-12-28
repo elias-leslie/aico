@@ -9,6 +9,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 import profiles from './profiles.json' with { type: 'json' }
 import { databaseId, d1Failure, providerFailureStage, queryD1 } from './d1-read.mjs'
@@ -143,13 +144,14 @@ function projectReader(profile, argv) {
 
 function backups(profile) {
   const development = profile?.development
-  const extra = development?.targets.flatMap((target) => {
+  const selectors = development?.targets.flatMap((target) => {
     const suffixes = [...Object.values(development.bindings), ...(development.extraBindings[target] ?? [])]
-    return suffixes.map((suffix) => {
-      const selector = development.prefix + target + '-' + suffix
-      return { job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector }
-    })
+    return suffixes.map((suffix) => development.prefix + target + '-' + suffix)
   }) ?? []
+  if (profile?.reviewMaster) selectors.push(profile.reviewMaster.selector)
+  const extra = selectors.map((selector) => ({
+    job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector,
+  }))
   return [...(profile?.d1Backups ?? []), ...extra]
 }
 
@@ -176,10 +178,13 @@ export function d1Binding(account, database) {
   return accountId(account) && databaseId(database)
 }
 
-// Only named pairs in the coordinator's approved inventory are eligible
+const digest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+
+// Only named databases in the coordinator's approved inventory are eligible
 // for an individual backup request. No checkout or caller selects a UUID.
 export function developmentBindings(project, catalog, staged) {
-  const policy = profiles.named.find((p) => p.name === project)?.development
+  const profile = profiles.named.find((p) => p.name === project)
+  const policy = profile?.development
   const bindings = new Map()
   const workers = catalog?.workers
   if (!policy || !workers || typeof workers !== 'object' || !Array.isArray(catalog.databases) ||
@@ -192,6 +197,21 @@ export function developmentBindings(project, catalog, staged) {
   // A first, isolated capture may precede enrollment. Never let the stage
   // overwrite a current Worker, pair, or database, even when incomplete.
   const pending = staged ? developmentBindings(project, staged) : new Map()
+  const review = profile.reviewMaster
+  if (review && registered.has(review.directory) && names.has(review.directory) && names.has(review.national)) {
+    const { selector } = review
+    const pin = catalog.reviewMaster
+    if (Object.hasOwn(catalog, 'reviewMaster')) {
+      if (matches(selector, pin?.id) && digest(pin.schemaSha256) && digest(pin.seedSha256) &&
+          Object.keys(pin).length === 3) bindings.set(selector, pin.id)
+    } else if (pending.has(selector) && !names.has(selector) && !ids.has(pending.get(selector))) {
+      // The staged inventory must reduce to the exact current inventory
+      // after removing only this new pin and its independently verified row.
+      const { reviewMaster, databases, ...base } = staged
+      base.databases = databases.filter((d) => d.name !== selector)
+      if (isDeepStrictEqual(base, catalog)) bindings.set(selector, reviewMaster.id)
+    }
+  }
   for (const target of policy.targets) {
     const worker = policy.prefix + target
     const entry = catalog.development?.[target]
@@ -225,7 +245,6 @@ export function developmentBindings(project, catalog, staged) {
         pair.every(([name, id]) => pending.get(name) === id) &&
         !names.has(migration) && !ids.has(candidate)) {
       const pin = staged.development[target].migration
-      const digest = (value) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
       if (digest(pin.schemaSha256) && digest(pin.seedSha256)) bindings.set(migration, candidate)
     }
   }

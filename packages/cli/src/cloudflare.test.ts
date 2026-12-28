@@ -357,6 +357,67 @@ esac
     ).toBe(false)
   })
 
+  it('admits only the isolated Review master as an addition to the full inventory', () => {
+    const project = 'seeyousunday'
+    const selector = 'seeyousunday-review-master'
+    const directory = 'seeyousunday-review-directory'
+    const national = 'seeyousunday-review-search-20261216-points'
+    const uuid = (n: number) => `aaaaaaaa-0000-0000-0000-00000000000${n}`
+    const databases = [directory, national, 'unrelated'].map((name, i) => ({ name, uuid: uuid(i) }))
+    const current = {
+      workers: { [directory]: { versions: [1] }, other: {} },
+      development: { hunt: { db: uuid(2) } },
+      databases,
+    }
+    const pin = { id: uuid(3), schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) }
+    const entry = { name: selector, uuid: pin.id }
+    const staged = { ...current, databases: [...databases, entry], reviewMaster: pin }
+    const resolve = (live: unknown, stage?: unknown) =>
+      cf.developmentBindings(project, live, stage).get(selector)
+    const login = 'cloudflare-d1-backup-' + selector
+    expect(cf.projectLogin(project, login)).toMatchObject({
+      selector,
+      job: 'seeyousunday-d1',
+      d1: true,
+      backupOnly: true,
+    })
+    for (const name of ['review-migration', 'production-master', 'review-master-copy'])
+      expect(() => cf.projectLogin(project, login.replace('review-master', name))).toThrow()
+    expect(resolve(current)).toBeUndefined()
+    expect(resolve(current, staged)).toBe(pin.id)
+    expect(resolve(staged)).toBe(pin.id)
+    expect(cf.developmentBindings('other', current, staged).size).toBe(0)
+    for (const change of [
+      { workers: { other: {} } },
+      { databases: staged.databases.filter((d) => d.name !== national) },
+      { databases: staged.databases.filter((d) => d.name !== directory) },
+      { databases: [...databases, { ...entry, name: selector + '-other' }] },
+      { databases: [...staged.databases, { name: 'alias', uuid: pin.id.toUpperCase() }] },
+      { databases: [...staged.databases, { name: selector, uuid: uuid(8) }] },
+      { reviewMaster: { ...pin, id: uuid(1) } },
+      { reviewMaster: { ...pin, id: pin.id.toUpperCase() } },
+      { reviewMaster: { ...pin, schemaSha256: null } },
+      { reviewMaster: { ...pin, seedSha256: 'short' } },
+      { reviewMaster: { ...pin, name: 'wrong' } },
+    ]) {
+      const invalid = { ...staged, ...change }
+      expect(resolve(invalid)).toBeUndefined()
+      expect(resolve(current, invalid)).toBeUndefined()
+    }
+    for (const change of [
+      { development: {} },
+      { workers: { [directory]: { versions: [1] } } },
+      { databases: [...databases.slice(0, 2), entry] },
+      { databases: [...staged.databases, { name: 'extra', uuid: uuid(8) }] },
+      { databases: [{ name: directory, uuid: uuid(8) }, ...staged.databases.slice(1)] },
+    ])
+      expect(resolve(current, { ...staged, ...change })).toBeUndefined()
+    expect(resolve({ ...current, reviewMaster: null }, staged)).toBeUndefined()
+    expect(resolve({ ...current, databases: staged.databases }, staged)).toBeUndefined()
+    const replacement = JSON.parse(JSON.stringify(staged).replaceAll(pin.id, uuid(7)))
+    expect(resolve(staged, replacement)).toBe(pin.id)
+  })
+
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
     const reader = d1.name
     expect(cf.readerProfiles()).toEqual(

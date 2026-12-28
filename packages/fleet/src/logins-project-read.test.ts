@@ -387,6 +387,36 @@ it('keeps a secondary database exclusive to its approved backup job', async () =
   env.AICO_JOB_KIND = job
   expect((await run(query)).code).toBe(0)
 })
+it('keeps the Review master on the shared D1 job and out of agent and legacy Review reads', async () => {
+  configureHub()
+  await provision()
+  const selector = 'seeyousunday-review-master'
+  const profile = {
+    ...directory,
+    selector,
+    name: 'cloudflare-d1-backup-' + selector,
+    backupOnly: true as const,
+  }
+  const uuid = database.replace('1', '8')
+  const grant = { profile: project, account_id: account, database_id: uuid, api_token: synthetic }
+  store.deposit(profile.name, Buffer.from(JSON.stringify(grant)), 'API key', owner, '', profile)
+  const read = [...query.slice(0, -1), uuid]
+  const agent = {
+    caller: { ...caller, session: 'local' },
+    localSession: () => true,
+    sessionProject: () => project,
+  }
+  expect((await run(read, agent)).code).toBe(1)
+  env.AICO_JOB_KIND = 'seeyousunday-review-d1'
+  expect((await run(read)).code).toBe(1)
+  expect(request).not.toHaveBeenCalled()
+  env.AICO_JOB_KIND = job
+  expect((await run(read)).code).toBe(0)
+  expect(request.mock.calls.at(-1)?.[0]).toContain('/database/' + uuid + '/query')
+  expect((await run(query)).code).toBe(0)
+  expect(request.mock.calls.at(-1)?.[0]).toContain('/database/' + database + '/query')
+})
+
 it('selects a single approved UUID for each database in the same job, independently of agent access', async () => {
   configureHub()
   await provision()

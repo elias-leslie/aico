@@ -22,6 +22,11 @@
       "metadataJob": "seeyousunday-sites",
       "d1Job": "seeyousunday-d1",
       "d1Login": "cloudflare-d1-read-seeyousunday",
+      "reviewMaster": {
+        "selector": "seeyousunday-review-master",
+        "directory": "seeyousunday-review-directory",
+        "national": "seeyousunday-review-search-20261216-points"
+      },
       "development": {
         "prefix": "seeyousunday-development-",
         "targets": ["elias", "nate", "hunt"],

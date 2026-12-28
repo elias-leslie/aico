@@ -678,20 +678,26 @@ it('keeps project approvals in authenticated browsers and rechecks the grant dur
   expect((await local(base + path)).status).toBe(403)
 })
 
-it.each(['master', 'migration'])('pins Hunt’s %s link and consent', async (kind) => {
+it.each(['master', 'migration', 'review-master'])('pins %s link and consent', async (kind) => {
   teamEnabled = true
   const dir = join(home, 'trusted', 'directory')
   mkdirSync(dir, { recursive: true })
   const worker = 'seeyousunday-development-hunt'
-  const selector = worker + '-' + kind
+  const review = kind === 'review-master'
+  const directory = 'seeyousunday-review-directory'
+  const selector = review ? 'seeyousunday-review-master' : worker + '-' + kind
   const databases = ['accounts', 'directory', 'master'].map((s, i) => ({
     name: worker + '-' + s,
     uuid: database.replace('1', String(i + 5)),
   }))
   const master = databases[2].uuid
   const selected = kind === 'master' ? master : database.replace('1', '8')
+  databases.push(
+    { name: directory, uuid: database.replace('1', '2') },
+    { name: 'seeyousunday-review-search-20261216-points', uuid: database.replace('1', '3') },
+  )
   const catalog = {
-    workers: [worker],
+    workers: [worker, directory],
     databases,
     development: {
       hunt: { db: databases[0].uuid, national: databases[1].uuid, master: { id: master } },
@@ -702,18 +708,17 @@ it.each(['master', 'migration'])('pins Hunt’s %s link and consent', async (kin
     JSON.stringify(catalog),
   )
   const stage = join(dir, 'pending-development.json')
-  const candidate = (id: string) =>
-    JSON.stringify({
+  const candidate = (id: string) => {
+    const pin = { id, schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) }
+    return JSON.stringify({
       ...catalog,
       databases: [...databases, { name: selector, uuid: id }],
-      development: {
-        hunt: {
-          ...catalog.development.hunt,
-          migration: { id, schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) },
-        },
-      },
+      ...(review
+        ? { reviewMaster: pin }
+        : { development: { hunt: { ...catalog.development.hunt, migration: pin } } }),
     })
-  if (kind === 'migration') writeFileSync(stage, candidate(selected), { mode: 0o600 })
+  }
+  if (kind !== 'master') writeFileSync(stage, candidate(selected), { mode: 0o600 })
   store.deposit(
     reader.name,
     Buffer.from(
@@ -753,8 +758,9 @@ it.each(['master', 'migration'])('pins Hunt’s %s link and consent', async (kin
         headers: { cookie: response.headers.get('set-cookie')!.split(';')[0] },
       })
   }
-  if (kind === 'migration') {
+  if (kind !== 'master') {
     expect((await post({ ...body, database: master })).status).toBe(409)
+    expect((await post({ ...body, database: databases[3].uuid })).status).toBe(409)
     chmodSync(stage, 0o644)
     expect((await post(body)).status).toBe(409)
     chmodSync(stage, 0o600)
@@ -820,6 +826,7 @@ it('only redirects a registered reader on the configured hub and never changes a
     'metadata',
     'd1',
     'seeyousunday-review-d1',
+    'seeyousunday-review-master',
     'seeyousunday-development-hunt-master',
     'seeyousunday-development-hunt-migration',
   ]) {
@@ -830,6 +837,7 @@ it('only redirects a registered reader on the configured hub and never changes a
   for (const bad of [
     'seeyousunday-development-nate-master',
     'seeyousunday-development-nate-migration',
+    'seeyousunday-production-master',
     'other',
     'd1?to=other',
     '%64%31',
