@@ -862,27 +862,32 @@ async function directoryStatus(
     target.hostname,
     target.worker,
   ])
-  let current = pendingInspections.get(route)
-  if (!current || current.revision !== target.revision) {
-    current = { revision: target.revision, task: dispatch(executor, key, inputs) }
-    pendingInspections.set(route, current)
-  }
+  const previous = pendingInspections.get(route)
+  const current =
+    previous?.revision === target.revision
+      ? previous
+      : { revision: target.revision, task: dispatch(executor, key, inputs) }
+  if (current !== previous) pendingInspections.set(route, current)
   let pending = false
+  const collectLater = (run: number) => {
+    pending = true
+    return {
+      inspection: {
+        state: 'pending',
+        run,
+        next: 'Repeat delivery status to collect this inspection.',
+      },
+    }
+  }
   let id: number | undefined
   try {
     const run = await current.task
     id = run.id
+    // Dispatch confirms the exact run before it is necessarily visible to GET.
+    // Collect only on a subsequent status request, using that same handle.
+    if (current !== previous) return collectLater(id)
     const data = await inspectionReceipt(executor, key, inputs, run, false)
-    if (!data) {
-      pending = true
-      return {
-        inspection: {
-          state: 'pending',
-          run: run.id,
-          next: 'Repeat delivery status to collect this inspection.',
-        },
-      }
-    }
+    if (!data) return collectLater(id)
     if (
       data.state !== 'inspected' ||
       data.directoryWorker !== worker ||
@@ -912,7 +917,8 @@ async function directoryStatus(
         ...release?.inspection,
       },
     }
-  } catch {
+  } catch (error) {
+    if (id !== undefined && error instanceof ReviewReadUnavailable) return collectLater(id)
     return {
       inspection: {
         state: 'unavailable',

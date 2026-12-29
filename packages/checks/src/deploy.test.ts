@@ -133,12 +133,12 @@ function mockHub(
     reviewTip?: string
     duplicateReceipt?: boolean
     inspection?: Record<string, unknown>
-    waiting?: boolean
+    waiting?: boolean | 'queued'
     failure?: boolean
     lostAck?: boolean
     absent?: boolean
     ambiguous?: boolean
-    transient?: 'list' | 'zip' | 'run'
+    transient?: 'list' | 'zip' | 'run' | 'not-visible'
     tips?: string[]
     sequence?: number
     misdirect?: boolean
@@ -212,6 +212,8 @@ function mockHub(
           html_url: `https://github.com/example/private-actions/actions/runs/${id}`,
         })
       }
+      if (path.endsWith('/actions/runs/' + calls.length) && options.transient === 'not-visible')
+        return new Response(null, { status: 404 })
       if (path.endsWith('/artifacts') && options.transient === 'list')
         return new Response(null, { status: 429 })
       if (path.endsWith('/zip') && options.transient === 'zip')
@@ -259,8 +261,8 @@ function mockHub(
           event: 'workflow_dispatch',
           run_attempt: 1,
           head_branch: 'main',
-          status: options.waiting ? 'in_progress' : 'completed',
-          conclusion: options.failure ? 'failure' : 'success',
+          status: options.waiting === true ? 'in_progress' : options.waiting || 'completed',
+          conclusion: options.waiting ? null : options.failure ? 'failure' : 'success',
           path: '.github/workflows/deploy.yml',
         }
         const runs = options.absent
@@ -1032,6 +1034,11 @@ it('pairs full Review directory access with the active editor and the exact gues
   expect(() => backup()).toThrow()
 })
 
+async function collectInspection<T>(read: () => Promise<T>) {
+  await expect(read()).resolves.toMatchObject({ inspection: { state: 'pending' } })
+  return read()
+}
+
 async function inspectedReview() {
   const f = reviewFixture({}, true)
   await f.submit()
@@ -1062,9 +1069,50 @@ async function inspectedReview() {
   return { ...f, read, inspection }
 }
 
+it('collects the same guest inspection when dispatch precedes run visibility', async () => {
+  const f = await inspectedReview()
+  f.options.transient = 'not-visible'
+  vi.mocked(fetch).mockClear()
+  const pending = { deployment: 'unverified', inspection: { state: 'pending', run: 2 } }
+  await expect(f.read()).resolves.toMatchObject(pending)
+  const reads = () =>
+    vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/actions/runs/2'))
+  expect(reads()).toHaveLength(0)
+  await expect(f.read()).resolves.toMatchObject(pending)
+  expect(reads()).toHaveLength(1)
+  f.options.transient = undefined
+  f.options.waiting = 'queued'
+  await expect(f.read()).resolves.toMatchObject(pending)
+  f.options.waiting = true
+  await expect(f.read()).resolves.toMatchObject(pending)
+  f.options.waiting = false
+  for (const transient of ['run', 'list', 'zip'] as const) {
+    f.options.transient = transient
+    await expect(f.read()).resolves.toMatchObject(pending)
+  }
+  f.options.transient = undefined
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'verified',
+    inspection: { state: 'verified', run: 2 },
+  })
+  expect(f.calls.map((call) => call.action)).toEqual(['preview', 'directory-inspect'])
+})
+
+it('does not retain an unconfirmed dispatch or reuse a pending inspection for a changed tip', async () => {
+  const f = await inspectedReview()
+  f.options.lostAck = true
+  await expect(f.read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  f.options.lostAck = false
+  await expect(f.read()).resolves.toMatchObject({ inspection: { state: 'pending', run: 3 } })
+  f.options.reviewTip = prior.revision
+  await expect(f.read()).resolves.toMatchObject({ inspection: { state: 'pending', run: 4 } })
+  await expect(f.read()).resolves.toMatchObject({ inspection: { state: 'verified', run: 4 } })
+  expect(f.calls).toHaveLength(4)
+})
+
 it('uses the inspected master site even when the journal records the same source on an older version', async () => {
   const f = await inspectedReview()
-  const result = await f.read()
+  const result = await collectInspection(f.read)
   expect(result).toMatchObject({
     actor: 'builder',
     deployment: 'verified',
@@ -1080,7 +1128,7 @@ it('uses the inspected master site even when the journal records the same source
   expect(result).not.toHaveProperty('delivery')
   expect(JSON.stringify(result)).not.toContain('private')
   f.options.reviewTip = prior.revision
-  await expect(f.read()).resolves.toMatchObject({
+  await expect(collectInspection(f.read)).resolves.toMatchObject({
     deployment: 'unverified',
     revision: prior.revision,
     site: { active: current, revision },
@@ -1101,13 +1149,13 @@ it('accepts a separate site build only with its own matching verified receipt', 
   const f = await inspectedReview()
   f.inspection.site = { ...f.inspection.site, version, sha256: digest, build: '1' }
   f.inspection.directory.revision = prior.revision
-  await expect(f.read()).resolves.toMatchObject({
+  await expect(collectInspection(f.read)).resolves.toMatchObject({
     deployment: 'verified',
     site: { active: version, revision },
     delivery: { run: 1 },
   })
   f.inspection.site.sha256 = 'f'.repeat(64)
-  await expect(f.read()).resolves.toMatchObject({
+  await expect(collectInspection(f.read)).resolves.toMatchObject({
     deployment: 'unverified',
     inspection: { state: 'unavailable' },
   })
@@ -1130,7 +1178,7 @@ it('rejects incomplete or mismatched master evidence without falling back to an 
     { actor: 'elias' },
   ]) {
     f.options.inspection = { ...f.inspection, ...change }
-    const result = await f.read()
+    const result = await collectInspection(f.read)
     expect(result).toMatchObject({ deployment: 'unverified', inspection: { state: 'unavailable' } })
     expect(result).not.toHaveProperty('site')
     expect(result).not.toHaveProperty('delivery')
@@ -1157,12 +1205,15 @@ it('does not present the journal site as live when a Review inspection cannot co
 it('checks the inspection login and rechecks the guest grant before disclosing a master release', async () => {
   const f = await inspectedReview()
   f.options.misdirect = true
-  await expect(f.read()).resolves.toMatchObject({
+  await expect(collectInspection(f.read)).resolves.toMatchObject({
     deployment: 'unverified',
     inspection: { state: 'unavailable' },
   })
   f.options.misdirect = false
-  await expect(f.read(() => (f.calls.length === 3 ? 'other' : 'builder'))).rejects.toThrow(
+  await expect(f.read()).resolves.toMatchObject({ inspection: { state: 'pending', run: 3 } })
+  const collected = () =>
+    vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/actions/runs/3'))
+  await expect(f.read(() => (collected() ? 'other' : 'builder'))).rejects.toThrow(
     'Review access changed',
   )
 })
@@ -1171,7 +1222,7 @@ it('keeps the original site receipt when a restored legacy directory is inspecte
   const f = await inspectedReview()
   const { state, observedAt, directoryWorker, national, accounts } = f.inspection
   f.options.inspection = { state, observedAt, directoryWorker, national, accounts, active: current }
-  await expect(f.read()).resolves.toMatchObject({
+  await expect(collectInspection(f.read)).resolves.toMatchObject({
     deployment: 'verified',
     site: { active: version, revision },
     delivery: { run: 1 },
@@ -1235,12 +1286,18 @@ it('collects one verified, aggregate-only directory inspection for the opted-in 
     accounts: 0,
   })
   inspection.national.listings = -1
-  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  await expect(collectInspection(read)).resolves.toMatchObject({
+    inspection: { state: 'unavailable' },
+  })
   inspection.national.listings = 9
   inspection.directoryWorker = 'another-worker'
-  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  await expect(collectInspection(read)).resolves.toMatchObject({
+    inspection: { state: 'unavailable' },
+  })
   mockHub({ reviewTip: revision, inspection: { ...inspection, directoryWorker }, corrupt: true })
-  await expect(read()).resolves.toMatchObject({ inspection: { state: 'unavailable' } })
+  await expect(collectInspection(read)).resolves.toMatchObject({
+    inspection: { state: 'unavailable' },
+  })
 })
 
 it('sends only fixed Review backup actions without opening a checkout or dispatching a preview', async () => {

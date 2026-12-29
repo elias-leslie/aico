@@ -126,7 +126,7 @@ For a full checkout, map the approved guest in the hub executor’s `reviewDirec
 
 To include aggregate counts, map the approved author to the expected directory Worker name in `reviewInspections`. The private executor must support `directory-inspect` and authorize that actor. Other guests keep source-only status.
 
-On an opted-in guest, `st -P seeyousunday delivery status --target review` starts a private Actions inspection. While `inspection.state` is `pending`, repeat that command on the same VM to collect the run. Once collected, a new request starts a fresh inspection. Use the dry run for routine source checks.
+On an opted-in guest, `st -P seeyousunday delivery status --target review` starts a private Actions inspection. The first response shows `pending` and the confirmed run number. Repeat the command on the same VM to collect that run. A temporary GitHub lookup failure keeps the same run pending. A changed branch tip or a new request after collection starts a fresh inspection. Use the dry run for routine source checks.
 
 Only `verified` supplies live counts. Report `inspection.listings` with `observedAt`. Compare it with `editionTotal`, the release manifest count. `counties` and `accounts` are separate totals. A filtered search may show fewer listings. For `unavailable`, check the private run with the maintainer. No caller SQL, customer rows or Cloudflare keys pass to the guest.
 
