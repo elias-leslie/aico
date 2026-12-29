@@ -65,7 +65,7 @@ const digest = (value: unknown): value is string =>
 
 // Unchanged snapshots are hard-linked between hourly captures. Share one hash
 // per database, never a receipt or its freshness decision.
-type Snapshot = 'master' | 'migration'
+type Snapshot = 'master' | 'migration' | 'review-master'
 const hashes = new Map<Snapshot, { key: string; value: Promise<string> }>()
 async function matches(path: string, sha256: unknown, snapshot?: Snapshot) {
   if (!digest(sha256)) return false
@@ -183,13 +183,13 @@ function directory(root: string, target: 'elias' | 'review' | 'production') {
   )
 }
 
+const reviewMaster = recoveryProject + '-review-master'
+const worker = recoveryProject + '-development-hunt'
+
 // Use the same approved current inventory as the backup readers, never a
 // staged grant, an arbitrary filename, or a previous working inventory.
-async function developmentCopies(root: string) {
+async function currentInventory(root: string) {
   const folder = join(root, 'directory')
-  const worker = `${recoveryProject}-development-hunt`
-  const accounts = worker + '-accounts'
-  const national = worker + '-directory'
   try {
     if (!(await lstat(folder).catch(() => undefined))?.isDirectory()) return
     const names = await readdir(folder)
@@ -198,30 +198,66 @@ async function developmentCopies(root: string) {
       .sort()
       .at(-1)
     const catalog = name ? await readRecord(join(folder, name)) : undefined
-    const target = object(object(catalog?.development)?.hunt)
-    if (!target && !names.some((n) => n.startsWith(worker + '-'))) return
     const bindings: Map<string, string> = load(
       '../../../native/cloudflare/cloudflare.mjs',
     ).developmentBindings(recoveryProject, catalog)
-    function snapshot(kind: Snapshot) {
-      const database = worker + '-' + kind
-      const pins = object(target?.[kind])
-      if (!bindings.has(database)) return
-      return capture(
-        root,
-        database,
-        (p) =>
-          p.version === 3 &&
-          p.target === 'hunt' &&
-          p.databaseId === bindings.get(database) &&
-          p.schemaSha256 === pins?.schemaSha256 &&
-          digest(p.seedSha256) &&
-          p.seedSha256 === pins?.seedSha256 &&
-          count(p.revision) !== undefined &&
-          digest(p.recipientSet),
-        kind,
-      )
+    // Match development.review_selection. Enrollment alone never switches
+    // the active database. An explicit selection requires a valid enrollment.
+    const enrolled =
+      !!catalog &&
+      (Object.hasOwn(catalog, 'reviewMaster') ||
+        (Array.isArray(catalog.databases) &&
+          catalog.databases.some((d) => object(d)?.name === reviewMaster)))
+    let reviewCheck: 'd1' | 'review-d1' | undefined
+    if (
+      catalog &&
+      Array.isArray(catalog.databases) &&
+      (bindings.has(reviewMaster) || (!enrolled && !Object.hasOwn(catalog, 'reviewActive')))
+    ) {
+      if (catalog.reviewActive === 'master') reviewCheck = 'd1'
+      else if (catalog.reviewActive === undefined || catalog.reviewActive === 'pair')
+        reviewCheck = 'review-d1'
     }
+    return { names, catalog, bindings, enrolled, reviewCheck }
+  } catch {
+    return
+  }
+}
+
+type Inventory = Awaited<ReturnType<typeof currentInventory>>
+function snapshot(root: string, inventory: Inventory, kind: Snapshot) {
+  const review = kind === 'review-master'
+  const database = review ? reviewMaster : worker + '-' + kind
+  const id = inventory?.bindings.get(database)
+  if (!id) return
+  const catalog = inventory?.catalog
+  const pins = object(
+    review ? catalog?.reviewMaster : object(object(catalog?.development)?.hunt)?.[kind],
+  )
+  return capture(
+    root,
+    database,
+    (p) =>
+      p.version === 3 &&
+      p.target === (review ? 'review' : 'hunt') &&
+      p.databaseId === id &&
+      p.schemaSha256 === pins?.schemaSha256 &&
+      digest(p.seedSha256) &&
+      p.seedSha256 === pins?.seedSha256 &&
+      count(p.revision) !== undefined &&
+      digest(p.recipientSet),
+    kind,
+  )
+}
+
+async function developmentCopies(root: string, inventory: Inventory) {
+  if (!inventory) return
+  const { catalog, bindings, names } = inventory
+  const target = object(object(catalog?.development)?.hunt)
+  if (!target && !names.some((n) => n.startsWith(worker + '-'))) return
+  const accounts = worker + '-accounts'
+  const national = worker + '-directory'
+  try {
     const edition = target?.edition ?? 'personal-preview-directory-v1'
     const projections = object(target?.projections)
     const validEdition =
@@ -246,8 +282,8 @@ async function developmentCopies(root: string) {
           p.editionDigest === edition &&
           isDeepStrictEqual(p.projections, projections),
       ),
-      snapshot('master'),
-      snapshot('migration'),
+      snapshot(root, inventory, 'master'),
+      snapshot(root, inventory, 'migration'),
     ])
     const hasMigration = target && Object.hasOwn(target, 'migration')
     return { original, combined, migration, hasMigration }
@@ -293,6 +329,8 @@ async function coverageReceipt(root: string) {
     includesProduction: covered('production'),
     includesHunt: ['development-hunt', 'development-hunt-master'].every(covered),
     includesMigration: covered('development-hunt-migration'),
+    includesReviewMaster: covered('review-master'),
+    reviewMasterActive: count(metrics?.reviewMasterActive),
     retention:
       nativeRetained && driveRetained
         ? {
@@ -374,15 +412,21 @@ export async function recoveryEvidence(
   }
   if (!jobs.size) return
   const root = process.env.AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT?.trim() || defaultRecoveryRoot
-  const [elias, db, production, git, sites, coverage, currentDevelopment] = await Promise.all([
-    jobs.has('d1') ? directory(root, 'elias') : undefined,
-    directory(root, 'review'),
-    directory(root, 'production'),
-    journal(root),
-    settingsTime(root),
-    coverageReceipt(root),
-    includeDevelopment && jobs.has('d1') ? developmentCopies(root) : undefined,
-  ])
+  const inventory = await currentInventory(root)
+  const reviewCheck = inventory?.reviewCheck
+  const [elias, original, master, production, git, sites, coverage, currentDevelopment] =
+    await Promise.all([
+      includeDevelopment && jobs.has('d1') ? directory(root, 'elias') : undefined,
+      includeDevelopment || reviewCheck === 'review-d1' ? directory(root, 'review') : undefined,
+      includeDevelopment || reviewCheck === 'd1'
+        ? snapshot(root, inventory, 'review-master')
+        : undefined,
+      directory(root, 'production'),
+      journal(root),
+      settingsTime(root),
+      coverageReceipt(root),
+      includeDevelopment && jobs.has('d1') ? developmentCopies(root, inventory) : undefined,
+    ])
 
   // Each card reports its own proof. The shared job can only be green if
   // every enrolled copy belongs to the latest run.
@@ -397,13 +441,15 @@ export async function recoveryEvidence(
       : undefined
   const shared = development ? [elias, development.original, development.combined] : [elias]
   if (development?.hasMigration) shared.push(development.migration)
+  if (inventory?.enrolled) shared.push(master)
   const copies = new Map<string, string | undefined>([
     ['d1', shared.map((copy) => copy?.capturedAt ?? '').sort()[0]],
     ['directory-d1', elias?.capturedAt],
     ['development-hunt', development?.original?.capturedAt],
     ['development-hunt-master', development?.combined?.capturedAt],
     ['development-hunt-migration', development?.migration?.capturedAt],
-    ['review-d1', db?.capturedAt],
+    ['review-d1', original?.capturedAt],
+    ['review-master', master?.capturedAt],
     ['production-d1', production?.capturedAt],
     ['sites', sites],
     ['git-recovery', git?.capturedAt],
@@ -427,7 +473,28 @@ export async function recoveryEvidence(
     jobs,
     reading,
     elias,
-    db,
+    db: reviewCheck === 'd1' ? master : reviewCheck === 'review-d1' ? original : undefined,
+    reviewCheck,
+    reviewCoveragePending:
+      (jobs.has('review-d1') && !reviewCheck) ||
+      (!!(inventory?.enrolled || coverage?.includesReviewMaster) &&
+        (!coverage?.includesReviewMaster ||
+          !reviewCheck ||
+          coverage.reviewMasterActive !== Number(reviewCheck === 'd1'))),
+    async recheckReview() {
+      const current = await currentInventory(root)
+      if (
+        !reviewCheck ||
+        current?.reviewCheck !== reviewCheck ||
+        (reviewCheck === 'd1' &&
+          !isDeepStrictEqual(current.catalog?.reviewMaster, inventory?.catalog?.reviewMaster))
+      )
+        throw new Error('Review recovery selection changed.')
+    },
+    reviewReading: (): Reading =>
+      reviewCheck
+        ? reading(reviewCheck, reviewCheck === 'd1' ? 'review-master' : 'review-d1')
+        : { state: 'unknown' },
     production,
     development,
     coverage,

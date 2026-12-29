@@ -24,6 +24,33 @@ vi.mock('node:child_process', () => ({
 const project = 'seeyousunday'
 const database = 'seeyousunday-review-directory'
 const kind = 'seeyousunday-review-d1'
+const sharedKind = 'seeyousunday-d1'
+const master = 'seeyousunday-review-master'
+const inventory = 'cloudflare-inventory-20260102T030400.000000Z.json'
+const uuid = (n: number) => `aaaaaaaa-0000-0000-0000-00000000000${n}`
+const pins = { id: uuid(3), schemaSha256: '1'.repeat(64), seedSha256: '2'.repeat(64) }
+const original = {
+  workers: [database],
+  databases: [database, 'seeyousunday-review-search-20261216-points'].map((name, i) => ({
+    name,
+    uuid: uuid(i + 1),
+  })),
+}
+const enrolled = {
+  ...original,
+  databases: [...original.databases, { name: master, uuid: pins.id }],
+  reviewMaster: pins,
+}
+const switched = { ...enrolled, reviewActive: 'master' }
+const proof = {
+  version: 3,
+  target: 'review',
+  databaseId: pins.id,
+  seedSha256: pins.seedSha256,
+  revision: 0,
+  recipientSet: '3'.repeat(64),
+  tables: { confidential: 1 },
+}
 const productionKind = 'seeyousunday-production-d1'
 const productionDb = 'seeyousunday-production-directory'
 const request = ['routines', 'request', kind]
@@ -31,6 +58,7 @@ const capture = '2026-01-02T03:04:05.123456+00:00'
 const archive = `${database}-20260102T030405.123456Z.sqlite`
 const started = Date.parse('2026-01-02T03:04:00Z')
 const messages: Record<string, string> = {
+  [sharedKind]: 'Shared backup completed',
   [kind]: 'Encrypted and verified 2 tables. Match with confidential.',
   [productionKind]: 'Encrypted and verified production copy. Private message.',
   'seeyousunday-coverage': 'SeeYouSunday coverage ok',
@@ -100,6 +128,7 @@ describe('Review recovery for a delegated guest', () => {
     root = await mkdtemp(join(tmpdir(), 'review-recovery-'))
     folder = join(root, 'directory')
     await mkdir(folder)
+    await writeFile(join(folder, inventory), JSON.stringify(original))
     vi.stubEnv('AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT', root)
     await mkdir(join(root, 'delivery'))
     const journal = '20260102T030405123456Z.zip.age'
@@ -161,6 +190,153 @@ describe('Review recovery for a delegated guest', () => {
 
   const readProduction = (request = false) =>
     readReview(project, request, recheck, rows(), [], 'production')
+
+  it('selects the active Review receipt and routine together, keeping the original for rollback', async () => {
+    await pair()
+    await pair(proof, master)
+    const catalog = join(folder, inventory)
+    await writeFile(catalog, JSON.stringify(enrolled))
+    await writeFile(join(folder, 'pending-development.json'), JSON.stringify(switched))
+    expect((await reviewRecovery(project, false, recheck))?.db).toMatchObject({
+      state: 'ok',
+      tables: 2,
+    })
+    await writeFile(catalog, JSON.stringify(switched))
+    db = { lastState: 'failed', paused: true }
+    const result = await reviewRecovery(project, false, recheck)
+    expect(result?.db).toMatchObject({ state: 'ok', receipt: 'verified', tables: 1 })
+    const assets = await projectRecovery(project, rows(), 'project')
+    expect(assets.find((a) => a.id === project + '/review-d1')).toMatchObject({
+      state: 'ok',
+      lastCapture: new Date(capture).toISOString(),
+    })
+    expect(assets.find((a) => a.id === project + '/check/review-d1')?.state).toBe('failed')
+    expect(JSON.stringify([result, assets])).not.toMatch(
+      /confidential|internal|\.sqlite|sha256|recipientSet|aaaaaaaa-/i,
+    )
+    expect((await reviewRecovery(project, true, recheck))?.request).toBe('queued')
+    expect(calls()).toEqual([[['routines', 'request', sharedKind]]])
+    await writeFile(catalog, JSON.stringify({ ...enrolled, reviewActive: 'pair' }))
+    db = {}
+    expect(await reviewRecovery(project, true, recheck)).toMatchObject({
+      request: 'queued',
+      db: { tables: 2 },
+    })
+    expect(calls().at(-1)).toEqual([request])
+  })
+
+  it('never queues a stale Review selection if the inventory changes during authorization', async () => {
+    await pair()
+    await writeFile(join(folder, inventory), JSON.stringify(switched))
+    recheck.mockImplementationOnce(async () => {
+      await writeFile(join(folder, inventory), JSON.stringify(enrolled))
+    })
+    expect(await reviewRecovery(project, true, recheck)).toBeUndefined()
+    expect(calls()).toEqual([])
+  })
+
+  it('ties the audit to the selected database and checks the shared job separately', async () => {
+    await writeFile(join(folder, inventory), JSON.stringify(switched))
+    await pair({}, 'seeyousunday-elias-directory')
+    const status = async (active: number) => {
+      await writeFile(
+        join(root, 'coverage.json'),
+        JSON.stringify({
+          state: 'ok',
+          gaps: [],
+          captured: capture,
+          metrics: {
+            productionTables: 1,
+            productionBytes: 1,
+            'review-masterTables': 1,
+            'review-masterBytes': 1,
+            reviewMasterActive: active,
+          },
+        }),
+      )
+      const assets = await projectRecovery(project, rows(), 'project')
+      return (id: string) => assets.find((a) => a.id === project + '/' + id)?.state
+    }
+    const before = await status(0)
+    expect(before('check/d1')).toBe('unknown')
+    expect(before('coverage')).toBe('unknown')
+    await pair(proof, master)
+    const after = await status(1)
+    expect(after('check/d1')).toBe('ok')
+    expect(after('coverage')).toBe('ok')
+    await writeFile(join(folder, inventory), JSON.stringify({ ...enrolled, reviewActive: 'pair' }))
+    expect((await status(1))('coverage')).toBe('unknown')
+    expect((await status(0))('coverage')).toBe('ok')
+  })
+
+  it('does not substitute a good original receipt for a missing, stale or mismatched master', async () => {
+    await pair()
+    await writeFile(join(folder, inventory), JSON.stringify(switched))
+    const missing = { state: 'unknown', receipt: 'unavailable' }
+    expect((await reviewRecovery(project, false, recheck))?.db).toMatchObject(missing)
+    for (const edit of [
+      { target: 'hunt' },
+      { databaseId: uuid(1) },
+      { seedSha256: '4'.repeat(64) },
+      { schemaSha256: '5'.repeat(64) },
+      { revision: -1 },
+      { recipientSet: null },
+    ]) {
+      await pair({ ...proof, ...edit }, master)
+      expect((await reviewRecovery(project, false, recheck))?.db).toMatchObject(missing)
+    }
+    await pair(proof, master)
+    const late = rows().map((r) =>
+      r.id === 'jobs/' + sharedKind
+        ? { ...r, last_run: new Date(started + 60000).toISOString() }
+        : r,
+    )
+    expect((await readReview(project, false, recheck, late))?.db).toMatchObject({
+      state: 'unknown',
+      receipt: 'verified',
+      tables: 1,
+    })
+    await writeFile(join(folder, archive.replace(database, master) + '.age'), 'damaged')
+    expect(
+      (await projectRecovery(project, rows(), 'owner')).find(
+        (a) => a.id === project + '/review-d1',
+      ),
+    ).toMatchObject({ state: 'unknown', lastCapture: undefined })
+    expect(calls()).toEqual([])
+  })
+
+  it('withholds Review evidence and requests if the newest inventory cannot select a database', async () => {
+    await pair()
+    await pair(proof, master)
+    const newest = join(folder, inventory.replace('030400', '030401'))
+    for (const invalid of [
+      { ...switched, reviewActive: 'other' },
+      { ...switched, reviewActive: null },
+      { ...original, reviewActive: 'pair' },
+      { ...original, reviewActive: 'master' },
+      { ...switched, reviewMaster: { ...pins, id: uuid(1) } },
+      { ...switched, reviewMaster: { ...pins, seedSha256: 'bad' } },
+      { ...switched, databases: original.databases },
+      null,
+    ]) {
+      await writeFile(newest, invalid ? JSON.stringify(invalid) : '{')
+      expect(await reviewRecovery(project, true, recheck)).toMatchObject({
+        request: 'unavailable',
+        db: { state: 'unknown', receipt: 'unavailable' },
+      })
+      expect(
+        (await projectRecovery(project, rows(), 'project')).find(
+          (a) => a.id === project + '/review-d1',
+        )?.state,
+      ).toBe('unknown')
+    }
+    expect(calls()).toEqual([])
+    expect(recheck).not.toHaveBeenCalled()
+    await rm(newest)
+    await rm(join(folder, inventory))
+    expect((await reviewRecovery(project, true, recheck))?.request).toBe('unavailable')
+    expect(calls()).toEqual([])
+  })
 
   it('shares only production receipt aggregates and verified project retention with agents', async () => {
     await pair()

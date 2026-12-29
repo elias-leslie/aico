@@ -88,7 +88,13 @@ const coverageGaps: Readonly<Record<string, string>> = {
   'seeyousunday-production-d1-not-verified': 'Production backup job needs verification',
   'production-export-mismatch': 'Production backup and receipt differ',
   'production-evidence-unavailable': 'Production backup evidence unavailable',
-  'seeyousunday-d1-not-verified': 'Development backup job needs verification',
+  'seeyousunday-d1-not-verified': 'Shared database backup job needs verification',
+  'review-master-inventory-incomplete': 'Review database selection needs verification',
+  'review-master-export-stale': 'Review master backup is overdue',
+  'review-master-export-mismatch': 'Review master backup and receipt differ',
+  'review-master-evidence-unavailable': 'Review master backup evidence is missing',
+  'review-master-invalid-schema': 'Review master schema needs verification',
+  'review-master-stage-mismatch': 'Review master and prepared release differ',
   'development-inventory-incomplete': 'Development database inventory is incomplete',
   'development-source-missing': 'Development source is missing from the archive',
   'development-route-worker-missing': 'A development site has no matching Worker',
@@ -256,7 +262,8 @@ export async function projectRecovery(
   const migrationPending = development?.hasMigration && !coverage?.includesMigration
   const audit: Reading =
     receiptMissing ||
-    (auditCheck.state === 'ok' && (productionPending || huntPending || migrationPending))
+    (auditCheck.state === 'ok' &&
+      (productionPending || huntPending || migrationPending || source.reviewCoveragePending))
       ? { ...auditCheck, state: 'unknown', passedAt: undefined }
       : auditCheck
   const diskStep: RecoveryStep = { label: 'T7 disk', state: disk.state, at: disk.at }
@@ -315,7 +322,8 @@ export async function projectRecovery(
     .filter((route) => development || !route.id.startsWith('development-'))
     .filter((route) => route.id !== 'development-hunt-migration' || development?.hasMigration)
     .map((route) => {
-      const report = reading(route.check, route.id)
+      const report =
+        route.id === 'review-d1' ? source.reviewReading() : reading(route.check, route.id)
       const isWorkspace = route.id === 'workspaces'
       const steps = route.path.map<RecoveryStep>((label, index) =>
         index === route.path.length - 1 ? { label, state: report.state, at: report.at } : { label },
@@ -414,6 +422,9 @@ export async function projectRecovery(
             ? [{ label: 'Verified audit receipt unavailable', state: 'unknown' as const }]
             : evidence('Coverage audit', audit, 'Coverage audit passed')),
           ...uncovered(coverageRow),
+          ...(source.reviewCoveragePending
+            ? [{ label: 'Active Review coverage audit pending', state: 'pending' as const }]
+            : []),
           ...(productionPending
             ? [{ label: 'Production coverage audit pending', state: 'pending' as const }]
             : []),

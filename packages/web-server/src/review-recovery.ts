@@ -4,7 +4,7 @@ import { type RecoveryCheck, recoveryProject } from './status-recovery-config'
 import { object, recoveryEvidence } from './status-recovery-evidence'
 
 const limits = [
-  'DB is the encrypted Review database copy on the coordinator. A request covers only DB. Check the capture time again before relying on a new copy.',
+  'DB is the encrypted copy of the active Review database. A request queues its backup routine, which may also capture other databases. Check the capture time again before relying on a new copy.',
   'NATIONAL is a pinned offline rebuild. Later live changes require separate recovery.',
   'Git checks cover shared source and managed changes. Settings cover DNS, Access rules, routes and Worker metadata.',
   'This does not verify deployed Worker code, live bindings, secrets, mail delivery settings or an independent restore.',
@@ -53,7 +53,7 @@ function schedule(list: unknown, check: RecoveryCheck) {
 }
 
 async function requestBackup(
-  check: 'review-d1' | 'production-d1',
+  check: 'review-d1' | 'd1' | 'production-d1',
   state: string,
   recheck: () => Promise<void>,
 ) {
@@ -93,20 +93,28 @@ export async function reviewRecovery(
     const list: unknown = JSON.parse(raw ?? 'null')
     const { jobs, reading, git, sites, coverage } = source
     const db = target === 'production' ? source.production : source.db
-    const check = target === 'production' ? 'production-d1' : 'review-d1'
-    function summary(check: RecoveryCheck) {
-      const report = reading(check)
+    const check = target === 'production' ? 'production-d1' : source.reviewCheck
+    function summary(check: RecoveryCheck, report = reading(check)) {
       const job = jobs.get(check)
       const pending = schedule(list, check)
       const state = !pending ? 'unavailable' : pending === 'idle' ? report.state : pending
       return { state, ...(job && report.at && { lastRunAt: report.at, lastResult: job.state }) }
     }
-    const status = summary(check)
+    const status = check
+      ? summary(check, target === 'review' ? source.reviewReading() : undefined)
+      : { state: 'unknown' }
     const national = summary('national-restore')
     const history = summary('git-recovery')
     const settings = summary('sites')
     if (!db && [status, national, history, settings].every((s) => s.state === 'unavailable')) return
-    const outcome = request && (await requestBackup(check, status.state, recheck))
+    const outcome =
+      request &&
+      (check
+        ? await requestBackup(check, status.state, async () => {
+            await recheck()
+            if (target === 'review') await source.recheckReview()
+          })
+        : 'unavailable')
     if (outcome === 'queued' || outcome === 'already-due') status.state = 'queued'
     if (outcome === 'running') status.state = 'running'
     if (outcome === 'inactive') status.state = 'paused'
