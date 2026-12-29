@@ -41,7 +41,9 @@ export function ThreadDetail({
   draft,
   setDraft,
   positions,
+  retract,
 }: {
+  retract?: (id: string) => void
   positions: Map<string, number>
   thread: TeamThread
   snapshot: ThreadSnapshot
@@ -196,6 +198,18 @@ export function ThreadDetail({
               <div className={css.meta}>
                 <strong>{byline(post, snapshot.me)}</strong>
                 <small>{timestamp(post.at)}</small>
+                {retract &&
+                  post.canRetract &&
+                  snapshot.canSend &&
+                  post.author === snapshot.me && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => retract(post.id)}
+                    >
+                      Retract
+                    </button>
+                  )}
                 {post.id === settled?.answerId ? (
                   <b>Chosen answer</b>
                 ) : (

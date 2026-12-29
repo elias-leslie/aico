@@ -531,6 +531,30 @@ it('posts a reply only from the addressed local session and takes its text from 
   output.mockRestore()
 })
 
+it('retracts only an exact message with session proof and never consumes stdin', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const env = { AICO_WEB_PORT: '4040', AICO_WIDGET_ID: 'aabb1234' }
+  const at = 'a'.repeat(64)
+  const args = ['retract', '--at', at]
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ message: at, retracted: true }))
+    .mockResolvedValueOnce(Response.json({ message: 'b'.repeat(64), retracted: true }))
+  const input = vi.fn()
+  await expect(teamRequest('site', args, {}, request, input)).rejects.toThrow()
+  await expect(teamRequest('site', ['retract'], env, request, input)).rejects.toThrow()
+  expect(await teamRequest('site', args, env, request, input)).toBe(0)
+  expect(String(request.mock.calls[0][0])).toMatch(/team\/agent-retract$/)
+  expect(JSON.parse(String(request.mock.calls[0][1]?.body))).toEqual({
+    at,
+    session: env.AICO_WIDGET_ID,
+  })
+  expect(JSON.parse(output.mock.calls[0][0])).toEqual({ message: at, retracted: true })
+  await expect(teamRequest('site', args, env, request, input)).rejects.toThrow()
+  expect(input).not.toHaveBeenCalled()
+  output.mockRestore()
+})
+
 it('posts an attributed update from a local session with an optional topic and retry ID', async () => {
   const output = vi.spyOn(console, 'log').mockImplementation(() => {})
   const message = 'a'.repeat(64)

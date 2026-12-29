@@ -1,6 +1,7 @@
 'use client'
 
 import * as Dialog from '@radix-ui/react-dialog'
+import { useMutation } from '@tanstack/react-query'
 import {
   ArrowUpRight,
   ChevronLeft,
@@ -23,6 +24,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { ConfirmationDialog } from '@/components/ConfirmationDialog'
 import type { Team, TeamMessage, TeamProject } from '@/lib/api/project-team'
 import type { PlanDiscussion } from '@/lib/api/team-threads'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
@@ -239,6 +241,18 @@ export function TeamView({
   const [drafts, setDrafts] = useState<Record<string, TeamDraft>>({})
   const composerRef = useRef<TeamComposerHandle | null>(null)
   const roomId = team?.roomId ?? ''
+  const [removal, setRemoval] = useState<{ roomId: string; id: string }>()
+  const withdrawal = useMutation({
+    mutationFn: (post: { roomId: string; id: string }) =>
+      act({ action: 'retract', ...post }),
+    networkMode: 'always',
+    retry: false,
+    onSuccess: () => setRemoval(undefined),
+  })
+  function retract(id: string) {
+    withdrawal.reset()
+    setRemoval({ roomId, id })
+  }
   const [archive, setArchive] = useState<string | null>(null)
   const local = !!team?.localHistory && archive === roomId
   const read = useCallback(
@@ -692,7 +706,9 @@ export function TeamView({
               )}
               <TeamMessages
                 projectName={project.name}
-                key={local ? 'local' : 'current'}
+                compact={narrow}
+                key={local ? 'local' : roomId + ':' + (team.retractions ?? 0)}
+                retract={retract}
                 local={local}
                 team={team}
                 project={project.id}
@@ -710,7 +726,6 @@ export function TeamView({
                   canPlan && records.snapshot
                     ? {
                         open: openPlan,
-                        compact: narrow,
                         canAdd: records.snapshot.canEdit && team.canSend,
                         linked,
                       }
@@ -849,6 +864,19 @@ export function TeamView({
       }}
     >
       {conversation}
+      {removal && removal.roomId === roomId && (
+        <ConfirmationDialog
+          isOpen
+          title="Retract this message?"
+          message="This removes it from Team for everyone after sync. Signed history, copies and delivered notifications stay."
+          confirmText="Retract"
+          pendingText="Retracting…"
+          isPending={withdrawal.isPending}
+          error={withdrawal.error?.message}
+          onConfirm={() => withdrawal.mutate(removal)}
+          onCancel={() => setRemoval(undefined)}
+        />
+      )}
       {current && team && (
         <aside
           className={styles.planPane}
@@ -862,6 +890,7 @@ export function TeamView({
               team={team}
               entry={current.entry}
               threads={threads}
+              retract={retract}
               records={records}
               header={panelHeader}
               memory={threadMemory}

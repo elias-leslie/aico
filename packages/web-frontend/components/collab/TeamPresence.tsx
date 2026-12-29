@@ -121,8 +121,8 @@ export function TeamPresence({
   const visible = useVisible()
   const [selected, setSelected] = useState<string | null>(null)
   const [openedForActor, setOpenedForActor] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
-  const latest = useRef<Map<string, string | null> | null>(null)
+  const [notice, setNotice] = useState<TeamProject | null>(null)
+  const latest = useRef<Map<string, TeamProject> | null>(null)
   const page =
     frame?.page &&
     frame.pathname === '/projects' &&
@@ -198,7 +198,7 @@ export function TeamPresence({
   useEffect(() => {
     if (!summary.data) return
     const previous = latest.current
-    latest.current = new Map(summary.data.map((p) => [p.id, p.latestId]))
+    latest.current = new Map(summary.data.map((p) => [p.id, p]))
     if (!previous) return
     const added = summary.data.find(
       (p) =>
@@ -206,11 +206,15 @@ export function TeamPresence({
         p.id !== selected &&
         p.latestId &&
         previous.has(p.id) &&
-        previous.get(p.id) !== p.latestId,
+        // Removing or reading the newest unread post exposes an older one.
+        p.unread >= previous.get(p.id)!.unread &&
+        previous.get(p.id)?.latestId !== p.latestId,
     )
-    if (added) setNotice(added.id)
+    if (added) setNotice(added)
   }, [summary.data, selected])
-  const alert = projects.find((p) => p.id === notice && p.unread)
+  const alert = projects.find(
+    (p) => p.id === notice?.id && p.latestId === notice.latestId && p.unread,
+  )
   return (
     <TeamContext.Provider value={contextValue}>
       {children}

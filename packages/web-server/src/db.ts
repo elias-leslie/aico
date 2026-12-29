@@ -469,6 +469,8 @@ CREATE TABLE IF NOT EXISTS team_messages (
   version TEXT, data TEXT NOT NULL, PRIMARY KEY (scope,id)
 );
 CREATE INDEX IF NOT EXISTS team_messages_page ON team_messages(scope,at,id);
+CREATE INDEX IF NOT EXISTS team_retracted ON team_messages(scope)
+  WHERE json_extract(data,'$.retracted') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS team_local_audience (
   scope TEXT NOT NULL, viewer TEXT NOT NULL, message TEXT NOT NULL,
   PRIMARY KEY(scope,viewer,message)
@@ -541,9 +543,11 @@ CREATE TABLE IF NOT EXISTS project_settings (
 export type TeamViewer = string | readonly [string, string]
 const viewers = (viewer: TeamViewer) => (typeof viewer === 'string' ? [viewer, viewer] : viewer)
 
-const teamVisibility = `(m.version IS NOT NULL OR EXISTS (
+const teamAudience = `(m.version IS NOT NULL OR EXISTS (
   SELECT 1 FROM team_local_audience AS a WHERE a.scope=m.scope AND a.viewer IN (?,?) AND a.message=m.id
 ))`
+
+const teamVisibility = `${teamAudience} AND json_extract(m.data,'$.retracted') IS NULL`
 
 export interface TeamMessage {
   id: string
@@ -2829,7 +2833,7 @@ export class WebStore {
   teamFilePost(scope: string, id: string) {
     const row = this.db
       .prepare(`SELECT m.id FROM team_messages AS m, json_each(m.data,'$.files') AS f
-        WHERE m.scope=? AND m.version IS NOT NULL AND f.value=? LIMIT 1`)
+        WHERE m.scope=? AND m.version IS NOT NULL AND json_extract(m.data,'$.retracted') IS NULL AND f.value=? LIMIT 1`)
       .get(scope, id)
     return row?.id as string | undefined
   }
@@ -2961,6 +2965,39 @@ export class WebStore {
       .prepare(`SELECT 1 FROM team_messages AS m,json_each(m.data,'$.local') AS f
       WHERE m.scope=? AND json_extract(f.value,'$.id')=? AND ${teamVisibility} LIMIT 1`)
       .get(scope, id, ...viewers(viewer))
+  }
+
+  // Keep the exact session binding on the issuing hub, out of shared records.
+  bindTeamAgentPost(scope: string, id: string, binding: string) {
+    this.db
+      .prepare(`UPDATE team_messages SET data=json_set(data,'$.agentBinding',?)
+      WHERE scope=? AND id=? AND json_extract(data,'$.agentBinding') IS NULL`)
+      .run(binding, scope, id)
+  }
+
+  // A retry must still prove authorship and audience after the post leaves the feed.
+  teamRetractionTarget(scope: string, id: string, viewer: TeamViewer) {
+    return this.db
+      .prepare(`SELECT m.author,m.data FROM team_messages m
+      WHERE m.scope=? AND m.id=? AND ${teamAudience}`)
+      .get(scope, id, ...viewers(viewer)) as { author: string; data: string } | undefined
+  }
+
+  retractTeamMessage(scope: string, id: string, author: string) {
+    this.db
+      .prepare(`UPDATE team_messages SET data=json_set(data,'$.retracted',json('true'))
+      WHERE scope=? AND id=? AND author=? AND json_extract(data,'$.retracted') IS NULL`)
+      .run(scope, id, author)
+  }
+
+  // Only retractions invalidate older pages. Another heartbeat or post does not.
+  teamRetractionCount(scope: string, viewer: TeamViewer) {
+    return Number(
+      this.db
+        .prepare(`SELECT count(*) AS n FROM team_messages m
+      WHERE m.scope=? AND json_extract(m.data,'$.retracted') IS NOT NULL AND ${teamAudience}`)
+        .get(scope, ...viewers(viewer))?.n,
+    )
   }
 
   teamMessage(scope: string, id: string) {
@@ -3137,6 +3174,7 @@ export class WebStore {
       return []
     return this.db
       .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state,
+      EXISTS(SELECT 1 FROM team_agent_requests AS a WHERE a.scope=m.scope AND a.message=m.id) AS agentRequest,
       m.author!=? AND r.message IS NULL AS unread FROM team_messages AS m
       LEFT JOIN team_reads AS r ON m.scope=r.scope AND m.id=r.message AND r.reader=?
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
@@ -3160,6 +3198,7 @@ export class WebStore {
       )
       .reverse() as unknown as (TeamMessage & {
       unread: number
+      agentRequest: number
       state: ProjectRecordRow['state'] | 'local'
     })[]
   }

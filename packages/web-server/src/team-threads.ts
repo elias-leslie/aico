@@ -58,6 +58,7 @@ type Event = {
 }
 type Entry = Event & Pick<Change, 'id' | 'author' | 'device' | 'at'> & { version: string }
 type Message = ThreadPost & {
+  retracted?: boolean
   agentRequest?: boolean
   remoteIds?: string[]
   attachments: TeamFile[]
@@ -169,13 +170,22 @@ function fields(input: Record<string, unknown>) {
 
 // Third-party hubs may have been upgraded independently. Only consume the
 // fields we understand, and derive attribution from the signed envelope.
-function events(store: Context['store'], scope: string) {
+function events(store: Context['store'], scope: string, withdrawals?: Map<string, Set<string>>) {
   const rows: Entry[] = []
   for (const row of store.teamThreadEvents(scope)) {
     const change = decodeChange(row.document)
     if (change.parents.length || !isThreadRecord(change)) continue
     try {
       const data = objectBody(JSON.parse(String(change.data?.body)))
+      if (data.action === 'retract') {
+        const post = requiredString(data, 'post', { pattern: version })
+        if (withdrawals) {
+          const posts = withdrawals.get(change.author) ?? new Set<string>()
+          posts.add(post)
+          withdrawals.set(change.author, posts)
+        }
+        continue
+      }
       const { seq } = data
       if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) continue
       const { id, author, device, at } = change
@@ -205,13 +215,40 @@ function events(store: Context['store'], scope: string) {
   return rows.sort((a, b) => a.seq - b.seq || a.version.localeCompare(b.version))
 }
 
+// A retraction is a signed comment, never a message or a discussion transition.
+// Keep the original version in the replay so later settlements still validate.
+export function teamPostRules(store: Context['store'], scope: string) {
+  const withdrawn = new Map<string, Set<string>>()
+  const protectedPosts = new Set<string>()
+  for (const e of events(store, scope, withdrawn)) {
+    if (e.threadId) protectedPosts.add(e.threadId)
+    if (e.post && e.action !== 'reply') {
+      // A request, answer or reference is protected at creation. A later
+      // link on an offline peer must never bring a withdrawn message back.
+      protectedPosts.add(e.post)
+      withdrawn.get(e.author)?.delete(e.post)
+    }
+    if (e.answerId) protectedPosts.add(e.answerId)
+  }
+  return { withdrawn, protectedPosts }
+}
+
 function add(refs: ThreadReference[], ref: ThreadReference) {
   if (!refs.some((r) => r.id === ref.id)) refs.push(ref)
 }
 function post(source: Message, refs: ThreadReference[]): ThreadPost {
   const { attachments, remoteFiles, id, name, author, at, agent, agentRole } = source
   const text = driveText(source.text, 'href').replace(/^\[#([^\]\r\n]+)\]\r?\n/u, '')
-  const p = { id, name, text, author, at, agent, agentRole }
+  const p = {
+    id,
+    name,
+    text,
+    author,
+    at,
+    agent,
+    agentRole,
+    ...(source.canRetract && { canRetract: true }),
+  }
 
   for (const file of attachments)
     add(refs, {
@@ -341,7 +378,9 @@ export function threadState(ctx: Context, decisionThread?: string) {
   for (const e of all) if (e.action === 'ask-agent' && e.post) addressed.add(e.post)
   const editableBy = (id: string, author: string) => {
     const original = read(id)
-    return original?.author === author && !original.agent && !addressed.has(id)
+    return (
+      original?.author === author && !original.retracted && !original.agent && !addressed.has(id)
+    )
   }
   const competing = new Set<string>()
   const seen = new Set<string>()
@@ -403,7 +442,8 @@ export function threadState(ctx: Context, decisionThread?: string) {
     }
     const waiting = requests.get(t.id)!
     if (p && !t.planIds.includes(p.id)) t.planIds.push(p.id)
-    if (m && m.author === e.author && m.id !== t.id) {
+    const hidden = e.action === 'reply' && m?.retracted
+    if (m && !hidden && m.author === e.author && m.id !== t.id) {
       const reply = post(m, t.references)
       if (e.action === 'reference' || e.action === 'start') {
         t.filePostIds ??= []
@@ -418,7 +458,7 @@ export function threadState(ctx: Context, decisionThread?: string) {
         t.replies.push(reply)
       }
     }
-    addRefs(ctx, e, t.references)
+    if (!hidden) addRefs(ctx, e, t.references)
     if (e.requested) {
       for (const [member, event] of waiting)
         if (e.removed?.includes(hash([member, event.version])) && !e.requested.includes(member))
@@ -613,6 +653,7 @@ export function writeThread(ctx: Context, body: Record<string, unknown>, writer:
     if (
       messageId &&
       (!ctx.message(messageId) ||
+        ctx.message(messageId)?.retracted ||
         state.byId.has(messageId) ||
         state.snapshot.threads.some(
           (t) => t.filePostIds?.includes(messageId) || t.replies.some((r) => r.id === messageId),

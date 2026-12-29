@@ -166,6 +166,11 @@ function fixture(sessionProject = 'app', viewing?: string) {
     }
     const body: TeamAction = JSON.parse(String(init?.body))
     actions.push(body)
+    if (body.action === 'retract') {
+      team.messages = team.messages.filter((m) => m.id !== body.id)
+      team.retractions = 1
+      team.revision = 'retracted'
+    }
     if (body.action === 'send' && failSend)
       return respond({ detail: 'Try sending again.' }, 503)
     if (body.action === 'read')
@@ -455,6 +460,72 @@ it('shows linked items in place, expands beside chat and respects read-only reco
   fireEvent.keyDown(screen.getByLabelText('Back to chat'), { key: 'Escape' })
   expect(screen.queryByLabelText('Project plan')).toBeNull()
   expect(screen.getByRole('button', { name: 'Plan 1' })).toHaveFocus()
+})
+
+it('confirms a phone retraction for my agent without sending or losing my draft', async () => {
+  const { open, team, actions } = fixture()
+  viewport(true)
+  team.messages.push({
+    ...team.messages[0],
+    id: 'agent',
+    author: 'me',
+    name: 'Me',
+    agent: 'Codex ABCDEF',
+    canRetract: true,
+    text: 'Wrong channel',
+  })
+  await open()
+  fireEvent.change(screen.getByLabelText('Message the team'), {
+    target: { value: 'Draft' },
+  })
+  const menu = screen
+    .getByText('Wrong channel')
+    .closest('article')!
+    .querySelector('summary')!
+  fireEvent.click(menu)
+  fireEvent.click(await screen.findByLabelText('Retract message'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Cancel' }))
+  expect(actions.filter((a) => a.action === 'retract')).toHaveLength(0)
+  fireEvent.click(screen.getByLabelText('Retract message'))
+  fireEvent.click(await screen.findByRole('button', { name: 'Retract' }))
+  await waitFor(() => expect(screen.queryByText('Wrong channel')).toBeNull())
+  expect(
+    actions.filter((a) => a.action === 'retract' || a.action === 'send'),
+  ).toEqual([{ action: 'retract', roomId: 'room', id: 'agent' }])
+  expect(screen.getByLabelText('Message the team')).toHaveValue('Draft')
+  expect(screen.queryByLabelText('Retract message')).toBeNull()
+})
+
+it('drops cached scrollback on withdrawal even when the current page stays identical', async () => {
+  const { open, team, client } = fixture()
+  team.older = true
+  await open()
+  fireEvent.click(screen.getByText('Load earlier messages'))
+  await screen.findByText('Earlier question')
+  team.retractions = 1
+  team.revision = 'after'
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  await waitFor(() => expect(screen.queryByText('Earlier question')).toBeNull())
+  expect(screen.getByText('Hello team')).toBeVisible()
+})
+
+it('does not announce an older unread post when the latest is retracted', async () => {
+  const { projects, client } = fixture('private')
+  await screen.findByRole('button', { name: 'Team chat' })
+  const change = async (unread: number, latestId: string) => {
+    Object.assign(projects[0], { unread, latestId })
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['team-projects'] })
+    })
+  }
+  await change(2, 'newer')
+  await screen.findByText(/Community · 2 unread/)
+  await change(1, 'earlier')
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+  await change(2, 'next')
+  expect(await screen.findByText(/Community · 2 unread/)).toBeVisible()
 })
 
 it('opens a new item from the chat message without including quoted text or sending it', async () => {

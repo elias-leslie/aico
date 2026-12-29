@@ -30,6 +30,7 @@ export interface ThreadPost {
   agentRole?: string
   at: number
   text: string
+  canRetract?: boolean
   answer?: boolean
 }
 export type ThreadOutcome = 'answered' | 'noted' | 'dismissed' | 'planned'

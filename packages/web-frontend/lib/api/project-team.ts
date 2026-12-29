@@ -33,6 +33,7 @@ export interface TeamMessage {
   author: string
   name: string
   agent?: string
+  canRetract?: boolean
   agentRole?: string
   agentTarget?: { agent: string; agentRole: string; host?: string }
   agentDelivery?: 'queued' | 'delivered' | 'read' | 'dropped' | 'unknown'
@@ -50,6 +51,7 @@ export interface TeamMessage {
 export interface Team {
   roomId: string
   revision: string
+  retractions?: number
   unchanged?: boolean
   older: boolean
   localHistory: boolean
@@ -80,6 +82,7 @@ export type TeamAction =
       knownRevision?: string
     }
   | { action: 'leave'; viewId: string }
+  | { action: 'retract'; roomId: string; id: string }
   | { action: 'read'; roomId: string; ids: string[] }
   | ((
       | { action: 'send' }

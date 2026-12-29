@@ -202,6 +202,26 @@ async function click(name: string | RegExp) {
   fireEvent.click(await screen.findByRole('button', { name }))
 }
 
+it('retracts my agent reply from the phone thread without writing a follow-up', async () => {
+  const { thread, fetch, save } = fixture()
+  thread.replies = [{ ...reply, author: 'me', canRetract: true }]
+  await click('1 reply in thread')
+  await click('Retract')
+  await click('Retract')
+  await waitFor(() =>
+    expect(
+      fetch.mock.calls.some(
+        ([url, init]) =>
+          url.endsWith('/team') &&
+          init?.body &&
+          JSON.parse(String(init.body)).action === 'retract' &&
+          JSON.parse(String(init.body)).id === reply.id,
+      ),
+    ).toBe(true),
+  )
+  expect(save).not.toHaveBeenCalled()
+})
+
 it('keeps chat and reply drafts through project threads and opens searchable settled discussions', async () => {
   fixture()
   const chat = await screen.findByLabelText('Message the team')

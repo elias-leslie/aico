@@ -310,6 +310,7 @@ function fixture(alphaMachine = 'alpha') {
 
     return {
       base,
+      receive,
       team,
       dataDir,
       start: () => {
@@ -1047,10 +1048,34 @@ it('lets a proved native owner session post on an owner-only terminal host', asy
   const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => true })
   const path = '/projects/app/team/agent-post'
   const post = { session: session.id, text: 'Synthetic local update.' }
-  await alpha.request(post, localOwner, 200, path, 'POST')
+  const sent = await alpha.request(post, localOwner, 200, path, 'POST')
   expect((await alpha.read()).messages).toMatchObject([
     { agent: expect.stringMatching(/^Codex [A-F0-9]{6}$/), author: 'alex', text: post.text },
   ])
+  const undo = (at: string, status = 200) =>
+    alpha.request(
+      { at, session: session.id },
+      localOwner,
+      status,
+      '/projects/app/team/agent-retract',
+      'POST',
+    )
+  const human = await alpha.request({ action: 'send', id: randomUUID(), text: 'Keep' })
+  await undo(human.messages.find((m: { text: string }) => m.text === 'Keep').id, 403)
+  session.generation = 'replaced'
+  await undo(sent.message, 403)
+  session.generation = 'one'
+  expect(await undo(sent.message)).toEqual({ message: sent.message, retracted: true })
+  await undo(sent.message)
+  const other = await alpha.request(post, localOwner, 200, path, 'POST')
+  await alpha.request(
+    { action: 'retract', id: other.message, roomId: human.roomId },
+    localOwner,
+    403,
+  )
+  expect(
+    (await alpha.request({ action: 'retract', id: other.message }, owner)).messages,
+  ).toMatchObject([{ text: 'Keep' }])
   session.visibility = 'collaborator'
   await alpha.request(post, localOwner, 403, path, 'POST')
 })
@@ -1717,6 +1742,135 @@ it('shares a query-free discussion link in signed chat and opens it only for roo
   expect((await alpha.open('/team/discussion/app/Launch%2Fplan/', editor)).status).toBe(422)
 })
 
+it('keeps local retraction scoped to the original reader and prevents a retry from restoring the post', async () => {
+  const room = await fixture().hub('alpha')
+  room.local()
+  const post = { action: 'send', id: randomUUID(), text: 'Local only' }
+  const sent = await room.request(post, editor)
+  expect(sent.messages[0]).toMatchObject({ canRetract: true })
+  await room.request({ action: 'retract', id: post.id }, editor)
+  expect((await room.request(post, editor)).messages).toEqual([])
+  expect((await room.read('', owner)).messages).toEqual([])
+})
+
+it('ignores a validly signed retraction by a different author on the same hub', async () => {
+  const { hub, keys, devices } = fixture()
+  const room = await hub('alpha')
+  const change = {
+    schema: 'aico.project.v1' as const,
+    project: 'app',
+    repo: 1234,
+    device: fingerprint(devices.alpha.publicKey),
+    parents: [],
+    at: 1000000,
+  }
+  const message = signedRecord(
+    {
+      ...change,
+      kind: 'message',
+      author: 'alex',
+      id: randomUUID(),
+      data: { text: 'Keep', files: [], notify: [] },
+    },
+    keys.alpha.privateKey,
+  )
+  const claim = signedRecord(
+    {
+      ...change,
+      kind: 'comment',
+      id: randomUUID(),
+      author: 'ali',
+      data: {
+        title: 'Team discussion',
+        source: 'team-thread',
+        body: JSON.stringify({ action: 'retract', post: message.version, author: 'alex' }),
+      },
+    },
+    keys.alpha.privateKey,
+  )
+  room.store.acceptProjectRecords(
+    'app:1234',
+    [claim, message].map((r) => ({ ...r, state: 'applied' as const })),
+    { tip: 'a'.repeat(40), at: 2000000 },
+  )
+  expect((await room.read()).messages).toMatchObject([{ text: 'Keep' }])
+})
+
+it('quietly retracts only the author’s post, even when a peer receives both records together', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha')
+  const beta = await hub('beta')
+  const send = {
+    action: 'send',
+    id: randomUUID(),
+    text: '[#Release]\nWrong audience',
+    notify: ['beck'],
+  }
+  const sent = await alpha.request(send, owner)
+  const id = sent.messages[0].id
+  const undo = { action: 'retract', id, roomId: sent.roomId }
+  await alpha.request({ ...undo, roomId: 'stale' }, owner, 409)
+  await alpha.request(
+    { ...undo, roomId: (await alpha.request(undefined, editor)).roomId },
+    editor,
+    403,
+  )
+  const removed = await alpha.request(undo, owner)
+  expect(removed.messages).toEqual([])
+  expect((await alpha.request(undo, owner)).revision).toBe(removed.revision)
+  expect((await alpha.request(send, owner)).messages).toEqual([])
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  expect(beta.receive).not.toHaveBeenCalled()
+  expect(await beta.request()).toMatchObject({ unread: 0, messages: [] })
+  expect((await beta.read('?topic=Release')).messages).toEqual([])
+  await beta.read('?at=' + id, localOwner, 404)
+  expect(beta.store.projectMessageRecords('app:1234', send.id)).toHaveLength(1)
+})
+
+it('removes a reply and its references on reconnect without disturbing other authors or requests', async () => {
+  const { hub } = fixture()
+  const alpha = await hub('alpha')
+  const beta = await hub('beta')
+  const path = '/projects/app/team/threads'
+  const call = (body?: unknown, user = localOwner) => alpha.request(body, user, 200, path)
+  const root = (
+    await call({ action: 'start', id: randomUUID(), text: 'Feedback', requested: ['beck'] })
+  ).threads[0]
+  const thread = (
+    await call(
+      {
+        action: 'reply',
+        id: randomUUID(),
+        threadId: root.id,
+        version: root.version,
+        text: 'Mistake',
+        references: [{ kind: 'link', url: 'https://example.org/wrong' }],
+      },
+      editor,
+    )
+  ).threads[0]
+  const reply = thread.replies[0]
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  expect((await beta.read()).messages).toHaveLength(2)
+  await alpha.request({ action: 'retract', id: reply.id }, editor)
+  expect((await call()).threads[0]).toMatchObject({
+    replies: [],
+    references: [],
+    requested: ['beck'],
+    root: { text: 'Feedback' },
+  })
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  expect((await beta.read()).messages).toMatchObject([{ text: 'Feedback' }])
+  expect((await beta.request(undefined, localOwner, 200, path)).threads[0]).toMatchObject({
+    replies: [],
+    references: [],
+    requested: ['beck'],
+  })
+})
+
 it('keeps one signed discussion across hubs and resolves requests separately from replies and settlement', async () => {
   const { hub } = fixture()
   const alpha = await hub('alpha'),
@@ -2039,6 +2193,27 @@ it('delivers a Plan request once and attaches the authorized agent response afte
   expect(late.threads[0].settled.by).toBe('beck')
   expect(late.threads[0].references[0].fileId).toBe(upload.id)
   expect((await call(result)).threads[0].replies).toHaveLength(2)
+  // Existing signed agent replies predate the local session binding.
+  const legacyId = merged.replies[0].id
+  alpha.store
+    .syncHandle()
+    .db.prepare(`UPDATE team_messages SET data=json_remove(data,'$.agentBinding') WHERE id=?`)
+    .run(legacyId)
+  await alpha.request({ action: 'retract', id: read.at }, owner, 409)
+  await alpha.request(
+    { session: session.id, at: legacyId },
+    localOwner,
+    200,
+    '/projects/app/team/agent-retract',
+    'POST',
+  )
+  const kept = (await call()).threads.find((t: { id: string }) => t.id === merged.id)
+  expect(kept).toMatchObject({
+    settled: merged.settled,
+    version: merged.version,
+    replies: [{ text: result.text }],
+  })
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
   await call({ ...result, id: randomUUID(), threadId: related.threadId }, 403)
   const agent = await call({
     session: session.id,

@@ -24,7 +24,7 @@ type TeamSessionRequest = { source: Window; project: string; session: string }
 
 export type TeamAct = (
   body:
-    | Extract<TeamAction, { action: 'send' | 'ask-agent' | 'read' }>
+    | Extract<TeamAction, { action: 'send' | 'ask-agent' | 'read' | 'retract' }>
     | { action: 'focus'; focus: string; roomId: string },
 ) => Promise<void>
 

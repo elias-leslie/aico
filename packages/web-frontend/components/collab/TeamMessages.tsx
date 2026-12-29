@@ -409,10 +409,12 @@ export function TeamMessages({
   projectName,
   local,
   team: all,
+  compact,
   topic,
   choose,
   visible,
   read,
+  retract,
   plan,
   threads,
   reply,
@@ -429,7 +431,6 @@ export function TeamMessages({
   }
   plan?: {
     open: (request?: PlanRequest, focusItem?: string) => void
-    compact: boolean
     canAdd: boolean
     linked: ReadonlySet<string>
   }
@@ -445,8 +446,10 @@ export function TeamMessages({
   projectName?: string
   local: boolean
   team: Team
+  compact?: boolean
   visible: boolean
   read: (ids: string[]) => Promise<void>
+  retract?: (id: string) => void
 }) {
   const discussion = useQuery({
     queryKey: ['team-topic', project, all.me, all.roomId, topic, all.revision],
@@ -505,6 +508,7 @@ export function TeamMessages({
       local,
       first,
       topic,
+      team.retractions,
     ],
     queryFn: ({ pageParam }) =>
       teamHistory(project, team.roomId, local, pageParam, topic),
@@ -1099,8 +1103,17 @@ export function TeamMessages({
                   <MessageActions
                     message={message}
                     sender={message.byline}
+                    retract={
+                      mine &&
+                      !local &&
+                      team.canSend &&
+                      message.canRetract &&
+                      retract
+                        ? () => retract(message.id)
+                        : undefined
+                    }
                     reply={reply}
-                    compact={plan?.compact}
+                    compact={compact}
                     addToPlan={plan?.canAdd && !linked ? openPlan : undefined}
                     project={local ? undefined : project}
                   />

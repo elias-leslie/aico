@@ -77,7 +77,7 @@ import {
 } from './team-files'
 import { TeamRelay } from './team-relay'
 import { readTeamReviewSites } from './team-review-sites'
-import { attachAgentReply, threadState, writeThread } from './team-threads'
+import { attachAgentReply, teamPostRules, threadState, writeThread } from './team-threads'
 import { HttpError } from './tether'
 import {
   canAccessHost,
@@ -166,6 +166,8 @@ interface Pulse {
   peer?: string
 }
 interface Stored {
+  retracted?: boolean
+  agentBinding?: string
   text: string
   agent?: string
   agentRole?: string
@@ -259,7 +261,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const refresh = new Map<string, number>()
   const peerReads = new Set<string>()
   const announcedTips = new Map<string, string>()
-  const loaded = new Set<string>()
+  const loaded = new Map<string, ReturnType<typeof teamPostRules> & { revision: unknown }>()
   const attributed = new Set<string>()
   const events = new TeamEvents()
   const agents =
@@ -432,7 +434,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       : [...team.emails.keys()].map((email) => localId(team.id, email))
     const saved = store.addTeamMessage(team.scope, { ...row, data: JSON.stringify(data) }, audience)
     if (saved) events.notify(team.scope)
-    if (!saved || row.author === team.owner || !data.notify.includes(team.owner)) return
+    if (!saved || data.retracted || row.author === team.owner || !data.notify.includes(team.owner))
+      return
     // A single quiet tray entry per explicitly addressed owner. Settings
     // still controls delivery. Never include message text or filenames.
     try {
@@ -463,6 +466,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   function deliver(team: Room, changed = false) {
     if (!team.config || (!changed && loaded.has(team.scope))) return
+    const { scope } = team
+    const revision = store.teamThreadRevision(scope)
+    let rules = loaded.get(scope)
+    if (!rules || rules.revision !== revision) {
+      rules = { revision, ...teamPostRules(store, scope) }
+      for (const [author, posts] of rules.withdrawn)
+        for (const post of posts) store.retractTeamMessage(scope, post, author)
+    }
     for (const row of store.newTeamMessages(team.scope)) {
       const change = decodeChange(row.document)
       const {
@@ -484,6 +495,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         { author: change.author, id: row.version, version: row.version, at: change.at },
         {
           ...verifyAgentReply(text, team.scope, change.author, change.id, key),
+          ...(rules.withdrawn.get(change.author)?.has(row.version) && { retracted: true }),
           files: ids,
           notify,
           origin: change.device,
@@ -491,7 +503,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         },
       )
     }
-    loaded.add(team.scope)
+    loaded.set(scope, rules)
   }
 
   records.onChat((id, change) => {
@@ -742,7 +754,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
     const stored = { ...data, ...(agent ? agentReplyText(text) : {}), local }
     const prior = store.teamMessage(team.scope, id)
-    if (prior && (prior.author !== team.me || prior.data !== JSON.stringify(stored)))
+    if (
+      prior &&
+      (prior.author !== team.me ||
+        JSON.stringify({ ...JSON.parse(String(prior.data)), retracted: undefined }) !==
+          JSON.stringify(stored))
+    )
       throw new HttpError(409, 'That message ID is already in use.')
     insert(team, { id, at: now(), author: team.me, version: null }, stored)
     return id
@@ -802,6 +819,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       text,
       ...(agent ? { agent, agentRole } : {}),
       attachments,
+      ...(row.author === team.me &&
+        team.canSend &&
+        !row.agentRequest &&
+        !loaded.get(team.scope)?.protectedPosts.has(row.id) && { canRetract: true }),
       remoteFiles,
       unread: !!row.unread,
       mentions: notify,
@@ -832,6 +853,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           : [...team.emails].find(([email]) => localId(team.id, email) === row.author)?.[1]
       return {
         ...item,
+        canRetract: undefined,
         author: member ?? row.author,
         name: member ? team.names.get(member) : 'Former member',
         unread: false,
@@ -919,6 +941,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     // Offline arrivals can be older than the room page but still visible
     // in a named discussion. Refresh that view on new and read receipts too.
     const receipt = store.teamUnread(team.scope, team.me, team.viewer)
+    const retractions = store.teamRetractionCount(team.scope, team.viewer)
     const canAskAgent = !!(team.canSend && agents?.canAsk(team, user))
     const revision = digest([
       team.roomId,
@@ -926,7 +949,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       desktopOpen,
       messages,
       receipt,
-      team.config && store.teamThreadRevision(team.scope),
+      retractions,
+      team.config && loaded.get(team.scope)?.revision,
     ])
     const unchanged = revision === knownRevision
     return {
@@ -946,6 +970,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       maxFileBytes: deps.maxBytes,
       members,
       messages: unchanged ? [] : messages,
+      retractions,
       unread: receipt.unread,
       heartbeatMs,
     }
@@ -1071,6 +1096,51 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return resolved.user
   }
 
+  const agentBinding = (session: SessionDescriptor) =>
+    digest([session.host ?? hostName, session.id, session.generation])
+
+  // Retraction changes what Team displays. It never erases a signed record,
+  // changes a decision, or recalls work already delivered to an agent.
+  function retract(
+    team: Room,
+    user: RequestUser | undefined,
+    id: string,
+    session?: SessionDescriptor,
+  ) {
+    if (!team.canSend) throw denied()
+    deliver(team)
+    const row = store.teamRetractionTarget(team.scope, id, team.viewer)
+    if (!row || row.author !== team.me) throw denied()
+    const saved = storedMessage(team, row.data, id, row.author)
+    if (
+      session &&
+      (!saved.agent ||
+        saved.agent !== teamAgentIdentity(session, team.scope).agent ||
+        (saved.agentBinding && saved.agentBinding !== agentBinding(session)) ||
+        (team.config && saved.origin !== team.config.devices.get(hostName)?.id))
+    )
+      throw denied()
+    if (!saved.retracted) {
+      if (store.teamAgentRequest(team.scope, id) || loaded.get(team.scope)?.protectedPosts.has(id))
+        throw new HttpError(
+          409,
+          'This message is part of a request, discussion opening or decision. It must stay in Team.',
+        )
+      if (team.config)
+        records.threadEvent(
+          team.id,
+          user,
+          randomUUID(),
+          JSON.stringify({ action: 'retract', post: id }),
+        )
+      else {
+        store.retractTeamMessage(team.scope, id, team.me)
+        events.notify(team.scope)
+      }
+    }
+    return { message: id, retracted: true }
+  }
+
   function sendAgent(
     team: Room,
     user: RequestUser | undefined,
@@ -1087,6 +1157,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const row = prior ? store.teamMessage(team.scope, prior) : undefined
     if (prior && row?.author === team.me && team.canSend) {
       const saved = storedMessage(team, row.data as string, prior, team.me)
+      if (saved.agentBinding && saved.agentBinding !== agentBinding(session)) throw denied()
       if (
         saved.agent === identity.agent &&
         saved.text === topic + teamReaderText(text, deps.publicHost, team.id) &&
@@ -1095,7 +1166,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       )
         return prior
     }
-    return send(
+    const post = send(
       team,
       user,
       {
@@ -1106,6 +1177,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       },
       true,
     )
+    // Thread writes batch delivery until commit. Project the row in the same
+    // transaction so its binding survives restart and rolls back with the reply.
+    if (!store.teamMessage(team.scope, post)) deliver(team, true)
+    store.bindTeamAgentPost(team.scope, post, agentBinding(session))
+    return post
   }
   const requireAgents = (project: string, user: RequestUser | undefined, roomId: unknown) => {
     const team = room(project, user)
@@ -1324,7 +1400,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   // Choose one signing authority before any write. An independent editor VM
   // signs with its own device and syncs normally even when the hub is offline.
-  type GuestAction = 'agent-plan' | 'agent-post' | 'agent-thread' | 'agent-work'
+  type GuestAction = 'agent-plan' | 'agent-post' | 'agent-retract' | 'agent-thread' | 'agent-work'
   function guestAgent(ctx: RequestContext, op: GuestAction, body: Record<string, unknown>) {
     const client = deps.guestClient
     if (!client || !collabGuest.test(hostName)) return
@@ -1879,6 +1955,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     if (
       call.op === 'agent-plan' ||
       call.op === 'agent-post' ||
+      call.op === 'agent-retract' ||
       call.op === 'agent-thread' ||
       call.op === 'agent-work'
     ) {
@@ -1992,6 +2069,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         body.change === undefined ? undefined : objectBody(body.change),
       )
     if (op === 'agent-post') return agentPost(body, team, user, session)
+    if (op === 'agent-retract')
+      return retract(team, user, requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID }), session)
     // Keep the normal agent actions and audience checks. No attaching this
     // hub's private files or designs by guessing an identifier on the VM.
     if (
@@ -2122,6 +2201,28 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const project = ctx.params.id
       const { session, user } = await posting(ctx, project, sessionId)
       return agentPost(body, room(project, user), user, session)
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    path + '/agent-retract',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const forwarded = guestAgent(ctx, 'agent-retract', body)
+      if (forwarded) return forwarded
+      const { session, user } = await posting(
+        ctx,
+        ctx.params.id,
+        requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ }),
+      )
+      return retract(
+        room(ctx.params.id, user),
+        user,
+        requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID }),
+        session,
+      )
     },
     { ownerOnly: true },
   )
@@ -2301,6 +2402,15 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         const row = store.teamSharedPost(team.scope, id)
         if (!row) return
         const post = { ...message(team, row), agentRequest: !!row.agentRequest }
+        if ((JSON.parse(row.data) as Stored).retracted)
+          return {
+            ...post,
+            canRetract: undefined,
+            retracted: true,
+            text: 'Message retracted',
+            attachments: [],
+            remoteFiles: undefined,
+          }
         if (!post.remoteFiles) return post
         return { ...post, remoteIds: (JSON.parse(row.data) as Stored).files }
       },
@@ -2634,7 +2744,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         if (availabilityChanged || prior?.focus !== updated?.focus) events.notify(team.scope)
         if (availabilityChanged) relay.publish(team.id)
       } else if (action === 'send') send(team, ctx.user, body)
-      else if (action === 'read')
+      else if (action === 'retract') {
+        if (localTool(ctx) || body.session !== undefined) throw denied()
+        confirmAudience(team, body.roomId)
+        retract(team, ctx.user, requiredString(body, 'id', { pattern: TEAM_MESSAGE_ID }))
+      } else if (action === 'read')
         store.readTeamMessages(team.scope, team.me, team.viewer, stringList(body.ids))
       else throw new HttpError(422, 'Unknown team action.')
       return snapshot(ctx, team, action === 'heartbeat' ? body.knownRevision : undefined)

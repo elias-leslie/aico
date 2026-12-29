@@ -227,6 +227,15 @@ it('keeps earlier pages and links that move off the live window while the librar
     ),
   )
   expect(request).toHaveBeenCalledTimes(3)
+  view.rerender(
+    show(
+      <TeamDrive
+        project="app"
+        team={{ ...team, retractions: 1, messages: [second] }}
+      />,
+    ),
+  )
+  expect(screen.queryByRole('link', { name: /Design|Art/ })).toBeNull()
 })
 
 it('clears prior folder, links and input on audience change and cancels closed folder requests', async () => {

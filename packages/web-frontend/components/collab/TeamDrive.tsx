@@ -65,8 +65,14 @@ function Library({ project, team, add }: Props) {
   // Keep links that slide off the live window while the library is open.
   // The component and its history are both scoped to this room and project.
   const [live, setLive] = useState<ReturnType<typeof messageLinks>>([])
+  const retractions = useRef(team.retractions)
   useEffect(() => {
     const incoming = messageLinks(team.messages)
+    if (retractions.current !== team.retractions) {
+      retractions.current = team.retractions
+      setLive(uniqueLinks(incoming))
+      return
+    }
     if (!incoming.length) return
     setLive((previous) => {
       const next = uniqueLinks([...incoming, ...previous])
@@ -80,9 +86,9 @@ function Library({ project, team, add }: Props) {
         ? previous
         : next
     })
-  }, [team.messages])
+  }, [team.messages, team.retractions])
   const history = useInfiniteQuery({
-    queryKey: ['team-drive-history', project, roomId],
+    queryKey: ['team-drive-history', project, roomId, team.retractions],
     initialPageParam: team.messages[0]?.id,
     queryFn: ({ pageParam }) => teamHistory(project, roomId, false, pageParam),
     getNextPageParam: (page) => (page.older ? page.messages[0]?.id : undefined),

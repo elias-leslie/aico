@@ -1,6 +1,14 @@
 import { isAgentName } from '@aico/shared/agent-name'
 import { useQuery } from '@tanstack/react-query'
-import { Bot, Check, Copy, Ellipsis, ListPlus, Reply } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  Copy,
+  Ellipsis,
+  ListPlus,
+  Reply,
+  Undo2,
+} from 'lucide-react'
 import { Fragment, useEffect, useState } from 'react'
 import { AgentName } from '@/components/AgentName'
 import { type TeamMessage, teamAgents } from '@/lib/api/project-team'
@@ -175,6 +183,7 @@ export function MessageText({ text }: { text: string }) {
 export function MessageActions({
   message,
   sender,
+  retract,
   project,
   reply,
   addToPlan,
@@ -182,6 +191,7 @@ export function MessageActions({
 }: {
   message: TeamMessage
   sender: string
+  retract?: () => void
   project?: string
   reply?: (message: TeamMessage) => void
   addToPlan?: () => void
@@ -263,6 +273,17 @@ export function MessageActions({
           onClick={() => reply(message)}
         >
           <Reply size={16} />
+        </button>
+      )}
+      {retract && (
+        <button
+          type="button"
+          title="Retract message"
+          aria-label="Retract message"
+          onClick={retract}
+        >
+          <Undo2 size={16} aria-hidden />
+          {compact && 'Retract'}
         </button>
       )}
     </div>

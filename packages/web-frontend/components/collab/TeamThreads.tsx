@@ -73,6 +73,7 @@ export function TeamThreads({
   drafts,
   memory,
   fromPlan,
+  retract,
   saveDraft,
 }: {
   team: Team
@@ -83,6 +84,7 @@ export function TeamThreads({
   openPlan: (id?: string) => void
   memory: ThreadMemory
   fromPlan?: boolean
+  retract?: (id: string) => void
   drafts: Record<string, string>
   saveDraft: (id: string, text: string) => void
 }) {
@@ -211,6 +213,7 @@ export function TeamThreads({
             )}
             {thread && view === 'thread' ? (
               <ThreadDetail
+                retract={retract}
                 positions={memory.scroll}
                 snapshot={snapshot}
                 thread={thread}

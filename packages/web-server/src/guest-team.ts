@@ -36,6 +36,7 @@ export type GuestCall =
         | 'agent-reply'
         | 'agent-plan'
         | 'agent-post'
+        | 'agent-retract'
         | 'agent-thread'
         | 'agent-work'
         | 'coordinate'
