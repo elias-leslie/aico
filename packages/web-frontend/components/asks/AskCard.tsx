@@ -31,7 +31,6 @@ import {
   answerRoute,
   isAppAsk,
   openLink,
-  workbenchPath,
 } from './ask-card-parts'
 import { useAsker, useSessionName } from './ask-shared'
 import { SnoozePicker } from './SnoozePicker'
@@ -261,7 +260,6 @@ export function AskCard({
         note={noteText}
         inSession={inSession}
         link={link}
-        workbench={workbenchPath(ask)}
         sessionId={asker.sessionId}
         busy={reply.isPending || away}
         waitTitle={waitTitle}

@@ -1782,9 +1782,18 @@ div.xterm .xterm-viewport {
 
 .lantern-ask-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin-top: 8px;
+}
+
+.lantern-ask-actions a.lantern-btn {
+  max-width: 100%;
+  height: auto;
+  padding-block: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* "Not now" sits apart on the right, quiet: it is the decline, not a step. */

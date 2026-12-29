@@ -279,6 +279,54 @@ describe('NeedsYouSection unified top group', () => {
     )
   })
 
+  it('opens the agent’s setup destination without sending an answer', () => {
+    const open = 'https://settings.example.org/account?view=permissions#access'
+    state.asks = [makeAsk({ open, question: 'Can you finish setup?' })]
+    render(<NeedsYouPage />)
+    const link = screen.getByRole('link', { name: 'Open settings.example.org' })
+    expect(link).toHaveAttribute('href', open)
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    link.addEventListener('click', (e) => e.preventDefault())
+    fireEvent.click(link)
+    expect(state.sent).toEqual([])
+    expect(screen.getByRole('button', { name: 'Open session' })).toBeVisible()
+  })
+
+  it('keeps the setup link and reply separate in the phone sheet', () => {
+    const open = 'https://settings.example.org/setup'
+    state.asks = [makeAsk({ open, options: [], recommended: null })]
+    render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+    expect(
+      screen.getByRole('link', { name: 'Open settings.example.org' }),
+    ).toHaveAttribute('href', open)
+    expect(screen.getByRole('button', { name: 'Reply “Done”' })).toBeVisible()
+    expect(state.sent).toEqual([])
+  })
+
+  it('keeps a design on its existing Workbench route', () => {
+    state.asks = [
+      makeAsk({
+        open: 'https://hub.example.org/workbench?tab=designs&design=demo',
+      }),
+    ]
+    render(<NeedsYouPage />)
+    const link = screen.getByRole('link', { name: 'Open design' })
+    expect(link).toHaveAttribute('href', '/workbench?tab=designs&design=demo')
+    expect(link).not.toHaveAttribute('target')
+    expect(screen.getAllByRole('link', { name: /^Open/ })).toHaveLength(1)
+  })
+
+  it.each(['http://setup.example', 'https://', 'https://name@setup.example'])(
+    'does not offer a malformed or credentialed setup destination %s',
+    (open) => {
+      state.asks = [makeAsk({ open })]
+      render(<NeedsYouPage />)
+      expect(screen.queryByRole('link', { name: /^Open/ })).toBeNull()
+    },
+  )
+
   it('opens the asking session on home without going back to the previous session', () => {
     state.asks = [makeAsk()]
     render(<NeedsYouPage />)

@@ -58,16 +58,15 @@ export function isAppAsk(ask: OwnerAsk): boolean {
 }
 
 /** The https link the ask opens, else null. */
-export function openLink(ask: OwnerAsk): string | null {
-  return typeof ask.open === 'string' && /^https:\/\//.test(ask.open)
-    ? ask.open
-    : null
-}
-
-/** The Workbench page the ask leads to (the Designs tab on one design, say), else null. It opens in
- * the Workbench window, or in place on a phone, so it is never a plain link. */
-export function workbenchPath(ask: OwnerAsk): string | null {
-  return workbenchPathOf(openLink(ask))
+export function openLink(ask: OwnerAsk): URL | null {
+  if (typeof ask.open !== 'string' || !ask.open.startsWith('https://'))
+    return null
+  try {
+    const url = new URL(ask.open)
+    return url.username || url.password ? null : url
+  } catch {
+    return null
+  }
 }
 
 /** The button for it: "Open design" on the Designs tab, else "Open". */
@@ -350,7 +349,6 @@ export function AskActions({
   note,
   inSession,
   link,
-  workbench,
   sessionId,
   busy,
   waitTitle,
@@ -365,9 +363,7 @@ export function AskActions({
   note: string
   inSession: boolean
   /** The https link the ask opens, if any. */
-  link: string | null
-  /** The Workbench page the ask leads to, if it does (see workbenchPath). */
-  workbench: string | null
+  link: URL | null
   sessionId: string | null
   /** An answer is being saved, or the server or host can't take one. */
   busy: boolean
@@ -378,6 +374,7 @@ export function AskActions({
   showDismiss?: boolean
 }) {
   const router = useRouter()
+  const workbench = workbenchPathOf(link?.href ?? null)
   return (
     <div className="lantern-ask-actions">
       {workbench && (
@@ -404,14 +401,14 @@ export function AskActions({
           Done
         </button>
       )}
-      {app && link && !workbench && (
+      {link && !workbench && (
         <a
-          href={link}
+          href={link.href}
           target="_blank"
           rel="noopener noreferrer"
           className="lantern-btn small"
         >
-          Open
+          {app ? 'Open' : `Open ${link.host}`}
         </a>
       )}
       {!app && !inSession && (
