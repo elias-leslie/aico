@@ -891,11 +891,15 @@ describe('root command contracts', () => {
     expect(await outside.go(['team', 'read'])).toBe(0)
     expect(outside.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('alpha')
   })
-  it('forwards the current widget for Review sync, Team work and every Plan action', async () => {
+  it('forwards the current widget for Review sync, Team actions and every Plan action', async () => {
     for (const args of [
       ['delivery', 'sync', '--target', 'review'],
       ['team', 'work', 'list'],
       ['team', 'work', 'check', '--branch', 'main'],
+      ['team', 'retract', '--at', '0123456789abcdef'.repeat(4)],
+      ['team', 'reply', '--at', 'a'.repeat(64)],
+      ['team', 'post'],
+      ['team', 'read', '--at', 'b'.repeat(64), '--agent'],
       ['team', 'thread', 'reply'],
       ['team', 'reference', 'get', 'ref'],
       ['team', 'request', 'list', '--mine'],

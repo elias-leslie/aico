@@ -922,9 +922,9 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
     if (
       (verb === 'delivery' && rest[0] === 'sync') ||
-      (verb === 'team' &&
-        (['reply', 'post', 'thread', 'reference', 'request', 'work'].includes(rest[0]) ||
-          (rest[0] === 'read' && rest.includes('--agent')))) ||
+      // Plain Team reads are session-independent. Recover the calling session
+      // for every action so new writes cannot silently lose their attribution.
+      (verb === 'team' && (rest[0] !== 'read' || rest.includes('--agent'))) ||
       ['plan', 'roadmap', 'timeline'].includes(verb)
     ) {
       cli.selectedEnv = (options.ownEnv ?? withOwnWidget)(cli.selectedEnv)

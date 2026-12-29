@@ -318,6 +318,15 @@
     "when": "reply to a Team post from the local agent session asked to answer it"
   },
   {
+    "surface": "st.team.retract",
+    "tier": "reference",
+    "cmd": "st -P PROJECT team retract --at MESSAGE_ID",
+    "when": "retract a post or ordinary reply from the agent session that sent it",
+    "precautions": [
+      "Use the exact post or reply ID. Signed history and delivered notifications remain."
+    ]
+  },
+  {
     "surface": "st.team.post",
     "tier": "reference",
     "cmd": "st -P PROJECT team post [--topic NAME] [--id UUID] < update.txt",
