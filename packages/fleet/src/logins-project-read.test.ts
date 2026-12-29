@@ -387,10 +387,10 @@ it('keeps a secondary database exclusive to its approved backup job', async () =
   env.AICO_JOB_KIND = job
   expect((await run(query)).code).toBe(0)
 })
-it('keeps the Review master on the shared D1 job and out of agent and legacy Review reads', async () => {
+it.each(['review', 'production'])('limits the %s master to the shared D1 job', async (target) => {
   configureHub()
   await provision()
-  const selector = 'seeyousunday-review-master'
+  const selector = 'seeyousunday-' + target + '-master'
   const profile = {
     ...directory,
     selector,
@@ -407,8 +407,10 @@ it('keeps the Review master on the shared D1 job and out of agent and legacy Rev
     sessionProject: () => project,
   }
   expect((await run(read, agent)).code).toBe(1)
-  env.AICO_JOB_KIND = 'seeyousunday-review-d1'
-  expect((await run(read)).code).toBe(1)
+  for (const kind of ['seeyousunday-review-d1', 'seeyousunday-production-d1']) {
+    env.AICO_JOB_KIND = kind
+    expect((await run(read)).code).toBe(1)
+  }
   expect(request).not.toHaveBeenCalled()
   env.AICO_JOB_KIND = job
   expect((await run(read)).code).toBe(0)

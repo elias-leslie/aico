@@ -27,6 +27,11 @@
         "directory": "seeyousunday-review-directory",
         "national": "seeyousunday-review-search-20261216-points"
       },
+      "productionMaster": {
+        "selector": "seeyousunday-production-master",
+        "directory": "seeyousunday-production-directory",
+        "national": "seeyousunday-production-search"
+      },
       "development": {
         "prefix": "seeyousunday-development-",
         "targets": ["elias", "nate", "hunt"],

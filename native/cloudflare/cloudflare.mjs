@@ -142,13 +142,17 @@ function projectReader(profile, argv) {
   })
 }
 
+const sharedMasters = ['reviewMaster', 'productionMaster']
+
 function backups(profile) {
   const development = profile?.development
   const selectors = development?.targets.flatMap((target) => {
     const suffixes = [...Object.values(development.bindings), ...(development.extraBindings[target] ?? [])]
     return suffixes.map((suffix) => development.prefix + target + '-' + suffix)
   }) ?? []
-  if (profile?.reviewMaster) selectors.push(profile.reviewMaster.selector)
+  for (const key of sharedMasters) {
+    if (profile?.[key]) selectors.push(profile[key].selector)
+  }
   const extra = selectors.map((selector) => ({
     job: profile.d1Job, selector, name: 'cloudflare-d1-backup-' + selector,
   }))
@@ -197,19 +201,22 @@ export function developmentBindings(project, catalog, staged) {
   // A first, isolated capture may precede enrollment. Never let the stage
   // overwrite a current Worker, pair, or database, even when incomplete.
   const pending = staged ? developmentBindings(project, staged) : new Map()
-  const review = profile.reviewMaster
-  if (review && registered.has(review.directory) && names.has(review.directory) && names.has(review.national)) {
-    const { selector } = review
-    const pin = catalog.reviewMaster
-    if (Object.hasOwn(catalog, 'reviewMaster')) {
+  for (const key of sharedMasters) {
+    const master = profile[key]
+    if (!master || !registered.has(master.directory) || !names.has(master.directory) || !names.has(master.national)) continue
+    const { selector } = master
+    // Production preparation covers only an isolated backup, never an active Worker.
+    if (key === 'productionMaster' && (Object.hasOwn(catalog, 'productionActive') || registered.has(selector))) continue
+    const pin = catalog[key]
+    if (Object.hasOwn(catalog, key)) {
       if (matches(selector, pin?.id) && digest(pin.schemaSha256) && digest(pin.seedSha256) &&
           Object.keys(pin).length === 3) bindings.set(selector, pin.id)
     } else if (pending.has(selector) && !names.has(selector) && !ids.has(pending.get(selector))) {
       // The staged inventory must reduce to the exact current inventory
       // after removing only this new pin and its independently verified row.
-      const { reviewMaster, databases, ...base } = staged
+      const { [key]: candidate, databases, ...base } = staged
       base.databases = databases.filter((d) => d.name !== selector)
-      if (isDeepStrictEqual(base, catalog)) bindings.set(selector, reviewMaster.id)
+      if (isDeepStrictEqual(base, catalog)) bindings.set(selector, candidate.id)
     }
   }
   for (const target of policy.targets) {

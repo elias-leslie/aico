@@ -678,14 +678,21 @@ it('keeps project approvals in authenticated browsers and rechecks the grant dur
   expect((await local(base + path)).status).toBe(403)
 })
 
-it.each(['master', 'migration', 'review-master'])('pins %s link and consent', async (kind) => {
+const extraReaders = ['master', 'migration', 'review-master', 'production-master']
+it.each(extraReaders)('pins %s link and consent', async (kind) => {
   teamEnabled = true
   const dir = join(home, 'trusted', 'directory')
   mkdirSync(dir, { recursive: true })
   const worker = 'seeyousunday-development-hunt'
-  const review = kind === 'review-master'
-  const directory = 'seeyousunday-review-directory'
-  const selector = review ? 'seeyousunday-review-master' : worker + '-' + kind
+  const shared = kind.endsWith('-master')
+  const production = kind === 'production-master'
+  const directory = production
+    ? 'seeyousunday-production-directory'
+    : 'seeyousunday-review-directory'
+  const national = production
+    ? 'seeyousunday-production-search'
+    : 'seeyousunday-review-search-20261216-points'
+  const selector = shared ? 'seeyousunday-' + kind : worker + '-' + kind
   const databases = ['accounts', 'directory', 'master'].map((s, i) => ({
     name: worker + '-' + s,
     uuid: database.replace('1', String(i + 5)),
@@ -694,7 +701,7 @@ it.each(['master', 'migration', 'review-master'])('pins %s link and consent', as
   const selected = kind === 'master' ? master : database.replace('1', '8')
   databases.push(
     { name: directory, uuid: database.replace('1', '2') },
-    { name: 'seeyousunday-review-search-20261216-points', uuid: database.replace('1', '3') },
+    { name: national, uuid: database.replace('1', '3') },
   )
   const catalog = {
     workers: [worker, directory],
@@ -713,8 +720,8 @@ it.each(['master', 'migration', 'review-master'])('pins %s link and consent', as
     return JSON.stringify({
       ...catalog,
       databases: [...databases, { name: selector, uuid: id }],
-      ...(review
-        ? { reviewMaster: pin }
+      ...(shared
+        ? { [production ? 'productionMaster' : 'reviewMaster']: pin }
         : { development: { hunt: { ...catalog.development.hunt, migration: pin } } }),
     })
   }
@@ -827,6 +834,7 @@ it('only redirects a registered reader on the configured hub and never changes a
     'd1',
     'seeyousunday-review-d1',
     'seeyousunday-review-master',
+    'seeyousunday-production-master',
     'seeyousunday-development-hunt-master',
     'seeyousunday-development-hunt-migration',
   ]) {
@@ -837,7 +845,7 @@ it('only redirects a registered reader on the configured hub and never changes a
   for (const bad of [
     'seeyousunday-development-nate-master',
     'seeyousunday-development-nate-migration',
-    'seeyousunday-production-master',
+    'seeyousunday-production-master-copy',
     'other',
     'd1?to=other',
     '%64%31',

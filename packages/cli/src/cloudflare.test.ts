@@ -357,11 +357,15 @@ esac
     ).toBe(false)
   })
 
-  it('admits only the isolated Review master as an addition to the full inventory', () => {
+  it.each(['review', 'production'])('isolates the %s master inventory addition', (target) => {
     const project = 'seeyousunday'
-    const selector = 'seeyousunday-review-master'
-    const directory = 'seeyousunday-review-directory'
-    const national = 'seeyousunday-review-search-20261216-points'
+    const key = target + 'Master'
+    const selector = project + '-' + target + '-master'
+    const directory = project + '-' + target + '-directory'
+    const national =
+      target === 'review'
+        ? 'seeyousunday-review-search-20261216-points'
+        : 'seeyousunday-production-search'
     const uuid = (n: number) => `aaaaaaaa-0000-0000-0000-00000000000${n}`
     const databases = [directory, national, 'unrelated'].map((name, i) => ({ name, uuid: uuid(i) }))
     const current = {
@@ -371,7 +375,7 @@ esac
     }
     const pin = { id: uuid(3), schemaSha256: 'a'.repeat(64), seedSha256: 'b'.repeat(64) }
     const entry = { name: selector, uuid: pin.id }
-    const staged = { ...current, databases: [...databases, entry], reviewMaster: pin }
+    const staged = { ...current, databases: [...databases, entry], [key]: pin }
     const resolve = (live: unknown, stage?: unknown) =>
       cf.developmentBindings(project, live, stage).get(selector)
     const login = 'cloudflare-d1-backup-' + selector
@@ -381,8 +385,8 @@ esac
       d1: true,
       backupOnly: true,
     })
-    for (const name of ['review-migration', 'production-master', 'review-master-copy'])
-      expect(() => cf.projectLogin(project, login.replace('review-master', name))).toThrow()
+    for (const name of ['migration', 'master-copy'])
+      expect(() => cf.projectLogin(project, login.replace('master', name))).toThrow()
     expect(resolve(current)).toBeUndefined()
     expect(resolve(current, staged)).toBe(pin.id)
     expect(resolve(staged)).toBe(pin.id)
@@ -394,11 +398,11 @@ esac
       { databases: [...databases, { ...entry, name: selector + '-other' }] },
       { databases: [...staged.databases, { name: 'alias', uuid: pin.id.toUpperCase() }] },
       { databases: [...staged.databases, { name: selector, uuid: uuid(8) }] },
-      { reviewMaster: { ...pin, id: uuid(1) } },
-      { reviewMaster: { ...pin, id: pin.id.toUpperCase() } },
-      { reviewMaster: { ...pin, schemaSha256: null } },
-      { reviewMaster: { ...pin, seedSha256: 'short' } },
-      { reviewMaster: { ...pin, name: 'wrong' } },
+      { [key]: { ...pin, id: uuid(1) } },
+      { [key]: { ...pin, id: pin.id.toUpperCase() } },
+      { [key]: { ...pin, schemaSha256: null } },
+      { [key]: { ...pin, seedSha256: 'short' } },
+      { [key]: { ...pin, name: 'wrong' } },
     ]) {
       const invalid = { ...staged, ...change }
       expect(resolve(invalid)).toBeUndefined()
@@ -412,10 +416,55 @@ esac
       { databases: [{ name: directory, uuid: uuid(8) }, ...staged.databases.slice(1)] },
     ])
       expect(resolve(current, { ...staged, ...change })).toBeUndefined()
-    expect(resolve({ ...current, reviewMaster: null }, staged)).toBeUndefined()
+    expect(resolve({ ...current, [key]: null }, staged)).toBeUndefined()
     expect(resolve({ ...current, databases: staged.databases }, staged)).toBeUndefined()
     const replacement = JSON.parse(JSON.stringify(staged).replaceAll(pin.id, uuid(7)))
     expect(resolve(staged, replacement)).toBe(pin.id)
+  })
+
+  it('keeps production backup-only while Review uses its own master', () => {
+    const uuid = (n: number) => 'aaaaaaaa-0000-0000-0000-00000000000' + n
+    const pin = (n: number) => ({
+      id: uuid(n),
+      schemaSha256: 'a'.repeat(64),
+      seedSha256: 'b'.repeat(64),
+    })
+    const review = 'seeyousunday-review-master'
+    const production = 'seeyousunday-production-master'
+    const workers = ['seeyousunday-review-directory', 'seeyousunday-production-directory']
+    const databases = [
+      ...workers,
+      'seeyousunday-review-search-20261216-points',
+      'seeyousunday-production-search',
+      review,
+    ].map((name, i) => ({ name, uuid: uuid(i) }))
+    const current = { workers, databases, reviewMaster: pin(4), reviewActive: 'master' }
+    const stage = {
+      ...current,
+      databases: [...databases, { name: production, uuid: uuid(5) }],
+      productionMaster: pin(5),
+    }
+    const resolve = (live: unknown, staged?: unknown) =>
+      cf.developmentBindings('seeyousunday', live, staged)
+    expect(resolve(current, stage)).toEqual(
+      new Map([
+        [review, uuid(4)],
+        [production, uuid(5)],
+      ]),
+    )
+    expect(resolve(current, { ...stage, reviewActive: 'pair' })).toEqual(
+      new Map([[review, uuid(4)]]),
+    )
+    for (const change of [
+      { productionActive: 'master' },
+      { productionActive: null },
+      { workers: [...workers, production] },
+    ]) {
+      expect(resolve({ ...stage, ...change })).toEqual(new Map([[review, uuid(4)]]))
+      expect(resolve({ ...current, ...change }, { ...stage, ...change }).has(production)).toBe(
+        false,
+      )
+    }
   })
 
   it('binds the D1 reader only to a configured project, its own login and a complete target', () => {
