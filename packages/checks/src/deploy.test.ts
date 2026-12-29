@@ -278,7 +278,7 @@ function mockHub(
 
 // Exercise the installed hub policy, file lock and durable receipts. Git
 // preparation and all GitHub calls are fixtures, including the lost response.
-function reviewFixture(options: NonNullable<Parameters<typeof mockHub>[0]> = {}) {
+function reviewFixture(options: NonNullable<Parameters<typeof mockHub>[0]> = {}, inspect = false) {
   const { root, executor, ctx } = fixture()
   const home = dirname(root)
   const dir = join(home, '.config/aico')
@@ -290,6 +290,7 @@ function reviewFixture(options: NonNullable<Parameters<typeof mockHub>[0]> = {})
     sourceTokenFile: executor.githubTokenFile,
     reviewPeers: { [peer]: 'nate', [filtered]: 'builder' },
     reviewMembers: { builder: 'builder@example.org' },
+    ...(inspect && { reviewInspections: { builder: 'review-directory' } }),
     reviewSources: {
       [filtered]: { checkout: '/guest', guestBase: revision, sourceBase: prior.revision },
     },
@@ -1029,6 +1030,153 @@ it('pairs full Review directory access with the active editor and the exact gues
   save()
   expect(hosted).toThrow()
   expect(() => backup()).toThrow()
+})
+
+async function inspectedReview() {
+  const f = reviewFixture({}, true)
+  await f.submit()
+  await f.sync()
+  const read = (grant = () => 'builder') =>
+    reviewDelivery(
+      { op: 'review-preview', project: policy.project, source: policy.source, action: 'status' },
+      f.filtered,
+      f.root,
+      grant,
+      f.home,
+    )
+  const site = { version: current, revision, sha256: 'b'.repeat(64), build: '42', extra: 'private' }
+  const directory = { ...site, version: 'cccccccc-abcd-1234-1234-0123456789ab' }
+  const inspection = {
+    state: 'inspected',
+    directoryWorker: 'review-directory',
+    observedAt: '2026-12-27T15:29:05Z',
+    active: directory.version,
+    activeDatabase: 'master',
+    stageBuild: '42',
+    site,
+    directory,
+    accounts: { accounts: 7 },
+    national: { listings: 90, counties: 20, editionTotal: 95 },
+  }
+  f.options.inspection = inspection
+  return { ...f, read, inspection }
+}
+
+it('uses the inspected master site even when the journal records the same source on an older version', async () => {
+  const f = await inspectedReview()
+  const result = await f.read()
+  expect(result).toMatchObject({
+    actor: 'builder',
+    deployment: 'verified',
+    site: { active: current, revision, digest: f.inspection.site.sha256, build: '42' },
+    inspection: {
+      state: 'verified',
+      activeDatabase: 'master',
+      version: f.inspection.active,
+      listings: 90,
+      accounts: 7,
+    },
+  })
+  expect(result).not.toHaveProperty('delivery')
+  expect(JSON.stringify(result)).not.toContain('private')
+  f.options.reviewTip = prior.revision
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'unverified',
+    revision: prior.revision,
+    site: { active: current, revision },
+  })
+  const restricted = await f.status()
+  expect(restricted).not.toHaveProperty('inspection')
+  expect(restricted).not.toHaveProperty('site')
+  expect(restricted).not.toHaveProperty('delivery')
+  expect(f.calls.map((call) => call.action)).toEqual([
+    'preview',
+    'directory-inspect',
+    'directory-inspect',
+  ])
+  expect(f.team()).toMatchObject([{ status: 'verified', revision }])
+})
+
+it('accepts a separate site build only with its own matching verified receipt', async () => {
+  const f = await inspectedReview()
+  f.inspection.site = { ...f.inspection.site, version, sha256: digest, build: '1' }
+  f.inspection.directory.revision = prior.revision
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'verified',
+    site: { active: version, revision },
+    delivery: { run: 1 },
+  })
+  f.inspection.site.sha256 = 'f'.repeat(64)
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'unverified',
+    inspection: { state: 'unavailable' },
+  })
+})
+
+it('rejects incomplete or mismatched master evidence without falling back to an old release', async () => {
+  const f = await inspectedReview()
+  const { site, directory } = f.inspection
+  for (const change of [
+    { activeDatabase: undefined },
+    { activeDatabase: 'other' },
+    { stageBuild: 42 },
+    { site: undefined },
+    { directory: undefined },
+    { active: version },
+    { site: directory },
+    { site: { ...site, build: '43' } },
+    { directory: { ...directory, revision: prior.revision } },
+    { directory: { ...directory, sha256: 'invalid' } },
+    { actor: 'elias' },
+  ]) {
+    f.options.inspection = { ...f.inspection, ...change }
+    const result = await f.read()
+    expect(result).toMatchObject({ deployment: 'unverified', inspection: { state: 'unavailable' } })
+    expect(result).not.toHaveProperty('site')
+    expect(result).not.toHaveProperty('delivery')
+  }
+})
+
+it('does not present the journal site as live when a Review inspection cannot confirm traffic', async () => {
+  const f = await inspectedReview()
+  f.options.waiting = true
+  const pending = await f.read()
+  expect(pending).toMatchObject({ deployment: 'unverified', inspection: { state: 'pending' } })
+  expect(pending).not.toHaveProperty('site')
+  expect(pending).not.toHaveProperty('delivery')
+  f.options.waiting = false
+  f.options.failure = true
+  const failed = await f.read()
+  expect(failed).toMatchObject({ deployment: 'unverified', inspection: { state: 'unavailable' } })
+  expect(failed).not.toHaveProperty('site')
+  expect(failed).not.toHaveProperty('delivery')
+  expect(f.calls.map((call) => call.action)).toEqual(['preview', 'directory-inspect'])
+  expect(f.team()).toMatchObject([{ status: 'verified', revision }])
+})
+
+it('checks the inspection login and rechecks the guest grant before disclosing a master release', async () => {
+  const f = await inspectedReview()
+  f.options.misdirect = true
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'unverified',
+    inspection: { state: 'unavailable' },
+  })
+  f.options.misdirect = false
+  await expect(f.read(() => (f.calls.length === 3 ? 'other' : 'builder'))).rejects.toThrow(
+    'Review access changed',
+  )
+})
+
+it('keeps the original site receipt when a restored legacy directory is inspected', async () => {
+  const f = await inspectedReview()
+  const { state, observedAt, directoryWorker, national, accounts } = f.inspection
+  f.options.inspection = { state, observedAt, directoryWorker, national, accounts, active: current }
+  await expect(f.read()).resolves.toMatchObject({
+    deployment: 'verified',
+    site: { active: version, revision },
+    delivery: { run: 1 },
+    inspection: { state: 'verified', version: current },
+  })
 })
 
 it('collects one verified, aggregate-only directory inspection for the opted-in guest', async () => {

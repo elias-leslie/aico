@@ -128,7 +128,9 @@ To include aggregate counts, map the approved author to the expected directory W
 
 On an opted-in guest, `st -P seeyousunday delivery status --target review` starts a private Actions inspection. While `inspection.state` is `pending`, repeat that command on the same VM to collect the run. Once collected, a new request starts a fresh inspection. Use the dry run for routine source checks.
 
-Only `verified` supplies live counts. Report `inspection.listings` with `observedAt`. Compare it with `editionTotal`, the release manifest count. `counties` and `accounts` are separate totals. A filtered search may show fewer listings. The Worker version belongs to the directory service. The website deployment remains independently unverified. For `unavailable`, check the private run with the maintainer. No caller SQL, customer rows or Cloudflare keys pass to the guest.
+Only `verified` supplies live counts. Report `inspection.listings` with `observedAt`. Compare it with `editionTotal`, the release manifest count. `counties` and `accounts` are separate totals. A filtered search may show fewer listings. For `unavailable`, check the private run with the maintainer. No caller SQL, customer rows or Cloudflare keys pass to the guest.
+
+On the single Review database, `inspection.activeDatabase` is `master`. The same inspection identifies the directory version in `inspection.version` and the website version in `site.active`. Compare `site.revision` with the published branch tip in `revision`. If the tip has moved ahead, `deployment` stays `unverified` even when the active site is known. A pending or unavailable inspection cannot confirm the website. Legacy two-database inspections supply counts only and keep the website receipt from the ordinary Review journal.
 
 #### Dedicated Review workspace
 

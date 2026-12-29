@@ -440,18 +440,35 @@ export async function hubPreview(
     const inputs = { ...route, revision: upstream }
     const latest = entries[0]
     const current = lastSubmission(entries)
-    const site = current?.status === 'verified' ? current : undefined
-    const inspection =
+    const observed =
       directoryAccess && own(executor.reviewInspections, actor) && directory && slug.test(directory)
-        ? await directoryStatus(executor, transport.key, inputs, peer, directory)
+        ? await directoryStatus(executor, transport.key, inputs, peer, directory, entries)
         : undefined
     recheck()
+    // A private release can move traffic outside the ordinary preview journal.
+    // Keep legacy receipts only for journal-only projects or a confirmed legacy inspection.
+    const live = observed?.release
+    const inspection = observed?.inspection
+    const legacy =
+      !Object.keys(executor.reviewInspections ?? {}).length ||
+      (inspection?.state === 'verified' && !live)
+    const site =
+      live?.site ?? (legacy && current?.status === 'verified' ? deliveryResult(current) : undefined)
+    const observedWorker = latest?.component === 'directory' ? live?.directory : live?.site
+    const showDelivery =
+      latest &&
+      (legacy ||
+        latest.status !== 'verified' ||
+        (observedWorker &&
+          latest.active === observedWorker.active &&
+          latest.revision === observedWorker.revision &&
+          latest.digest === observedWorker.digest))
     return {
       ...inputs,
       state: 'source_verified',
       deployment: site?.revision === upstream ? 'verified' : 'unverified',
-      ...(latest && { delivery: deliveryResult(latest) }),
-      ...(site && { site: deliveryResult(site) }),
+      ...(showDelivery && { delivery: deliveryResult(latest) }),
+      ...(site && { site }),
       ...(inspection && { inspection }),
     }
   }
@@ -636,7 +653,9 @@ async function inspectionReceipt(
       run.path !== `.github/workflows/${executor.workflow}` ||
       run.run_attempt !== 1 ||
       (pinned && run.head_sha !== pinned) ||
-      ((personal || pinned) && run.status === 'completed' && !matchingInputs(executor, inputs, run))
+      ((personal || pinned || inputs.action === 'directory-inspect') &&
+        run.status === 'completed' &&
+        !matchingInputs(executor, inputs, run))
     )
       throw new DeploymentError('Unexpected GitHub inspection run.')
     if (run.status === 'completed') {
@@ -762,6 +781,59 @@ export async function firstLaunchTransport(ctx: PairedContext, deliveryRevision:
   }
 }
 
+// The executor checks both live versions against the staged release. A later
+// independent preview needs its own verified build in the ordinary journal.
+function inspectedReviewRelease(data: Record<string, unknown>, entries: ReviewReceipt[]) {
+  const { activeDatabase, stageBuild } = data
+  if (!['activeDatabase', 'stageBuild', 'site', 'directory'].some((key) => own(data, key))) return
+  const invalid = new DeploymentError('Invalid Review release evidence.')
+  if (
+    activeDatabase !== 'master' ||
+    typeof stageBuild !== 'string' ||
+    !/^[1-9][0-9]*$/.test(stageBuild)
+  )
+    throw invalid
+  const snapshot = (component?: 'directory') => {
+    const { version, revision, sha256, build } = row(data[component ?? 'site'])
+    if (
+      typeof version !== 'string' ||
+      !versionId.test(version) ||
+      typeof revision !== 'string' ||
+      !commit.test(revision) ||
+      typeof sha256 !== 'string' ||
+      !digest.test(sha256) ||
+      typeof build !== 'string' ||
+      !/^[1-9][0-9]*$/.test(build)
+    )
+      throw invalid
+    if (build !== stageBuild) {
+      const prior = lastSubmission(entries, component)
+      if (
+        prior?.status !== 'verified' ||
+        prior.active !== version ||
+        prior.revision !== revision ||
+        prior.digest !== sha256 ||
+        String(prior.run) !== build
+      )
+        throw invalid
+    }
+    return { active: version, revision, digest: sha256, build }
+  }
+  const site = snapshot()
+  const directory = snapshot('directory')
+  if (
+    directory.active !== data.active ||
+    site.active === directory.active ||
+    (site.build === directory.build && site.revision !== directory.revision)
+  )
+    throw invalid
+  return {
+    directory,
+    inspection: { activeDatabase, stageBuild, revision: directory.revision },
+    site: { target: 'review', status: 'verified', ...site },
+  }
+}
+
 // A private Actions run can outlast the Fleet request. Keep only its public
 // handle between calls. Reauthorize the peer and resolve the tip on every read.
 const pendingInspections = new Map<
@@ -775,6 +847,7 @@ async function directoryStatus(
   target: Record<string, string>,
   peer: string,
   worker: string,
+  entries: ReviewReceipt[],
 ) {
   const inputs = { ...target, action: 'directory-inspect', version: '' }
   const route = JSON.stringify([
@@ -803,9 +876,11 @@ async function directoryStatus(
     if (!data) {
       pending = true
       return {
-        state: 'pending',
-        run: run.id,
-        next: 'Repeat delivery status to collect this inspection.',
+        inspection: {
+          state: 'pending',
+          run: run.id,
+          next: 'Repeat delivery status to collect this inspection.',
+        },
       }
     }
     if (
@@ -821,22 +896,29 @@ async function directoryStatus(
       return value
     }
     const national = row(data.national)
+    const release = inspectedReviewRelease(data, entries)
     return {
-      state: 'verified',
-      run: run.id,
-      worker,
-      version: data.active,
-      observedAt: new Date(data.observedAt).toISOString(),
-      listings: count(national.listings),
-      counties: count(national.counties),
-      editionTotal: count(national.editionTotal),
-      accounts: count(row(data.accounts).accounts),
+      release,
+      inspection: {
+        state: 'verified',
+        run: run.id,
+        worker,
+        version: data.active,
+        observedAt: new Date(data.observedAt).toISOString(),
+        listings: count(national.listings),
+        counties: count(national.counties),
+        editionTotal: count(national.editionTotal),
+        accounts: count(row(data.accounts).accounts),
+        ...release?.inspection,
+      },
     }
   } catch {
     return {
-      state: 'unavailable',
-      run: id,
-      next: 'Check the private Review inspection with the maintainer.',
+      inspection: {
+        state: 'unavailable',
+        run: id,
+        next: 'Check the private Review inspection with the maintainer.',
+      },
     }
   } finally {
     if (!pending && pendingInspections.get(route) === current) pendingInspections.delete(route)
