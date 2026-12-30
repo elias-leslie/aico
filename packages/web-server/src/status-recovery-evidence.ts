@@ -8,6 +8,7 @@ import type { AssetState } from '@aico/shared/status-assets'
 import type { ShownRow } from '@aico/status'
 import {
   defaultRecoveryRoot,
+  hostedReportMaxAgeMs,
   type RecoveryCheck,
   recoveryChecks,
   recoveryProject,
@@ -65,7 +66,7 @@ const digest = (value: unknown): value is string =>
 
 // Unchanged snapshots are hard-linked between hourly captures. Share one hash
 // per database, never a receipt or its freshness decision.
-type Snapshot = 'master' | 'migration' | 'review-master'
+type Snapshot = 'master' | 'migration' | 'review-master' | 'production-master'
 const hashes = new Map<Snapshot, { key: string; value: Promise<string> }>()
 async function matches(path: string, sha256: unknown, snapshot?: Snapshot) {
   if (!digest(sha256)) return false
@@ -226,20 +227,23 @@ async function currentInventory(root: string) {
 
 type Inventory = Awaited<ReturnType<typeof currentInventory>>
 function snapshot(root: string, inventory: Inventory, kind: Snapshot) {
-  const review = kind === 'review-master'
-  const database = review ? reviewMaster : worker + '-' + kind
+  const target =
+    kind === 'review-master' ? 'review' : kind === 'production-master' ? 'production' : 'hunt'
+  const database = (target === 'hunt' ? worker : recoveryProject) + '-' + kind
   const id = inventory?.bindings.get(database)
   if (!id) return
   const catalog = inventory?.catalog
   const pins = object(
-    review ? catalog?.reviewMaster : object(object(catalog?.development)?.hunt)?.[kind],
+    target === 'hunt'
+      ? object(object(catalog?.development)?.hunt)?.[kind]
+      : catalog?.[target + 'Master'],
   )
   return capture(
     root,
     database,
     (p) =>
       p.version === 3 &&
-      p.target === (review ? 'review' : 'hunt') &&
+      p.target === target &&
       p.databaseId === id &&
       p.schemaSha256 === pins?.schemaSha256 &&
       digest(p.seedSha256) &&
@@ -302,6 +306,49 @@ function captureTime(raw: unknown) {
   return at && Date.parse(at) > 0 && Date.parse(at) <= Date.now() ? at : undefined
 }
 
+// The project watcher owns provider access and schedule policy. Its most recent
+// verified run may be manual, even when the automatic path is overdue.
+async function hostedReceipt(root: string) {
+  const report = await readRecord(join(root, 'hosted.json'))
+  const checkedAt = captureTime(report?.checkedAt)
+  if (!report || report.version !== 1 || !checkedAt) return { state: 'unknown' as const }
+  if (Date.now() - Date.parse(checkedAt) > hostedReportMaxAgeMs)
+    return { state: 'late' as const, checkedAt }
+  const { trigger, timerHealthy, readbackVerified, editionVerified, error } = report
+  const lastVerifiedUtc = captureTime(report.lastVerifiedUtc)
+  const lastAutomaticUtc = captureTime(report.lastAutomaticUtc)
+  const runId = count(report.runId)
+  if (timerHealthy === false && report.lastVerifiedUtc === null && report.lastAutomaticUtc === null)
+    return { state: 'warn' as const, checkedAt, timerHealthy }
+  if (
+    (timerHealthy && error !== null && error !== '') ||
+    !lastVerifiedUtc ||
+    lastVerifiedUtc > checkedAt ||
+    !runId ||
+    (trigger !== 'schedule' && trigger !== 'cloudflare' && trigger !== 'workflow_dispatch') ||
+    typeof timerHealthy !== 'boolean' ||
+    typeof readbackVerified !== 'boolean' ||
+    typeof editionVerified !== 'boolean' ||
+    (report.lastAutomaticUtc !== null && !lastAutomaticUtc) ||
+    (lastAutomaticUtc && lastAutomaticUtc > lastVerifiedUtc) ||
+    (trigger !== 'workflow_dispatch' && lastAutomaticUtc !== lastVerifiedUtc) ||
+    (timerHealthy && !lastAutomaticUtc)
+  )
+    return { state: 'unknown' as const, checkedAt }
+  return {
+    state:
+      timerHealthy && readbackVerified && editionVerified ? ('ok' as const) : ('warn' as const),
+    checkedAt,
+    lastVerifiedUtc,
+    lastAutomaticUtc,
+    trigger,
+    runId,
+    timerHealthy,
+    readbackVerified,
+    editionVerified,
+  }
+}
+
 // A failed audit keeps the previous good receipt. Its retention counts describe
 // the shared backup generation, which may predate the first production capture.
 function retentionState(input: unknown) {
@@ -327,6 +374,7 @@ async function coverageReceipt(root: string) {
   return {
     verifiedAt,
     includesProduction: covered('production'),
+    includesProductionMaster: covered('production-master'),
     includesHunt: ['development-hunt', 'development-hunt-master'].every(covered),
     includesMigration: covered('development-hunt-migration'),
     includesReviewMaster: covered('review-master'),
@@ -414,19 +462,31 @@ export async function recoveryEvidence(
   const root = process.env.AICO_STATUS_SEEYOUSUNDAY_RECOVERY_ROOT?.trim() || defaultRecoveryRoot
   const inventory = await currentInventory(root)
   const reviewCheck = inventory?.reviewCheck
-  const [elias, original, master, production, git, sites, coverage, currentDevelopment] =
-    await Promise.all([
-      includeDevelopment && jobs.has('d1') ? directory(root, 'elias') : undefined,
-      includeDevelopment || reviewCheck === 'review-d1' ? directory(root, 'review') : undefined,
-      includeDevelopment || reviewCheck === 'd1'
-        ? snapshot(root, inventory, 'review-master')
-        : undefined,
-      directory(root, 'production'),
-      journal(root),
-      settingsTime(root),
-      coverageReceipt(root),
-      includeDevelopment && jobs.has('d1') ? developmentCopies(root, inventory) : undefined,
-    ])
+  const [
+    elias,
+    original,
+    master,
+    production,
+    git,
+    sites,
+    coverage,
+    currentDevelopment,
+    staged,
+    hosted,
+  ] = await Promise.all([
+    includeDevelopment && jobs.has('d1') ? directory(root, 'elias') : undefined,
+    includeDevelopment || reviewCheck === 'review-d1' ? directory(root, 'review') : undefined,
+    includeDevelopment || reviewCheck === 'd1'
+      ? snapshot(root, inventory, 'review-master')
+      : undefined,
+    directory(root, 'production'),
+    journal(root),
+    settingsTime(root),
+    coverageReceipt(root),
+    includeDevelopment && jobs.has('d1') ? developmentCopies(root, inventory) : undefined,
+    includeDevelopment ? snapshot(root, inventory, 'production-master') : undefined,
+    includeDevelopment ? hostedReceipt(root) : undefined,
+  ])
 
   // Each card reports its own proof. The shared job can only be green if
   // every enrolled copy belongs to the latest run.
@@ -451,6 +511,7 @@ export async function recoveryEvidence(
     ['review-d1', original?.capturedAt],
     ['review-master', master?.capturedAt],
     ['production-d1', production?.capturedAt],
+    ['production-master', staged?.capturedAt],
     ['sites', sites],
     ['git-recovery', git?.capturedAt],
   ])
@@ -496,6 +557,10 @@ export async function recoveryEvidence(
         ? reading(reviewCheck, reviewCheck === 'd1' ? 'review-master' : 'review-d1')
         : { state: 'unknown' },
     production,
+    staged,
+    // The native reader only admits a staged master alongside the directory/search pair.
+    productionPair: inventory?.bindings.has(recoveryProject + '-production-master') ?? false,
+    hosted,
     development,
     coverage,
     git,

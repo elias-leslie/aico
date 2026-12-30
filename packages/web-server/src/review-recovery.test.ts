@@ -62,6 +62,7 @@ const messages: Record<string, string> = {
   [kind]: 'Encrypted and verified 2 tables. Match with confidential.',
   [productionKind]: 'Encrypted and verified production copy. Private message.',
   'seeyousunday-coverage': 'SeeYouSunday coverage ok',
+  'seeyousunday-backup-receipts': 'confidential',
   'seeyousunday-disk-checkpoint': 'confidential',
   'seeyousunday-drive-proof': 'confidential',
   'seeyousunday-national-restore':
@@ -365,7 +366,7 @@ describe('Review recovery for a delegated guest', () => {
       disk: { state: 'ok' },
       drive: { state: 'ok' },
     })
-    expect(result).not.toHaveProperty('git')
+    expect(result?.git).toMatchObject({ state: 'ok', changes: 6 })
     const review = await reviewRecovery(project, false, recheck)
     expect(review?.db).toMatchObject({ tables: 2 })
     expect(review).not.toHaveProperty('coverage')
@@ -377,6 +378,119 @@ describe('Review recovery for a delegated guest', () => {
     expect(JSON.stringify([result, assets])).not.toMatch(
       /confidential|internal|\.sqlite|sha256|productionBytes|lastMeaning|Private message/i,
     )
+    expect(calls()).toEqual([])
+  })
+
+  it('keeps a staged production master distinct from the pair and the active Review master', async () => {
+    const staged = project + '-production-master'
+    const selected = {
+      ...switched,
+      workers: [...switched.workers, productionDb],
+      databases: [
+        ...switched.databases,
+        { name: productionDb, uuid: uuid(4) },
+        { name: project + '-production-search', uuid: uuid(5) },
+        { name: staged, uuid: uuid(6) },
+      ],
+      productionMaster: { ...pins, id: uuid(6) },
+    }
+    await writeFile(join(folder, inventory), JSON.stringify(selected))
+    await pair(proof, master)
+    await pair({ ...proof, target: 'production', databaseId: uuid(6) }, staged)
+    expect(await readProduction()).toMatchObject({
+      db: { receipt: 'unavailable' },
+      inventory: 'directory-and-search',
+      stagedMaster: { state: 'ok', receipt: 'verified', tables: 1 },
+      review: { inventory: 'master', receipt: 'verified' },
+      coverage: { includesProductionMaster: false },
+    })
+    await pair({ ...proof, target: 'review', databaseId: uuid(6) }, staged)
+    expect((await readProduction())?.stagedMaster).toMatchObject({ receipt: 'unavailable' })
+    await writeFile(
+      join(folder, inventory),
+      JSON.stringify({ ...selected, productionActive: 'master' }),
+    )
+    expect(await readProduction()).toMatchObject({
+      inventory: 'unknown',
+      stagedMaster: { receipt: 'unavailable' },
+    })
+    expect(calls()).toEqual([])
+  })
+
+  it('keeps the automatic B2 failure visible after a manual success and shares no provider details', async () => {
+    const checkedAt = new Date().toISOString()
+    expect((await readProduction())?.hosted).toEqual({ state: 'unknown' })
+    const receipt = {
+      version: 1,
+      checkedAt,
+      lastVerifiedUtc: checkedAt,
+      lastAutomaticUtc: new Date(started).toISOString(),
+      runId: 123,
+      trigger: 'workflow_dispatch',
+      timerHealthy: false,
+      readbackVerified: true,
+      editionVerified: true,
+      error: 'confidential',
+      internal: 'confidential',
+    }
+    const write = (changes: object) =>
+      writeFile(join(root, 'hosted.json'), JSON.stringify({ ...receipt, ...changes }))
+    await write({})
+    const result = await readProduction()
+    expect(result?.hosted).toMatchObject({
+      state: 'warn',
+      checkedAt,
+      lastAutomaticUtc: receipt.lastAutomaticUtc,
+      timerHealthy: false,
+      trigger: 'workflow_dispatch',
+      lastVerifiedUtc: checkedAt,
+      runId: 123,
+      readbackVerified: true,
+    })
+    const assets = await projectRecovery(project, rows(), 'project')
+    const evidence = assets.find((a) => a.id === project + '/production-d1')?.recovery?.evidence
+    expect(evidence).toContainEqual(
+      expect.objectContaining({ label: 'Automatic B2 backup needs attention', state: 'warn' }),
+    )
+    expect(evidence).toContainEqual(
+      expect.objectContaining({ label: 'Manual B2 readback and search edition', state: 'ok' }),
+    )
+    expect(JSON.stringify([result, assets])).not.toMatch(/confidential|internal/)
+    for (const trigger of ['schedule', 'cloudflare']) {
+      await write({ trigger, lastAutomaticUtc: checkedAt, timerHealthy: true, error: null })
+      expect((await readProduction())?.hosted).toMatchObject({
+        state: 'ok',
+        trigger,
+        timerHealthy: true,
+      })
+    }
+    const checks = rows()
+    const job = checks.find((r) => r.id === 'jobs/seeyousunday-backup-receipts')!
+    job.shown = 'failed'
+    job.state = 'failed'
+    expect(await readReview(project, false, recheck, checks, [], 'production')).toMatchObject({
+      hosted: { state: 'ok' },
+      receiptChecks: { state: 'failed' },
+    })
+    await write({ checkedAt: new Date(started).toISOString() })
+    expect((await readProduction())?.hosted).toEqual({
+      state: 'late',
+      checkedAt: new Date(started).toISOString(),
+    })
+    for (const changes of [
+      { version: 2 },
+      { timerHealthy: null },
+      { trigger: 'confidential' },
+      { checkedAt: '2099-01-01T00:00:00Z' },
+      { runId: 'confidential' },
+      { trigger: 'schedule' },
+      { lastAutomaticUtc: null, timerHealthy: true, error: null },
+    ]) {
+      await write(changes)
+      expect((await readProduction())?.hosted).toMatchObject({ state: 'unknown' })
+    }
+    await write({ lastVerifiedUtc: null, lastAutomaticUtc: null, runId: null, trigger: null })
+    expect((await readProduction())?.hosted).toMatchObject({ state: 'warn', timerHealthy: false })
     expect(calls()).toEqual([])
   })
 

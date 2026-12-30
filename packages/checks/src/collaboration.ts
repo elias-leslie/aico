@@ -47,7 +47,7 @@ st -P PROJECT delivery source --target review|OWNER [--dry-run] (owner hub, init
 Share the checked personal build with Review, then create the owner's private source ref at the same revision. No site is deployed.
 st -P PROJECT delivery preview --target review [--component directory|schema|data] --dry-run
 st -P PROJECT delivery backup --target review [--status]
-On a dedicated Review guest, --status reads backup evidence. Omit --status to request a fresh copy of the writable Review database. Check for a verified copy before a migration.
+Use --status on the hub or a project guest to read evidence. Only a dedicated Review guest can omit --status to request a new writable copy. Verify its capture before migration.
 st -P PROJECT delivery prepare --target review
 Check this Review copy before editing. Only a clean, idle copy can advance.
 st -P PROJECT delivery sync --target review [--peer HOST] [--dry-run] (owner hub)
@@ -63,7 +63,7 @@ st -P PROJECT delivery sync --target production [--peer HOST] [--provision --pee
 st -P PROJECT delivery production --dry-run  (local acceptance, check deployed bindings for an existing remote tip)
 st -P PROJECT delivery production --stage    (share the source and stage both Workers privately)
 st -P PROJECT delivery status|history --target production   (active versions, data and email checks)
-st -P PROJECT delivery backup --target production [--status]   (request or verify encrypted recovery)
+st -P PROJECT delivery backup --target production [--status]   (--status reads office, development and hosted recovery evidence)
 st -P PROJECT delivery production --revision FULL_SHA --version STAGED_SITE_UUID
 st -P PROJECT delivery rollback --target production --revision FULL_SHA --version PREVIOUS_SITE_UUID
 st -P PROJECT delivery production --schema --revision FULL_SHA
@@ -431,11 +431,19 @@ export async function collaborationCli(
       const status = (personal.delivery as { status?: string } | undefined)?.status
       return status === 'failed' || status === 'unverified' ? 1 : 0
     }
-    if (policy.reviewHub) {
+    const reviewHub =
+      policy.reviewHub ??
+      (args[0] === 'backup' &&
+      args.includes('--status') &&
+      policy.executor &&
+      !policy.executor.sourceGithubCli
+        ? { source: policy.executor.source }
+        : undefined)
+    if (reviewHub) {
       const result = await guestReview(
         args,
         selected.id,
-        policy.reviewHub,
+        reviewHub,
         () => selectedCheckout(policy.reviewHub?.checkout ?? selected.root, process.cwd()),
         webUrl({ ...env, AICO_WEB_URL: undefined }),
       )

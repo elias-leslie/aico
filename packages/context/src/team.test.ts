@@ -213,6 +213,10 @@ it('routes local defaults, delivers all launch and hook surfaces and scopes proj
       expect(result.text).toContain('st delivery production --revision SHA')
       expect(result.text).toContain('st -P seeyousunday records save|remove|share < JSON')
       expect(result.text).toContain('st -P seeyousunday overview')
+      expect(result.text).toContain(
+        'st -P seeyousunday delivery backup --target production --status',
+      )
+      expect(result.text).toContain('last automatic B2 run')
       expect(result.text).toContain('st -P seeyousunday team thread list --search TEXT')
       expect(result.text).toContain('st -P seeyousunday team thread show ID')
       expect(result.text).toContain('st -P seeyousunday team read --at MESSAGE_ID --agent')
@@ -297,6 +301,7 @@ it('upgrades v4 with Review backup guidance for future Codex and Claude sessions
   for (const tool of ['codex', 'claude-code'] as const) {
     const text = deliver(db, { tool, project }).text
     expect(text).toContain('delivery backup --target review --status')
+    expect(text).toContain('delivery backup --target production --status')
     expect(text).toContain('Queued and running are not proof')
   }
 })

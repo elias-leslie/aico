@@ -1,6 +1,8 @@
 import type { StatusAsset } from '@aico/shared/status-assets'
 
 export const recoveryProject = 'seeyousunday'
+// SeeYouSunday coverage policy allows two missed 15-minute watcher intervals.
+export const hostedReportMaxAgeMs = 2 * 15 * 60_000
 export const defaultRecoveryRoot = '/srv/workspaces/backups/seeyousunday'
 
 /** Display defaults for the registered routines documented in SeeYouSunday ops/backups.md. */

@@ -295,11 +295,40 @@ export async function projectRecovery(
         ]
       : []
   }
+  const hosted = source.hosted
+  const productionEvidence = databaseEvidence(production)
+  if (hosted) {
+    productionEvidence.push({
+      label:
+        hosted.timerHealthy === true
+          ? 'Automatic B2 backup verified'
+          : hosted.timerHealthy === false
+            ? 'Automatic B2 backup needs attention'
+            : 'Automatic B2 check unavailable',
+      state: hosted.timerHealthy === true ? 'ok' : hosted.state,
+      at: hosted.lastAutomaticUtc ?? hosted.checkedAt,
+    })
+    if (hosted.lastVerifiedUtc)
+      productionEvidence.push({
+        label:
+          hosted.trigger === 'workflow_dispatch'
+            ? 'Manual B2 readback and search edition'
+            : 'B2 readback and search edition',
+        state: hosted.readbackVerified && hosted.editionVerified ? 'ok' : 'warn',
+        at: hosted.lastVerifiedUtc,
+      })
+  }
+  if (source.productionPair)
+    productionEvidence.push({
+      label: 'Staged production master · separate from the directory and search pair',
+      state: reading('d1', 'production-master').state,
+      at: source.staged?.capturedAt,
+    })
   const receipts: Record<string, Evidence[]> = {
     workspaces: workspace?.evidence ?? [],
     'directory-d1': databaseEvidence(elias),
     'review-d1': databaseEvidence(db),
-    'production-d1': databaseEvidence(production),
+    'production-d1': productionEvidence,
     'development-hunt': databaseEvidence(development?.original),
     'development-hunt-master': databaseEvidence(development?.combined),
     'development-hunt-migration': databaseEvidence(development?.migration),

@@ -1437,6 +1437,31 @@ it('prints the hub receipt and reports unsuccessful backup requests on the guest
     expect(JSON.parse(printed.mock.calls.at(-1)![0])).toEqual(receipt)
   }
   expect(send).toHaveBeenCalledTimes(5)
+
+  // The hub already serves its own read-only route. Never forward a request to start a job.
+  writeFileSync(
+    join(dir, 'delivery.json'),
+    JSON.stringify({
+      projects: { [project]: { actor: 'elias', executor: { source } } },
+    }),
+    { mode: 0o600 },
+  )
+  const receipt = {
+    project,
+    source,
+    target: 'review',
+    state: 'backup-status',
+    recovery: { db: { state: 'ok' } },
+  }
+  send.mockClear().mockResolvedValueOnce(Response.json(receipt))
+  expect(
+    await collaborationCli('delivery', ['backup', '--target', 'review', '--status'], env),
+  ).toBe(0)
+  expect(JSON.parse(printed.mock.calls.at(-1)![0])).toEqual(receipt)
+  expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject({ action: 'backup-status', source })
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  expect(await collaborationCli('delivery', ['backup', '--target', 'review'], env)).toBe(1)
+  expect(send).toHaveBeenCalledOnce()
 })
 
 it('authorizes backup with the live dedicated Review policy without GitHub or source access', async () => {

@@ -8,13 +8,16 @@ const limits = [
   'NATIONAL is a pinned offline rebuild. Later live changes require separate recovery.',
   'Git checks cover shared source and managed changes. Settings cover DNS, Access rules, routes and Worker metadata.',
   'This does not verify deployed Worker code, live bindings, secrets, mail delivery settings or an independent restore.',
+  'For shared coverage, run st -P seeyousunday delivery backup --target production --status. See ops/backups.md before recovery.',
 ]
 
 const productionLimits = [
   'DB is the encrypted production directory copy. A request covers only that database. Check the capture time again after the job finishes.',
   'NATIONAL is a pinned offline rebuild. Later live changes require separate recovery.',
   'Disk and Drive results cover earlier project captures. Retention counts describe shared restore points at the last verified preview.',
-  'Check includesProduction before relying on a coverage audit. Verify the live bindings, routes, mail and access settings separately.',
+  'Check includesProduction for the directory. A staged master has separate evidence. Verify live bindings, routes, mail and access settings separately.',
+  'receiptChecks covers the entire hosted and legacy verification job. Development only lists tracked copies. Confirm coverage for any other database.',
+  'Hosted B2 readback and search edition checks cover the latest verified run. workflow_dispatch is manual. Check timerHealthy and lastAutomaticUtc separately. For restore steps and gaps see ops/backups.md.',
 ]
 
 function command(args: string[]) {
@@ -86,7 +89,7 @@ export async function reviewRecovery(
   if (project !== recoveryProject || (target !== 'review' && target !== 'production')) return
   try {
     const [source, raw] = await Promise.all([
-      recoveryEvidence(rows, active),
+      recoveryEvidence(rows, active, !request && target === 'production'),
       command(['jobs', 'list', recoveryProject + '-', '--json']),
     ])
     if (!source) return
@@ -118,25 +121,61 @@ export async function reviewRecovery(
     if (outcome === 'queued' || outcome === 'already-due') status.state = 'queued'
     if (outcome === 'running') status.state = 'running'
     if (outcome === 'inactive') status.state = 'paused'
+    const reviewMode =
+      source.reviewCheck === 'd1' ? 'master' : source.reviewCheck ? 'pair' : 'unknown'
     const result = {
       ...(outcome && { request: outcome }),
       db: { ...status, receipt: db ? 'verified' : 'unavailable', ...db },
       national: { ...national, ...source.national },
       settings: { ...settings, ...(sites && { capturedAt: sites }) },
     }
-    if (target === 'review') return { ...result, git: { ...history, ...git }, limits }
+    if (target === 'review')
+      return { ...result, inventory: reviewMode, git: { ...history, ...git }, limits }
     const audit = summary('coverage')
     if (
       audit.state === 'ok' &&
       (!coverage?.includesProduction || !audit.lastRunAt || coverage.verifiedAt < audit.lastRunAt)
     )
       audit.state = 'unknown'
+    const copy = (id: string, proof: typeof db) => ({
+      state: summary('d1', reading('d1', id)).state,
+      receipt: proof ? 'verified' : 'unavailable',
+      ...proof,
+    })
+    const development = source.development
     return {
       ...result,
+      ...(!request && {
+        inventory: source.productionPair ? 'directory-and-search' : 'unknown',
+        stagedMaster: copy('production-master', source.staged),
+        hosted: source.hosted,
+        receiptChecks: summary('backup-receipts'),
+        review: {
+          inventory: reviewMode,
+          state: source.reviewCheck
+            ? summary(source.reviewCheck, source.reviewReading()).state
+            : 'unknown',
+          receipt: source.db ? 'verified' : 'unavailable',
+          ...source.db,
+        },
+        development: {
+          elias: copy('directory-d1', source.elias),
+          ...(development && {
+            huntOriginal: copy('development-hunt', development.original),
+            huntMaster: copy('development-hunt-master', development.combined),
+            ...(development.hasMigration && {
+              huntMigration: copy('development-hunt-migration', development.migration),
+            }),
+          }),
+        },
+        workspaces: summary('workspaces'),
+        git: { ...history, ...git },
+      }),
       coverage: {
         ...audit,
         verifiedAt: coverage?.verifiedAt,
         includesProduction: coverage?.includesProduction ?? false,
+        includesProductionMaster: coverage?.includesProductionMaster ?? false,
       },
       ...(coverage?.retention && { retention: coverage.retention }),
       disk: summary('disk-checkpoint'),
