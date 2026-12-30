@@ -48,7 +48,7 @@
     "sharp": "0.35.5",
     "source-map-js": "^1.2.2",
     "ws": "8.23.0",
-    "minimatch": "11.0.10",
+    "minimatch": "11.0.25",
     "cross-spawn": "7.1.2",
     "undici": "8.12.4",
     "vite": "7.3.8"
