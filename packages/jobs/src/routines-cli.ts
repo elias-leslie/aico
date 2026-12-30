@@ -7,7 +7,15 @@ import { join } from 'node:path'
 import { peerDir } from '@aico/fleet/hosts'
 import type { StatusRow } from '@aico/status'
 import { LOG_LINES, remoteAuthority } from './fleet-leases'
-import { clippedMeaning, type JobDef, nextRun, resumeAt, runTime, schedule } from './jobs'
+import {
+  clippedMeaning,
+  type JobDef,
+  nextRun,
+  parseJobs,
+  resumeAt,
+  runTime,
+  schedule,
+} from './jobs'
 import type { JobState, JobStore } from './leases'
 import {
   type EitherHosts,
@@ -34,6 +42,7 @@ const ROUTINES_USAGE = `Usage: aico routines <command>
   add --project P --kind K --what "..." (--at HH:MM [--on DAY] | --every MINUTES)
       (--post /aico/path | --command ARGV...) [--cwd DIR] [--hosts either|this] [--scope user|system] [--lease SECONDS]
                      register a routine; --command takes the rest of the line, so it goes last
+  edit KIND --what "..."  change only the label of a routine registered on this machine alone
   edit KIND (--at HH:MM [--on DAY|--no-on] [--tz ZONE] | --every MINUTES)
                      update the schedule of a registered routine (built-in & systemd timers are read-only)
   remove KIND        unregister a routine you added (built-in ones live in jobs.json)
@@ -148,6 +157,15 @@ async function stateOf(job: JobDef, ctx: RoutinesContext): Promise<JobState | nu
   if (holder === ctx.machine) return ctx.store.get(job.kind)
   const peer = ctx.peer?.(holder)
   return peer?.get ? peer.get(job.kind) : controlOf(job, ctx).get(job.kind)
+}
+
+async function refreshStatus(job: JobDef, ctx: RoutinesContext, at: number): Promise<void> {
+  try {
+    const state = await stateOf(job, ctx)
+    if (state) await ctx.postRows([jobRow(job, state, at)])
+  } catch {
+    // The edit is saved. The scheduler also reports the row when its state changes.
+  }
 }
 
 async function viewOf(job: JobDef, ctx: RoutinesContext): Promise<RoutineView> {
@@ -299,10 +317,17 @@ export function parseAdd(args: readonly string[]): RoutineInput {
   }
 }
 
-/** Flags of `edit`, parsed: KIND followed by schedule flags (--at, --on, --no-on, --tz, --no-tz, --every). */
-export function parseEdit(args: readonly string[]): { kind: string; patch: SchedulePatch } {
+/** A label edit never carries a schedule change. */
+export function parseEdit(args: readonly string[]): {
+  kind: string
+  patch: SchedulePatch | { what: string }
+} {
   const [kind, ...rest] = args
   if (!kind || kind.startsWith('-')) throw new Error('give the routine kind to edit')
+  if (rest[0] === '--what') {
+    if (rest.length !== 2) throw new Error('give --what one label and no schedule flags')
+    return { kind, patch: { what: rest[1] as string } }
+  }
   const patch: SchedulePatch = {}
   for (let i = 0; i < rest.length; i++) {
     const flag = rest[i] as string
@@ -452,7 +477,7 @@ export async function routinesCommand(
     return 0
   }
   if (verb === 'edit') {
-    let parsed: { kind: string; patch: SchedulePatch }
+    let parsed: ReturnType<typeof parseEdit>
     try {
       parsed = parseEdit(args)
     } catch (error) {
@@ -478,6 +503,23 @@ export async function routinesCommand(
     if (!existing) {
       err(`aico routines edit: ${job.kind} is not registered on ${ctx.machine}`)
       return 2
+    }
+    // Peer registration also reschedules the lease holder. Keep label edits separate.
+    if ('what' in parsed.patch) {
+      const edited = { ...job, what: parsed.patch.what }
+      try {
+        parseJobs({ jobs: [edited] })
+      } catch (error) {
+        err(`aico routines edit: ${(error as Error).message}`)
+        return 2
+      }
+      if (!ctx.store.setLocalRoutineLabel(job.kind, ctx.machine, edited.what)) {
+        err('aico routines edit: --what needs a routine registered on this machine alone')
+        return 2
+      }
+      await refreshStatus(edited, ctx, now())
+      out(`Updated the label for ${job.kind}.`)
+      return 0
     }
     let updated: ReturnType<typeof updateRoutineSchedule>
     try {
@@ -509,12 +551,7 @@ export async function routinesCommand(
     const at = now()
     if ((updatedJob.lease_host ?? updatedJob.home) === ctx.machine)
       ctx.store.reschedule(updated.kind, nextRun(updatedJob, at), at)
-    try {
-      const state = await stateOf(updatedJob, ctx)
-      if (state) await ctx.postRows([jobRow(updatedJob, state, at)])
-    } catch {
-      // The scheduler refreshes the Status row at its next tick; the schedule itself is already saved.
-    }
+    await refreshStatus(updatedJob, ctx, at)
     out(`Updated ${updated.kind}: ${schedule(updated)}${updated.tz ? ` (${updated.tz})` : ''}.`)
     return 0
   }

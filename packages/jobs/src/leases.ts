@@ -425,6 +425,18 @@ export class JobStore {
     return row ? routineFromRow(row) : null
   }
 
+  /** Local metadata only. The jobs row owns the lease, due time and last result. */
+  setLocalRoutineLabel(kind: string, host: string, what: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE routines SET what = ?
+           WHERE kind = ? AND host = ? AND workers IS NULL AND (lease_host IS NULL OR lease_host = host)`,
+        )
+        .run(what, kind, host).changes > 0
+    )
+  }
+
   addRoutine(routine: Routine): void {
     this.db
       .prepare(

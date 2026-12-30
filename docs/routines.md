@@ -39,6 +39,10 @@ Run on the machine that should run it (the default host is the machine you are o
 - A routine that exits 0 is OK; any other exit is Failed with its last output line.
   Exit 75 means "another run holds my lock": not a failure.
 
+For a routine registered on one machine, run `aico routines edit KIND --what "New label"`
+on that machine to update its label in Routines and Status. The next run and past results stay
+the same. Use a separate edit to change the schedule.
+
 Other commands: `aico routines list [--json]`, `remove KIND`, `pause KIND`, `resume KIND`,
 `run KIND`, `log KIND`. Registrations live in jobs.db on that machine (they survive deploys);
 built-in jobs can be paused but only removed from jobs.json.

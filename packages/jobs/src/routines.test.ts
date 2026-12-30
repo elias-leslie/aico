@@ -788,7 +788,56 @@ describe('routines log for a job the other machine holds the lease for', () => {
   })
 })
 
-describe('editing a registered routine schedule', () => {
+describe('editing a registered routine', () => {
+  it('updates only the label and republishes the same failure and due time', async () => {
+    const h = harness()
+    const kind = 'school-check'
+    expect(await h.run('add', ...ADD, '--every', '15', '--command', 'true')).toBe(0)
+    const now = h.clock.now
+    h.store.ensure(kind, now)
+    const lease = h.store.claim(kind, { holder: 'w', machine: 'ws' }, now, 1000)
+    if (!lease) throw new Error('no lease')
+    const due = now + 42_000
+    h.store.complete(lease, { state: 'failed', meaning: 'Missing receipt', runId: 'r1' }, now, due)
+    const before = h.store.getRoutine(kind)
+    const state = h.store.get(kind)
+    const what = 'Verify the latest scheduled backup'
+    expect(await h.run('edit', kind, '--what', what)).toBe(0)
+    expect(h.store.getRoutine(kind)).toEqual({ ...before, what })
+    expect(h.store.get(kind)).toEqual(state)
+    expect(h.removed).toEqual([])
+    expect(h.rows).toEqual([
+      [
+        expect.objectContaining({
+          id: 'jobs/school-check',
+          what,
+          state: 'failed',
+          meaning: 'Missing receipt',
+          next_run: new Date(due).toISOString(),
+          run_id: 'r1',
+        }),
+      ],
+    ])
+  })
+
+  it('rejects invalid labels, mixed edits and partial edits of shared registrations', async () => {
+    const h = harness()
+    expect(await h.run('add', ...ADD, '--every', '15', '--command', 'true')).toBe(0)
+    const kind = 'school-check'
+    const before = h.store.getRoutine(kind)
+    if (!before) throw new Error('no registration')
+    for (const label of ['  ', 'x'.repeat(121)])
+      expect(await h.run('edit', kind, '--what', label)).toBe(2)
+    expect(await h.run('edit', kind, '--what', 'New', '--every', '1')).toBe(2)
+    expect(await h.run('edit', 'export', '--what', 'New')).toBe(2)
+    expect(h.store.getRoutine(kind)).toEqual(before)
+    const shared = { ...before, workers: ['ws', 'gem'], lease_host: 'gem' }
+    h.store.addRoutine(shared)
+    expect(await h.run('edit', kind, '--what', 'New')).toBe(2)
+    expect(h.store.getRoutine(kind)).toEqual(shared)
+    expect(h.rows).toEqual([])
+  })
+
   it('updates timed and interval schedules and rejects invalid combinations', () => {
     const timed = newRoutine(
       {
