@@ -11,6 +11,7 @@ import type {
   DeployContext,
   DeployExecutor,
   DispatchExecutor,
+  ReviewBackupRequest,
   ReviewComponent,
   ReviewPreviewRequest,
 } from './delivery-types'
@@ -27,7 +28,7 @@ import {
   withReviewRepo,
 } from './deploy-source'
 import { checkedTaskPreview } from './preview-source'
-import { hubReviewPack } from './review-access'
+import { dedicatedReviewPeer, hubReviewPack } from './review-access'
 import { ownerCandidate } from './review-owner'
 import {
   hasReviewRun,
@@ -280,8 +281,18 @@ export function reviewBackupRoute(
   ctx: DeployContext & { executor: DispatchExecutor },
   actor: string,
   peer: string,
+  action: ReviewBackupRequest['action'],
 ) {
   reviewRoute(ctx, actor)
+  // The registered owner's VM can already see this receipt in production status.
+  // It has no editor grant and cannot request a new Review capture.
+  if (
+    actor === ctx.actor &&
+    action === 'backup-status' &&
+    ctx.executor.reviewPeers?.[peer] === actor &&
+    !dedicatedReviewPeer(ctx.executor, peer)
+  )
+    return
   if (fullDirectoryEditor(ctx, actor, peer)) return
   dedicatedSource(ctx.executor, actor, peer)
   const projection = ctx.executor.reviewSources?.[peer]

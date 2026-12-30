@@ -3424,6 +3424,71 @@ it('reads the current Review recovery receipt locally only for the registered ow
   await alpha.request(call, localOwner, 403, path, 'POST')
 })
 
+it('shows the registered owner guest the Review receipt without granting backup requests', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'team-owner-recovery-'))
+  vi.stubEnv('HOME', home)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+  const id = 'seeyousunday'
+  const peer = 'collab-owner'
+  const source = 'org/app'
+  const project = { id, name: 'App', root_path: '/project' }
+  const recovery = { db: { state: 'ok', receipt: 'verified' } }
+  const reviewRecovery = vi.fn(async () => recovery)
+  const alpha = await fixture().hub('alpha', { project, reviewRecovery })
+  const dir = join(home, '.config/aico')
+  mkdirSync(dir, { recursive: true })
+  const executor = {
+    source,
+    repository: 'org/runner',
+    workflow: 'run.yml',
+    ref: 'main',
+    login: 'runner',
+    sourceTokenFile: join(home, 'absent'),
+    reviewPeers: { [peer]: 'alex' },
+    targets: {
+      alex: { hostname: 'alex.example.org', worker: 'alex', branch: 'preview/alex' },
+      review: { hostname: 'review.example.org', worker: 'review', branch: 'preview/review' },
+    },
+  }
+  const save = (extra = {}) =>
+    writeFileSync(
+      join(dir, 'delivery.json'),
+      JSON.stringify({
+        projects: { [id]: { actor: 'alex', executor: { ...executor, ...extra } } },
+      }),
+      { mode: 0o600 },
+    )
+  const run = (changes = {}) =>
+    alpha.team.guestTeam(peer, 'collaborator', {
+      op: 'review-preview',
+      project: id,
+      source,
+      action: 'backup-status',
+      ...changes,
+    })
+  save()
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+  alpha.configure({ ownerGuest: peer })
+  await expect(run({ action: 'backup' })).rejects.toMatchObject({ status: 403 })
+  await expect(run({ source: 'other/app' })).rejects.toMatchObject({ status: 403 })
+  save({ reviewPeers: {} })
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+  save({ reviewSources: { [peer]: {} } })
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+  expect(reviewRecovery).not.toHaveBeenCalled()
+  save()
+  await expect(run()).resolves.toMatchObject({ state: 'backup-status', recovery })
+  expect(reviewRecovery).toHaveBeenCalledWith(id, false, expect.any(Function))
+  reviewRecovery.mockImplementationOnce(async () => {
+    alpha.configure()
+    return recovery
+  })
+  await expect(run()).rejects.toMatchObject({ status: 403 })
+})
+
 it('rechecks full Review editor identity for a paired backup route', async () => {
   const { hub, devices } = fixture()
   const peer = 'collab-laptop'

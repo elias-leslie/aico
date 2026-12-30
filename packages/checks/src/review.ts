@@ -268,7 +268,8 @@ export function authorizeReviewBackup(
 ) {
   const { ctx, actor, recheck } = reviewAccess(call, peer, root, resolveActor, home)
   try {
-    reviewBackupRoute(ctx, actor, peer)
+    reviewBackupRoute(ctx, actor, peer, call.action)
+    if (actor === ctx.actor) recheck()
   } catch {
     throw new ReviewDenied('Invalid Review backup route.')
   }
