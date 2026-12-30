@@ -293,6 +293,27 @@ describe('NeedsYouSection unified top group', () => {
     expect(screen.getByRole('button', { name: 'Open session' })).toBeVisible()
   })
 
+  it.each(['page', 'phone'])(
+    'opens a paused browser without answering it on the %s',
+    (surface) => {
+      const open = 'https://browser.summitflow.dev/assist/fixture'
+      state.asks = [
+        makeAsk({ origin: 'notice', open, options: [], recommended: null }),
+      ]
+      if (surface === 'phone') {
+        render(<NeedsYouSection />)
+        fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+      } else render(<NeedsYouPage />)
+      const link = screen.getByRole('link', { name: 'Open' })
+      expect(link).toHaveAttribute('href', open)
+      expect(screen.queryByRole('button', { name: 'Done' })).toBeNull()
+      link.addEventListener('click', (e) => e.preventDefault())
+      fireEvent.click(link)
+      expect(state.sent).toEqual([])
+      expect(link).toBeVisible()
+    },
+  )
+
   it('keeps the setup link and reply separate in the phone sheet', () => {
     const open = 'https://settings.example.org/setup'
     state.asks = [makeAsk({ open, options: [], recommended: null })]

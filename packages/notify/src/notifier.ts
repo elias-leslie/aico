@@ -125,9 +125,13 @@ export class Notifier {
     text: string,
   ): Promise<Accepted & { resolved: number }> {
     const notices = this.options.store.forKey(source, key)
+    // Newest first. An earlier recovery already closed the asks before it.
+    let resolved = 0
     for (const stored of notices) {
+      if (stored.notice.severity === 'ok') break
       await this.pendingAsks.get(stored.id)
       await this.options.needsYou.noticeResolved(stored.id)
+      resolved++
     }
     // Nothing open under the key (never sent, or already ended by an ok): there is nothing to end,
     // so no notice is written at all.
@@ -149,6 +153,6 @@ export class Notifier {
       },
       'local',
     )
-    return { ...accepted, resolved: notices.length }
+    return { ...accepted, resolved }
   }
 }

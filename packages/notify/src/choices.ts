@@ -95,9 +95,16 @@ export function desktopOff(type: string, choices: NoticeChoices): boolean {
 }
 
 /** Whether a notice is off on both phone and desktop, so it stays in the tray without raising a
- * Needs you card. Approval taps always remain visible. */
+ * Needs you card. Approvals and active browser handoffs stay actionable without popups. */
 export function silencedEverywhere(notice: Notice, choices: NoticeChoices): boolean {
   const type = typeOf(notice)
   if (type === 'approval') return false
+  if (
+    type === 'browser' &&
+    notice.kind === 'todo' &&
+    notice.key?.startsWith('browser-hand-off:') &&
+    notice.open
+  )
+    return false
   return decide(choices, type, 'phone') === false && decide(choices, type, 'desktop') === false
 }

@@ -5,6 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { type AskRequest, NeedsYou } from './needs-you'
 import { parseNotice } from './notice'
 import { Notifier } from './notifier'
 import { popsUp } from './phone'
@@ -272,6 +273,48 @@ describe('resolving a notice', () => {
     body: 'Log in.',
     key: 'browser-hand-off:work',
   }
+
+  it('keeps one Open-only browser handoff in Needs You with both popups disabled', async () => {
+    const store = new NotifyStore(':memory:')
+    const choices = { choice: () => false }
+    const filed: AskRequest[] = []
+    const closed: string[] = []
+    const needsYou = new NeedsYou({
+      store,
+      choices,
+      asks: {
+        async create(ask) {
+          filed.push(ask)
+          return 'handoff-' + filed.length
+        },
+        async close(id, how) {
+          closed.push(id + ':' + how)
+        },
+      },
+    })
+    const n = new Notifier({
+      store,
+      choices,
+      needsYou,
+      sender: { devices: () => [] } as never,
+      outbox: { kick: async () => 0 } as never,
+      log: () => {},
+    })
+    const open = 'https://browser.summitflow.dev/assist/work'
+    const paused = { ...handOff, open, actions: ['open'], primary: 'open' }
+    const first = n.receive(paused, 'local')
+    expect(n.receive(paused, 'local')).toMatchObject({ repeat: true, id: first.id })
+    expect(filed).toEqual([expect.objectContaining({ origin: 'notice', open, options: [] })])
+    expect(store.get(first.id)?.notice).toMatchObject({ desktop_card: false, push: 'tray' })
+    expect(closed).toEqual([])
+    await n.resolve(paused.source, paused.key, 'Browser returned.')
+    expect(closed).toEqual(['handoff-1:withdraw'])
+    expect(n.receive(paused, 'local').repeat).toBe(false)
+    expect((await n.resolve(paused.source, paused.key, 'Browser closed.')).resolved).toBe(1)
+    expect((await n.resolve(paused.source, paused.key, 'Browser closed.')).resolved).toBe(0)
+    expect(filed).toHaveLength(2)
+    expect(closed).toEqual(['handoff-1:withdraw', 'handoff-2:withdraw'])
+  })
 
   it('ends an open notice with one ok that never pops up', async () => {
     const { store, notifier: n } = notifier()
